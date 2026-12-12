@@ -279,34 +279,35 @@ export async function readStream(response: Response, maxBytes: number, requested
       throw new PackdeckError("the reply stream held an unreadable event");
     }
     const type = event.type;
+    if (type === "error") {
+      const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : event;
+      throw stoppedWith(nested);
+    }
+    const reported = event.response as Record<string, unknown> | undefined;
+    if (type === "response.failed") throw stoppedWith(reported?.error);
+    if (type === "response.incomplete") {
+      const details = reported?.incomplete_details as Record<string, unknown> | undefined;
+      throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
+    }
+    const completed = type === "response.completed" || type === "response.done";
+    const status = completed ? reported?.status : undefined;
+    if (status === "incomplete") throw new PackdeckError("the reply was cut off");
+    if (status === "failed" || status === "cancelled") throw stoppedWith(reported?.error, `response ${status}`);
+    // Only a finished reply is handed on; queued or in_progress means the text so far is not the answer.
+    if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
+    // After every failure, so a failed reply is still reported by its error code, and before any event's text or
+    // result is taken.
+    if (typeof reported?.model === "string") checkModel?.(reported.model);
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
       bytes += Buffer.byteLength(event.delta, "utf8");
       if (bytes > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
       text += event.delta;
       return null;
     }
-    if (type === "error") {
-      const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : event;
-      throw stoppedWith(nested);
-    }
-    if (type === "response.failed") throw stoppedWith((event.response as Record<string, unknown> | undefined)?.error);
-    if (type === "response.incomplete") {
-      const details = (event.response as Record<string, unknown> | undefined)?.incomplete_details as Record<string, unknown> | undefined;
-      throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
-    }
-    // After the failures above, so a failed reply is still reported by its error code.
-    const name = (event.response as Record<string, unknown> | undefined)?.model;
-    if (typeof name === "string") checkModel?.(name);
-    if (type === "response.completed" || type === "response.done") {
-      const finished = event.response as Record<string, unknown> | undefined;
-      const status = finished?.status;
-      if (status === "incomplete") throw new PackdeckError("the reply was cut off");
-      if (status === "failed" || status === "cancelled") throw stoppedWith(finished?.error, `response ${status}`);
-      // Only a finished reply is handed on; queued or in_progress means the text so far is not the answer.
-      if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
-      const full = text || outputText(finished);
+    if (completed) {
+      const full = text || outputText(reported);
       if (Buffer.byteLength(full, "utf8") > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
-      return { model: typeof finished?.model === "string" ? finished.model : requestedModel, text: full, usage: usageOf(finished) };
+      return { model: typeof reported?.model === "string" ? reported.model : requestedModel, text: full, usage: usageOf(reported) };
     }
     return null;
   };

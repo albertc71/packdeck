@@ -209,7 +209,9 @@ test("the CLI shows the destination without fetching and refuses any other one",
 dns.promises.lookup = async (host) => { fs.appendFileSync(${JSON.stringify(names)}, host + "\\n"); throw new Error("no network here"); };`);
   const observed = (...args: string[]) => execFileSync(process.execPath, ["--import", resolver, path.resolve(here, "../src/cli.ts"), ...args], { env, encoding: "utf8", stdio: "pipe" });
   assert.deepEqual(JSON.parse(observed("stage", "import", link, "--text", "--source", id, "--json")), await engine.sourceChoice(link, id));
-  assert.throws(() => observed("stage", "import", link, "--entry", "--source", id), /--entry needs a value/);
+  for (const parser of [["--source", id], [`--source=${id}`]]) {
+    assert.throws(() => observed("stage", "import", link, "--entry", ...parser), /--entry needs a value/);
+  }
   assert.deepEqual([fs.existsSync(names), drafts()], [false, []]);
   // Without a parser the same link is looked up at once, so the empty record above means something.
   assert.throws(() => observed("stage", "import", link), /could not be found/);
