@@ -6,7 +6,7 @@ import { verify } from './evidence.mjs';
 
 const release = path.resolve('desktop/release');
 const work = path.resolve('..');
-const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+export const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function unique(folder, pattern) {
   const entries = fs.readdirSync(folder).filter(name => pattern.test(name));
   assert.equal(entries.length, 1);
@@ -54,14 +54,16 @@ export async function install(candidate, run) {
     exe = path.join(target, 'Packdeck.exe');
   } else {
     assert.equal(kind, 'deb');
-    // Never elevate the test process. Compare both the executable and its payload with the approved deb.
+    // Never elevate the test process. The worker pair ships outside the ASAR.
     run('compare-deb', ['dpkg-deb', '-x', file, target]);
     const dir = '/opt/Packdeck';
     const extracted = path.join(target, dir);
     const binary = unique(extracted, /^packdeck(-desktop)?$/);
     exe = path.join(dir, path.basename(binary));
     verify(exe, digest(binary));
-    verify(path.join(dir, 'resources/app.asar'), digest(path.join(extracted, 'resources/app.asar')));
+    for (const resource of ['app.asar', 'runner/client.mjs', 'runner/packdeck-worker']) {
+      verify(path.join(dir, 'resources', resource), digest(path.join(extracted, 'resources', resource)));
+    }
   }
   const matched = verify(file, sha256) === sha256;
   const binary = kind === 'AppImage' ? unpacked : exe;

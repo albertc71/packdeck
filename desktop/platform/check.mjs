@@ -1,6 +1,6 @@
 import { report } from './suites.mjs';
 import { verify } from './evidence.mjs';
-import { built, staged, install } from './packages.mjs';
+import { built, staged, install, digest } from './packages.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -139,10 +139,23 @@ async function main() {
   }
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
-    if (mode !== 'installed') run('dist', npm('run', 'dist'));
+    if (mode !== 'installed') {
+      for (const tool of ['rustc', 'cargo']) {
+        const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
+        console.log(`CHECK ${tool} ${version}`);
+      }
+      console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
+      run('dist', npm('run', 'dist'));
+    }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
     const candidate = await install(input, run);
+    if (mode !== 'installed' || input.kind === 'deb') {
+      const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
+      console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
+      console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);
+      suite('worker', [node, 'runner/test/package.mjs', dir]);
+    }
     if (mode === 'unpacked') {
       assert.ok(linux);
       candidate.exe = input.unpacked;
