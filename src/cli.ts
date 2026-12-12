@@ -384,8 +384,17 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (action === undefined || action === "list" || action === "--kind") {
       const kind = flag(rest, "--kind");
       const records = engine.plugins.list().filter((item) => kind === undefined || item.kind === kind);
-      const views = kind === undefined || kind === "view" ? codeViews(homesFromEnv(process.env).packdeck).list() : [];
-      emit([...records, ...views.map(view => ({ ...view, kind: "view", name: view.id, locked: false, settings: {} }))]);
+      const views: object[] = [];
+      if (kind === undefined || kind === "view") {
+        try {
+          for (const view of codeViews(homesFromEnv(process.env).packdeck).list()) {
+            views.push({ ...view, kind: "view", name: view.id, locked: false, settings: {} });
+          }
+        } catch (error) {
+          views.push({ kind: "view", name: "Local code views", enabled: false, locked: true, error: (error as Error).message });
+        }
+      }
+      emit([...records, ...views]);
       return;
     }
     if (action === "on" || action === "off") {

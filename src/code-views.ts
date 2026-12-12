@@ -68,8 +68,11 @@ function forget(home: string, id: string) {
 // Called with the library lock held, before recovery reads any saved settings.
 export function withdrawViews(home: string) {
   home = path.resolve(home);
-  if (!exists(root(home))) return "";
   try {
+    if (!exists(root(home))) {
+      if (exists(blocked(home))) throw new PackdeckError(uncertain);
+      return "";
+    }
     plain(root(home));
     if (exists(permits(home))) {
       const retired = path.join(root(home), `.withdrawn-${uuid()}`);

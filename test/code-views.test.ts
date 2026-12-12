@@ -59,19 +59,30 @@ test("one-use review binds the installation even after byte rollback, uninstall 
   views.add(source);
   const review = views.review(id);
   const original = fs.readFileSync(pkg);
+  const restored = `${pkg}.restored`;
+  fs.writeFileSync(restored, original);
   const record = JSON.parse(original.toString());
   const changed = Buffer.from(echo);
   changed[changed.length - 2] ^= 1;
   fs.writeFileSync(pkg, JSON.stringify({ ...record, module: changed.toString("base64") }));
-  assert.throws(review.apply);
+  fs.renameSync(restored, pkg);
+  assert.throws(review.apply, /permission changed/);
+  const edited = views.review(id);
+  fs.writeFileSync(pkg, JSON.stringify({ ...record, module: changed.toString("base64") }));
+  assert.throws(edited.apply, /permission changed/);
   fs.writeFileSync(pkg, original);
-  assert.throws(review.apply);
   const second = views.review(id);
   second.apply();
   assert.throws(second.apply);
   const ticket = fs.readFileSync(grant);
-  views.deny(id);
-  fs.writeFileSync(grant, ticket);
+  const seal = path.join(path.dirname(pkg), ".seal-profile-groups");
+  const savedSeal = fs.readFileSync(seal);
+  const savedGrant = fs.openSync(grant, "r");
+  try {
+    views.deny(id);
+    fs.writeFileSync(grant, ticket);
+    fs.writeFileSync(seal, savedSeal);
+  } finally { fs.closeSync(savedGrant); }
   assert.throws(() => views.switch(id, true));
   for (const key of ["home", "id", "installation", "policy", "digest", "destination", "origin", "permissions"]) {
     views.review(id).apply();
@@ -142,11 +153,14 @@ test("only enabled, approved bytes reach dispatch; Off and CLI denial also disca
 });
 
 test("reject plugin-supplied markup, actions and foreign skill IDs", supported, async t => {
-  const { views, source } = setup(t);
+  const { views, source, home } = setup(t);
   views.add(source);
   views.review(id).apply();
+  const pack = path.join(home, "library", "matt");
+  fs.mkdirSync(pack);
+  fs.writeFileSync(path.join(pack, "pack.json"), JSON.stringify({ id: "matt", skills: [{ packId: "matt", name: "tdd", directory: source }] }));
   for (const output of [{ rows: [], html: "<input>" }, { rows: [], apply: true }, { rows: [{ id: "outside", enabled: false }] }]) {
-    await assert.rejects(views.open(id, async () => output, signal()));
+    await assert.rejects(views.open(id, async () => output, signal()), output.rows.length ? /Invalid view row/ : /no longer current/);
   }
 });
 
@@ -209,4 +223,91 @@ test("a failed withdrawal blocks launches even after the storage obstacle disapp
   assert.throws(() => codeViews(home).review(id), /Repair storage/);
   engine.restore();
   assert.equal(views.inspect(id).approved, false);
+});
+
+test("code storage faults preserve the built-in list and settings repair without claiming withdrawal", supported, t => {
+  const { views, source, home, engine, cli } = setup(t);
+  views.add(source);
+  views.review(id).apply();
+  const storage = path.join(home, ".code-views");
+  fs.renameSync(storage, `${storage}.moved`);
+  fs.symlinkSync(`${storage}.moved`, storage);
+  const records = cli("list");
+  assert.ok(records.some((row: { id: string }) => row.id === "core:journal"));
+  assert.ok(records.some((row: { error?: string }) => row.error?.includes("plain local folder")));
+  const profiles = path.join(home, "profiles.json");
+  fs.writeFileSync(profiles, JSON.stringify([{ name: "Review", members: [], on: true }]));
+  assert.throws(() => engine.restore(), /withdrawal could not be confirmed/);
+  assert.equal(JSON.parse(fs.readFileSync(profiles, "utf8"))[0].on, false);
+  fs.unlinkSync(storage);
+  fs.renameSync(`${storage}.moved`, storage);
+  assert.throws(() => views.switch(id, true), /Repair storage/);
+  engine.restore();
+  assert.equal(views.inspect(id).approved, false);
+});
+
+test("every pair of lifecycle events between Open, dispatch and result uses the current approval", supported, async t => {
+  const { views, engine, home, source, cli } = setup(t);
+  const events = ["unchanged", "pause", "resume", "deny", "reinstall", "approve", "restore"] as const;
+  let raced = false;
+  for (const first of events) for (const second of events) {
+    views.add(source);
+    views.review(id).apply();
+    let approved = true, enabled = true, current = true;
+    let dispatch!: (send: () => void) => void;
+    let release!: () => void;
+    const result = views.open(id, async (module, _point, _generation, input, _cancel, send) => {
+      assert.deepEqual(module, echo);
+      dispatch = send!;
+      await new Promise<void>(resolve => { release = resolve; });
+      return JSON.parse(Buffer.from(input).toString());
+    }, signal());
+    function step(action: typeof events[number]) {
+      switch (action) {
+        case "unchanged": break;
+        case "pause": case "resume":
+          if (approved) {
+            enabled = action === "resume";
+            views.switch(id, enabled);
+            current = false;
+          } else assert.throws(() => views.switch(id, action === "resume"));
+          break;
+        case "deny":
+          if (!raced) { cli("deny", id); raced = true; }
+          else views.deny(id);
+          approved = enabled = current = false;
+          break;
+        case "reinstall":
+          views.remove(id);
+          views.add(source);
+          approved = enabled = current = false;
+          break;
+        case "approve":
+          if (!approved) { views.review(id).apply(); approved = enabled = true; }
+          else assert.throws(() => views.review(id));
+          break;
+        case "restore":
+          engine.restore();
+          approved = enabled = current = false;
+          break;
+      }
+      const state = codeViews(home).inspect(id);
+      assert.deepEqual([state.approved, state.enabled], [approved, enabled], `${first}/${second}: ${action}`);
+    }
+    try {
+      step(first);
+      let sent = false;
+      const send = () => dispatch(() => { sent = true; });
+      if (current) send(); else assert.throws(send);
+      assert.equal(sent, current, `${first} before dispatch`);
+      step(second);
+    } finally {
+      release();
+      await Promise.allSettled([result]);
+    }
+    if (current) assert.deepEqual((await result).items, []);
+    else await assert.rejects(result, `${first}/${second}`);
+    views.remove(id);
+  }
+  assert.ok(raced);
 });
