@@ -1165,7 +1165,7 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   return owner !== undefined && chosen.includes(owner.code);
 }
 
-export type StudioSource = { root: string; standalone: boolean; skills: string[]; subpath?: string; gitId?: string };
+export type StudioSource = { root: string; standalone: boolean; skills?: string[]; held?: string[]; subpath?: string; gitId?: string };
 
 // Read declaration paths, never the programs they name. The local declaration budget is
 // independent of the selected skill's content budget, including for sibling declarations.
@@ -1206,7 +1206,7 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
     ancestors.add(at);
     // Older Git packs stored the source folder only as a suffix of their id. Apply
     // exclusions at every matching ancestor rather than guessing where the repo name ends.
-    if (!subpath && pack?.gitId?.endsWith(`/${local(at)}`)) sourceTops.push(local(at));
+    if (pack?.subpath === undefined && pack?.gitId?.endsWith(`/${local(at)}`)) sourceTops.push(local(at));
     for (const file of [...MANIFESTS, "hooks/hooks.json", ".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json"]) config(path.join(at, file));
     if (at === path.resolve(source)) break;
   }
@@ -1222,6 +1222,8 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
       const stat = routeLeaf(dir, boundary);
       if (!stat && missingPlainly(dir, boundary)) return [];
       if (!stat?.isDirectory() || local(dir).split("/").length > 64) throw refused;
+      const prior = seen.get(dir);
+      if (prior !== undefined && (!prior || !sameEntry(prior, stat))) throw refused;
       seen.set(dir, stat);
       const listing = fs.opendirSync(dir);
       const children: fs.Dirent[] = [];
@@ -1254,7 +1256,31 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
   const plugin = pluginRootOf(source, root, reader);
   const groups = new Map<string, string[]>();
   if (plugin) groups.set(plugin, []);
-  for (const dir of pack?.skills ?? []) {
+  // Installed trees have no saved declaration inventory. Only an enclosing plugin
+  // can give sibling skills a common launch root, so never walk unrelated installs.
+  const installedSkills = () => {
+    const skills = new Set<string>();
+    let outer: string | undefined;
+    for (const dir of ancestors) {
+      if (MANIFESTS.some((name) => configs.has(local(path.join(dir, name))))) {
+        groups.set(dir, []);
+        outer = dir;
+      }
+      if (dir !== root && reader.read(path.join(dir, "SKILL.md"))) skills.add(dir);
+    }
+    const visit = (dir: string) => {
+      for (const entry of reader.list(dir)) {
+        if (entry.isDirectory()) visit(path.join(dir, entry.name));
+        else if (entry.name === "SKILL.md") skills.add(dir);
+      }
+    };
+    if (outer) {
+      if (pack?.held?.some((dir) => dir === outer || dir.startsWith(outer + path.sep))) throw refused;
+      visit(outer);
+    }
+    return skills;
+  };
+  for (const dir of pack?.skills ?? installedSkills()) {
     if (dir === root || (!plugin && !ancestors.has(dir))) continue;
     const base = pluginRootOf(source, dir, reader);
     if (base && ancestors.has(base)) {

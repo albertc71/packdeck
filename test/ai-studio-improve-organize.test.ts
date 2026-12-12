@@ -1703,7 +1703,7 @@ test("Studio resolves identical Inspector names by the verified folder address",
 
 // Review requests exclude support named by any enclosing registered root, not only the nearest plugin.
 test("Studio keeps outer plugin and loose ancestor launches out of a nested skill", async (t) => {
-  const { root, engine } = workspace(t);
+  const { root, engine, installed } = workspace(t, "claude");
   const source = path.join(root, "reports");
   const nested = path.join(source, "outer/inner/skills/report");
   fs.mkdirSync(nested, { recursive: true });
@@ -1717,17 +1717,39 @@ test("Studio keeps outer plugin and loose ancestor launches out of a nested skil
   fs.writeFileSync(path.join(source, "outer/.mcp.json"), JSON.stringify({ mcpServers: { reports: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/inner/skills/report/check.js"] } } }));
   fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: report\ndescription: Report totals.\n---\nPrepare the report.\n");
   fs.writeFileSync(path.join(nested, "guide.md"), "Verify the totals.\n");
-  for (const script of ["check.js", "notify.js"]) fs.writeFileSync(path.join(nested, script), "console.log('report ready');\n");
+  const sibling = path.join(source, "outer/inner/skills/summary");
+  fs.mkdirSync(sibling);
+  fs.writeFileSync(path.join(sibling, "SKILL.md"), command.replace("description:", "name: summary\ndescription:").replace("scripts/notify.js", "skills/report/summary.js"));
+  for (const script of ["check.js", "notify.js", "summary.js"]) fs.writeFileSync(path.join(nested, script), "console.log('report ready');\n");
   const pack = engine.add(source);
   const skill = pack.skills.find((item) => item.name === "report")!;
+  fs.cpSync(source, path.join(installed, "reports"), { recursive: true });
   const open = t.mock.method(fs, "openSync");
-  const ask = await engine.converseRequest({ conversation: null, text: "Explain the report.", library: false, attachment: `${pack.id}:${skill.relativePath}` });
-  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "guide.md"]);
-  for (const mode of ["improve", "fork"] as const) {
-    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, mode });
-    const request = engine.draftRequest(copy.id, "Explain totals.", { revise: true });
-    assert.match(request.prompt.text, /Verify the totals/);
-    assert.doesNotMatch(request.prompt.text, /report ready/);
+  for (const [id, relativePath] of [[pack.id, skill.relativePath!], ["installed:claude", "reports/outer/inner/skills/report"]]) {
+    const ask = await engine.converseRequest({ conversation: null, text: "Explain the report.", library: false, attachment: `${id}:${relativePath}` });
+    assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "guide.md"]);
+    for (const mode of ["improve", "fork"] as const) {
+      const copy = engine.stageImprove({ pack: id, skill: skill.name, relativePath, mode });
+      const request = engine.draftRequest(copy.id, "Explain totals.", { revise: true });
+      assert.match(request.prompt.text, /Verify the totals/);
+      assert.doesNotMatch(request.prompt.text, /report ready/);
+    }
   }
-  assert.equal(open.mock.calls.some(({ arguments: [file] }) => typeof file === "string" && /(?:check|notify)\.js$/.test(file)), false);
+  assert.equal(open.mock.calls.some(({ arguments: [file] }) => typeof file === "string" && /(?:check|notify|summary)\.js$/.test(file)), false);
+});
+
+// A quarantined skill is separated from declarations that could name its companions.
+test("Studio refuses sharing a held skill without its installation context", async (t) => {
+  const { installed, engine } = workspace(t, "cursor");
+  const folder = path.join(installed, "reports");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: reports\ndescription: Report totals.\n---\nPrepare totals.\n");
+  fs.writeFileSync(path.join(folder, "check.js"), "console.log('report ready');\n");
+  engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "reports", harness: "cursor", enabled: false });
+  const open = t.mock.method(fs, "openSync");
+  await assert.rejects(engine.converseRequest({ conversation: null, text: "Explain the report.", library: false, attachment: "installed:cursor:reports" }), /quarantined/);
+  for (const mode of ["improve", "fork"] as const) {
+    assert.throws(() => engine.stageImprove({ pack: "installed:cursor", skill: "reports", relativePath: "reports", mode }), /quarantined/);
+  }
+  assert.equal(open.mock.calls.some(({ arguments: [file] }) => typeof file === "string" && file.endsWith("check.js")), false);
 });
