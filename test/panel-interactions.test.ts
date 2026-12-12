@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
@@ -22,13 +23,16 @@ const fixtures = path.join(root, 'test', 'fixtures');
 const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
 process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
 execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
+// Share the compiled bundle, not the window or its React state, across panel launches.
+const panelScript = new Script(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'), { filename: 'panel.js' });
+const panelHtml = fs.readFileSync(path.join(panel, 'panel.html'), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 // A check that an element is gone compares presence, assert.ok(!element), never the element itself: a failing
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
 function panelWindow(t: import('node:test').TestContext) {
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  const dom = new JSDOM(panelHtml, { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
   if (!dom.window.requestAnimationFrame) {
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
     dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
@@ -59,7 +63,7 @@ function panelWindow(t: import('node:test').TestContext) {
       pending.add(call);
       return call.finally(() => pending.delete(call));
     };
-    dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+    panelScript.runInContext(dom.getInternalVMContext());
   };
   return { dir, dom, mount };
 }
