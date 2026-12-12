@@ -270,20 +270,22 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
 function parseLedger(bytes: Buffer, what: string, file: string): { doc: Ledger; approvals: { id: string }[] } {
   try {
     const doc = JSON.parse(bytes.toString("utf8")) as Ledger;
-    if (Array.isArray(doc.approvals) && doc.approvals.every((item) => item !== null && typeof item === "object" && typeof item.id === "string")) return { doc, approvals: doc.approvals };
+    if (Array.isArray(doc.approvals) && doc.approvals.every((item) => item !== null && typeof item === "object" && typeof item.id === "string" && typeof (item as { hash?: unknown }).hash === "string")) return { doc, approvals: doc.approvals };
   } catch { /* reported below */ }
   throw new Error(`${what} ${file} cannot be read as a list of yeses; it and the recovery copy were kept`);
 }
 
 // The one writer of a yes record: staged beside it with the live file's access (owner-only when it is new), flushed, and put
 // in place only while the file still holds the bytes that were read.
-function replaceLedger(file: string, read: Buffer | undefined, text: string): void {
+function replaceLedger(file: string, read: Buffer | undefined, readMode: number | undefined, text: string): void {
   const staged = `${file}.${randomUUID()}.merge`;
   try {
-    const mode = (stat(file)?.mode ?? 0o600) & 0o777;
+    const mode = (readMode ?? 0o600) & 0o777;
     fs.writeFileSync(staged, text, { flag: "wx", mode, flush: true });
+    // The creation mode is masked by the umask, so the checked mode is applied explicitly.
+    fs.chmodSync(staged, mode);
     const now = stat(file);
-    if (read ? !now?.isFile() || !fs.readFileSync(file).equals(read) : now !== undefined) throw new Error(`${file} changed while Packdeck finished the interrupted write; it and the recovery copy were kept`);
+    if (read ? !now?.isFile() || (now.mode & 0o777) !== mode || !fs.readFileSync(file).equals(read) : now !== undefined) throw new Error(`${file} changed while Packdeck finished the interrupted write; it and the recovery copy were kept`);
     fs.renameSync(staged, file);
   } finally {
     fs.rmSync(staged, { force: true });
@@ -316,7 +318,7 @@ function restoreLedger(step: Step, record: () => void): void {
   const live = liveBytes ? parse(liveBytes, "the yes record") : [];
   const withdrawn = new Set(step.withdrawn === "all" ? [] : step.withdrawn ?? []);
   const result = step.withdrawn === "all" ? [] : [...saved.filter((approval) => !live.some((item) => item.id === approval.id)), ...live].filter((approval) => !withdrawn.has(approval.id));
-  replaceLedger(step.file, liveBytes, JSON.stringify({ version: 1, approvals: result }, null, 2) + "\n");
+  replaceLedger(step.file, liveBytes, info?.mode, JSON.stringify({ version: 1, approvals: result }, null, 2) + "\n");
   step.merged = applied;
   record();
 }
@@ -544,7 +546,7 @@ function applyRevoked(home: string, pending: Pending): void {
   const { doc, approvals } = parseLedger(bytes, "the yes record", revoked.file);
   const kept = revoked.ids === "all" ? [] : approvals.filter((approval) => !(revoked.ids as string[]).includes(approval.id));
   if (kept.length === approvals.length) return;
-  replaceLedger(revoked.file, bytes, JSON.stringify({ ...doc, approvals: kept }, null, 2) + "\n");
+  replaceLedger(revoked.file, bytes, info.mode, JSON.stringify({ ...doc, approvals: kept }, null, 2) + "\n");
 }
 
 // A rollback that finished a write whose yeses were withdrawn leaves the record in place until the plugins it put back
