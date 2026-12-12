@@ -15,6 +15,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
+import { RouteChoicePanel, SourceChoicePanel, useCodePlugins, type RouteChoice, type SourceChoice } from "./code-choices"
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { usePanel, type Compose, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
@@ -119,8 +120,14 @@ function Composer() {
   const [mixFrom, setMixFrom] = React.useState<string[]>([])
   const [catalog, setCatalog] = React.useState<{ source: string; entries: Array<{ name: string; description: string; stageable: boolean; refused: string | null }> } | null>(null)
 
-  const stageLink = (link: string, entry?: string) => void run(async () => {
-    const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}) })
+  const parsers = useCodePlugins("source", mode === "review")
+  const [parser, setParser] = React.useState("")
+  const [chosen, setChosen] = React.useState<{ link: string; choice: SourceChoice } | null>(null)
+  const reading = parsers.includes(parser) ? parser : ""
+  // A choice stands only for the link and parser it was made for.
+  const named = chosen && chosen.link === source.trim() && chosen.choice.plugin.id === reading ? chosen.choice : null
+  const stageLink = (link: string, entry?: string, code?: { parser: string; destination: string }) => void run(async () => {
+    const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}), ...code })
     if (started?.kind === "catalog") { setCatalog(started); return }
     setCatalog(null)
     set({ thread: started.id })
@@ -138,6 +145,7 @@ function Composer() {
       const link = source.trim()
       if (!link) { set({ error: "Paste a link or a folder path." }); return }
       if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) })
+      else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) })
       else stageLink(link)
     } else {
       void run(async () => {
@@ -176,6 +184,15 @@ function Composer() {
           <span className="font-normal text-muted-foreground">Packdeck downloads linked files or reads a local folder. Review the checks and choose what to save to your library.</span>
         </label>
       ) : null}
+      {mode === "review" && parsers.length ? (
+        <label className="flex flex-col gap-1.5 text-xs font-medium">
+          Read the link with
+          <NativeSelect size="sm" value={reading} disabled={busy} onChange={(e) => setParser(e.target.value)}>
+            <NativeSelectOption value="">Packdeck</NativeSelectOption>
+            {parsers.map((id) => <NativeSelectOption key={id} value={id}>{id}</NativeSelectOption>)}
+          </NativeSelect>
+        </label>
+      ) : null}
       {mode === "mix" ? (
         <>
           <label className="flex flex-col gap-1.5 text-xs font-medium">
@@ -212,8 +229,9 @@ function Composer() {
         </fieldset>
       ) : null}
       <div className="flex gap-2">
-        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy || (building && agents.length === 0)}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
+        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy || (building && agents.length === 0)}>{mode === "review" ? reading ? "Show destination" : "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
       </div>
+      {mode === "review" && named ? <SourceChoicePanel choice={named} busy={busy} onFetch={() => { setChosen(null); stageLink(source.trim(), undefined, { parser: named.plugin.id, destination: named.destination }) }} /> : null}
       {catalog ? (
         <Card size="sm" className="gap-2 px-3.5 py-3">
           <Cap>{`This link lists ${count(catalog.entries.length, "entry")}`}</Cap>
@@ -369,7 +387,17 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
   const sendable = Boolean(message.ask && message.sendable?.length)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
   const sending = state.sending[id]
-  const send = (route: SendRoute) => void actions.send(id, message, route).then((checked) => { if (checked) onChecked() })
+  // A code route takes build, fix, review and mix requests, so a revise request offers none.
+  const codeRoutes = useCodePlugins("route", sendable && !message.ask?.revise)
+  const [routeChoice, setRouteChoice] = React.useState<RouteChoice | null>(null)
+  React.useEffect(() => setRouteChoice(null), [message.sha256])
+  const send = (route: SendRoute, code?: { route: string; destination: string }) => void actions.send(id, message, route, code).then((checked) => { if (checked) onChecked() })
+  const chooseRoute = (route: string) => void run(async () => {
+    setRouteChoice(null)
+    const choice: RouteChoice = await request("packdeck.route.choose", { id, route, ...message.ask })
+    if (choice.request !== message.sha256) throw new Error("The request changed since it was shown. Show it again.")
+    setRouteChoice(choice)
+  })
   const copy = async () => {
     try { await navigator.clipboard.writeText(message.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -390,9 +418,16 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
         <span className="text-xs text-muted-foreground">{bytes(message.bytes)}</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <SendControls message={message} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
-            sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} />
+            sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} codeRoutes={codeRoutes} onChoose={chooseRoute} />
         </div>
       </div>
+      {routeChoice && !sending ? (
+        <RouteChoicePanel choice={routeChoice} busy={state.busy} onCancel={() => setRouteChoice(null)}
+          onSend={() => {
+            setRouteChoice(null)
+            send({ agent: routeChoice.agent, label: routeLabel(routeChoice.backend), route: routeChoice.backend, state: "ready", model: routeChoice.model }, { route: routeChoice.plugin.id, destination: routeChoice.destination })
+          }} />
+      ) : null}
       {progress}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">

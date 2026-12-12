@@ -41,6 +41,17 @@ Entries that are refused:
 - a `git-subdir` entry without a `path`;
 - an archive entry with a `ref`, `sha` or `path`.
 
+## Link source parsers
+
+A [local code plugin](plugins.md#local-code-plugins) of the source kind turns a link Packdeck does not read by itself into a source on the one host its manifest names. In the desktop app, choose it under **Read the link with**, press **Show destination**, and press **Fetch and review** after reading it. In the command line:
+
+```
+packdeck stage import <link> --source code:<name>
+packdeck stage import <link> --source code:<name> --destination <value>
+```
+
+The first prints the source, any pin and the value that fetches it; nothing is fetched yet. The download keeps every safeguard below, and every redirect and Git connection must stay on the declared host. The parser's approval and the switch for that kind of link are checked again as each lookup, request and connection starts and before the draft is kept; taking either back stops the import. The result is an ordinary draft for you to check and Save. A link given to a parser has no query, no part after `#` and no credential, and nothing imported is run.
+
 ## A draft's version
 
 | Source | `version` |

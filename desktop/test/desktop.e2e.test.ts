@@ -2301,6 +2301,105 @@ test("harness skill switch: approval, preview, Apply and Undo", { skip: process.
   await until("Undo to put the settings back", Date.now() + 30_000, () => fs.readFileSync(settings, "utf8") === before, t.signal);
 });
 
+// Intent: PACK-201 part routes-and-sources, in the real window with the real isolated worker: a code AI route shows
+// the plugin, backend, model and request before Send and sends only to that choice; a link source parser shows its
+// destination before anything is fetched, and a withdrawn parser fetches nothing. Claude Code is a local stand-in,
+// and the link is never fetched: its only fetch here is one the withdrawal refuses first.
+test("an AI route shows its choice before Send, and a link parser its destination before fetching", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 180_000 + 2 * CLAUDE_CHECK_MS + 4 * SHOT_ROOM_MS }, async (t) => {
+  const { codePackage, guest } = await import("../../test/code-fixtures.ts");
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = scratch(root);
+  const programs = programStandIns(root);
+  programs.claude("signed-in");
+  const engine = engineFromEnv(env);
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const route = codePackage(root, "code:by-purpose", "route", [{ backend: "claude-code", model: "sonnet" }], guest(JSON.stringify({ backend: "claude-code", model: "sonnet" })));
+  const source = "https://catalog.example.org/skills.zip";
+  const parser = codePackage(root, "code:catalog", "source", "catalog.example.org", guest(JSON.stringify({ source })));
+  const { page } = await launch(root, env);
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
+  const capture = async (part: string, target: Locator) => {
+    for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await target.scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, `${part}-${theme}-${width}`);
+    }
+  };
+  await tab(page, "Plugins");
+  const local = page.getByRole("region", { name: "Local code plugins" });
+  for (const [folder, id, name, says] of [
+    [route, "code:by-purpose", "route-review", /Chooses one of these.*Claude Code sonnet.*never its text/],
+    [parser, "code:catalog", "parser-review", /source on catalog\.example\.org/],
+  ] as const) {
+    await local.getByLabel("Local plugin folder").fill(folder);
+    await local.locator('[data-local-view="add"]').click();
+    const row = local.locator("div.border-t", { hasText: id });
+    await row.locator('[data-local-view="review"]').click();
+    const review = row.getByTestId("local-review");
+    await review.waitFor();
+    assert.match(await review.innerText(), says);
+    await capture(name, review);
+    await review.getByLabel("Type yes to allow this code").pressSequentially("yes");
+    await review.locator('[data-local-view="apply"]').click();
+    await row.locator('[data-local-view="off"]').waitFor();
+    // Only a view has anything to open.
+    assert.equal(await row.locator('[data-local-view="open"]').count(), 0);
+    assert.equal(cli("inspect", id).enabled, true);
+  }
+
+  await stageMixInWindow(page);
+  const card = page.locator("[aria-label=Request]");
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  const choose = async () => {
+    await card.getByRole("button", { name: "Other ways to send" }).click({ timeout: ROUTES_CHECK_MS });
+    await page.getByRole("menuitem", { name: "Choose with code:by-purpose" }).click();
+    const panel = card.getByRole("region", { name: "Route choice" });
+    await panel.waitFor();
+    return panel;
+  };
+  const panel = await choose();
+  assert.match(await panel.innerText(), /Send to Claude Code with model sonnet[\s\S]*code:by-purpose v1\.0\.0 \(sha256 [0-9a-f]{12}[\s\S]*with no tools/);
+  assert.equal(fs.existsSync(`${programs.record}.launches`), false, "choosing starts no program");
+  await capture("route-choice", panel);
+  // Switched off and on again since it was shown: that choice no longer sends.
+  cli("off", "code:by-purpose");
+  cli("on", "code:by-purpose");
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await idle(page);
+  assert.match(await errorText(page), /differs from the one shown/);
+  assert.equal(fs.existsSync(`${programs.record}.launches`), false);
+  await (await choose()).getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText("Sent to Claude Code. The reply was checked as a pasted one would be.").waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(fs.readFileSync(`${programs.record}.launches`, "utf8").trim().split("\n").length, 1);
+  const { args } = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { args: string[] };
+  assert.equal(args[args.indexOf("--model") + 1], "sonnet");
+  assert.notEqual(engine.inspectDraft(mix.id).selection, null);
+
+  await tab(page, "Library");
+  await page.click("#open-add");
+  const form = page.getByRole("form", { name: "New thread" });
+  await form.getByLabel("Link or folder").fill("https://links.example.net/skills/test-first");
+  await form.getByRole("combobox").selectOption("code:catalog");
+  await click(page, "Show destination");
+  const named = form.getByRole("region", { name: "Parser choice" });
+  await named.waitFor();
+  assert.match(await named.innerText(), /Fetch from catalog\.example\.org[\s\S]*code:catalog v1\.0\.0[\s\S]*Nothing has been fetched[\s\S]*https:\/\/catalog\.example\.org\/skills\.zip/);
+  await capture("parser-choice", named);
+  const drafts = async () => (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).length;
+  const before = await drafts();
+  cli("deny", "code:catalog");
+  await named.getByRole("button", { name: "Fetch and review" }).click();
+  await idle(page);
+  assert.match(await errorText(page), /Review this installation/);
+  assert.equal(await drafts(), before);
+});
+
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });

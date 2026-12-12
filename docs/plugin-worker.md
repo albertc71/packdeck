@@ -1,6 +1,6 @@
 # Isolated code worker
 
-**Only [local code plugins](plugins.md#local-code-plugins) you approved and then used can call the transport:** a view you open, or a skill you choose to switch. Installing a pack, including one
+**Only [local code plugins](plugins.md#local-code-plugins) you approved and then used can call the transport:** a view you open, a skill you choose to switch, a route you choose for a request or a parser you choose for a link. Installing a pack, including one
 containing a `.wasm` file, gives it no code permissions. The internal client
 reports why execution is unavailable. It is not a grant API. Missing or damaged
 components never select an in-process interpreter or an external command.
