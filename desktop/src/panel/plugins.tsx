@@ -1,6 +1,7 @@
 // Plugins: the one list of what Packdeck is made of, a change card that checks a set of operations as a whole before it
 // applies, and History with Undo of the newest set.
 import * as React from "react"
+import { LocalViews } from "./local-views"
 
 import { LockIcon, Undo2Icon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
@@ -129,6 +130,7 @@ export function Plugins() {
   return (
     <div className="flex min-h-0 w-full flex-1 overflow-auto max-[900px]:flex-col">
       <div className="flex min-w-0 flex-1 flex-col gap-4 p-[18px]" data-testid="plugin-list">
+        <LocalViews />
         {loadError ? <Note>{loadError}</Note> : null}
         {loadError || historyError ? (
           <div className="flex items-center gap-2 rounded-lg border bg-card p-3 text-xs">

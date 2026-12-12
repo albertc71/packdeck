@@ -1959,3 +1959,65 @@ test("a historical Antigravity Send requires an explicit new route choice", { ti
   assert.deepEqual(await page.getByRole("menuitem").allTextContents(), ["Send to Claude CodeReady · sonnet", "Send to CodexOff: see AI connections in Settings", "Send to Grok BuildOff: see AI connections in Settings", "Copy prompt instead"]);
   assert.equal(fs.existsSync(path.join(root, "agy.log")), false);
 });
+
+// PACK-201: an external view needs actual key events and a second, deliberate Apply.
+test("local view approval, explicit open and CLI withdrawal", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 120_000 }, async t => {
+  const { localPackage, id } = await import("../../test/local-view-fixture.ts");
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = localPackage(root);
+  const { page } = await launch(root, env);
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Plugins");
+  const local = page.getByRole("region", { name: "Local code views" });
+  const press = (action: string) => local.locator(`[data-local-view="${action}"]`).first().click();
+  const capture = async (part: string, target: Locator) => {
+    for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await target.scrollIntoViewIfNeeded();
+      assert.equal(await local.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, `local-${part}-${theme}-${width}`);
+    }
+  };
+  await local.getByLabel("Local view folder").fill(folder);
+  await press("add");
+  await press("review");
+  const field = local.getByLabel("Type yes to allow this code");
+  await field.waitFor();
+  assert.equal(cli("inspect", id).enabled, false);
+  await assert.rejects(page.evaluate(id => (window as any).packdeckLocalView("apply", id), id), /button/);
+  await field.pressSequentially("y");
+  await field.fill("yes");
+  await press("apply");
+  await local.getByRole("alert").or(local.locator('[data-local-view="open"]')).waitFor();
+  assert.equal(cli("inspect", id).approved, false);
+  await press("review");
+  await field.pressSequentially("yes");
+  for (const key of ["Enter", "ArrowLeft", "Escape"]) await field.press(key);
+  await capture("review", local.getByTestId("local-review"));
+  await press("apply");
+  await local.getByRole("alert").or(local.locator('[data-local-view="open"]')).waitFor();
+  assert.equal(await local.getByRole("alert").count(), 0, await local.innerText());
+  assert.equal(cli("inspect", id).enabled, true);
+  await press("open");
+  const result = local.getByRole("region", { name: "Plugin result" });
+  await result.waitFor();
+  assert.match(await result.innerText(), /tdd/);
+  assert.equal(await result.locator("input,textarea,iframe,a,img").count(), 0);
+  await capture("result", result);
+  cli("off", id);
+  assert.equal(cli("inspect", id).enabled, false);
+  cli("on", id);
+  assert.equal(cli("inspect", id).enabled, true);
+  await press("navigate");
+  await local.getByRole("alert").waitFor();
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  await press("open");
+  await result.waitFor();
+  await press("navigate");
+  await page.locator(".inspector-drawer").waitFor();
+  assert.equal(cli("deny", id).approved, false);
+  assert.equal(cli("inspect", id).enabled, false);
+});

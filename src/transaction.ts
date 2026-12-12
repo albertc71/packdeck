@@ -73,7 +73,38 @@ function recoverDeadWriter(home: string, lock: string): boolean {
 // the write that named it carries on and learns why, since the recovery records stay for a later write. A later
 // recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
 // carried-on write changed.
-export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void): T {
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T {
+  return withLibraryLock(home, (candidate) => {
+    beforeRecovery?.();
+    try {
+      // What recovery left alone stays for the operation's own result to report, through takeRecoveryNotes.
+      recoverPluginWrites(home);
+    } catch (error) {
+      if (!onRecoveryTrouble) throw error;
+      onRecoveryTrouble(error);
+    }
+    for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
+      // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
+      if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
+        try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
+      }
+      // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
+      // it holds the lock, is removed: another process's candidate may still be about to take the lock.
+      if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
+        try {
+          const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
+          if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
+        } catch { /* unreadable, or not removed: the next write tries again */ }
+      }
+    }
+    return operation();
+  }, onReleaseTrouble);
+}
+
+// Code withdrawal must precede even interrupted-write recovery. No other library
+// changes may use the bare lock: ordinary writes need the recovery above.
+export function withLibraryLock<T>(home: string, operation: (candidate: string) => T, onReleaseTrouble?: (result: T) => T): T {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
   // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
@@ -96,29 +127,7 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
     let result: T;
     held += 1;
     try {
-      try {
-        // What recovery left alone stays for the operation's own result to report, through takeRecoveryNotes.
-        recoverPluginWrites(home);
-      } catch (error) {
-        if (!onRecoveryTrouble) throw error;
-        onRecoveryTrouble(error);
-      }
-      for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
-        if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
-        // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
-        if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
-          try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
-        }
-        // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
-        // it holds the lock, is removed: another process's candidate may still be about to take the lock.
-        if (entry.isDirectory() && /^\.lock-[A-Za-z0-9]{6}$/.test(entry.name) && path.join(home, entry.name) !== candidate) {
-          try {
-            const owner = JSON.parse(fs.readFileSync(path.join(home, entry.name, "owner.json"), "utf8")) as { pid: number };
-            if (owner.pid === process.pid || !alive(owner.pid)) removeTree(path.join(home, entry.name), true);
-          } catch { /* unreadable, or not removed: the next write tries again */ }
-        }
-      }
-      result = operation();
+      result = operation(candidate);
       finished = true;
     } finally {
       held -= 1;
