@@ -449,7 +449,8 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
     async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
-      const routeOf = ({ codex: "codex", grok: "grok", claude: "claude-code", antigravity: "antigravity" } as Record<string, string>)[input.agent];
+      // The dormant Antigravity route has no switch here, so the backend refuses it before anything is read.
+      const routeOf = ({ codex: "codex", grok: "grok", claude: "claude-code" } as Record<string, string>)[input.agent];
       if (routeOf !== undefined) assertOn(`route:${routeOf}`, `Send through ${input.agent}`);
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
