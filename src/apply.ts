@@ -32,8 +32,6 @@ export interface ApplyOptions {
   beforeWrite?: (file: string) => void;
   registerWithCli?: boolean;
   runner?: CommandRunner;
-  // False when agy would change an Antigravity home other than the one Packdeck checks; unset means it does not.
-  agyOpensCheckedHome?: boolean;
 }
 
 export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
@@ -168,22 +166,20 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], verified?: Verified[], unverified: string[] = [], unfinished: string[] = []): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = []): string[] {
   const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
-    if (verified === undefined) return items.map(activeLine);
-    return [...restoreLines(items, verified, unverified, unfinished), ...unfinishedLines];
+    if (!restoring) return items.map(activeLine);
+    return [...restoreLines(items, unverified, unfinished), ...unfinishedLines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
     return [`the agents' copies could not be checked: ${errorMessage(error)}`, ...unverified.map((folder) => `Packdeck left ${folder} as it is, since it could not verify it as what Packdeck published there; it may still hold hooks or tool servers`), ...unfinishedLines];
   }
 }
 
-// What Restore says about each copy the audit found, given the plugins it verified, the generated plugins it left and
-// those it did not finish.
-export function restoreLines(items: ReturnType<typeof activeCopies>, verified: Verified[], unverified: string[], unfinished: string[]): string[] {
-  // Restore passes the copies it verified a plugin for; unchecked locations are reported without removal advice.
+// What Restore says about audited copies and the generated plugins it left or did not finish.
+export function restoreLines(items: ReturnType<typeof activeCopies>, unverified: string[], unfinished: string[]): string[] {
   const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
   // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
   // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
@@ -215,9 +211,6 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
   };
   const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
   const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
-  // A copy's verified status applies only while its plugin and home still check out and all its rows were read.
-  const ready = verified.filter((entry) => entry.ok());
-  const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
   // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
   // belong to the copy the audit found them in.
   const groupOf = (item: { where: string; copy?: string }) => item.copy ?? item.where;
@@ -234,8 +227,6 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
     if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
     if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
     if (item.antigravity) return activeLine(item);
-    if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
-    if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
     return unreadable.has(groupOf(item)) || held.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
   });
   return lines;
@@ -285,9 +276,6 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
   return over ? "over the verification limit" : hash.digest("hex");
 }
 
-// A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
-export type Verified = { copy: string; ok: () => boolean; native: boolean };
-
 // What is at the name a write builds a generated plugin under is no copy agents load, so no one is told to remove it;
 // it is named by that name alone, since Packdeck does not look at what it is. One Packdeck could not compare
 // with the writer's spelling may be such a name, and is said to be one it could not check; that mark is apart from the
@@ -333,7 +321,6 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   const state = read("its record of the agent settings it changed", () => loadState(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
-  const verified: Verified[] = [];
   // Generated plugins left at their names because Packdeck could not verify them as the plugins it published; the audits
   // name what they still hold without telling anyone to remove them.
   const unverified: string[] = [];
@@ -381,9 +368,9 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     // a link that leads nowhere, is named by restore.
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, verified, cleaned, unverified, profiles, unfinished)], profiles, version };
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished)], profiles, version };
   } catch (error) {
-    const left = stillActive(home, options.homes, [], new Map(), profiles, verified, unverified, rewritten ? unfinished : [...unfinished, plugins]);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
     // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
@@ -392,12 +379,11 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, verified: Verified[], notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
   let grokTouched = false;
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
-  // changed or moved reference included, is not. No entry from the writer, or one that cannot be read, is no verified
-  // source: it excuses nothing, the copy is still checked, and Antigravity is not sent to install from it.
+  // changed or moved reference included, is not. An absent or unreadable entry excuses nothing in the copy audit.
   const baseline = new Map<string, { expected: Payload; problem: string | null }>();
   const keptFor = (slug: string) => {
     let kept = baseline.get(slug);
@@ -541,8 +527,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           : `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
-    const key = look.key;
-    const pinnedSource = sourceRoot;
     // Read only when nothing refused the source before: one look at its route that also gives the identity of the folder
     // that look accepted, which is compared with the one stamped.
     const sourceIdentityProblem = (): string | null => {
@@ -557,23 +541,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}; Packdeck did not run agy or replace it. ${problem}`);
       continue;
     }
-    // Compare both route observations with the stamped copy before reporting its contents.
-    const closing = (): string | null => {
-      const opening = observe();
-      if (opening.state !== "plain") return null;
-      const stamp = copyStamp(copy);
-      const ending = observe();
-      return ending.state === "plain" && stamp !== null && opening.identity === rootOfStamp(stamp) && ending.identity === opening.identity && opening.key === key && ending.key === key ? stamp : null;
-    };
-    const seen: string | null = last;
-    const native = options.agyOpensCheckedHome !== false;
-    // The route and the folder identity from one look, so a different plain folder at the closing look is refused.
-    const sourceStill = (pinned: string): boolean => {
-      const look = publicationLook();
-      return look.why === null && look.identity === pinned;
-    };
-    const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && pinnedSource !== null && sourceStill(pinnedSource) };
-    verified.push(entry);
     notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; Packdeck did not run agy or replace it`);
   }
   settingsTransaction(home, options, (writeOptions) => {
@@ -714,7 +681,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   if (grokTouched) notices.push(GROK_EFFECT);
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, verified, unverified, unfinished)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished)])];
 }
 
 // A line saying why a plugin's setting in Grok must stay, or null when the folder at its name is gone or is the one

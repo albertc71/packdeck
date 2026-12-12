@@ -1090,7 +1090,6 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    agyOpensCheckedHome: !agyElsewhere(env),
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
   };
@@ -1531,10 +1530,6 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
   removeCommandRecord(record);
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
-}
-
-function agyElsewhere(env: NodeJS.ProcessEnv): boolean {
-  return env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
 }
 
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
