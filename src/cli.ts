@@ -17,7 +17,7 @@ const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
-  if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
+  if (command === "send" && options(rest, "send").get("--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
@@ -39,10 +39,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "stage" && rest[0] === "import") {
     const link = required(rest[1], "import needs a public https link or owner/repo");
     const running = (id: string) => console.error(`draft ${id} is running`);
-    const given = options(rest);
+    const given = options(rest, "import");
     if (!given.has("--source")) {
       if (given.has("--destination")) throw new PackdeckError("--destination goes with --source");
-      emit(await engine.stageImport(link, running, flag(rest, "--entry")));
+      emit(await engine.stageImport(link, running, given.get("--entry")));
       return;
     }
     const parser = required(given.get("--source"), "--source needs a code:name");
@@ -56,7 +56,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
-    emit(await engine.stageImport(link, running, flag(rest, "--entry"), { parser, destination, signal: controller.signal }));
+    emit(await engine.stageImport(link, running, given.get("--entry"), { parser, destination, signal: controller.signal }));
     return;
   }
   if (command === "stage" && rest[0] === "folder") {
@@ -78,8 +78,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "request") {
     const id = required(rest[0], "request needs a draft id");
-    const given = options(rest);
-    const { text, fix, review } = requestOptions(rest);
+    const given = options(rest, "request");
+    const { text, fix, review } = requestOptions(given);
     const request = engine.draftRequest(id, text, { fix, review });
     const route = given.has("--route") ? required(given.get("--route"), "--route needs a code:name") : undefined;
     const chosen = route === undefined ? undefined : await engine.routeChoice(id, { route, text, fix, review });
@@ -201,17 +201,17 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "send") {
     const id = required(rest[0], "send needs a draft id");
-    const given = options(rest);
+    const given = options(rest, "send");
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
       ...(given.has("--route")
-        ? { route: required(given.get("--route"), "--route needs a code:name"), destination: required(given.get("--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: flag(rest, "--agent") }
-        : { agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: given.get("--destination") }),
-      sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
+        ? { route: required(given.get("--route"), "--route needs a code:name"), destination: required(given.get("--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: given.get("--agent") }
+        : { agent: required(given.get("--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: given.get("--destination") }),
+      sha256: required(given.get("--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
-      ...requestOptions(rest),
-      model: flag(rest, "--model"),
+      ...requestOptions(given),
+      model: given.get("--model"),
       signal: controller.signal,
       // A build reply this command validates counts as an agent's, as validate's does.
       made: { agent: true },
@@ -590,26 +590,36 @@ function flag(argv: string[], name: string): string | undefined {
   return index >= 0 ? argv[index + 1] : undefined;
 }
 
-function requestOptions(argv: string[]): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
-  const review = flag(argv, "--review");
-  if (argv.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
-  return { text: flag(argv, "--text"), fix: argv.includes("--fix"), review: review as "security" | "compatibility" | undefined };
+function requestOptions(given: Map<string, string | undefined>): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
+  const review = given.get("--review");
+  if (given.has("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+  return { text: given.get("--text"), fix: given.has("--fix"), review: review as "security" | "compatibility" | undefined };
 }
 
-// The options of stage import, request and send that take the argument after them.
-const VALUED = new Set(["--agent", "--destination", "--entry", "--model", "--request", "--review", "--route", "--source", "--text"]);
+// The options that take the argument after them, for each command that reads them by position.
+const VALUED = {
+  import: ["--destination", "--entry", "--source"],
+  request: ["--review", "--route", "--text"],
+  send: ["--agent", "--destination", "--model", "--request", "--review", "--route", "--text"],
+};
 
-// Read by position, so a value that looks like an option, such as a --text of --route, stays a value. A code
-// plugin's option written --source=code:name would be passed over, and the link fetched without the parser, so
-// that spelling is refused.
-function options(argv: string[]): Map<string, string | undefined> {
+// --text is free words, so what follows it stays text even when it looks like an option. Any other option followed
+// by one of its command's options has no value: taking that one would pass over a --source or --route. A code
+// plugin's option written --source=code:name would be passed over too, and the link fetched without the parser.
+function options(argv: string[], command: keyof typeof VALUED): Map<string, string | undefined> {
+  const valued = VALUED[command];
   const given = new Map<string, string | undefined>();
   for (let index = 0; index < argv.length; index += 1) {
-    const attached = /^(--(?:source|destination|route))=/.exec(argv[index])?.[1];
-    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
-    if (!VALUED.has(argv[index])) continue;
-    given.set(argv[index], argv[index + 1]);
-    index += 1;
+    const name = argv[index];
+    const attached = /^(--(?:source|destination|route))=/.exec(name)?.[1];
+    if (attached && valued.includes(attached)) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    let value: string | undefined;
+    if (valued.includes(name)) {
+      value = argv[++index];
+      if (name !== "--text" && value !== undefined && valued.includes(value)) throw new PackdeckError(`${name} needs a value`);
+    }
+    // The first of a repeated option counts, as for every other command.
+    if (!given.has(name)) given.set(name, value);
   }
   return given;
 }

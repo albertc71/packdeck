@@ -279,8 +279,6 @@ export async function readStream(response: Response, maxBytes: number, requested
       throw new PackdeckError("the reply stream held an unreadable event");
     }
     const type = event.type;
-    const name = (event.response as Record<string, unknown> | undefined)?.model;
-    if (typeof name === "string") checkModel?.(name);
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
       bytes += Buffer.byteLength(event.delta, "utf8");
       if (bytes > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
@@ -296,6 +294,9 @@ export async function readStream(response: Response, maxBytes: number, requested
       const details = (event.response as Record<string, unknown> | undefined)?.incomplete_details as Record<string, unknown> | undefined;
       throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
     }
+    // After the failures above, so a failed reply is still reported by its error code.
+    const name = (event.response as Record<string, unknown> | undefined)?.model;
+    if (typeof name === "string") checkModel?.(name);
     if (type === "response.completed" || type === "response.done") {
       const finished = event.response as Record<string, unknown> | undefined;
       const status = finished?.status;
