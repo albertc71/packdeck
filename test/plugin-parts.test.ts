@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { joinNotices } from "../desktop/src/panel/notice-rule.ts";
-import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
+import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
@@ -2511,6 +2511,44 @@ test("Undo refuses a Grok Build plugin whose generated source was edited after U
   t.mock.restoreAll();
   assert.equal(fs.existsSync(path.join(folder, "edited-outside.txt")), false, "the edited plugin never reached Grok Build");
 });
+
+// Intent: the copy made for Grok Build is bound to the folder the payload check passed, so a change made while the payload was
+// read is never taken as a new baseline for the hash it is published with.
+for (const [name, edit, hashed] of [
+  ["left as it was", false, true],
+  ["changed while its payload was read", true, false],
+] as const) {
+  test(`a managed generated plugin ${name} ${hashed ? "is handed a hash for Grok Build" : "is handed none"}`, (t) => {
+    const { homes, plugin } = withRunner(t, () => {});
+    let changed = false;
+    // The folder is digested once to compare it with what the payload check saw and again before the copy is taken; an edit
+    // between those two reads is the one a second baseline would accept.
+    let payloadRead = false;
+    let passes = 0;
+    let first = "";
+    const read = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+      const stack = new Error().stack!;
+      if (String(args[0]).startsWith(plugin)) {
+        if (stack.includes("readPayload")) payloadRead = true;
+        else if (payloadRead && stack.includes("writeDigest")) {
+          if (first === "") first = String(args[0]);
+          if (String(args[0]) === first) passes += 1;
+          if (edit && !changed && passes === 2) {
+            changed = true;
+            fs.appendFileSync(first, "\n");
+          }
+        }
+      }
+      return read(...args);
+    });
+    const verified = new Map<string, string>();
+    refreshUndoPlugins(homes.packdeck, homes.packdeck, true, verified);
+    t.mock.restoreAll();
+    assert.equal(changed, edit);
+    assert.equal(verified.has("pd-work"), hashed);
+  });
+}
 
 // Intent: the rebuild after a withdrawal is kept pending until it is done, so a refusal or stop part way through is retried by
 // the next write, and a generated folder Packdeck cannot show it wrote is never rewritten or removed by it.
@@ -8478,6 +8516,38 @@ test("a retried recovery keeps off the live path a saved plugin that lists a par
   assert.ok(kept.some((name) => fs.existsSync(path.join(homes.packdeck, name, "pd-other", "note.txt"))), "it is kept beside the live folder");
   assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
 });
+
+// Intent: "outside plugins are preserved" and "rebuild before making plugins available": a saved plugin whose parts all
+// keep their yes stays on the live path when it holds only a manifest, and is kept off it when it holds a hook.
+for (const [name, extra, stays] of [
+  ["a manifest alone", null, true],
+  ["a manifest with a hook", ["hooks/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] } })], false],
+] as const) {
+  test(`a recovery ${stays ? "keeps in place" : "moves aside"} a saved plugin with ${name} when every part it lists keeps its yes`, (t) => {
+    const { homes, engine, id, block, live } = interruptedApply(t, (homes, engine) => {
+      const other = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "tool server docs")!;
+      engine.allowPart(other.id, other.hash);
+      const dir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other");
+      fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
+      fs.writeFileSync(path.join(dir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-other", version: "1.0.0" }));
+      fs.writeFileSync(path.join(dir, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: other.id, hash: other.hash }] }));
+      if (extra) {
+        fs.mkdirSync(path.join(dir, "hooks"), { recursive: true });
+        fs.writeFileSync(path.join(dir, extra[0]), extra[1]);
+      }
+    });
+    engine.denyPart(id);
+    block.retire = false;
+    block.history = false;
+    block.put = true;
+    live.length = 0;
+    assert.throws(() => engine.createProfile("Other"), /./);
+    block.put = false;
+    engine.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other", ".claude-plugin", "plugin.json")), stays);
+  });
+}
 
 // Intent: "report the kept location" through a restart: a recovery that stopped right after it moved an edited saved plugin aside
 // says where the files are when a fresh engine finishes it, even though the first run's notice was already read.
