@@ -14,6 +14,7 @@
     "icons": "node scripts/generate-icons.mjs",
     "start": "node build.mjs && electron .",
     "build:runner": "node scripts/build-runner.mjs",
+    "dist:runner:validation": "node build.mjs && node scripts/build-runner.mjs --validation && electron-builder --dir --publish never --config release-runner-validation.json",
     "dist": "node build.mjs && npm run build:runner && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
     "test:e2e:xvfb": "sh scripts/with-xvfb.sh npm run test:e2e",

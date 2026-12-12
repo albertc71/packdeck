@@ -24,8 +24,10 @@ def deny(number):
     return install
 
 
-for name, number in [('Landlock ruleset', 444), ('Landlock restrict', 446), ('seccomp', 317)]:
+lease = os.open(sys.argv[1], os.O_RDONLY)
+assert lease == 3
+for name, number in [('descriptor closure', 436), ('wall timer', 38), ('Landlock ruleset', 444), ('Landlock restrict', 446), ('seccomp', 317)]:
     result = subprocess.run([sys.argv[1], str(os.getpid())], preexec_fn=deny(number),
-                            env={}, input=b'', capture_output=True, timeout=4)
+                            pass_fds=(lease,), env={}, input=b'', capture_output=True, timeout=4)
     assert result.returncode == 70 and not result.stdout, (name, result)
     print(name, 'unavailable: no readiness')

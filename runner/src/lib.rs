@@ -70,6 +70,7 @@ pub fn serve(mut reader: impl Read, mut writer: impl Write) -> Option<()> {
         || request.len() <= HEADER
         || &request[..4] != b"PDW1"
         || !(1..=4).contains(&request[4])
+        || request[21..HEADER] == [0; 8]
     {
         return None;
     }

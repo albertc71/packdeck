@@ -29,7 +29,11 @@ another plugin. No host effects, user text, credentials or paths belong in logs.
 
 ## Binary contract v1
 
-One active invocation per loaded client; no queue, reuse or retry. An isolated
+One active invocation per client and one native execution slot per installation
+(Windows: per session); no queue, reuse or retry. Linux transfers the verified
+executable as descriptor 3 so the worker can acquire a nonblocking advisory
+lock shared by desktop and CLI. The client retains its copy until close; the
+worker closes it and every extra descriptor before readiness. An isolated
 worker sends `PDL1` only after confinement. Lengths are unsigned little-endian
 32-bit counts, excluding the length field. Send exactly two frames then EOF:
 
@@ -52,13 +56,14 @@ A point-specific host must still check the schema and allowed values.
 Wasmi limits each instance to 2,000,000 fuel units, one memory of at most
 32 MiB, one table of at most 4,096 elements, 128 calls and a 256 KiB value
 stack. The two-second wall budget includes validation and result decoding.
-On Linux, a native alarm and CPU limit also bound a stalled client. The helper
+On Linux, a checked real-time timer and CPU limit also bound a stalled client. The helper
 caps address space at 192 MiB and process stack at 4 MiB and disables core dumps.
 `PR_SET_PDEATHSIG` plus a parent PID recheck covers loss during launch. Only
-stdin and stdout remain. An empty environment, `no_new_privs`, Landlock ABI 3+
+stdin and stdout remain. SIGIO and a zero-time, one-descriptor poll distinguish
+reply-channel loss from ordinary write readiness. An empty environment, `no_new_privs`, Landlock ABI 3+
 (empty ruleset denying filesystem access) and an x86-64 seccomp allowlist
 are mandatory. Only input reads, output writes, anonymous private read/write
-allocation, heap management, signal return and exit are allowed. The worker
+allocation, heap management, that bounded poll, signal return and exit are allowed. The worker
 checks denial of a directory open before installing seccomp and of a syscall
 afterwards. Failure before readiness means no module transfer. Cancellation
 kills the worker; the client waits for close. The client never prints guest
@@ -102,7 +107,9 @@ cd ..
 node runner/test/package.mjs desktop/release/linux-unpacked/resources/runner
 ```
 
-The last check uses Python 3 for subreaper observation and missing-kernel-policy
+The last check includes generation zero, finite recursion on either side of the limit,
+post-dispatch cancellation, loss of the reply channel with a live parent and a
+competing launch. It uses Python 3 for subreaper observation and missing-kernel-policy
 cases. Native probes are independent of the guest: they cannot invoke Wasmi and
 use the same confinement function. Expect no readiness without each required
 control, a killed orphan with its pipe still open and no file, socket, extra
@@ -111,25 +118,42 @@ descriptor or child access. A passing guest alone says nothing about OS denial.
 ## Targets still blocked
 
 Neither of these native candidates is compiled or distributed by the product
-build. Their source does not establish OS enforcement. Never use a Linux test
+build. For a separate local verification package on a native host only,
+`npm run dist:runner:validation` in `desktop` selects the native Rust target,
+uses the compiler-reported artifact and puts its client and helper together in
+`release/validation` under the app's `resources/runner` (Mac: `Contents/Resources/runner`).
+Run `node runner/test/package.mjs <that runner directory>` from the repository
+root. A refusal, failed native probe or missing executable is not a pass.
+The validation package is not for release; it does not expose a plugin command.
+The normal build does not read its directory or configuration. The source does
+not establish OS enforcement. Never use a Linux test
 or cross-compile as a substitute for the packaged checks below.
 
 - **Windows:** `runner/windows/launcher.cpp` is a broker and suspended child
   entry point for a native MSVC build linked with the Rust static library
   (`cargo rustc --lib --release --locked --offline --crate-type staticlib`).
-  The broker specifies only two pipe handles, a capability-free LPAC with
+  The broker specifies only two pipe handles, a fresh per-call capability-free LPAC with
   all-applications-packages opt-out and an atomic one-process kill-on-close
-  job. Check the actual child token, loaded image, handle list, process memory,
+  job. It pins the broker file and compares the suspended image file ID.
+  Use an x64 MSVC developer shell with the Windows SDK. Check the actual
+  child token, loaded image, handle list, process memory,
   parent death and job closure under an ordinary account. The unsigned per-user
   NSIS install may not provide LPAC read/execute access to runtime files.
   Do not grant access to a user folder to make this work. Native compilation,
   installation ACLs and enforcement remain unverified.
 - **macOS:** `runner/macos` supplies a private client and service candidate.
-  The intended client app contains `Contents/XPCServices/dev.packdeck.worker.xpc`
+  The macOS 14.4+ validation build uses Clang. Its private client app contains `Contents/XPCServices/dev.packdeck.worker.xpc`
   with the supplied Info.plist, a service linked to the Rust static library
   and only `service.entitlements`. Seal the service first; the client needs
   its final executable digest as the `WORKER_SHA256` string. Both desktop
   and CLI must use that same bundled client, not a global Mach service.
+  The client constrains the connection to the service code-directory hash,
+  watches its exit status and locks its own executable. The service requires
+  a same-team client identifier, clears the launch environment and requires a
+  second computation-only sandbox in addition to the exact entitlement set.
+  The validation script stages unsealed components only. It does not apply the
+  entitlements. Under this build the service must refuse; a differently sealed
+  service requires regenerating the client pin before any positive check.
   The current distribution has no signing identity or notarization and only
   resets the outer ad hoc signature. That does not demonstrate a sealed,
   independently sandboxed service. Verify actual entitlements, peer identity,

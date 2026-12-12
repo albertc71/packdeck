@@ -81,6 +81,17 @@ fn filter() -> bool {
     for (nr, fd) in [(SYS_read, 0), (SYS_write, 1)] {
         code.extend([eq(nr as u32, 4), load(16), eq(fd, 1), allow, deny]);
     }
+    // SIGIO may also announce writable space. Only a nonblocking check of
+    // one descriptor is needed to distinguish that event from a lost reader.
+    code.extend([
+        eq(SYS_poll as u32, 6),
+        load(24),
+        eq(1, 3),
+        load(32),
+        eq(0, 1),
+        allow,
+        deny,
+    ]);
     code.extend([
         eq(SYS_mmap as u32, 5),
         load(32),
@@ -101,6 +112,57 @@ fn filter() -> bool {
     }
 }
 
+// The parent retains the same open file description until close. The worker
+// itself must not keep even its own executable open while processing input.
+fn reserve() -> bool {
+    unsafe {
+        let mut loaded: stat = std::mem::zeroed();
+        let mut passed: stat = std::mem::zeroed();
+        stat(c"/proc/self/exe".as_ptr(), &mut loaded) == 0
+            && fstat(3, &mut passed) == 0
+            && loaded.st_dev == passed.st_dev
+            && loaded.st_ino == passed.st_ino
+            && flock(3, LOCK_EX | LOCK_NB) == 0
+    }
+}
+
+extern "C" fn channel_event(_: i32) {
+    unsafe {
+        let saved = *__errno_location();
+        let mut channel = pollfd {
+            fd: 1,
+            events: 0,
+            revents: 0,
+        };
+        if poll(&mut channel, 1, 0) != 0 {
+            _exit(73);
+        }
+        *__errno_location() = saved;
+    }
+}
+
+fn watch() -> bool {
+    unsafe {
+        let flags = fcntl(1, F_GETFL);
+        let timer = itimerval {
+            it_interval: timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            it_value: timeval {
+                tv_sec: 2,
+                tv_usec: 0,
+            },
+        };
+        flags >= 0
+            && signal(SIGIO, channel_event as *const () as sighandler_t) != SIG_ERR
+            && fcntl(1, F_SETOWN, getpid()) == 0
+            && fcntl(1, F_SETFL, flags | O_ASYNC) == 0
+            && fcntl(1, F_GETFL) & O_ASYNC != 0
+            && syscall(SYS_setitimer, ITIMER_REAL, &timer, 0) == 0
+    }
+}
+
 pub fn confine(parent: pid_t) -> bool {
     unsafe {
         if parent <= 0
@@ -108,8 +170,13 @@ pub fn confine(parent: pid_t) -> bool {
             || std::env::vars_os().next().is_some()
             || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0
             || getppid() != parent
+            || !reserve()
             || prctl(PR_SET_DUMPABLE, 0) != 0
             || syscall(SYS_close_range, 2u32, u32::MAX, 0) != 0
+            || fcntl(3, F_GETFD) != -1
+            || *__errno_location() != EBADF
+            || fcntl(4, F_GETFD) != -1
+            || *__errno_location() != EBADF
             || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
             || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1
         {
@@ -122,7 +189,10 @@ pub fn confine(parent: pid_t) -> bool {
         {
             return false;
         }
-        alarm(2);
+        if !watch() {
+            return false;
+        }
+        channel_event(SIGIO);
     }
     limit(RLIMIT_AS, 192 << 20)
         && limit(RLIMIT_CPU, 2)
@@ -138,7 +208,7 @@ pub fn probe(check: &str) -> bool {
         let result = match check {
             "socket" => socket(AF_INET, SOCK_STREAM, 0),
             "child" => fork(),
-            "descriptor" => read(3, [0u8; 1].as_mut_ptr().cast(), 1) as i32,
+            "descriptor" => read(4, [0u8; 1].as_mut_ptr().cast(), 1) as i32,
             path if path.starts_with('/') => open(CString::new(path).unwrap().as_ptr(), O_RDONLY),
             _ => return false,
         };
