@@ -2024,6 +2024,24 @@ test('Mix with AI and the command palette switched off are not offered', async t
   assert.ok(!doc.querySelector('.command-palette'), 'the shortcut does not open the palette');
 });
 
+// The plan: a view switched off is hidden. The add review opens in AI Studio, so no screen may offer it once AI Studio is off.
+test('AI Studio switched off takes the add buttons off the empty screens', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'remove', id: 'pack:matt' }, { op: 'remove', id: 'pack:pstack' }, { op: 'switch', id: 'view:studio', enabled: false }] } });
+  button('Refresh').click();
+  await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  const offered = () => [...doc.querySelectorAll('button')].map(node => node.textContent?.trim()).filter(text => text === 'Add link or folder' || text === 'Add pack');
+  nav('skills');
+  await until('the empty Skills screen is drawn', () => doc.body.textContent!.includes('No skills found'));
+  assert.deepEqual(offered(), [], 'Skills');
+  assert.match(doc.body.textContent!, /switch AI Studio on in Plugins to add a pack/);
+  nav('profiles');
+  await until('the empty profile is drawn', () => doc.body.textContent!.includes('No packs or skills in this profile yet.'));
+  assert.deepEqual(offered(), [], 'Profiles');
+  assert.match(doc.body.textContent!, /switch AI Studio on in Plugins to add a pack/);
+});
+
 // Turning an agent off must not leave Studio submitting that agent in a normal default build.
 test('AI Studio builds with its enabled agents when one agent is switched off', async t => {
   const { service, doc, button, nav, until, type } = await setup(t);
