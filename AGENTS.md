@@ -14,3 +14,5 @@ await runElectronProof(electron, [desktop, `--user-data-dir=${profile}`, `--remo
 Supply the debugger wait and panel assertions in the driver. Register the connection immediately. Let failures propagate, including every error in an `AggregateError`. Report success and remove scratch data only after the helper settles (remove data in `finally`).
 
 Never send SIGTERM to the process group first: losing GPU helpers while Electron is running can cause SIGTRAP. The helper disconnects Playwright, asks the main process to quit, then sweeps its group after exit. A missed deadline forces a group stop and fails the proof. A signal or nonzero exit fails even when all UI checks passed.
+
+The approved vision of what Packdeck is for is in VISION.md; a change should align with it, or be resisted by it.
