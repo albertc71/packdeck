@@ -258,7 +258,8 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
     pending.revoked = { file, ids: revoked === "all" || before === "all" ? "all" : [...new Set([...before, ...revoked])] };
     pending.refresh = true;
     save(home, pending);
-  } else if (marked && !pending.refresh) {
+  } else if (marked) {
+    // Each changed step is saved, whether or not an earlier denial already owed the rebuild.
     pending.refresh = true;
     save(home, pending);
   }
@@ -517,21 +518,34 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
   return withdrew;
 }
 
-// Takes the recorded withdrawal out of the live ledger before anything is rebuilt from it. Taking out what is already gone
-// changes nothing, so a restart repeats it safely; a ledger that cannot be read is left for the withdrawal that replaces it.
-function applyRevoked(pending: Pending): void {
+// Takes the recorded withdrawal out of this home's live ledger before anything is rebuilt from it, from one checked read,
+// replacing the file only while it still holds those bytes. Taking out what is already gone changes nothing, so a restart
+// repeats it safely. A ledger that is not a plain list of yeses, another place, or a change underneath throws, which keeps
+// the withdrawal and the rebuild owed.
+function applyRevoked(home: string, pending: Pending): void {
   const revoked = pending.revoked;
   if (!revoked) return;
-  const read = readLedger(revoked.file);
-  if (!read || !Array.isArray(read.approvals)) return;
+  if (path.resolve(revoked.file) !== path.join(home, "approvals.json")) throw new Error(`the recorded withdrawal names ${revoked.file}, which is not this home's yes record`);
+  checkWriteRoute(revoked.file);
+  const info = stat(revoked.file);
+  if (!info) return;
+  if (!info.isFile()) throw new Error(`${revoked.file} is not a plain file; the recorded withdrawal was kept`);
+  const bytes = fs.readFileSync(revoked.file);
+  let read: Ledger | undefined;
+  try {
+    read = JSON.parse(bytes.toString("utf8")) as Ledger;
+  } catch { /* reported below */ }
+  if (!read || !Array.isArray(read.approvals)) throw new Error(`${revoked.file} cannot be read as a list of yeses; the recorded withdrawal was kept`);
   const kept = revoked.ids === "all" ? [] : read.approvals.filter((approval) => !(revoked.ids as string[]).includes(approval?.id));
   if (kept.length === read.approvals.length) return;
-  const temporary = path.join(path.dirname(revoked.file), `.ledger-${randomUUID()}.tmp`);
+  const staged = `${revoked.file}.${randomUUID()}.merge`;
   try {
-    fs.writeFileSync(temporary, JSON.stringify({ ...read, approvals: kept }, null, 2) + "\n", { flag: "wx", mode: 0o600, flush: true });
-    fs.renameSync(temporary, revoked.file);
+    fs.writeFileSync(staged, JSON.stringify({ ...read, approvals: kept }, null, 2) + "\n", { flag: "wx" });
+    const now = stat(revoked.file);
+    if (!now?.isFile() || !fs.readFileSync(revoked.file).equals(bytes)) throw new Error(`${revoked.file} changed while Packdeck applied the recorded withdrawal; it was kept`);
+    fs.renameSync(staged, revoked.file);
   } finally {
-    fs.rmSync(temporary, { force: true });
+    fs.rmSync(staged, { force: true });
   }
 }
 
@@ -556,7 +570,7 @@ export function recoverPluginWrites(home: string): boolean {
   }
   pending.phase = "writing";
   save(home, pending);
-  applyRevoked(pending);
+  applyRevoked(home, pending);
   const afterCommit = new Map<string, () => void>();
   current = { home, pending, expected: new Map(), afterCommit };
   let notes: string[] = [];
