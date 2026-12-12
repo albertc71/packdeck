@@ -196,7 +196,7 @@ test("the CLI shows the destination without fetching and refuses any other one",
   assert.deepEqual(drafts(), []);
 });
 
-// A repository on github.com is fetched by Git over its own connections, which the approval holds too.
+// A repository on github.com is fetched by Git over its own connections, which the approval and switch hold too.
 test("a parser's Git source imports at its pin, and a withdrawal after the probe allows no connection", supported, async (t) => {
   const { dir, home, drafts } = setup(t);
   const repo = plainRepository(fs.mkdtempSync(path.join(dir, "git-")));
@@ -204,11 +204,12 @@ test("a parser's Git source imports at its pin, and a withdrawal after the probe
   t.after(() => served.close());
   let dials = 0;
   let probe: () => void = () => {};
+  let looked: () => void = () => {};
   const engine = openEngine({
     home, homes: homesFromEnv({ PACKDECK_HOME: home }, dir), allowRoots: [dir], registerWithCli: false,
     worker: standInWorker().worker,
     network: {
-      lookup: async () => [githubAddress],
+      lookup: async () => { await new Promise((resolve) => setImmediate(resolve)); looked(); return [githubAddress]; },
       connect: (_address, _port, servername) => { dials++; return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }); },
       transport: async (url) => { if (url.href !== refList) return answer(404); await new Promise((resolve) => setImmediate(resolve)); probe(); return answer(200); },
     },
@@ -225,6 +226,13 @@ test("a parser's Git source imports at its pin, and a withdrawal after the probe
   dials = 0;
   probe = () => plugins.deny(id);
   await assert.rejects(fetch(), /approval changed|Review this installation/);
+  assert.deepEqual([dials, drafts()], [0, []]);
+  // Nothing watches the kind's switch: only the check as each connection starts holds it.
+  plugins.review(id).apply();
+  const again = await engine.sourceChoice(link, id);
+  // The switch goes during the lookup Git's connection follows, so only the check at the connection is left to refuse it.
+  probe = () => { looked = () => engine.plugins.apply({ operations: [{ op: "switch", id: "link-source:github", enabled: false }] }); };
+  await assert.rejects(engine.stageImport(link, undefined, undefined, { parser: id, destination: again.destination }), /switched off|Links from this kind/);
   assert.deepEqual([dials, drafts()], [0, []]);
 });
 
