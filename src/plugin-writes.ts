@@ -249,7 +249,7 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   // A set that never touched the ledger still has plugin outputs to rebuild from the yeses that stand, so the obligation is
   // recorded for every interrupted write, not only one with a ledger step.
   // An id the ledger does not hold withdraws nothing, so it marks nothing.
-  const standing = ids === "all" || ids.some((id) => (readLedger(file)?.approvals ?? []).some((approval) => approval?.id === id));
+  const standing = ids === "all" || ids.some((id) => { const read = readLedger(file)?.approvals; return Array.isArray(read) && read.some((approval) => approval?.id === id); });
   if ((marked || (pending.phase === "writing" && standing)) && (marked || !pending.refresh)) {
     pending.refresh = true;
     save(home, pending);
@@ -419,7 +419,15 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, record
   if (!stat(saved)?.isDirectory()) return;
   checkWriteRoute(saved);
   const names = fs.readdirSync(saved);
-  if (names.length === 0) return;
+  // A stop after the last folder went but before its digest was saved leaves nothing to remove and a stale digest.
+  if (names.length === 0) {
+    const now = writeDigest(step.backup);
+    if (step.phase === "restoring" && now !== step.old) {
+      step.old = now;
+      record();
+    }
+    return;
+  }
   pending.withheld = [...new Set([...(pending.withheld ?? []), ...names.map((name) => path.join(plugins, name))])];
   pending.refresh = true;
   record();

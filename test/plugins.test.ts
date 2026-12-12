@@ -1615,3 +1615,26 @@ test("denying an id no ledger holds leaves an interrupted write's record untouch
   assert.equal(releasePluginRecovery(home, ledger, ["unknown"]), false);
   assert.equal(fs.readFileSync(pending, "utf8"), before);
 });
+
+// Intent: Parts deny is the emergency path; a live ledger whose approvals value is not a list never stops it from naming a yes the
+// pending write still holds.
+test("denying a yes a pending write holds works while the live ledger is malformed", (t) => {
+  const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  saveApprovals(home, [yes("a")]);
+  const ledger = path.join(home, "approvals.json");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(home, () => {
+    const staged = path.join(home, "next.json");
+    fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  fs.writeFileSync(ledger, '{"version":1,"approvals":"damaged"}\n');
+  assert.equal(releasePluginRecovery(home, ledger, ["a"]), true);
+});
