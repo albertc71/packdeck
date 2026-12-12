@@ -1072,6 +1072,66 @@ test("a scan leaves an unchanged pack record alone and picks up a same-size edit
   assert.deepEqual(loadPack(home, "installed:codex")?.skills.map((item) => item.name), ["adopt"]);
 });
 
+// approved plan: faster lists. Whatever a scan reuses from the last one, it shows and saves what is on disk now.
+test("after any seeded run of skill and record changes, a scan shows and saves what is on disk", (t) => {
+  const { root, home } = library(t);
+  const installed = path.join(root, "installed");
+  fs.mkdirSync(installed);
+  const engine = openEngine({ home, registerWithCli: false, homes: {
+    packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
+    gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+    skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
+  } });
+  const record = path.join(packDir(home, "installed:codex"), "pack.json");
+  const random = randomIndex(0x1df75f);
+  const then = new Date("2026-01-01T00:00:00Z");
+  const model = new Map<string, { name: string; author: string }>();
+  // Equal lengths, so an edit can keep a file's size.
+  const words = ["audit", "adopt", "build", "check", "merge"];
+  const write = (folder: string) => {
+    const { name, author } = model.get(folder)!;
+    writeSkill(path.join(installed, folder), name, author);
+    fs.utimesSync(path.join(installed, folder, "SKILL.md"), then, then);
+  };
+  const add = () => {
+    const folder = ["one", "two", "six", "ten"][random(4)];
+    model.set(folder, { name: words[random(words.length)], author: words[random(words.length)] });
+    write(folder);
+  };
+  const sorted = (items: { folder: string; name: string; author: string }[]) =>
+    items.map((item) => `${item.folder} ${item.name} ${item.author}`).sort();
+  const shown = (items: { directory: string; name: string; author: string }[]) =>
+    sorted(items.map((item) => ({ folder: path.basename(item.directory), name: item.name, author: item.author })));
+  for (let run = 0; run < 400; run++) {
+    const folders = [...model.keys()];
+    const folder = folders[random(folders.length)];
+    const change = random(7);
+    if (change === 0 || !folder) add();
+    else if (change === 1) { model.get(folder)!.name = words[random(words.length)]; write(folder); }
+    else if (change === 2) { model.get(folder)!.author = words[random(words.length)]; write(folder); }
+    else if (change === 3) { model.delete(folder); fs.rmSync(path.join(installed, folder), { recursive: true }); }
+    else if (change === 4 && fs.existsSync(record)) {
+      fs.writeFileSync(record, fs.readFileSync(record, "utf8").replace(/"author": "./, '"author": "~'));
+      fs.utimesSync(record, then, then);
+    } else if (change === 5 && fs.existsSync(record)) {
+      const copy = path.join(root, "record-copy.json");
+      fs.renameSync(record, copy);
+      fs.symlinkSync(copy, record);
+    }
+    const expected = sorted([...model].map(([folder, skill]) => ({ folder, ...skill })));
+    assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
+    if (model.size === 0) {
+      assert.equal(fs.existsSync(record), false, `step ${run}`);
+      continue;
+    }
+    assert.ok(fs.lstatSync(record).isFile(), `step ${run}`);
+    assert.deepEqual(shown(loadPack(home, "installed:codex")!.skills), expected, `step ${run}`);
+    fs.utimesSync(record, then, then);
+    assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
+    assert.equal(fs.statSync(record).mtimeMs, then.getTime(), `step ${run} rewrote an unchanged record`);
+  }
+});
+
 // approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
 test("a seven-agent folder reserves space for every switch and the shared warning in both layouts", async (t) => {
   const { doc, nav, button } = await setup(t, undefined, (dir) => {
