@@ -1096,9 +1096,8 @@ test('description reads follow the Library and never show a reply from before Re
   const steps = ['R', 'F', 'E', 'S', 'P'];
   const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
   assert.equal(orders.length, 125);
-  // Only the rows, search and outstanding requests change. Return through
-  // Profiles and Refresh between orders so the same window can run them all
-  // with an empty description cache and no queued reads.
+  // Each order starts with Refresh, which clears the description cache. Stay
+  // in Library and reset just the search and pack once all replies have drained.
   let observe: Answer | undefined;
   const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t, (name, result, input) => observe ? observe(name, result, input) : result);
   const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
@@ -1106,6 +1105,7 @@ test('description reads follow the Library and never show a reply from before Re
     const pack = doc.querySelector('.detail h2')?.textContent;
     return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
   };
+  nav('library');
   // Never reuse a reply label: one leaking across orders must fail, too.
   let nextRead = 0;
   for (const order of orders) {
@@ -1121,11 +1121,7 @@ test('description reads follow the Library and never show a reply from before Re
         await settle();
         const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
         if (search.value) type(search, '');
-        button('All Skills').click();
-        nav('profiles');
-        button('Refresh').click(); await settle();
       });
-      nav('library');
       row('matt').click();
       assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
       assert.equal(doc.querySelector<HTMLInputElement>('input[type=search]')!.value, '');
