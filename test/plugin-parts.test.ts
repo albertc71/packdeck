@@ -8338,3 +8338,24 @@ test("a recovery does not copy a generated plugin to Grok Build once it changed 
   assert.ok(changed, "the plugin changed between its verification and the copy");
   assert.equal(fs.existsSync(path.join(folder, "added-after-verification.txt")), false, "the changed plugin was not published");
 });
+
+// Intent: "keep unverifiable saved copies off live paths" (the captain's repair of the recovery findings): a saved Packdeck plugin
+// with an edit of someone's, which lists a part whose yes was taken back, is not put back on its live path; the edit is kept.
+test("recovery of a whole generated tree keeps an edited saved plugin that lists a withdrawn part off its live path", (t) => {
+  const { homes, engine, plugin, id, block, pending, live } = interruptedApply(t, (homes) => {
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.ok(live.every((reachable) => !reachable), "the saved plugin never reaches its live path with the withdrawn part");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  const kept = fs.readdirSync(path.join(homes.packdeck, "plugin-history"), { recursive: true }).map(String).filter((name) => /\.strip[\\/]pd-work$/.test(name));
+  assert.equal(kept.length, 1, "the edited copy is kept beside the saved tree");
+  const place = path.join(homes.packdeck, "plugin-history", kept[0]!);
+  assert.equal(fs.readFileSync(path.join(place, "my-note.txt"), "utf8"), "mine\n");
+});
