@@ -59,11 +59,11 @@ function node(file: string): string | null {
   if (!info || info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
+type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
-let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void>; recovering?: true } | undefined;
+let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void>; recovering?: true; wrote?: Map<string, string> } | undefined;
 export const pluginWriteActive = () => current !== undefined;
 
 export function afterPluginCommit(key: string, run: () => void): boolean {
@@ -116,6 +116,8 @@ export function pluginExpectedDigest(file: string): string {
   const resolved = path.resolve(file);
   const exact = current?.expected.get(resolved);
   if (exact !== undefined) return treeDigest(exact);
+  const wrote = current?.wrote?.get(resolved);
+  if (wrote !== undefined) return wrote;
   for (const [root, tree] of current?.expected ?? []) {
     const parts = childrenOf(root, resolved);
     if (parts !== null) return treeDigest(subtree(tree, parts));
@@ -223,6 +225,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   // checked to the digest it wrote, and only while the folder still holds exactly that.
   if (current.recovering && updates.size === 0) {
     const owed = current.pending.rebound?.find((item) => item.file === file);
+    (current.wrote ??= new Map()).set(path.resolve(file), next);
     if (owed) owed.to = next;
     else (current.pending.rebound ??= []).push({ file, from: old, to: next });
   }
@@ -486,8 +489,20 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
     step.strip = { keep, names, from: step.old, to: treeDigest(without(names)), slots: Object.fromEntries(names.map((name) => [name, { digest: treeDigest(subtree(tree, [...where, name])), node: node(path.join(step.backup, relative, name)) }])) };
     record();
   }
+  if (treeDigest(without(step.strip.names)) !== step.strip.to) throw new Error(`the recovery copy for ${step.file} changed outside Packdeck; it was kept`);
+  // Consent can move between a stop and its retry: a saved plugin still headed for the live tree is judged again against the
+  // withdrawals recorded by now, and one that is no longer safe joins the ones kept aside.
+  {
+    const left = subtree(tree, where);
+    const held = new Set(step.strip.names);
+    const more = left instanceof Map ? [...left.keys()].filter((name) => !held.has(name) && unsafe?.(path.join(step.backup, relative, name), name, step.backup, withdrawnIds(pending)) === true) : [];
+    if (more.length > 0) {
+      const names = [...step.strip.names, ...more];
+      step.strip = { ...step.strip, keep: [...(step.strip.keep ?? []), ...more], names, to: treeDigest(without(names)), slots: { ...step.strip.slots, ...Object.fromEntries(more.map((name) => [name, { digest: treeDigest(subtree(tree, [...where, name])), node: node(path.join(step.backup, relative, name)) }])) } };
+      record();
+    }
+  }
   const { names, to } = step.strip;
-  if (treeDigest(without(names)) !== to) throw new Error(`the recovery copy for ${step.file} changed outside Packdeck; it was kept`);
   if (names.length > 0) {
     pending.withheld = [...new Set([...(pending.withheld ?? []), ...names.map((name) => path.join(plugins, name))])];
     pending.refresh = true;
@@ -512,10 +527,11 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
         step.strip.keepNode = node(place);
         pending.keptAside = [...(pending.keptAside ?? []), place];
         record();
-        announce(place);
       } else if (node(step.strip.keepAt) !== step.strip.keepNode) throw new Error(`the place kept for the saved plugins of ${step.file} is not the folder that was recorded`);
       if (stat(path.join(step.strip.keepAt, name))) throw new Error(`the place kept for the saved plugin ${name} is occupied`);
       fs.renameSync(path.join(step.backup, relative, name), path.join(step.strip.keepAt, name));
+      // Said once a file is in it, so the notice never names an empty place.
+      announce(step.strip.keepAt, step.file);
       continue;
     }
     // The storage is a folder this recovery made and recorded; one that was already there, or was replaced, is never used or removed.
@@ -528,6 +544,8 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
     if (stat(path.join(aside, name))) throw new Error(`the recovery location for the saved plugin ${name} is occupied`);
     fs.renameSync(place, path.join(aside, name));
   }
+  // A restart that finds everything already moved still says where it went.
+  if (step.strip.keepAt !== undefined && node(step.strip.keepAt) === step.strip.keepNode && fs.readdirSync(step.strip.keepAt).length > 0) announce(step.strip.keepAt, step.file);
   step.old = to;
   record();
 }
@@ -577,6 +595,9 @@ function withholdWhole(step: Step, pending: Pending, record: () => void, plugins
   step.phase = "restoring";
   step.next = now;
   step.nextNode = identity;
+  // An Undo's saved copy that goes back to History is the tree and folder checked here, before the move, so a stop after the
+  // rename cannot lead History to follow whatever later occupies that path.
+  if (step.returnTo !== undefined && !step.kept && !pending.returned?.some((item) => item.returnTo === step.returnTo)) (pending.returned ??= []).push({ returnTo: step.returnTo, file: step.file, to: now, node: identity });
   record();
   // An Undo that moved its saved tree into place gets it back where it came from, still the verified source for a retry.
   const retired = step.kept ?? step.returnTo ?? `${step.backup}.discard`;
@@ -609,17 +630,30 @@ function withdrawnIds(pending: Pending): string[] | "all" {
   return [...ids];
 }
 
-function retireStrip(step: Step): void {
+function retireStrip(step: Step, pending: Pending, record: () => void): void {
   const aside = `${step.backup}.strip`;
-  if (!step.strip || !step.strip.aside || !stat(aside) || node(aside) !== step.strip.aside) return;
-  for (const name of step.strip.names) {
-    if (step.strip.keep?.includes(name)) continue;
-    const place = path.join(aside, name);
-    const slot = step.strip.slots[name];
-    // Only the folder and bytes that were recorded are removed; anything else that took the place of a moved plugin stays.
-    if (slot && stat(place) && writeDigest(place) === slot.digest && node(place) === slot.node) removeTree(place, true);
+  if (!step.strip || !step.strip.aside || !stat(aside)) return;
+  if (node(aside) === step.strip.aside) {
+    for (const name of step.strip.names) {
+      if (step.strip.keep?.includes(name)) continue;
+      const place = path.join(aside, name);
+      const slot = step.strip.slots[name];
+      // Only the folder and bytes that were recorded are removed; anything else that took the place of a moved plugin stays.
+      if (slot && stat(place) && writeDigest(place) === slot.digest && node(place) === slot.node) removeTree(place, true);
+    }
+    if (fs.readdirSync(aside).length === 0) {
+      fs.rmdirSync(aside);
+      return;
+    }
   }
-  if (fs.readdirSync(aside).length === 0) fs.rmdirSync(aside);
+  // What is left is not what was recorded, so it is Packdeck's to keep, not to delete. It sits inside the History copy, which
+  // pruning and Undo remove whole, so it moves beside the live folder first.
+  const place = path.join(path.dirname(step.file), `.plugin-kept-${randomUUID()}`);
+  checkWriteRoute(place);
+  pending.keptAside = [...(pending.keptAside ?? []), place];
+  record();
+  fs.renameSync(aside, place);
+  announce(place, step.file);
 }
 
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
@@ -652,11 +686,6 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
       record();
       withholdWhole(step, pending, record, kept!.plugins, kept!.owns);
       announceKept(step);
-      // An Undo's saved copy that went back to History after the Undo had rebuilt it is a checked tree the entry now holds.
-      if (step.returnTo !== undefined && !step.kept && stat(step.returnTo) && !pending.returned?.some((item) => item.returnTo === step.returnTo)) {
-        (pending.returned ??= []).push({ returnTo: step.returnTo, file: step.file, to: writeDigest(step.returnTo) });
-        record();
-      }
       // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
       if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, kept!.unsafe, record);
       restore(step, record);
@@ -680,7 +709,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     } else if (pending.phase === "writing") restore(step, record);
     if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
     if (step.phase === "restoring" && !step.kept) dispose(step, "discard", record);
-    retireStrip(step);
+    retireStrip(step, pending, record);
     pending.steps.pop();
     save(home, pending);
   }
@@ -711,7 +740,7 @@ function applyRevoked(home: string, pending: Pending): void {
 function rebindHistory(home: string, pending: Pending): void {
   for (const item of pending.returned ?? []) {
     const set = path.basename(path.dirname(path.dirname(item.returnTo)));
-    if (writeDigest(item.returnTo) === item.to) returned?.(home, set, item.file, item.to);
+    if (writeDigest(item.returnTo) === item.to && node(item.returnTo) === item.node) returned?.(home, set, item.file, item.to);
   }
   for (const item of pending.rebound ?? []) if (item.to !== undefined && item.to !== item.from && writeDigest(item.file) === item.to) rebound?.(home, item.file, item.from, item.to);
 }
