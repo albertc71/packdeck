@@ -145,7 +145,20 @@ export function loadPack(home: string, packId: string, requested?: (skill: Skill
 export function savePack(home: string, pack: PackRecord): void {
   const directory = packDir(home, pack.id);
   fs.mkdirSync(directory, { recursive: true });
-  atomicWrite(path.join(directory, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+  atomicWrite(path.join(directory, "pack.json"), packText(pack));
+}
+
+function packText(pack: PackRecord): string {
+  return JSON.stringify(pack, null, 2) + "\n";
+}
+
+// Whether file is a plain file already holding contents; a link is not, so saving still replaces it.
+function savedAs(file: string, contents: string): boolean {
+  try {
+    return fs.lstatSync(file).isFile() && fs.readFileSync(file, "utf8") === contents;
+  } catch {
+    return false;
+  }
 }
 
 export function loadProfiles(home: string): Profile[] {
@@ -764,7 +777,8 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
     origin: "installed",
   };
   if (pluginWriteActive()) ensurePluginDirectory(packDir(home, packId));
-  savePack(home, pack);
+  // Every snapshot scans, so an unchanged record is left as it is.
+  if (!savedAs(path.join(packDir(home, packId), "pack.json"), packText(pack))) savePack(home, pack);
   return skills;
 }
 

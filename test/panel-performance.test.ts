@@ -1046,6 +1046,32 @@ test("discovery preserves linked paths, field fallbacks and one visit per real d
   ]);
 });
 
+// approved plan: faster lists, snapshot in 40 ms or less. A scan may reuse what it parsed and saved last
+// time, but an edited SKILL.md must still show at once.
+test("a scan leaves an unchanged pack record alone and picks up a same-size edit with an old timestamp", (t) => {
+  const { root, home } = library(t);
+  const installed = path.join(root, "installed");
+  const skill = path.join(installed, "audit", "SKILL.md");
+  writeSkill(path.dirname(skill), "audit");
+  const engine = openEngine({ home, registerWithCli: false, homes: {
+    packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
+    gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+    skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
+  } });
+  const names = () => engine.installed().map((item) => item.name);
+  const record = path.join(packDir(home, "installed:codex"), "pack.json");
+  const then = new Date("2026-01-01T00:00:00Z");
+  assert.deepEqual(names(), ["audit"]);
+  fs.utimesSync(record, then, then);
+  fs.utimesSync(skill, then, then);
+  assert.deepEqual(names(), ["audit"]);
+  assert.equal(fs.statSync(record).mtimeMs, then.getTime());
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace("name: audit", "name: adopt"));
+  fs.utimesSync(skill, then, then);
+  assert.deepEqual(names(), ["adopt"]);
+  assert.deepEqual(loadPack(home, "installed:codex")?.skills.map((item) => item.name), ["adopt"]);
+});
+
 // approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
 test("a seven-agent folder reserves space for every switch and the shared warning in both layouts", async (t) => {
   const { doc, nav, button } = await setup(t, undefined, (dir) => {
