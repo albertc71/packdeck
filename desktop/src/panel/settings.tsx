@@ -32,9 +32,16 @@ const connectNote = (note: string) => note.replace(/; run packdeck account conne
 // link or device code is shown as text to open in your own browser, as the panel opens no page itself. Claude Code
 // uses its installed program's own sign-in. The routes are checked again each time Settings opens.
 function AiConnections() {
-  const { state, set, run, actions } = usePanel()
+  const { state, set, keep, run, actions } = usePanel()
   const signIn = state.signIn
   const [address, setAddress] = React.useState("")
+  React.useLayoutEffect(() => {
+    if (!state.focusConnections) return
+    const section = document.getElementById("ai-connections")
+    section?.focus()
+    section?.scrollIntoView?.({ block: "start" })
+    keep({ focusConnections: false })
+  }, [state.focusConnections, keep])
   React.useEffect(() => { void actions.loadRoutes(true) }, [])
   React.useEffect(() => { setAddress("") }, [signIn?.session])
   const copy = async (text: string, said: string) => {
