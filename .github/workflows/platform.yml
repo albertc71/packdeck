@@ -35,7 +35,7 @@ jobs:
           else:
               result = subprocess.run(['git', 'diff', '--quiet', os.environ['BASE'], 'HEAD', '--',
                   'desktop/package*.json', 'desktop/build.mjs', 'desktop/assets', 'desktop/scripts',
-                  'LICENSE', 'THIRD_PARTY_NOTICES.md', 'package*.json', 'platform', 'desktop/platform', '.github/workflows/platform.yml'])
+                  'runner', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'package*.json', 'platform', 'desktop/platform', '.github/workflows/platform.yml'])
               if result.returncode not in (0, 1):
                   raise SystemExit('Could not determine packaging changes')
               broad = result.returncode == 1
@@ -90,7 +90,7 @@ jobs:
           # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           if ! git cat-file -e "$revision:platform/hosted.py"; then
-            test "$(git rev-parse HEAD:platform)" = 'fc0ab930e1e01e8cd828e12eae0ead08d46333bd'
+            test "$(git rev-parse HEAD:platform)" = '6d5ea8ced5653003aaaa50f60f8ab12bef62aa68'
             revision=HEAD
           fi
           for file in hosted check prepare linux output candidate; do

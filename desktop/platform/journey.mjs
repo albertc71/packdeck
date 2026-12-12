@@ -1,3 +1,4 @@
+import { offlineArgs } from "../platform/offline.ts";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,7 +48,7 @@ async function windowCheck(action) {
   const executable = exe || createRequire(import.meta.url)('electron');
   const args = [
     ...(exe ? [] : [path.join(repo, 'desktop')]), `--user-data-dir=${data}`, '--remote-debugging-port=0',
-    '--disable-background-networking', '--disable-component-update', '--password-store=basic', '--use-mock-keychain',
+    ...offlineArgs, '--disable-background-networking', '--disable-component-update', '--password-store=basic', '--use-mock-keychain',
   ];
   const options = { cwd: outside, stdio: 'ignore' };
   let main;
