@@ -66,18 +66,29 @@ function alive(pid: number): boolean {
   }
 }
 
-// The stand-in's record of the run, once whole. The wait fails at once when the Send ends first, with its outcome, or
-// when the test's own time limit has passed: the record may then never come, and looking on would keep the test file
-// running.
-async function claudeRun<T>(t: import("node:test").TestContext, record: string, sending: Promise<unknown>): Promise<T> {
+// Intent: a Send that ends before the record or a timed-out test must not keep the file polling forever.
+// The stand-in publishes by rename. Check at settlement, not just at the next poll: a fast Send may have
+// written its record and finished between polls, but a record published after the Send ended is too late.
+async function claudeRun<T>(t: import("node:test").TestContext, record: string, operation: Promise<unknown>, name = "Send"): Promise<T> {
   let ended: string | undefined;
-  sending.then(() => { ended = "it finished"; }, (error: unknown) => { ended = String(error); });
+  const onEnd = (outcome: string) => {
+    if (!fs.existsSync(record)) ended = outcome;
+  };
+  operation.then(() => onEnd("it finished"), (error: unknown) => onEnd(String(error)));
   for (;;) {
-    if (fs.existsSync(record) && fs.readFileSync(record, "utf8")) return JSON.parse(fs.readFileSync(record, "utf8")) as T;
-    if (ended !== undefined) assert.fail(`the Send ended before claude started: ${ended}`);
     if (t.signal.aborted) assert.fail("the test's time limit passed before claude started");
+    if (ended !== undefined) assert.fail(`the ${name} ended before the stand-in wrote its record: ${ended}`);
+    if (fs.existsSync(record)) return JSON.parse(fs.readFileSync(record, "utf8")) as T;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+// Panel requests own their abort controllers, so the test's timeout must reach them through Stop.
+function stopPanelOnTimeout(t: import("node:test").TestContext, requests: ReturnType<typeof createPanelRequests>) {
+  t.after(async () => {
+    // A previous panel can repeat its expected unconfirmed stop. A rejected hook would skip the active panel's cleanup.
+    if (t.signal.aborted) await Promise.allSettled([requests["packdeck.stop-ai"]()]);
+  });
 }
 
 test("a Claude Code Send runs claude once with tools, settings and tool servers off, the request on standard input, and validates and records the reply", async (t) => {
@@ -177,9 +188,8 @@ test("cancelling a Claude Code Send, by its signal or by cancelling the draft, e
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const controller = new AbortController();
-    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
-    while (!fs.existsSync(record) || !fs.readFileSync(record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
-    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number; cwd: string };
+    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]) });
+    const run = await claudeRun<{ pid: number; descendant: number; cwd: string }>(t, record, sending);
     endAfter(t, run.pid);
     endAfter(t, run.descendant);
     assert.equal(alive(run.pid), true, how);
@@ -202,7 +212,7 @@ test("a Claude Code Send reports starting, waiting and checking in order, and a 
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const stages: string[] = [];
-  await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", onStage: (stage) => stages.push(stage) });
+  await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: t.signal, onStage: (stage) => stages.push(stage) });
   assert.deepEqual(stages, ["starting", "waiting", "checking"]);
 
   const hung = scratch(t, "hang");
@@ -210,9 +220,8 @@ test("a Claude Code Send reports starting, waiting and checking in order, and a 
   const request = hung.engine.draftRequest(other.id, "Only testing skills");
   const controller = new AbortController();
   const cancelled: string[] = [];
-  const sending = hung.engine.send(other.id, { agent: "claude", sha256: request.sha256!, text: "Only testing skills", signal: controller.signal, onStage: (stage) => cancelled.push(stage) });
-  while (!fs.existsSync(hung.record) || !fs.readFileSync(hung.record, "utf8")) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(hung.record, "utf8")) as { pid: number; descendant: number };
+  const sending = hung.engine.send(other.id, { agent: "claude", sha256: request.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]), onStage: (stage) => cancelled.push(stage) });
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, hung.record, sending);
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   controller.abort();
@@ -226,9 +235,8 @@ test("cancelling a Claude Code Send after claude wrote its whole reply ends the 
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const controller = new AbortController();
-  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]) });
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending);
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   controller.abort();
@@ -245,11 +253,13 @@ test("cancelling a Claude Code Send after claude answered in full and exited, wh
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const controller = new AbortController();
-  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]) });
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending);
   endAfter(t, run.descendant);
-  while (alive(run.pid)) await new Promise((resolve) => setTimeout(resolve, 5));
+  while (alive(run.pid)) {
+    t.signal.throwIfAborted();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
   assert.equal(alive(run.descendant), true, "the group is still ending when the cancel comes");
   controller.abort();
   const outcome = await sending.then(() => "the Send finished", (error: unknown) => String(error));
@@ -288,8 +298,11 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
   cli.stderr.on("data", (chunk) => { stderr += chunk; });
   // close, not exit: only then has all of its error output been read.
   const exited = new Promise<number | null>((resolve) => cli.on("close", resolve));
-  t.after(() => cli.kill("SIGKILL"));
-  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, exited);
+  t.after(() => {
+    // Let the CLI stop its detached group even when the test timed out before learning the stand-in's PID.
+    if (cli.kill("SIGINT")) setTimeout(() => cli.kill("SIGKILL"), 2 * STOP_CONFIRM_MS).unref();
+  });
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, exited, "CLI Send");
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   cli.kill("SIGINT");
@@ -347,11 +360,11 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
     const controller = new AbortController();
+    if (how.startsWith("stop-ai")) stopPanelOnTimeout(t, requests);
     const sending = how.startsWith("stop-ai")
       ? requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills" })
-      : engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
-    while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; parent: number; descendant?: number };
+      : engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]) });
+    const run = await claudeRun<{ pid: number; parent: number; descendant?: number }>(t, record, sending);
     endAfter(t, run.pid);
     if (run.descendant) endAfter(t, run.descendant);
     execFileSync(taskkill, ["/F", "/PID", String(run.parent)], { stdio: "ignore" });
@@ -406,9 +419,8 @@ test("cancelling a Claude Code Send while claude is being checked ends the check
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const controller = new AbortController();
-  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: controller.signal });
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; pid: number; cwd: string; cwdEntries: string[] };
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", signal: AbortSignal.any([t.signal, controller.signal]) });
+  const run = await claudeRun<{ args: string[]; pid: number; cwd: string; cwdEntries: string[] }>(t, record, sending);
   endAfter(t, run.pid);
   assert.deepEqual(run.args, ["--help"]);
   assert.deepEqual(run.cwdEntries, []);
@@ -432,9 +444,10 @@ test("the panel says a program may run while a routes check's claude may run, an
   const claudeRuns = () => fs.existsSync(record) && alive((JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
   const reports: { running: boolean; claudeRuns: boolean }[] = [];
   const requests = createPanelRequests(engine, { programs: (running) => reports.push({ running, claudeRuns: claudeRuns() }) });
+  stopPanelOnTimeout(t, requests);
   const checking = requests["packdeck.routes"]();
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
+  const run = await claudeRun<{ pid: number }>(t, record, checking, "routes check");
+  endAfter(t, run.pid);
   assert.equal(claudeRuns(), true);
   assert.deepEqual(reports, [{ running: true, claudeRuns: false }]);
   assert.deepEqual(await requests["packdeck.stop-ai"](), { stopped: true });
@@ -467,9 +480,8 @@ test("a Claude Code Send ends what claude left running when it exited, even a pr
     const { engine, record } = scratch(t, mode);
     const mix = mixDraft(engine);
     const shown = engine.draftRequest(mix.id, "Only testing skills");
-    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000 });
-    while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-    const run = JSON.parse(fs.readFileSync(record, "utf8")) as { descendant: number };
+    const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000, signal: t.signal });
+    const run = await claudeRun<{ descendant: number }>(t, record, sending);
     endAfter(t, run.descendant);
     const sent = await sending;
     assert.equal(alive(run.descendant), false, mode);
@@ -494,7 +506,7 @@ test("a Claude Code Send whose output a program outside claude's process group h
       callback(...args);
     }, 0);
   }) as typeof setTimeout);
-  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000 });
+  const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000, signal: t.signal });
   const run = await claudeRun<{ descendant: number }>(t, record, sending);
   endAfter(t, run.descendant);
   await assert.rejects(sending, /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/);
