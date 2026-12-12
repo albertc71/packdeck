@@ -107,13 +107,15 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
-  const [copyStatus, setCopyStatus] = React.useState<"idle" | "copied" | "failed">("idle")
-  React.useEffect(() => setCopyStatus("idle"), [r, state.file])
+  // A copy result belongs to the inspector and file it copied: a write that finishes after the file or inspector
+  // changed is not shown on the new one.
+  const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; reader: typeof r; file: string } | null>(null)
+  const copyStatus = copyResult && copyResult.reader === r && copyResult.file === state.file ? copyResult.status : "idle"
   React.useEffect(() => {
     if (copyStatus !== "copied") return
-    const timer = window.setTimeout(() => setCopyStatus("idle"), 2000)
+    const timer = window.setTimeout(() => setCopyResult(null), 2000)
     return () => window.clearTimeout(timer)
-  }, [copyStatus])
+  }, [copyStatus, copyResult])
 
   if (!r) return null
 
@@ -123,8 +125,8 @@ export function Reader() {
   const isMarkdown = /\.(?:md|markdown)$/i.test(state.file)
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
-  const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill)
-  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent))
+  const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
+  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
@@ -133,13 +135,15 @@ export function Reader() {
   const info = p ? installedPackInfo(p) : null
 
   const copy = async () => {
+    const attempt = { reader: r, file: state.file }
+    const notice = (text: string) => set((s) => (s.reader === attempt.reader && s.file === attempt.file ? { notice: text } : {}))
     try {
       await navigator.clipboard.writeText(state.text ?? "")
-      set({ notice: "Copied" })
-      setCopyStatus("copied")
+      notice("Copied")
+      setCopyResult({ ...attempt, status: "copied" })
     } catch {
-      set({ notice: "" })
-      setCopyStatus("failed")
+      notice("")
+      setCopyResult({ ...attempt, status: "failed" })
     }
   }
 
@@ -188,7 +192,7 @@ export function Reader() {
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {r.draft ? null : <PanelSwitch
-              checked={enabled(r.pack, r.skill)}
+              checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
               label={`Switch ${r.skill}`}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { indexSkillSwitches, LIBRARY_AGENTS } from "../desktop/src/panel/skill-switches.ts";
-import type { InstalledSkill, HarnessSkillStateKind } from "../desktop/src/panel/model.ts";
+import { indexSkillSwitches } from "../desktop/src/panel/skill-switches.ts";
+import type { HarnessId, InstalledSkill, HarnessSkillStateKind } from "../desktop/src/panel/model.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { packDir } from "../src/paths.ts";
@@ -95,7 +95,17 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ids = ["owner/repo", "installed:codex"];
   const queries = [...ids, "local-a", "", ".", "..", "a\\b", "installed--codex", "owner__repo"];
-  const ownFolder = ["none", "saved", "other-pack", "linked-folder", "linked-file"] as const;
+  // A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
+  const probe = path.join(root, "link-probe");
+  let fileLinks = true;
+  try {
+    fs.symlinkSync(path.join(root, "missing"), probe, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    fileLinks = false;
+    t.diagnostic("this account cannot make file links, so no arrangement holds a linked pack.json");
+  }
+  const ownFolder = (["none", "saved", "other-pack", "linked-folder", "linked-file"] as const).filter((state) => fileLinks || state !== "linked-file");
   const renamedCopy = ["none", "saved", "linked-folder"] as const;
   let made = 0;
   function saved(id: string, marker: string): string {
@@ -160,34 +170,43 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
 });
 
 // Rule: a library skill switched off for some agents shows off for each of those agents and on for every other agent,
-// unless the whole skill is switched off, and its main switch shows on while any agent still has it on.
-test("every combination of per-agent and whole-skill switches: a library skill shows off only where it was switched off", () => {
+// unless the whole skill is switched off, and its main switch stays on while any agent still has it on. A switch saved
+// for one folder path reaches only the copy at that path; one saved without a path reaches every copy.
+test("every combination of per-agent and whole-skill switches, for the whole pack or one copy: a library skill shows off only where it was switched off", () => {
   const packId = "example-team/everyday-skills", name = "plan-first";
-  const perAgent = [undefined, false, true] as const;
+  const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
+  const first = "skills/plan-first", second = "extra/plan-first";
+  type Scope = "none" | "off" | "off-first-copy" | "on";
+  const scopes: Scope[] = ["none", "off", "off-first-copy", "on"];
+  const record = (scope: Scope, harness?: HarnessId) => scope === "none" ? [] : [{
+    packId, name, enabled: scope === "on", ...(scope === "off-first-copy" ? { relativePath: first } : {}), ...(harness ? { harness } : {}),
+  }];
+  const reaches = (scope: Scope, copy: string | undefined) => scope === "off" || (scope === "off-first-copy" && copy === first);
   let cases = 0;
-  for (let combination = 0; combination < perAgent.length ** LIBRARY_AGENTS.length; combination++)
-    for (const whole of [undefined, false, true])
+  for (let combination = 0; combination < scopes.length ** agents.length; combination++)
+    for (const whole of scopes)
       for (const wholeFirst of [true, false]) {
         cases++;
-        const states = LIBRARY_AGENTS.map((_, index) => perAgent[Math.floor(combination / perAgent.length ** index) % perAgent.length]);
-        const agentSwitches = LIBRARY_AGENTS.flatMap((harness, index) =>
-          states[index] === undefined ? [] : [{ packId, name, enabled: states[index]!, harness }]);
-        const wholeSwitch = whole === undefined ? [] : [{ packId, name, enabled: whole }];
+        const states = agents.map((_, index) => scopes[Math.floor(combination / scopes.length ** index) % scopes.length]!);
+        const agentSwitches = agents.flatMap((harness, index) => record(states[index]!, harness));
         const enabled = indexSkillSwitches({
           packs: [], profiles: [], clashes: [], installed: [],
           switches: [
             { packId: "example-labs/review-kit", name, enabled: false, harness: "claude" },
             { packId, name: "tidy-up", enabled: false },
-            ...(wholeFirst ? [...wholeSwitch, ...agentSwitches] : [...agentSwitches, ...wholeSwitch]),
+            ...(wholeFirst ? [...record(whole), ...agentSwitches] : [...agentSwitches, ...record(whole)]),
           ],
         });
-        const offFor = LIBRARY_AGENTS.filter((_, index) => states[index] === false);
-        const message = `whole ${whole}, switched off for ${offFor.join(", ") || "no agent"}, whole switch ${wholeFirst ? "first" : "last"}`;
-        for (const harness of LIBRARY_AGENTS)
-          assert.equal(enabled(packId, name, harness), whole !== false && !offFor.includes(harness), `${message}: ${harness}`);
-        assert.equal(enabled(packId, name), whole !== false && offFor.length < LIBRARY_AGENTS.length, `${message}: main switch`);
-        assert.equal(enabled("example-labs/review-kit", name, "codex"), true, message);
-        assert.equal(enabled(packId, "tidy-up"), false, message);
+        for (const copy of [first, second, undefined]) {
+          const wholeOff = reaches(whole, copy);
+          const offFor = agents.filter((_, index) => reaches(states[index]!, copy));
+          const message = `whole ${whole}, agents ${agents.map((agent, index) => `${agent} ${states[index]}`).join(", ")}, whole switch ${wholeFirst ? "first" : "last"}, copy ${copy ?? "without a path"}`;
+          for (const harness of agents)
+            assert.equal(enabled(packId, name, harness, copy), !wholeOff && !offFor.includes(harness), `${message}: ${harness}`);
+          assert.equal(enabled(packId, name, undefined, copy), !wholeOff && offFor.length < agents.length, `${message}: main switch`);
+          assert.equal(enabled("example-labs/review-kit", name, "codex", copy), true, `${message}: another pack's switch`);
+          assert.equal(enabled(packId, "tidy-up", undefined, copy), false, `${message}: another skill's switch`);
+        }
       }
-  assert.equal(cases, 3 ** LIBRARY_AGENTS.length * 3 * 2);
+  assert.equal(cases, scopes.length ** agents.length * scopes.length * 2);
 });

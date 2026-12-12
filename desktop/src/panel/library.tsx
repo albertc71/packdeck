@@ -17,12 +17,12 @@ import { LIBRARY_AGENTS } from "./skill-switches"
 
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
-  const hasOverride = React.useCallback((pack: string, name: string) =>
-    LIBRARY_AGENTS.some((agent) => !enabled(pack, name, agent)), [enabled])
+  const hasOverride = React.useCallback((pack: string, skill: Skill) =>
+    LIBRARY_AGENTS.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath)), [enabled])
   const counts = React.useMemo(() => ({
     github: packs.filter((p) => p.commit).length,
     installed: packs.filter((p) => p.id.startsWith("installed:")).length,
-    overrides: packs.filter((p) => p.skills.some((skill) => hasOverride(p.id, skill.name))).length,
+    overrides: packs.filter((p) => p.skills.some((skill) => hasOverride(p.id, skill))).length,
   }), [packs, hasOverride])
   const query = state.search.toLowerCase().trim()
   const shown: Array<{ pack: Pack; skills: Skill[] }> = []
@@ -31,7 +31,7 @@ export function Library() {
     if ((state.filter === "installed" && !isInstalled) || (state.filter === "github" && !github)) continue
     const packHay = packSearchHaystack(p)
     const packMatch = !query || packHay.includes(query)
-    const matches = p.skills.filter((s) => (state.filter !== "overrides" || hasOverride(p.id, s.name)) && (packMatch || s.name.toLowerCase().includes(query)))
+    const matches = p.skills.filter((s) => (state.filter !== "overrides" || hasOverride(p.id, s)) && (packMatch || s.name.toLowerCase().includes(query)))
     if ((state.filter === "overrides" && !matches.length) || (query && !packMatch && !matches.length)) continue
     shown.push({ pack: p, skills: query || state.filter === "overrides" ? matches : p.skills })
   }
@@ -175,13 +175,13 @@ function PackDetail({ pack: p, skills, switchInfo }: {
               {skills.map((s) => {
                 const inside = inProfile(target, p.id, s.name)
                 const taken = !inside && memberNames.has(s.name)
-                const offFor = p.id.startsWith("installed:") ? [] : LIBRARY_AGENTS.filter((agent) => !enabled(p.id, s.name, agent))
+                const offFor = p.id.startsWith("installed:") ? [] : LIBRARY_AGENTS.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath))
                 return (
                   <TableRow key={`${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
-                      {!enabled(p.id, s.name) ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
+                      {!enabled(p.id, s.name, undefined, s.relativePath) ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5">{count(offFor.length, "agent")} off</Badge>
                       ) : null}
                       <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} />
@@ -198,7 +198,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                       )}
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
-                      <PanelSwitch checked={enabled(p.id, s.name)} label={`Switch ${s.name}`} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                      <PanelSwitch checked={enabled(p.id, s.name, undefined, s.relativePath)} label={`Switch ${s.name}`} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
                     </TableCell>
                   </TableRow>
                 )

@@ -170,7 +170,7 @@ export function installedPackInfo(pack: Pick<Pack, "id" | "author" | "source">):
 export function packSwitchState(
   p: Pack,
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string) => boolean,
+  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
 ): { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string } {
   if (p.id.startsWith("installed:")) {
     const items = installed.filter((item) => item.packId === p.id)
@@ -190,7 +190,7 @@ export function packSwitchState(
   }
   if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "" }
   const toggleable = p.skills.filter((s) => !s.system)
-  const onCount = toggleable.filter((s) => enabled(p.id, s.name)).length
+  const onCount = toggleable.filter((s) => enabled(p.id, s.name, undefined, s.relativePath)).length
   const total = toggleable.length
   return {
     total,
@@ -284,7 +284,7 @@ export function tagBadgeClass(tag: string): string {
 export function buildCatalogSkills(
   packs: Pack[],
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string, harness?: HarnessId) => boolean,
+  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
   tagsMap: Record<string, string[]>,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
@@ -333,10 +333,10 @@ export function buildCatalogSkills(
     const isGithub = Boolean(pack.commit)
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
-      const isOn = !pack.libraryOnly && enabled(pack.id, skill.name)
+      const isOn = !pack.libraryOnly && enabled(pack.id, skill.name, undefined, skill.relativePath)
       const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => ({
         harness: h,
-        status: pack.libraryOnly ? "read-only" : enabled(pack.id, skill.name, h) ? "on" : "off-packdeck",
+        status: pack.libraryOnly ? "read-only" : enabled(pack.id, skill.name, h, skill.relativePath) ? "on" : "off-packdeck",
         canToggle: !pack.libraryOnly && !skill.system,
         mode: "config",
       }))

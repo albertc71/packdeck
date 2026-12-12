@@ -244,7 +244,7 @@ function usePanelState() {
         void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))
         return
       }
-      void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name) }))
+      void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name, undefined, relativePath) }))
     },
     togglePack: (pack: string, nextEnabled: boolean) => void run(() => request("packdeck.pack.switch", { pack, enabled: nextEnabled })),
     allPacksOff: () => set({ confirmOff: "skills" }),

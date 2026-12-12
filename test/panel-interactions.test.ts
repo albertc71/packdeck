@@ -355,6 +355,105 @@ test('different installed folders with the same skill name keep their own descri
   assert.deepEqual(reads, ['first', 'second'], 'switching views reuses each file’s description');
 });
 
+// `packdeck skill off --path` saves a switch for one copy of a skill, and the engine applies it to that copy only, so
+// each view shows the other copy of the same name as it is.
+test('a switch saved for one copy of a library skill shows on that copy only, in cards, filters, pack rows and the inspector', async t => {
+  const { dir, requests, doc, button, nav, tick } = await setup(t);
+  const pack = path.join(dir, 'everyday');
+  for (const rel of ['skills/plan-first', 'extra/plan-first']) {
+    fs.mkdirSync(path.join(pack, rel), { recursive: true });
+    fs.writeFileSync(path.join(pack, rel, 'SKILL.md'), `---\nname: plan-first\ndescription: Writes a short plan first (${rel})\n---\n`);
+  }
+  const added = requests['packdeck.add']({ source: pack, folders: [] });
+  requests['packdeck.skill.switchMany']({ items: [{ packId: added.id, name: 'plan-first', relativePath: 'extra/plan-first', harness: 'codex', enabled: false }] });
+  button('Refresh').click(); await tick();
+  nav('installed');
+  const card = (rel: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${added.id}:${rel}"]`)!;
+  assert.match(card('extra/plan-first').textContent!, /3\/4 on/);
+  assert.match(card('extra/plan-first').textContent!, /Codex off/);
+  assert.doesNotMatch(card('skills/plan-first').textContent!, /Codex off|\d\/4 on/);
+  chooseFilter(doc, 'Filter by status', 'off');
+  assert.deepEqual([...doc.querySelectorAll('.skill-card')].map(node => node.getAttribute('data-skill-key')).filter(key => key?.startsWith(`${added.id}:`)), [`${added.id}:extra/plan-first`]);
+  chooseFilter(doc, 'Filter by status', 'all');
+  const inspect = async (rel: string) => {
+    [...card(rel).querySelectorAll('button')].find(node => node.textContent?.trim() === 'plan-first')!.click(); await tick();
+    button('Agents & Security').click();
+    const status = doc.querySelector('.inspector-override-status')!.textContent;
+    button('Close inspector').click(); await tick();
+    return status;
+  };
+  assert.equal(await inspect('extra/plan-first'), 'Off for Codex. Profiles decide for other agents.');
+  assert.equal(await inspect('skills/plan-first'), 'No Packdeck switch: profiles decide');
+  nav('library');
+  chooseFilter(doc, 'Filter packs', 'overrides');
+  assert.equal(doc.querySelector('.detail h2')?.textContent, added.id);
+  assert.deepEqual([...doc.querySelectorAll('.detail tr')].map(node => /1 agent off/.test(node.textContent!)), [true]);
+  chooseFilter(doc, 'Filter packs', 'all');
+});
+
+// A folder several agents read moves away for all of them when one agent's switch quarantines it, so with one agent
+// filtered the batch toolbar names the shared folder instead of saying that agent only.
+test('the batch toolbar names a shared folder instead of one agent when switching would move it', async t => {
+  const { doc, button, nav, until, tick } = await setup(t, undefined, dir => {
+    const root = path.join(dir, 'claude', 'skills');
+    fs.mkdirSync(path.join(root, 'commit-message'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'commit-message', 'SKILL.md'), '---\nname: commit-message\ndescription: Writes a clear commit message from the staged changes.\n---\n');
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'claude', path: root, harnesses: ['claude', 'kimi'], configHarnesses: ['claude'] }],
+    } };
+  });
+  button('Scan installed agent skills').click();
+  await until('the shared skill is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:claude:commit-message"]'));
+  nav('installed');
+  const card = () => doc.querySelector<HTMLElement>('.skill-card[data-skill-key="installed:claude:commit-message"]')!;
+  card().querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const toolbar = () => doc.querySelector('.batch-toolbar')!.textContent!;
+  const warning = '1 selected skill is in a shared folder: switching moves the folder for every agent that reads it.';
+  chooseFilter(doc, 'Filter by agent', 'claude');
+  assert.match(toolbar(), /Claude only/);
+  assert.ok(!toolbar().includes(warning));
+  chooseFilter(doc, 'Filter by agent', 'kimi');
+  assert.doesNotMatch(toolbar(), /Kimi only/);
+  assert.ok(toolbar().includes(warning));
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click();
+  await until('the folder is quarantined', () => /quarantined/.test(card().textContent!));
+  assert.match(card().textContent!, /Claude quarantined/);
+  assert.ok(toolbar().includes(warning), 'Enable would move the folder back for Claude too');
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Enable')!.click();
+  await until('the folder is back', () => !/quarantined/.test(card().textContent!));
+  await tick();
+});
+
+// A clipboard write can finish after the inspector moved on; its result belongs to the file it copied.
+test('a Copy that finishes after the inspector moved to another skill shows its result on neither skill', async t => {
+  const { dom, doc, button, nav, row, tick } = await setup(t);
+  const writes: Array<{ text: string; finish: () => void; fail: () => void }> = [];
+  Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: {
+    writeText: (text: string) => new Promise<void>((resolve, reject) => { writes.push({ text, finish: resolve, fail: () => reject(new Error('denied')) }); }),
+  } });
+  const alert = () => [...doc.querySelectorAll('[role=alert]')].some(node => node.textContent?.includes('Couldn’t copy'));
+  const open = async (skill: string) => { button(skill).click(); for (let i = 0; i < 3; i++) await tick(); };
+  nav('library'); row('matt').click(); await tick();
+  await open('tdd');
+  button('Copy').click(); await tick();
+  button('Close inspector').click(); await tick();
+  await open('grill-with-docs');
+  writes[0]!.finish(); for (let i = 0; i < 3; i++) await tick();
+  assert.equal(doc.body.textContent!.includes('Copied'), false);
+  assert.ok(button('Copy'));
+  button('Copy').click(); await tick();
+  button('Close inspector').click(); await tick();
+  await open('tdd');
+  writes[1]!.fail(); for (let i = 0; i < 3; i++) await tick();
+  assert.equal(alert(), false);
+  button('Copy').click(); await tick();
+  writes[2]!.finish(); for (let i = 0; i < 3; i++) await tick();
+  assert.ok(button('Copied'), 'a Copy that finishes on its own file shows Copied');
+  assert.match(writes[2]!.text, /^---\nname: tdd/);
+});
+
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
 test('library rows read folded and literal descriptions', async t => {
   const { dir, doc, nav, row, tick } = await setup(t);
