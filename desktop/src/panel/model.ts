@@ -304,6 +304,31 @@ export type CatalogSkill = {
   skill: Skill
 }
 
+// Row sizing and rendering must agree on the exact labels that take up space.
+export function skillSwitchText(item: CatalogSkill) {
+  if (!item.canToggle) return "Locked"
+  const toggleable = item.states.filter((s) => s.canToggle)
+  const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
+  return on > 0 && on < toggleable.length ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"
+}
+
+export function sharedSwitchText(pack: string, copies: number, reach: Reached[]) {
+  if (copies < 2 && !reach.length) return ""
+  const samePack = reach.some((where) => where.packId === pack)
+  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
+  return [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
+    .filter(Boolean).join(" + ")
+}
+
+export function agentStatusText(status: HarnessSkillStateKind) {
+  return status === "off-packdeck" ? "off"
+    : status === "off-external" ? "external off"
+    : status === "custom-external" ? "custom"
+    : status
+}
+
+export const SHARED_FOLDER_WARNING = "Disabling marked agents moves a shared folder."
+
 export function skillTagKey(packId: string, name: string, relativePath?: string): string {
   return `${packId}:${relativePath ?? name}`
 }

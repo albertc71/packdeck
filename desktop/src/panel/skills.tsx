@@ -27,8 +27,11 @@ import { Library } from "./library"
 import {
   agentList,
   grokOnly,
+  agentStatusText,
   count,
   packSwitchState,
+  SHARED_FOLDER_WARNING,
+  skillSwitchText,
   tagBadgeClass,
   type CatalogSkill,
   type HarnessId,
@@ -38,7 +41,7 @@ import { useDescription, usePanel, viewOn, type Panel } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
-import { movesSharedFolder, useVirtualRows } from "./virtual"
+import { movesSharedFolder, selectionWidth, useVirtualRows } from "./virtual"
 
 const QuickProfileBar = React.memo(function QuickProfileBar() {
   const { state, profiles, clashes, actions } = usePanel()
@@ -238,7 +241,7 @@ const SkillResults = React.memo(function SkillResults({
   catalog, items, filters, selected, grid, readerKey, busy, set, latestActions, labels, wantMany, generation, children,
 }: ResultsProps) {
   // The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes.
-  const { ref, measure, rows, count, columns, height, stride, total } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
+  const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
   React.useLayoutEffect(() => {
     const mounted = rows.flatMap((row) => items.slice(row * columns, (row + 1) * columns))
     wantMany(mounted.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
@@ -282,10 +285,10 @@ const SkillResults = React.memo(function SkillResults({
         <Card size="sm" className="min-w-[480px] py-0">
           <Table aria-rowcount={count} style={{ tableLayout: "fixed", "--skill-height": `${height}px` } as React.CSSProperties}>
             <colgroup>
-              <col style={{ width: 40 }} />
-              <col style={{ width: "calc(60% - 156px)" }} />
+              <col style={{ width: selectionWidth }} />
+              <col style={{ width: `calc(60% - ${selectionWidth + switchWidth}px)` }} />
               <col style={{ width: "40%" }} />
-              <col style={{ width: 116 }} />
+              <col style={{ width: switchWidth }} />
             </colgroup>
             <TableBody>{body}</TableBody>
           </Table>
@@ -527,13 +530,10 @@ function SkillTitle({ item, busy, latestActions }: SkillProps) {
 }
 
 function SkillSwitch({ item, busy, latestActions }: SkillProps) {
-  const toggleable = item.states.filter((s) => s.canToggle)
-  const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
-  const partial = on > 0 && on < toggleable.length
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
       <span className={`text-xs font-medium ${item.isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
-        {!item.canToggle ? "Locked" : partial ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"}
+        {skillSwitchText(item)}
       </span>
       <PanelSwitch
         checked={item.isOn}
@@ -660,12 +660,7 @@ function AgentBadges({ item, busy, latestActions, labels }: SkillProps) {
         const name = labels[state.harness] ?? state.harness
         const shared = movesSharedFolder(state)
         const on = state.status === "on" || state.status === "custom-external"
-        const status =
-          state.status === "on" ? "on"
-          : state.status === "off-packdeck" ? "off"
-          : state.status === "off-external" ? "external off"
-          : state.status === "custom-external" ? "custom"
-          : state.status
+        const status = agentStatusText(state.status)
         const text = `${name} ${status}`
         if (!item.installed || !state.canToggle) {
           const kept = item.kept.includes(state.harness)
@@ -703,8 +698,8 @@ function AgentBadges({ item, busy, latestActions, labels }: SkillProps) {
         )
       })}
       {item.states.some(movesSharedFolder) ? (
-        <span className="flex w-full items-center gap-1 text-[11px] text-warning-foreground">
-          <TriangleAlertIcon className="size-3 shrink-0" />Disabling marked agents moves a shared folder.
+        <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
+          <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}
         </span>
       ) : null}
     </div>

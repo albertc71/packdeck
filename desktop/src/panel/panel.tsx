@@ -74,8 +74,10 @@ function PaletteDialog() {
 
   return (
     <Dialog open onOpenChange={(open) => set({ paletteOpen: open })}>
+      {/* Software rendering would blur the whole window again on each keystroke. */}
       <DialogContent
         showCloseButton={false}
+        overlayClassName="supports-backdrop-filter:backdrop-blur-none"
         aria-label="Command palette"
         className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"
       >

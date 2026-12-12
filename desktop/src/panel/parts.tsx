@@ -10,7 +10,7 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { agentList, count, skillIn, type Pack } from "./model"
+import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
 
@@ -80,15 +80,13 @@ const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.so
 // selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
 // switch with it, which are in other packs unless a folder shares its name with one in this pack.
 export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
-  if (copies < 2 && reach.length === 0) return null
-  const samePack = reach.some((where) => where.packId === pack)
-  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
-  const text = [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
+  const text = sharedSwitchText(pack, copies, reach)
+  if (!text) return null
   const title = [
     copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
     reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
   ]
-  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text.filter(Boolean).join(" + ")}</Badge>
+  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text}</Badge>
 }
 
 export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
