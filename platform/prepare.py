@@ -17,14 +17,14 @@ def fetch(url, file):
         shutil.copyfileobj(response, out)
 
 
-def prepare(root, cache, broad):
+def prepare(root, cache, broad, cli=False):
     cache.mkdir(mode=0o700)
     node = Path(shutil.which('node')).resolve()
     npm = node.parent / ('node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else '../lib/node_modules/npm/bin/npm-cli.js')
     with tempfile.TemporaryDirectory() as scratch:
         env = {k: os.environ[k] for k in ('SystemRoot', 'ComSpec') if k in os.environ}
         env.update(HOME=scratch, USERPROFILE=scratch, PATH=str(node.parent), npm_config_cache=str(cache / 'npm'))
-        for folder in (root, root / 'desktop'):
+        for folder in ([root] if cli else [root, root / 'desktop']):
             for name in ('package.json', 'package-lock.json'):
                 shutil.copyfile(folder / name, Path(scratch) / name)
             lock = json.loads((folder / 'package-lock.json').read_text())
@@ -36,6 +36,9 @@ def prepare(root, cache, broad):
                     raise ValueError('Only integrity-locked registry tarballs may be staged')
             subprocess.run([node, npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier'],
                            cwd=scratch, env=env, check=True, capture_output=True)
+        if cli:
+            (cache / 'ready').touch()
+            return
         version = lock['packages']['node_modules/electron']['version']
         if not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError('Expected a stable locked Electron release')
@@ -62,4 +65,4 @@ def prepare(root, cache, broad):
 
 
 if __name__ == '__main__':
-    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in sys.argv)
+    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in sys.argv, '--cli' in sys.argv)

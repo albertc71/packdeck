@@ -1,15 +1,29 @@
 """Use only an allowlist of programs. A private HOME alone still exposes system agent installs."""
 from pathlib import Path
 import os
+import re
+import subprocess
 
 
 TOOLS = '''sh bash env cat echo printf test true false ls chmod mkdir rmdir rm cp mv ln touch readlink realpath dirname basename
 sed grep tr head tail awk cut sort tee wc uniq find xargs expr date du df sleep kill id ps stat uname arch mktemp which whoami
-od mkfifo timeout setpriv xauth Xvfb xkbcomp git python3 script base64 unshare tar gzip xz bzip2 ar dpkg-deb dpkg ldd getconf
+od mkfifo setpriv xauth Xvfb xkbcomp git python3 script base64 unshare tar gzip xz bzip2 ar dpkg-deb dpkg ldd getconf
 file dd sync cmp diff readelf strip md5sum sha256sum nproc nice ionice setsid mountpoint fusermount fusermount3'''.split()
 
 
-def command(work, node, kind):
+def gnu_timeout():
+    backport = os.environ.get('PACKDECK_TIMEOUT_BACKPORT') == '1'
+    for name in ('/usr/bin/timeout', '/usr/bin/gnutimeout'):
+        if not Path(name).is_file():
+            continue
+        result = subprocess.run([name, '--version'], env={'LC_ALL': 'C'}, capture_output=True, text=True)
+        match = re.match(r'(?:gnu)?timeout \(GNU coreutils\) (\d+)\.(\d+)', result.stdout)
+        if not result.returncode and match and (tuple(map(int, match.groups())) >= (9, 5) or backport):
+            return str(Path(name).resolve()), backport
+    raise RuntimeError('Need GNU timeout 9.5+ or an explicitly verified backport')
+
+
+def command(work, node, kind, mode):
     if not os.getuid():
         raise PermissionError('Use an unprivileged account')
     args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
@@ -30,6 +44,17 @@ def command(work, node, kind):
         source = Path('/usr/bin') / tool
         if source.is_file():
             args.extend(['--ro-bind', str(source.resolve()), str(source)])
+    if mode not in ('cli', 'guards'):
+        trace = Path('/usr/bin/strace')
+        if not trace.is_file():
+            trace = work / 'cache/strace'
+        args.extend(['--ro-bind', str(trace), '/usr/bin/strace'])
+        timeout, backport = gnu_timeout()
+        args.extend(['--ro-bind', timeout, '/usr/bin/timeout'])
+        if backport:
+            args.extend(['--setenv', 'PACKDECK_TIMEOUT_BACKPORT', '1'])
+    if (work / 'candidate').is_dir():
+        args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if kind == 'deb':
         args.extend(['--ro-bind', '/opt/Packdeck', '/opt/Packdeck'])
     if kind == 'AppImage':

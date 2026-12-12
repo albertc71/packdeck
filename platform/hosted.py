@@ -9,6 +9,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parent))
 from prepare import prepare
+from output import checked
 
 
 def target():
@@ -38,11 +39,17 @@ def main(out):
         raise ValueError('Checkout mismatch')
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp) / 'seed'
-        prepare(Path.cwd(), cache, mode in ('broad', 'unpacked'))
-        result = subprocess.run([sys.executable, '-B', 'platform/check.py', cache, mode], capture_output=True, text=True)
+        inputs = Path(tmp) / 'inputs'
+        (inputs / 'desktop').mkdir(parents=True)
+        for folder in ([''] if mode == 'cli' else ['', 'desktop/']):
+            for file in ('package.json', 'package-lock.json'):
+                blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + folder + file])
+                (inputs / folder / file).write_bytes(blob)
+        prepare(inputs, cache, mode in ('broad', 'unpacked'), mode == 'cli')
+        result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode], capture_output=True, text=True)
         for line in result.stdout.splitlines():
             if line.startswith('CHECK '):
-                print('    ' + line, file=out)
+                print('    ' + checked(line), file=out)
         result.check_returncode()
 
 

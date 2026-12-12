@@ -35,3 +35,24 @@ test('a reachable controller is not an offline boundary', async () => {
     await assert.rejects(requireDenied(server.address().port), /outside reachable/);
   } finally { server.close(); }
 });
+
+// The offline protocol rejects even a successful child that swallowed an external connection error.
+test('ignored denied request is visible outside the child', async () => {
+  const { deniedRoutes, requireNoAttempts } = await import('./boundary.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const { networkInterfaces } = await import('node:os');
+  assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+  const before = deniedRoutes();
+  execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
+  assert.throws(() => requireNoAttempts(before), /unexpected network attempt/);
+});
+
+test('a new sibling in a protected tree fails even with intact decoys', async t => {
+  const { decoys } = await import('./boundary.mjs');
+  const { tmpdir } = await import('node:os');
+  const home = fs.mkdtempSync(`${tmpdir()}/protected-`);
+  t.after(() => fs.rmSync(home, { recursive: true }));
+  const check = decoys(home);
+  fs.writeFileSync(`${home}/.packdeck/profiles.json`, '[]');
+  assert.throws(check, /default tree changed/);
+});

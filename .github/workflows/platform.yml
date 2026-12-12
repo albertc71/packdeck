@@ -23,7 +23,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import json, os, subprocess, urllib.request
           changed = True
           if os.environ['GITHUB_EVENT_NAME'] == 'schedule':
@@ -63,6 +63,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+          path: proposed
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: ${{ matrix.node }}
@@ -72,11 +74,26 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap xvfb xauth libgtk-3-0t64 libnss3 libasound2t64
+          sudo apt-get install -y bubblewrap strace gnu-coreutils xvfb xauth libgtk-3-0t64 libnss3 libasound2t64
       - name: Stage locked archives, then run offline
         shell: bash
         env:
           HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           TARGET: ubuntu-26.04
           MODE: ${{ matrix.mode }}
-        run: python3 -I platform/hosted.py
+          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          controller=$(mktemp -d)
+          cd "$GITHUB_WORKSPACE/proposed"
+          # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
+          revision=$BASE_REVISION
+          if ! git cat-file -e "$revision:platform/hosted.py"; then
+            test "$(git rev-parse HEAD:platform)" = '9ed7242938c366a65777187b52d08edb60f9d4ef'
+            revision=HEAD
+          fi
+          for file in hosted check prepare linux output candidate; do
+            git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
+          done
+          python3 -I -B "$controller/hosted.py"

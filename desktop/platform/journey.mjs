@@ -5,7 +5,6 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
-import { chromium } from 'playwright-core';
 import { requireDenied } from './boundary.mjs';
 import { complete, restore, verify } from './evidence.mjs';
 
@@ -33,30 +32,37 @@ function link() {
   assert.equal(pack.id, 'matt');
   cli('profile', 'create', profile);
   cli('profile', 'add', profile, '--pack', 'matt');
+  const saved = JSON.parse(cli('status', '--json')).profiles.find(item => item.name === profile);
+  assert.deepEqual(saved.members, [{ packId: 'matt' }]);
   record('linked');
 }
 
 async function windowCheck(action) {
+  const { chromium } = await import('playwright-core');
   const exe = process.env.PACKDECK_DESKTOP_EXE;
   const data = path.join(home, scope + '-electron');
   const portFile = path.join(data, 'DevToolsActivePort');
   fs.rmSync(portFile, { force: true });
-  const child = spawn(exe || createRequire(import.meta.url)('electron'), [
+  const { runElectronProof, watchElectron } = await import('../test/electron-cleanup.ts');
+  const executable = exe || createRequire(import.meta.url)('electron');
+  const args = [
     ...(exe ? [] : [path.join(repo, 'desktop')]), `--user-data-dir=${data}`, '--remote-debugging-port=0',
     '--disable-background-networking', '--disable-component-update', '--password-store=basic', '--use-mock-keychain',
-  ], { cwd: outside, stdio: 'ignore' });
-  const exit = once(child, 'exit');
-  let browser;
-  try {
+  ];
+  const options = { cwd: outside, stdio: 'ignore' };
+  let main;
+  async function check(child, connected) {
+    const exit = once(child, 'exit');
     for (let i = 0; !fs.existsSync(portFile); i++) {
       assert.ok(i < 600 && child.exitCode === null && !child.signalCode, 'missing debugging endpoint');
       await delay(100);
     }
     const [port, endpoint] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/);
-    browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${endpoint}`);
+    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${endpoint}`);
+    connected(browser);
     const session = await browser.newBrowserCDPSession();
     const { processInfo } = await session.send('SystemInfo.getProcessInfo');
-    const main = processInfo.find(info => info.type === 'browser').id;
+    main = processInfo.find(info => info.type === 'browser').id;
     if (exe?.endsWith('.AppImage')) {
       verify(`/proc/${main}/exe`, results.binaryHash);
       assert.ok(!fs.readFileSync(`/proc/${main}/cmdline`, 'utf8').split('\0').includes('--no-sandbox'));
@@ -69,6 +75,8 @@ async function windowCheck(action) {
     await nav.getByRole('button', { name: /^Profiles/ }).click();
     const toggle = page.locator('.list').getByRole('switch', { name: 'Switch Daily' });
     await toggle.waitFor();
+    await page.locator('.list .row-main').filter({ has: page.getByText(profile, { exact: true }) }).click();
+    assert.match(await page.locator('.detail').innerText(), /WHOLE PACKS\s+matt\b/i);
     await action(page, nav, toggle);
     if (mac) {
       // Closing the last window leaves the Mac app running. Send Quit to this application only.
@@ -79,10 +87,22 @@ async function windowCheck(action) {
     try {
       assert.deepEqual(await Promise.race([exit, delay(60000, 'quit timed out', { signal: timer.signal })]), [0, null]);
     } finally { timer.abort(); }
-  } finally {
-    await browser?.close();
-    if (child.exitCode === null && !child.signalCode) child.kill();
+    // A wrapper can exit successfully after its Electron child crashed. Its status is not the child's.
+    assert.equal(main, child.pid, 'Electron quit unverified through a separate runtime');
   }
+  if (!exe?.endsWith('.AppImage')) return runElectronProof(executable, args, options, check);
+  const wrapper = spawn(executable, args, { ...options, detached: true });
+  await once(wrapper, 'spawn');
+  const stop = watchElectron(wrapper, () => main);
+  let browser;
+  const failures = [];
+  try { await check(wrapper, connection => { browser = connection; }); } catch (error) { failures.push(error); }
+  try { await browser?.close(); } catch (error) { failures.push(error); }
+  try {
+    const { normal, ended } = await stop();
+    assert.ok(normal, ended);
+  } catch (error) { failures.push(error); }
+  if (failures.length) throw new AggregateError(failures, 'AppImage proof or cleanup failed');
 }
 
 async function run() {
