@@ -1,6 +1,7 @@
 // End-to-end journey for the desktop app the approved Packdeck plan asks for:
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
+import { offlineArgs } from "../platform/offline.ts";
 import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -191,7 +192,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
-  const child = spawn(exe, [...args, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
+  const child = spawn(exe, [...args, ...offlineArgs, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
     env,
     stdio: "ignore",
     detached: !windows,

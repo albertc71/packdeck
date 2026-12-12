@@ -814,6 +814,7 @@ test("approved folder import rejects a changed source without publishing", (t) =
 });
 
 test("approved import cancellation before fetching removes its scratch", async (t) => {
+  // Cancellation can race the lookup. This scratch-cleanup test must never consult a real resolver.
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let id = "";
@@ -821,7 +822,7 @@ test("approved import cancellation before fetching removes its scratch", async (
     id = started;
     assert.deepEqual(inspectImport(env.PACKDECK_HOME, started), { kind: "import", id: started, state: "running" });
     assert.deepEqual(cancelImport(env.PACKDECK_HOME, started), { cancelling: true });
-  }), /import cancelled/);
+  }, { network: { lookup: async () => [] } }), /import cancelled/);
   assert.ok(id);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts", id)), false);
 });
