@@ -8723,8 +8723,8 @@ test("Undo refuses after a recovery when a file was added to the put-back tree b
 // from G) and restart (a stop or refusal after which recovery runs again from its journal; the bytes of the ledger are never changed by a restart,
 // and a withdrawal that was not durable is lost from the journal only, so a later rebuild reads the surviving ledger, which still
 // holds the yes).
-// The protocol under check gates ledger on the record, restore on a strip that saw the record, rebuild on the record and copy on
-// rebuild; rebuild itself is never gated, it uses whatever consent the journal record or the ledger then shows. Checked: every
+// The protocol under check gates ledger on the record, restore on a strip that saw the record and copy on a rebuild. Rebuild is
+// not gated: it uses whatever consent the journal record or the ledger then shows. Checked: every
 // order of up to six events over the seven, each at most twice, which holds the shortest finishing order (record, ledger,
 // strip, rebuild, copy: five) and one finishing order through a restart (six), never raises a place that was N, and a finishing
 // order exists for each. Orders longer than six are not explored.
@@ -8791,7 +8791,7 @@ test("the withdrawal order model: at six events over seven, the gated durable pr
 });
 
 // The breaks, each a different bug: restore without the gate brings the saved part back into G; a withdrawal that did not
-// survive a restart puts the yes back in the ledger.
+// survive a restart leaves the yes in the ledger, so the next rebuild makes the generated plugin with the part.
 test("the withdrawal order model: each missing guard lets a place rise", () => {
   assert.equal(explore({ gated: false, durable: true }, 6).rise?.at(-1), "restore");
   // The restart leaves the ledger bytes as they are but the journal forgets the record, so the next rebuild reads the yes that is
