@@ -424,7 +424,6 @@ function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
   const partial = on > 0 && on < toggleable.length
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
-      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} /> : null}
       <span className={`text-xs font-medium ${item.isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
         {!item.canToggle ? "Locked" : partial ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"}
       </span>
@@ -446,6 +445,7 @@ function SkillSource({ item }: { item: CatalogSkill }) {
         <span className="truncate">{item.sourceLabel}</span>
       </span>
       {item.system ? <Badge variant="secondary">System</Badge> : null}
+      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
       {item.pack.builtWithAi ? <Badge variant="brand">Built with AI</Badge> : null}
