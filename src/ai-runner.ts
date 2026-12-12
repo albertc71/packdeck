@@ -4,7 +4,7 @@
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
-import type { AgyProgram, SendPurpose } from "./antigravity.ts";
+import type { SendPurpose } from "./antigravity.ts";
 import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
@@ -41,7 +41,6 @@ export interface SendSpec {
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
   beforeCall?: () => void;
-  purpose?: SendPurpose;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -74,7 +73,6 @@ export interface RunnerOptions {
   accounts: () => AccountStore | null;
   endpoints?: Endpoints;
   now?: () => number;
-  agy?: () => AgyProgram | null;
   // The installed Claude Code to run for a Send; without it the Claude Code route is off.
   claude?: ClaudeProgram | null;
 }
@@ -117,7 +115,7 @@ export function createRunner(options: RunnerOptions) {
     // Refuses an agent without a ready route before anything is read or sent; the Claude Code route is checked
     // when its Send starts, before anything is sent.
     backend(agent: string): Backend {
-      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
+      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError("--agent needs codex, grok or claude");
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       if (agent === "claude") {
         const program = options.claude;

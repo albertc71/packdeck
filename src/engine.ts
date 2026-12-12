@@ -53,7 +53,6 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
-import type { AgyProgram } from "./antigravity.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { NetworkOptions } from "./net-guard.ts";
@@ -64,7 +63,6 @@ export interface EngineOptions extends ApplyOptions {
   // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
   accountsHome?: string;
   endpoints?: Endpoints;
-  agy?: () => AgyProgram | null;
   // The installed Claude Code a Send runs; without it the Claude Code route is off.
   claude?: ClaudeProgram;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
@@ -112,7 +110,7 @@ export function openEngine(options: EngineOptions) {
   };
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
-  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, agy: options.agy, claude: options.claude });
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -303,7 +301,7 @@ export function openEngine(options: EngineOptions) {
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); input.onStage?.("waiting"); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => { current(); input.onStage?.("waiting"); } });
       } catch (error) {
         if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -1083,7 +1081,6 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
   return {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
-    agy: undefined,
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
