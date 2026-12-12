@@ -243,10 +243,8 @@ test("no packdeck command turns on saving agent drafts from a terminal, and othe
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).agentDraftSave, "typed-name");
 });
 
-// packdeck send looks for the installed agy in its install folders before the search path; on macOS and Linux the
-// first is ~/.local/bin, so a script named agy there under a scratch HOME runs the Antigravity stand-in before any
-// installed program. Windows looks only for agy.exe, which a script cannot stand in for.
-test("packdeck send through the command marks a draft a person staged as agent-made when it takes the draft's build reply", { skip: process.platform === "win32" ? "Windows finds only agy.exe, which a script cannot stand in for" : false }, (t) => {
+// PACK-233: even an available agy stand-in must not run for a Send.
+test("packdeck send refuses Antigravity without changing the staged draft", { skip: process.platform === "win32" ? "Windows finds only agy.exe, which a script cannot stand in for" : false }, (t) => {
   const { dir, env, home, engine } = workspace(t);
   const scratchHome = path.join(dir, "home");
   const bin = path.join(scratchHome, ".local", "bin");
@@ -259,10 +257,11 @@ test("packdeck send through the command marks a draft a person staged as agent-m
   assert.equal(draftJson(home, build.id).agentMade, undefined);
   const shown = engine.draftRequest(build.id) as DraftRequest;
   const sent = run({ ...env, HOME: scratchHome, PACKDECK_ACCOUNTS_HOME: path.join(dir, "accounts") }, "send", build.id, "--agent", "antigravity", "--request", shown.sha256!);
-  assert.equal(sent.status, 0, sent.stderr);
-  assert.equal(draftJson(home, build.id).rounds, 1);
-  assert.equal(draftJson(home, build.id).agentMade, true);
-  assert.match(run(env, "confirm", build.id).stderr, /^an agent made this draft, so a person saves it with Save in the Packdeck desktop app/);
+  assert.notEqual(sent.status, 0);
+  assert.match(sent.stderr, /Antigravity route is disabled/);
+  assert.equal(draftJson(home, build.id).rounds, 0);
+  assert.equal(draftJson(home, build.id).agentMade, undefined);
+  assert.equal(fs.existsSync(path.join(dir, "agy.log")), false);
   assert.equal(libraryIds(home).includes("built--release-notes"), false);
 });
 

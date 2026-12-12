@@ -1250,7 +1250,6 @@ test("the panel request table lists routes and accounts and disconnects an accou
     ["codex", "ready", "gpt-6.1-terra", "person@example.com"],
     ["grok", "off", "grok-4.7", null],
     ["claude", "off", "sonnet", null],
-    ["antigravity", "off", null, null],
   ]);
   assert.deepEqual(requests["packdeck.account.list"]().map((account) => account.id), ["codex"]);
   assert.deepEqual(await requests["packdeck.account.disconnect"]({ id: "codex" }), { disconnected: "codex" });

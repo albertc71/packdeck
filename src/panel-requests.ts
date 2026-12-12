@@ -324,6 +324,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
     // which the draft list reads as the route used last.
     "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
+      if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       engine.threads.ensure(id);
       const label = AGENT_LABELS[agent as AgentId] ?? agent;
       const kind: ReplyKind = review ?? "reply";
@@ -351,8 +352,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return { cancelled: controller !== undefined };
     },
     "packdeck.send.status": ({ send }: { send: string }) => ({ stage: stages.get(send) ?? null }),
-    // Asks the installed Antigravity program whether it is signed in, so a quit stops it as it stops a Send.
-    "packdeck.account.antigravity": () => tracked("packdeck.account.antigravity", {}, (signal) => engine.antigravityStatus(signal)),
+    "packdeck.account.antigravity": () => engine.antigravityStatus(new AbortController().signal),
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck

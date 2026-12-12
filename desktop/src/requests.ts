@@ -14,9 +14,8 @@ export interface EngineProcess {
   on(event: "exit", listener: (code: number) => void): unknown;
 }
 
-// Requests that start work a quit must stop: a Send, a sign-in, the routes check that runs Claude Code, the
-// Antigravity sign-in check that runs Antigravity, and a link import, which downloads.
-const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes", "packdeck.account.antigravity", "packdeck.draft.import"]);
+// Requests that start work a quit must stop: a Send, a sign-in, the routes check and a link import.
+const AI_STARTS = new Set(["packdeck.send", "packdeck.account.connect", "packdeck.routes", "packdeck.draft.import"]);
 
 type Engine = { process: EngineProcess; programs: boolean; starts: Set<number> };
 

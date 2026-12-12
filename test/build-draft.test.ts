@@ -1554,7 +1554,7 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   // The request also names the Send that would send it instead, bound to the request by its sha256.
   const built = JSON.parse(run(env, "request", id, "--json").stdout) as { sha256: string; prompt: { text: string } };
   assert.equal(built.sha256, createHash("sha256").update(built.prompt.text, "utf8").digest("hex"));
-  assert.match(request.stderr, new RegExp(`\\nOr send it through a connected AI: packdeck send ${id} --agent codex\\|grok\\|claude\\|antigravity --request ${built.sha256}\\n`));
+  assert.match(request.stderr, new RegExp(`\\nOr send it through a connected AI: packdeck send ${id} --agent codex\\|grok\\|claude --request ${built.sha256}\\n`));
   const plugin = {
     name: "release-tools",
     description: "Release helpers.",
