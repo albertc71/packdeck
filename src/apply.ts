@@ -2781,7 +2781,8 @@ function undoTomlArray(text: string, pointer: string, before: string): string {
     : editTomlStringArray(text, section, key, [{ value: item, literal: false }], []);
 }
 
-// An entry in Grok's [skills].disabled that Packdeck's switch added where the name was not listed.
+// An entry in Grok's [skills].disabled that Packdeck's switch added where the name was not listed, and that no switch
+// on has found out of the list since (grokSettings).
 function ownGrokEntry(book: FileJournal | undefined, name: string): boolean {
   return Boolean(book?.entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}` && entry.before === "absent"));
 }
@@ -2812,6 +2813,21 @@ function grokSettings(home: string, state: StateFile, options: ApplyOptions, ena
       next = rememberTomlArray(state, place, next, "plugins", "disabled", on ? [] : [slug], on ? [slug] : []);
     }
     if (skills.off.length > 0 || skills.on.length > 0) next = rememberTomlArray(state, place, next, "skills", "disabled", skills.off, skills.on);
+    // A name switched on that is now out of the list, taken out here or already by the person, has no entry of
+    // Packdeck's left, so its record goes: an entry the person writes for that name later is theirs, which neither a
+    // later switch nor restore takes out.
+    const listed = new Set(tomlStringArrayItems(next, "skills", "disabled").map((item) => item.value));
+    const gone = new Set(skills.on.filter((name) => !listed.has(name)).map((name) => `tarr:skills.disabled/${name}`));
+    const book = journal(state, place);
+    const kept = book.entries.filter((entry) => !(entry.before === "absent" && gone.has(entry.pointer)));
+    if (kept.length < book.entries.length) {
+      book.entries = kept;
+      // An entry the person took out leaves the list unlike Packdeck's last write, and this edit may write nothing to
+      // mark it so; putting the same entry back would make the list match that write again, and restore would then put
+      // the earlier list over the person's entry. Taken out here, the snapshot already holds this edit's list.
+      const snapshot = kept.find((entry) => entry.pointer === "tarr-raw:skills/disabled");
+      if (snapshot && snapshot.wrote !== assignmentValue(next, "[skills]", "disabled")) snapshot.wrote = DIVERGED_LIST;
+    }
     if (next !== text) changes.changed = true;
     return next;
   }, () => confirmGrokFolders(options, state, enabled));
