@@ -1096,8 +1096,6 @@ test('description reads follow the Library and never show a reply from before Re
   const steps = ['R', 'F', 'E', 'S', 'P'];
   const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
   assert.equal(orders.length, 125);
-  // Each order starts with Refresh, which clears the description cache. Stay
-  // in Library and reset just the search and pack once all replies have drained.
   let observe: Answer | undefined;
   const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t, (name, result, input) => observe ? observe(name, result, input) : result);
   const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
@@ -1119,12 +1117,24 @@ test('description reads follow the Library and never show a reply from before Re
         release?.();
         finishReads();
         await settle();
-        const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
-        if (search.value) type(search, '');
       });
+      // Refresh with no rows so the cache empties without starting a read.
+      // Showing matt again must start a real read just before the Refresh
+      // under test, as opening Library in a fresh window does.
+      const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+      if (search.value) type(search, '');
       row('matt').click();
+      type(search, 'no matching pack');
+      button('Refresh').click(); await settle();
+      let opening = 0;
+      observe = (name, result, input) => {
+        if (name === 'packdeck.read' && input.file === 'SKILL.md') opening++;
+        return result;
+      };
+      type(search, '');
+      assert.equal(opening, 1, 'a description read starts before Refresh');
       assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
-      assert.equal(doc.querySelector<HTMLInputElement>('input[type=search]')!.value, '');
+      assert.equal(search.value, '');
       observe = (name, result, input) => {
         if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
         if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
