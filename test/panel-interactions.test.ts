@@ -110,12 +110,14 @@ function chooseFilter(doc: Document, label: string, value: string) {
 test('first profile is a single keyboard-cancellable form and Add skills opens the full library for it', async t => {
   const { requests, doc, nav, button, row, type, tick } = await setup(t);
   button('Create first profile').click();
-  assert.equal(doc.querySelector('[data-focus-key="first-profile"]'), null);
+  // Compare presence, not the element: a failing assert.equal inspects its actual value, and a rendered element
+  // reaches the whole React tree through its fiber, which filled 25 GB of memory before the computer stopped it.
+  assert.ok(!doc.querySelector('[data-focus-key="first-profile"]'));
   const name = doc.querySelector<HTMLInputElement>('#input-name')!;
   assert.ok(doc.activeElement === name);
   type(name, 'Discarded');
   name.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  assert.equal(doc.querySelector('#input-name'), null);
+  assert.ok(!doc.querySelector('#input-name'));
   assert.ok(doc.activeElement === button('Create first profile'));
   nav('library');
   chooseFilter(doc, 'Filter packs', 'installed');
