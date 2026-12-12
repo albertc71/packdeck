@@ -29,6 +29,8 @@ export function discoverSkills(
 ): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
+  // Skills share their parent folders, so each is looked at once a call.
+  const links = new Map<string, boolean>();
   for (const file of walk(root, followLinks, check)) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
@@ -41,7 +43,7 @@ export function discoverSkills(
     const name = frontMatterText(matter, "name") ?? folderName;
     const skillAuthor = frontMatterText(matter, "author") ?? author;
     const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
-    const link = linkInfo(root, directory);
+    const link = linkInfo(root, directory, links);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     skills.push({
       packId,
@@ -61,7 +63,7 @@ export function discoverSkills(
   return skills;
 }
 
-function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string } {
+function linkInfo(root: string, directory: string, links: Map<string, boolean>): { isSymlink: boolean; symlinkTarget?: string } {
   const base = path.resolve(root);
   const full = path.resolve(directory);
   const rel = path.relative(base, full);
@@ -70,12 +72,17 @@ function linkInfo(root: string, directory: string): { isSymlink: boolean; symlin
   let linked = false;
   for (const step of steps) {
     current = path.join(current, step);
-    try {
-      if (fs.lstatSync(current).isSymbolicLink()) {
-        linked = true;
+    let link = links.get(current);
+    if (link === undefined) {
+      try {
+        link = fs.lstatSync(current).isSymbolicLink();
+      } catch {
         break;
       }
-    } catch {
+      links.set(current, link);
+    }
+    if (link) {
+      linked = true;
       break;
     }
   }

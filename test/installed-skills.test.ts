@@ -141,6 +141,28 @@ test("per-harness toggling isolates harnesses, preserves external off on restore
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
 });
 
+// approved plan: faster lists change no status. The inventory asks for real paths only when Codex's settings hold
+// an array table, and a linked skill may be listed there by either spelling.
+test("a skill switched off in Codex's settings shows off, by its own path or by its linked folder's real one", (t) => {
+  const { root, homes, engine } = setup(t);
+  const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
+  writeSkill(path.join(codexRoot, "release-notes"), "release-notes");
+  writeSkill(path.join(codexRoot, "code-review"), "code-review");
+  writeSkill(path.join(root, "team-skills", "triage"), "triage");
+  fs.symlinkSync(path.join(root, "team-skills", "triage"), path.join(codexRoot, "triage"), process.platform === "win32" ? "junction" : "dir");
+  const read = () => Object.fromEntries(engine.installed().filter((s) => s.packId === "installed:codex")
+    .map((s) => [s.name, s.states.find((state) => state.harness === "codex")!.status]));
+  const config = path.join(homes.codex, "config.toml");
+
+  fs.writeFileSync(config, 'model = "gpt-5"\n\n[history]\npersistence = "none"\n');
+  assert.deepEqual(read(), { "code-review": "on", "release-notes": "on", triage: "on" });
+
+  for (const listed of [path.join(codexRoot, "release-notes", "SKILL.md"), fs.realpathSync(path.join(codexRoot, "triage", "SKILL.md"))]) {
+    fs.appendFileSync(config, `\n[[skills.config]]\npath = '${listed}'\nenabled = false\n`);
+  }
+  assert.deepEqual(read(), { "code-review": "on", "release-notes": "off-external", triage: "off-external" });
+});
+
 test("legacy switches.json entries without harness or relativePath become per-harness offs for the harnesses left off when one is enabled", (t) => {
   const { homes, engine } = setup(t);
   const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
