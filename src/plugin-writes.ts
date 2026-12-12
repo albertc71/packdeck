@@ -52,7 +52,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[] }; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -424,15 +424,15 @@ function dispose(step: Step, kind: "backup" | "discard", record: () => void): vo
 
 // What the engine that owns a home gives recovery: which paths are plugin outputs an agent may load, and how to rebuild the
 // ones recovery withheld from the yeses that stand, returning what it had to leave alone.
-const refreshers = new Map<string, { refresh: (withheld: string[]) => string[]; managed: (file: string) => boolean; plugins: string; owns?: (folder: string, name: string, root: string) => boolean }>();
+const refreshers = new Map<string, { refresh: (withheld: string[]) => string[]; managed: (file: string) => boolean; plugins: string; owns?: (folder: string, name: string, root: string) => boolean; unsafe?: (folder: string, name: string, root: string) => boolean }>();
 // Told once recovery has rebuilt a generated tree it put back: what History recorded as that tree's end state is now the rebuilt one.
 let rebound: ((home: string, file: string, from: string, to: string) => void) | undefined;
 export function onPluginRebound(run: (home: string, file: string, from: string, to: string) => void): void {
   rebound = run;
 }
 // plugins is the folder of generated plugins; a saved tree that holds one is rebuilt from the yeses that stand, never put back as saved.
-export function onWithdrawnRecovery(home: string, refresh: (withheld: string[]) => string[], managed: (file: string) => boolean, plugins: string, owns?: (folder: string, name: string, root: string) => boolean): void {
-  refreshers.set(fs.realpathSync.native(home), { refresh, managed, plugins, owns });
+export function onWithdrawnRecovery(home: string, refresh: (withheld: string[]) => string[], managed: (file: string) => boolean, plugins: string, owns?: (folder: string, name: string, root: string) => boolean, unsafe?: (folder: string, name: string, root: string) => boolean): void {
+  refreshers.set(fs.realpathSync.native(home), { refresh, managed, plugins, owns, unsafe });
 }
 // What a finished recovery left as it was, by home, until the operation that ran it reports it.
 const recoveryNotes = new Map<string, string[]>();
@@ -456,7 +456,7 @@ const inside = (root: string, file: string) => {
 // removed, and what is left after must equal that tree less the recorded names, so an edit anywhere else, or a plugin Packdeck
 // did not publish, is kept and refuses the recovery rather than being adopted. The names and digests are recorded before
 // the first removal, so a stop at any point resumes against the same expectation.
-function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: ((folder: string, name: string, root: string) => boolean) | undefined, record: () => void): void {
+function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: ((folder: string, name: string, root: string) => boolean) | undefined, unsafe: ((folder: string, name: string, root: string) => boolean) | undefined, record: () => void): void {
   const relative = path.relative(step.file, plugins);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return;
   checkWriteRoute(step.backup);
@@ -466,8 +466,12 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
   if (!step.strip) {
     if (treeDigest(tree) !== step.old) throw new Error(`the recovery copy for ${step.file} is missing or changed`);
     const saved = subtree(tree, where);
-    const names = saved instanceof Map ? [...saved.keys()].filter((name) => owns === undefined || owns(path.join(step.backup, relative, name), name, step.backup)) : [];
-    step.strip = { names, from: step.old, to: treeDigest(without(names)), slots: Object.fromEntries(names.map((name) => [name, { digest: treeDigest(subtree(tree, [...where, name])), node: node(path.join(step.backup, relative, name)) }])) };
+    const all = saved instanceof Map ? [...saved.keys()] : [];
+    const owned = all.filter((name) => owns === undefined || owns(path.join(step.backup, relative, name), name, step.backup));
+    // A saved copy Packdeck cannot vouch for that holds a part without a standing yes is taken off the live path too, but kept.
+    const keep = all.filter((name) => !owned.includes(name) && unsafe?.(path.join(step.backup, relative, name), name, step.backup) === true);
+    const names = [...owned, ...keep];
+    step.strip = { keep, names, from: step.old, to: treeDigest(without(names)), slots: Object.fromEntries(names.map((name) => [name, { digest: treeDigest(subtree(tree, [...where, name])), node: node(path.join(step.backup, relative, name)) }])) };
     record();
   }
   const { names, to } = step.strip;
@@ -568,6 +572,7 @@ function retireStrip(step: Step): void {
   const aside = `${step.backup}.strip`;
   if (!step.strip || !step.strip.aside || !stat(aside) || node(aside) !== step.strip.aside) return;
   for (const name of step.strip.names) {
+    if (step.strip.keep?.includes(name)) continue;
     const place = path.join(aside, name);
     if (stat(place)) removeTree(place, true);
   }
@@ -605,7 +610,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
       withholdWhole(step, pending, record, kept!.plugins, kept!.owns);
       announceKept(step);
       // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
-      if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, record);
+      if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, kept!.unsafe, record);
       restore(step, record);
       if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from });
       withdrew = true;

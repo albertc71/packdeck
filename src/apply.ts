@@ -1771,6 +1771,21 @@ export function savedPluginPublished(home: string, saved: string, slug: string, 
   return publishedAsWritten(home, slug, folder, plainUnder(saved), saved);
 }
 
+// Whether a saved plugin folder Packdeck cannot vouch for still lists a part that has no standing yes: it is then kept off every
+// live path rather than put back, since nothing shows its payload is the one that was approved.
+export function savedPluginUnsafe(home: string, saved: string, slug: string, folder: string): boolean {
+  if (publishedAsWritten(home, slug, folder, plainUnder(saved), saved)) return false;
+  try {
+    const record = folderSource(folder).read(PARTS_RECORD);
+    if (record === null) return false;
+    if (record === "unreadable") return true;
+    const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
+    if (!Array.isArray(parts)) return true;
+    const standing = new Set(loadApprovals(home).map(({ id, hash }) => `${id}\0${hash}`));
+    return !parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
+  } catch { return true; }
+}
+
 // After a rollback finished with yeses withdrawn meanwhile, the plugin outputs it did not put back are made again from the
 // yeses that stand, and the rest are checked, before the recovery record is cleared. It runs inside the recovery's own
 // recorded write. A generated plugin that was not withheld is touched only when its published record names that very folder
