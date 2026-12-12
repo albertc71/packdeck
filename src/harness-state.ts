@@ -3,7 +3,7 @@ import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
 import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
-import { skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
+import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
@@ -196,12 +196,17 @@ function evaluateHarnessState(ctx: {
       if (real !== skillMd) candidates.push(real);
     } catch {}
     let codexVal = "absent";
-    for (const candidate of candidates) {
-      const v = skillsConfigValue(ctx.codexText, candidate);
-      if (v !== "absent") {
-        codexVal = v;
-        break;
+    try {
+      for (const candidate of candidates) {
+        const v = skillsConfigValue(ctx.codexText, candidate);
+        if (v !== "absent") {
+          codexVal = v;
+          break;
+        }
       }
+    } catch (error) {
+      const detail = error instanceof CodexSkillConfigError ? error.message : "the Codex skill setting could not be checked";
+      return { harness, status: "read-only", detail, canToggle: false };
     }
     if (codexVal === "false") {
       return {
