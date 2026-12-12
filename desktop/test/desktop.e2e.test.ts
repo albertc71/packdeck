@@ -666,8 +666,10 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
 test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = scratchRoot(t);
-  // agy only runs when the checked Antigravity settings are under the login user's home.
   const env = { ...scratch(root), HOME: root, PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
+  const bin = path.join(root, ".local", "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.symlinkSync(path.join(root, "tools", "agy"), path.join(bin, "agy"));
   const { page } = await launch(root, env);
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
@@ -700,7 +702,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
   assert.match(agents, /^claude plugin marketplace add /m);
   assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
-  assert.match(agents, /^agy plugin install /m);
+  assert.doesNotMatch(agents, /^agy /m, "PACK-233: switching profiles never launches Antigravity");
 });
 
 // The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
