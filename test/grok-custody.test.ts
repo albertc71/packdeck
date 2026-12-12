@@ -106,6 +106,12 @@ test("the panel's snapshot names each skill Grok's settings switch off, and mark
   fs.cpSync(skillFixture, path.join(agents, "tdd"), { recursive: true });
   engine.skillSwitch("tdd", false, pack.id);
   assert.deepEqual(snapshot().find((entry: { name: string }) => entry.name === "tdd"), { name: "tdd", packdeck: true });
+  // An ignore entry the person adds keeps tdd off even once Packdeck's own entry comes out.
+  const config = path.join(homes.grok, "config.toml");
+  const written = fs.readFileSync(config, "utf8");
+  fs.writeFileSync(config, written.replace('ignore = ["left-alone"]', 'ignore = ["left-alone", "tdd"]'));
+  assert.deepEqual(snapshot().find((entry: { name: string }) => entry.name === "tdd"), { name: "tdd", packdeck: false });
+  fs.writeFileSync(config, written);
   engine.skillSwitch("tdd", true, pack.id);
   assert.deepEqual(snapshot(), [{ name: "kept-by-hand", packdeck: false }, { name: "left-alone", packdeck: false }]);
   fs.rmSync(path.join(homes.grok, "config.toml"));

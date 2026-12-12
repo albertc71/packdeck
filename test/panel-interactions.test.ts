@@ -615,6 +615,8 @@ test('a library Grok switch Packdeck wrote before another Grok folder held the n
     assert.doesNotMatch(card(`${pack}:skills/tdd`).textContent!, /kept on/);
   }
   assert.equal(card('matt:skills/tdd').querySelector('[title^="Off by an entry"]')?.getAttribute('title'), "Off by an entry Packdeck wrote in Grok's settings, which switching tdd on here takes out");
+  // Switching pstack's tdd off is held for Grok, so its switch reaches matt's tdd for Claude and Antigravity only.
+  assert.ok(card('pstack:skills/tdd').querySelector('[aria-label="Toggle tdd, also tdd in matt for Claude and Antigravity"]'), 'the switch off names no Grok skill');
   [...card('matt:skills/tdd').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
   assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Off for Grok by an entry Packdeck wrote in its settings, which switching tdd on here takes out.');
