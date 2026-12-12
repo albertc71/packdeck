@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 
 // A watcher inherits the calling process's PATH when it takes charge of a command after Packdeck exits.
-export const watcherTools = ["cat", "ls", "ps", "rm", "rmdir", "sleep", "tr"];
+export const watcherTools = ["cat", "ls", "mv", "ps", "rm", "rmdir", "sleep", "tr"];
 
 // An absent PATH lets a shell search its defaults. Appending system folders lets it skip a missing or
 // non-executable stand-in and start an installed agent. Only link the utilities a POSIX fixture needs.
