@@ -23,6 +23,8 @@ import {
   addPackAtomic,
   checkImportSlot,
   checkPackSlot,
+  isInventory,
+  retireInventory,
   assertUniqueNames,
   ensureHome,
   fileStep,
@@ -204,7 +206,9 @@ export function openEngine(options: EngineOptions) {
       if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) add(path.join(options.home, "profiles.json"));
       else if ((op.op === "add" || op.op === "remove") && op.id.startsWith("pack:")) {
         const packId = op.id.slice("pack:".length);
-        add(packDir(options.home, packId), { pack: packId });
+        const existing = op.op === "remove" && loadPack(options.home, packId);
+        const slot = packDir(options.home, packId);
+        add(existing && isInventory(options.home, existing) ? path.join(slot, "pack.json") : slot, { pack: packId });
         if (op.op === "add") add(path.join(options.home, "drafts", op.draft!));
         else {
           add(path.join(options.home, "approvals.json"), { undo: false });
@@ -282,9 +286,9 @@ export function openEngine(options: EngineOptions) {
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
-    undoTrouble: (removed, restored, profiles, existingQuarantine) => {
+    undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
       for (const packId of removed) {
-        if (loadSwitches(options.home).some((item) => item.packId === packId)) return `${packId} has switches in agent settings made since; use Restore settings first`;
+        if (loadSwitches(options.home).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
         if (loadQuarantine(options.home).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
         if (loadApprovals(options.home).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
       }
@@ -626,13 +630,15 @@ export function openEngine(options: EngineOptions) {
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
-      checkPackSlot(options.home, packId);
+      const inventory = isInventory(options.home, pack);
+      checkPackSlot(options.home, packId, inventory);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
       if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
-      if (pluginWriteActive()) replacePluginPath(target);
+      if (inventory) retireInventory(options.home, packId);
+      else if (pluginWriteActive()) replacePluginPath(target);
       else removeTree(target);
       return stillActive(options.home, options.homes, approvals);
     },
@@ -1123,7 +1129,8 @@ export function openEngine(options: EngineOptions) {
       const inventory: Inventory = new Map();
       const audited = activeCopies(options.home, options.homes, approvals, inventory);
       const active = audited.filter((item) => !item.kept);
-      const takeovers = discoverTakeovers(options.homes, packs);
+      // Pausing Packdeck’s editor does not turn off a separately installed native plugin.
+      const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
       const listed = new Set<string>();
       const rows = chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
@@ -1305,7 +1312,7 @@ export function openEngine(options: EngineOptions) {
       apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
-    allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => engine.allowPart(...args)),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
       const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
@@ -1985,9 +1992,10 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
-  const pack = loadPack(home, packId);
+  const matches = (item: SkillRecord) => item.name === skillName && (!relativePath || item.relativePath === relativePath);
+  const pack = loadPack(home, packId, matches);
   if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
-  const skill = pack.skills.find((item) => item.name === skillName && (!relativePath || item.relativePath === relativePath));
+  const skill = pack.skills.find(matches);
   if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);
   return skill;
 }

@@ -251,7 +251,7 @@ function usePanelState() {
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
-  const enabled = React.useMemo(() => indexSkillSwitches(state.data), [state.data])
+  const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
   const clashes = state.data?.clashes ?? []
 

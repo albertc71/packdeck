@@ -2228,3 +2228,190 @@ test("Agent changes during Apply roll back the set before registration", (t) => 
     assert.deepEqual(tree(home), before);
   }
 });
+
+// A configured root inside a built-in's own slot belongs to the user, even after the scan is retired.
+test("Agent scan retirement never removes a configured source beside its metadata", (t) => {
+  for (const nested of [false, true]) {
+    const { config, home, engine } = scratch(t);
+    const slot = path.join(home, "library/installed--agents");
+    const root = config.homes.skillRoots.find((item) => item.id === "agents")!;
+    root.path = nested ? path.join(slot, "files") : slot;
+    const folder = path.join(root.path, "tdd");
+    fs.cpSync(path.join(fixtures, "matt/skills/tdd"), folder, { recursive: true });
+    const before = tree(folder);
+    engine.scan();
+    engine.removePack("installed:agents");
+    assert.deepEqual(tree(folder), before);
+    engine.scan();
+    root.path = path.join(home, "empty");
+    engine.scan();
+    assert.deepEqual(tree(folder), before);
+    assert.equal(fs.existsSync(path.join(slot, "pack.json")), false);
+  }
+});
+
+// Older local imports could use installed: ids; convert an actual saved pack to that earlier spelling.
+test("Agent scanning leaves a legacy installed-prefixed copy to explicit removal", (t) => {
+  const { config, home, engine, dir } = scratch(t);
+  const source = path.join(dir, "installed--older");
+  fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+  const pack = engine.add(source);
+  const id = "installed:older";
+  const slot = path.join(home, "library", pack.id);
+  fs.writeFileSync(path.join(slot, "pack.json"), JSON.stringify({ ...pack, id, author: "already on this computer", skills: pack.skills.map((skill) => ({ ...skill, packId: id })) }));
+  const saved = tree(slot);
+  engine.scan();
+  assert.deepEqual(tree(slot), saved);
+  config.homes.skillRoots.push({ id: "older", path: source });
+  assert.throws(() => engine.scan(), /conflicts/);
+  assert.deepEqual(tree(slot), saved);
+  engine.removePack(id);
+  assert.equal(fs.existsSync(slot), false);
+});
+
+// A disabled skill must stay recoverable if either end of the move is redirected after quarantine.
+test("Agent ordinary Enable and Restore refuse redirected quarantine parents without losing the ledger", (t) => {
+  for (const disabled of [false, true]) for (const restore of [false, true]) {
+    const { engine, dir, home } = scratch(t);
+    const parent = path.join(dir, ".deepseek/skills/team");
+    fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(parent, "tdd"), { recursive: true });
+    engine.plugins.apply(addAgent(agentManifest));
+    const [item] = engine.installed({ harness: "deepseek" });
+    const target = { packId: item.packId, harness: "deepseek", relativePath: item.relativePath };
+    engine.toggleInstalledSkill({ ...target, enabled: false });
+    const ledger = path.join(home, "disabled/manifest.json");
+    const before = fs.readFileSync(ledger);
+    const held = JSON.parse(before.toString())[0].quarantinePath;
+    const replace = disabled ? path.dirname(held) : parent;
+    const moved = path.join(dir, "elsewhere");
+    fs.renameSync(replace, moved);
+    fs.symlinkSync(moved, replace, process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => restore ? engine.restore() : engine.toggleInstalledSkill({ ...target, enabled: true }), /plain directory|no skill/);
+    assert.deepEqual(fs.readFileSync(ledger), before);
+    assert.equal(fs.existsSync(path.join(parent, "tdd")), false);
+    assert.ok(fs.existsSync(path.join(held, "SKILL.md")));
+  }
+});
+
+// Losing an Agent cannot prevent deactivation or recovery of independently quarantined files.
+test("Agent unavailable profile members block publication but not Off or Restore", (t) => {
+  for (const linked of [false, true]) for (const restore of [false, true]) {
+    const { engine, dir, config } = scratch(t);
+    const skills = path.join(dir, ".deepseek/skills");
+    fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+    const local = config.homes.skillRoots.find((root) => root.id === "agents")!.path;
+    fs.cpSync(path.join(fixtures, "matt/skills/grill-with-docs"), path.join(local, "grill-with-docs"), { recursive: true });
+    engine.plugins.apply(addAgent(agentManifest));
+    const [{ packId }] = engine.installed({ harness: "deepseek" });
+    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "grill-with-docs", harness: "kimi", enabled: false });
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", packId, "tdd");
+    engine.on("Daily");
+    const members = engine.status().profiles[0].members;
+    fs.renameSync(skills, `${skills}-moved`);
+    if (linked) fs.symlinkSync(`${skills}-moved`, skills, process.platform === "win32" ? "junction" : "dir");
+    if (restore) engine.restore();
+    else engine.plugins.apply({ operations: [switchPlugin("profile:Daily", false)] });
+    const [profile] = engine.status().profiles;
+    assert.equal(profile.on, false);
+    assert.deepEqual(profile.members, members);
+    assert.equal(fs.existsSync(path.join(local, "grill-with-docs/SKILL.md")), restore);
+    assert.throws(() => engine.on("Daily"), /library-only|unavailable/);
+  }
+});
+
+// The approval prompt can stay open across a reader change by a second process.
+test("Agent approval refreshes paused readers before reconciling profile settings and commands", (t) => {
+  const { engine, config } = scratch(t);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const calls: string[] = [];
+  const client = openEngine({ ...config, registerWithCli: true, runner: {
+    run(command) { calls.push(command); return { code: 0, stdout: "", stderr: "" }; },
+  } });
+  const hook = client.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
+  assert.ok(hook && "hash" in hook);
+  engine.plugins.apply({ operations: [switchPlugin("agent:claude", false), switchPlugin("agent:codex", false)] });
+  const before = tree(config.homes.claude);
+  client.allowPart(hook.id, hook.hash);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(tree(config.homes.claude), before);
+  assert.ok(client.parts().some((part) => "hash" in part && part.id === hook.id && part.status === "allowed"));
+});
+
+// Off pauses the settings editor, not independently installed native plugins disclosed during approval.
+test("Agent disclosure still lists native plugins of inactive readers", (t) => {
+  const { engine, config } = scratch(t);
+  engine.add(path.join(fixtures, "toolkit"));
+  fs.mkdirSync(config.homes.claude, { recursive: true });
+  const native = { agent: "claude", pluginId: "toolkit@local" };
+  fs.writeFileSync(path.join(config.homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { [native.pluginId]: true } }));
+  engine.plugins.apply({ operations: [{ op: "remove", id: "agent:claude" }] });
+  const hook = engine.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
+  assert.ok(hook && "hash" in hook);
+  assert.deepEqual(hook.nativePlugins, [native]);
+});
+
+// An empty scan has no pack.json to change, but its registration can acquire dependencies later.
+test("Agent Undo of an empty registration refuses later quarantines and profile references", (t) => {
+  for (const quarantine of [true, false]) {
+    const { engine, dir } = scratch(t);
+    const skills = path.join(dir, ".deepseek/skills");
+    fs.mkdirSync(skills, { recursive: true });
+    const added = engine.plugins.apply(addAgent(agentManifest));
+    fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+    const [{ packId }] = engine.installed({ harness: "deepseek" });
+    if (quarantine) engine.toggleInstalledSkill({ packId, relativePath: "tdd", harness: "deepseek", enabled: false });
+    else {
+      engine.createProfile("Later");
+      engine.addToProfile("Later", packId);
+    }
+    const before = tree(dir, true);
+    refusal(() => engine.plugins.undo(added.id), quarantine ? /quarantined/ : /Later now holds/);
+    assert.deepEqual(tree(dir, true), before);
+  }
+});
+
+// Undo reactivating a paused settings reader must distinguish an existing exclusion from a later switch.
+test("Agent Pi reactivation permits existing switches on Undo but refuses new ones", (t) => {
+  for (const later of [false, true]) {
+    const { engine, dir, config } = scratch(t);
+    const skills = config.homes.skillRoots.find((root) => root.id === "pi")!.path;
+    config.homes.pi = path.join(dir, "pi");
+    fs.cpSync(path.join(fixtures, "matt/skills"), skills, { recursive: true });
+    const disable = (relativePath: string) => engine.toggleInstalledSkill({ packId: "installed:pi", relativePath, harness: "pi", enabled: false });
+    disable("tdd");
+    engine.plugins.apply({ operations: [switchPlugin("agent:pi", false)] });
+    const paused = tree(dir, true);
+    const on = engine.plugins.apply({ operations: [switchPlugin("agent:pi", true)] });
+    if (later) {
+      disable("grill-with-docs");
+      refusal(() => engine.plugins.undo(on.id), /switches in agent settings/);
+    } else {
+      engine.plugins.undo(on.id);
+      assert.deepEqual(tree(dir, true), paused);
+    }
+  }
+});
+
+// Each visible description needs its own checked route, not a walk of its siblings' files.
+test("Agent individual reads check only the requested route but publication checks the entire inventory", (t) => {
+  const { engine, dir } = scratch(t);
+  const skills = path.join(dir, ".deepseek/skills");
+  fs.cpSync(path.join(fixtures, "matt/skills"), skills, { recursive: true });
+  engine.plugins.apply(addAgent(agentManifest));
+  const [{ packId }] = engine.installed({ harness: "deepseek" });
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", packId);
+  const other = path.join(skills, "grill-with-docs");
+  const calls = t.mock.method(fs, "lstatSync");
+  assert.equal(engine.read(packId, "tdd", "SKILL.md").text, fs.readFileSync(path.join(skills, "tdd/SKILL.md"), "utf8"));
+  assert.equal(calls.mock.calls.some(({ arguments: [file] }) => file === path.join(other, "SKILL.md")), false);
+  calls.mock.restore();
+  fs.renameSync(other, `${other}-old`);
+  fs.symlinkSync(`${other}-old`, other, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => engine.read(packId, "grill-with-docs", "SKILL.md"), /no skill/);
+  assert.throws(() => engine.on("Daily"), /library-only|unavailable/);
+});

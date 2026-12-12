@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { insideSource, libraryRoot, packFilesRoot, pluginSlug, reachedThroughLink, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
-import { assertUniqueNames, INSTALLED_AUTHOR, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
+import { assertUniqueNames, isInventory, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
@@ -48,10 +48,7 @@ function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: 
     const cached = known.get(packId);
     if (cached !== undefined) return cached;
     const pack = packs.find((item) => item.id === packId);
-    const legacy = pack !== undefined && packId.startsWith("installed:") && pack.author === INSTALLED_AUTHOR && pack.commit === null && pack.branch === null;
-    const files = packFilesRoot(home, packId);
-    const copied = legacy && !pack.skills.some((skill) => insideSource(skill.directory, pack.source)) && pack.skills.every((skill) => !reachedThroughLink(skill.directory, files));
-    const scanned = pack?.origin === "installed" || (legacy && !copied);
+    const scanned = pack && isInventory(home, pack);
     const boundary = scanned ? roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "" : libraryRoot(home);
     known.set(packId, boundary);
     return boundary;

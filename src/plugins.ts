@@ -12,7 +12,7 @@ import { encodePackId, packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, PackdeckError, profileSkills, rootSkills, scanRoot } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, scanRoot } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
@@ -418,6 +418,10 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
   return inspectChangeSet(set, loaded, library, new Map());
 }
 
+function checkInventorySlot(base: Homes, root: string): void {
+  checkPackSlot(base.packdeck, `installed:${root}`, true, base.skillRoots.find((item) => item.id === root)?.path);
+}
+
 function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
@@ -493,7 +497,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           const { spec, roots, stamps } = registration;
           for (const root of roots) {
             const pack = `installed:${root.id}`;
-            checkPackSlot(library.homes.packdeck, pack);
+            checkInventorySlot(library.homes, root.id);
             if (world.packs.has(encodePackId(pack))) throw new PackdeckError(`${pack} conflicts with a library pack`);
           }
           const skills = skillPreview(roots.flatMap((root) => rootSkills(root, library.held)));
@@ -524,7 +528,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         }
         const spec = before.specs.find((item) => item.id === key);
         const roots = spec?.reads ?? known.manifest?.skills.map((_, index) => `agent-${key}-${index}`) ?? [];
-        for (const root of roots) checkPackSlot(library.homes.packdeck, `installed:${root}`);
+        for (const root of roots) checkInventorySlot(library.homes, root);
         const remove = op.op === "remove";
         const held = library.held.filter((entry) => {
           if (returned.has(entry.id) || !quarantined.has(entry.packId)) return false;
@@ -743,7 +747,7 @@ export interface Host {
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
-  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined, existingQuarantine: Set<string>): string | null;
+  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
   notices(): string[];
 }
@@ -813,6 +817,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const pluginsPath = path.join(home, PLUGINS_FILE);
   const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, recipients)];
   const refresh = new Set<string>();
+  const switches = loadSwitches(home);
   const track = (file: string, flags: Omit<Target, "path"> = {}) => {
     if (!targets.some((item) => item.path === file)) targets.push({ path: file, ...flags });
   };
@@ -822,9 +827,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     for (const root of agent.roots ?? []) {
       refresh.add(root);
       const pack = `installed:${root}`;
-      checkPackSlot(home, pack);
+      checkInventorySlot(library.homes, root);
       const existingQuarantine = library.held.filter((entry) => entry.packId === pack).map((entry) => entry.id);
-      track(path.join(packDir(home, pack), "pack.json"), { pack, existingQuarantine });
+      const existingSwitches = switches.filter((item) => item.packId === pack).map((item) => JSON.stringify(item));
+      track(path.join(packDir(home, pack), "pack.json"), { pack, existingQuarantine, existingSwitches });
     }
     for (const { only } of agent.restores ?? []) {
       track(path.join(home, "disabled", "manifest.json"));
@@ -834,6 +840,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       }
     }
   }
+  const previousRoots = new Set(refresh.size ? agentRegistry(library.homes, loaded.plugins).homes.skillRoots.map((root) => root.id) : []);
   const after = structuredClone(loaded.plugins);
   const byId = new Map(after.map((plugin) => [plugin.id, plugin]));
   try {
@@ -903,11 +910,15 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       const referenced = new Set(host.profiles().flatMap((profile) => profile.members.map((member) => member.packId)));
       for (const rootId of refresh) {
         const root = homes.skillRoots.find((item) => item.id === rootId);
-        if (root) scanned.set(rootId, scanRoot(home, root, referenced));
-        else {
-          checkPackSlot(home, `installed:${rootId}`);
-          const file = path.join(packDir(home, `installed:${rootId}`), "pack.json");
-          if (fs.existsSync(file)) replacePluginPath(file);
+        if (root) {
+          if (!previousRoots.has(rootId)) {
+            const target = saved.find((item) => item.pack === `installed:${rootId}`)!;
+            target.addedRoot = true;
+          }
+          scanned.set(rootId, scanRoot(home, root, referenced));
+        } else {
+          checkInventorySlot(library.homes, rootId);
+          retireInventory(home, `installed:${rootId}`);
         }
       }
       for (const { agent, op } of checked.steps) {
@@ -1041,7 +1052,12 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
       const notOwned = grokNotOwned(host, item);
       if (notOwned) return notOwned;
     }
-    if (!changed(item)) continue;
+    // An empty new root may have gained a skill and a dependent after Apply, without
+    // having had an inventory file on either side of this set.
+    if (!changed(item)) {
+      if (item.addedRoot && item.pack) removed.push(item.pack);
+      continue;
+    }
     checkWriteRoute(item.path);
     const copy = savedCopy(copies, item, index);
     checkWriteRoute(copy);
@@ -1057,7 +1073,9 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
     if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
-  return host.undoTrouble(removed, restored, profiles, new Set(entry.targets.flatMap((item) => item.existingQuarantine ?? [])));
+  return host.undoTrouble(removed, restored, profiles,
+    new Set(entry.targets.flatMap((item) => item.existingQuarantine ?? [])),
+    new Set(entry.targets.flatMap((item) => item.existingSwitches ?? [])));
 }
 
 // Whether this set changed the ownership record of a Grok folder whose bytes it left as they were, as when it switched

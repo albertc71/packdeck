@@ -219,8 +219,8 @@ export function packTitle(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "a
 }
 
 // How the panel names a pack in a sentence: an installed folder by its agent's title.
-export function packName(packId: string): string {
-  return installedPackInfo({ id: packId, author: "", source: "" })?.title ?? packId
+export function packName({ packId, pack }: { packId: string; pack?: Pack }): string {
+  return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
 
 const wordList = (words: string[]) =>
@@ -229,7 +229,7 @@ const wordList = (words: string[]) =>
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 
 // Another skill as a person reads it: its name and the pack it is in.
-export const skillIn = (where: { packId: string; name: string }) => `${where.name} in ${packName(where.packId)}`
+export const skillIn = (where: { packId: string; pack?: Pack; name: string }) => `${where.name} in ${packName(where)}`
 
 export function packSearchHaystack(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
