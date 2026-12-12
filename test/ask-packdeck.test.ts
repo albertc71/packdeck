@@ -11,11 +11,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { startsProgram } from "../src/ai-programs.ts";
-import { CHANGE_PLAN_LIMITS, parseChangePlanReply } from "../src/change-plan.ts";
 import { CONVERSATION_LIMITS } from "../src/conversation.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { MAX_OPERATIONS, pluginEffects, readHistory } from "../src/plugins.ts";
+import { pluginEffects, readHistory } from "../src/plugins.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { loadSettings } from "../src/store.ts";
 
@@ -26,11 +25,13 @@ const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("
 function workspace(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ask-plan-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
+  const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [], userHome: root };
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy: () => null });
+  // Every network read the engine makes goes through this stand-in, so a test can show that none happened.
+  const network = { reads: 0, lookup: async () => [{ address: "93.184.216.34", family: 4 }], transport: async () => { network.reads++; throw new Error("no network in this test"); } };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy: () => null, network });
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
     engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
@@ -38,7 +39,7 @@ function workspace(t: import("node:test").TestContext) {
   };
   // What a change must not touch unless Apply or Undo ran: the plugin list and its History, byte for byte.
   const written = () => ["plugins.json", "plugin-history.json"].map((name) => { try { return fs.readFileSync(path.join(homes.packdeck, name), "utf8"); } catch { return null; } });
-  return { root, engine, homes, replyFile, addPack, written };
+  return { root, engine, homes, replyFile, addPack, written, network };
 }
 
 // Reply texts in the shapes Claude Code's -p result field carries for a JSON-only request.
@@ -130,6 +131,32 @@ test("a refused change set names its reason and changes nothing, and Discard rec
   const discarded = await engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "discard" });
   assert.equal(discarded.conversation.messages[1].plan!.decision, "discarded");
   assert.deepEqual(written(), before);
+});
+
+// The brief: Packdeck acts only on the person's press, and the reply is text plus at most one change set; so a logo
+// link in a reply never makes Packdeck reach the network, and the Agent gets a letter tile instead.
+test("a logo link in a reply's Agent operations is never downloaded and becomes a letter tile", async (t) => {
+  const { engine, homes, root, network } = workspace(t);
+  fs.mkdirSync(path.join(root, ".deepseek", "skills"), { recursive: true });
+  const link = "https://example.org/icon.png";
+  const manifest = { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }], logo: link };
+  const input = { conversation: null, text: "Add my DeepSeek harness with its logo" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can register DeepSeek Harness.", { title: "Add DeepSeek", operations: [{ op: "add", id: "agent:deepseek", manifest }] }) });
+  assert.deepEqual(kept.messages[1].plan!.checked.steps, ["Add DeepSeek Harness · 0 skills · letter tile"]);
+  const checked = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  await engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: checked.digest });
+  assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.label, "DeepSeek Harness");
+
+  const again = { conversation: kept.id, text: "Use the logo from its website" };
+  const second = await engine.changePlanRequest(again);
+  const relogo = await engine.changePlanReply({ ...again, sha256: second.sha256, reply: replyWith("I can set its logo.", { title: "DeepSeek logo", operations: [{ op: "set", id: "agent:deepseek", key: "logo", value: link }] }) });
+  assert.deepEqual(relogo.messages[3].plan!.checked.steps, ["Change DeepSeek Harness logo to a letter tile"]);
+  const rechecked = await engine.changePlanCheck({ conversation: kept.id, message: 3 });
+  await engine.changePlanDecide({ conversation: kept.id, message: 3, decision: "apply", digest: rechecked.digest });
+  assert.equal(network.reads, 0);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, "agents", "deepseek", "logo")), false);
+  assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.logo, undefined);
 });
 
 test("a reply that is not text plus at most one change set is refused and keeps nothing", async (t) => {

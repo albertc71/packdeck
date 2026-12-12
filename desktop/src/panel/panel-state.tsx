@@ -94,7 +94,7 @@ export type AskRequest = { sha256: string; bytes: number; history: number; dropp
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 export type ChangeOperation =
-  | { op: "add"; id: string; draft?: string }
+  | { op: "add"; id: string; draft?: string; manifest?: { name: string } }
   | { op: "remove"; id: string }
   | { op: "switch"; id: string; enabled: boolean }
   | { op: "set"; id: string; key: string; value: string | null }
