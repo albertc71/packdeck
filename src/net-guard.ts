@@ -162,6 +162,15 @@ const defaultTransport: Transport = (url, address, signal) => new Promise((resol
   request.end();
 });
 
+// The same network with each lookup, request and Git connection started through allow, which throws to refuse it.
+export function guardedNetwork(network: NetworkOptions, allow: <T>(start: () => T) => T): NetworkOptions {
+  return {
+    lookup: (host) => allow(() => (network.lookup ?? systemLookup)(host)),
+    transport: (url, address, signal) => allow(() => (network.transport ?? defaultTransport)(url, address, signal)),
+    connect: (address, port, servername) => allow(() => (network.connect ?? defaultConnect)(address, port, servername)),
+  };
+}
+
 export interface FetchedFile {
   url: URL;
   bytes: Buffer;
@@ -236,7 +245,9 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
     for (const name of ["user-agent", "accept", "content-type", "content-encoding", "content-length", "git-protocol"]) {
       if (request.headers[name] !== undefined) headers[name] = request.headers[name];
     }
-    const upstream = track(https.request({ method: request.method, path: target, headers, createConnection: () => connect(address, port, servername) }, (answer) => {
+    let upstream: http.ClientRequest;
+    // connect can refuse, and https.request throws what it throws.
+    try { upstream = track(https.request({ method: request.method, path: target, headers, createConnection: () => connect(address, port, servername) }, (answer) => {
       track(answer);
       // An answer compressed on the way would reach Git larger than what was counted.
       const encoding = answer.headers["content-encoding"];
@@ -278,7 +289,10 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
         if (!waiting) response.end();
       });
       answer.on("error", () => response.destroy());
-    }));
+    })); } catch {
+      response.destroy();
+      return;
+    }
     upstream.on("error", () => response.destroy());
     response.on("close", () => upstream.destroy());
     request.pipe(upstream);
