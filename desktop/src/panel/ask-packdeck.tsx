@@ -22,7 +22,7 @@ export function operationText(op: ChangeOperation): string {
   switch (op.op) {
     case "switch": return `Switch ${op.id} ${op.enabled ? "on" : "off"}`
     case "set":
-      // The check keeps only a logo given inline as an image; it never downloads a link from a reply.
+      // A kept set holds the image fetched when the reply arrived, or null where a link could not be fetched.
       if (op.key === "logo") return op.value?.startsWith("data:image/") ? `Change the logo of ${op.id}` : `Give ${op.id} a letter tile`
       return op.value === null ? `Go back to the built-in text of ${op.id}` : `Keep your own text for ${op.id} (${count([...op.value].length, "character")})`
     case "add": return `Add ${op.id}${op.manifest ? ` (${op.manifest.name})` : op.draft ? ` from draft ${op.draft}` : ""}`

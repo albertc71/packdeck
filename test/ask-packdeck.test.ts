@@ -29,8 +29,17 @@ function workspace(t: import("node:test").TestContext) {
   const replyFile = path.join(root, "reply.txt");
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
-  // Every network read the engine makes goes through this stand-in, so a test can show that none happened.
-  const network = { reads: 0, lookup: async () => [{ address: "93.184.216.34", family: 4 }], transport: async () => { network.reads++; throw new Error("no network in this test"); } };
+  // Every network read the engine makes goes through this stand-in, which counts them and serves logo, when set.
+  const network = {
+    reads: 0, logo: null as Buffer | null,
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async () => {
+      network.reads++;
+      const bytes = network.logo;
+      if (!bytes) throw new Error("no network in this test");
+      return { status: 200, headers: {}, body: (async function* () { yield bytes; })(), close() {} };
+    },
+  };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), claude, agy: () => null, network });
   const addPack = (folder: string) => {
     const staged = engine.stageFolder(folder);
@@ -133,28 +142,43 @@ test("a refused change set names its reason and changes nothing, and Discard rec
   assert.deepEqual(written(), before);
 });
 
-// The brief: Packdeck acts only on the person's press, and the reply is text plus at most one change set; so a logo
-// link in a reply never makes Packdeck reach the network, and the Agent gets a letter tile instead.
-test("a logo link in a reply's Agent operations is never downloaded and becomes a letter tile", async (t) => {
+// The captain's choice on the review of logo links: fetch the AI's logo link once when the reply arrives. The answer keeps
+// the fetched image, so the card's checks and Apply never reach the link again; a link that cannot be fetched is a
+// letter tile, and a reply to a request that is no longer current reaches no address.
+test("a logo link in a reply is fetched once when the reply arrives, and Apply saves that image", async (t) => {
   const { engine, homes, root, network } = workspace(t);
   fs.mkdirSync(path.join(root, ".deepseek", "skills"), { recursive: true });
+  const icon = fs.readFileSync(path.join(here, "..", "desktop", "assets", "icon-256.png"));
+  network.logo = icon;
   const link = "https://example.org/icon.png";
   const manifest = { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }], logo: link };
   const input = { conversation: null, text: "Add my DeepSeek harness with its logo" };
   const shown = await engine.changePlanRequest(input);
-  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can register DeepSeek Harness.", { title: "Add DeepSeek", operations: [{ op: "add", id: "agent:deepseek", manifest }] }) });
-  assert.deepEqual(kept.messages[1].plan!.checked.steps, ["Add DeepSeek Harness · 0 skills · letter tile"]);
+  const reply = replyWith("I can register DeepSeek Harness.", { title: "Add DeepSeek", operations: [{ op: "add", id: "agent:deepseek", manifest }] });
+  await assert.rejects(engine.changePlanReply({ conversation: null, text: "Another message", sha256: shown.sha256, reply }), /changed since the request was shown/);
+  assert.equal(network.reads, 0, "a stale reply reaches no address");
+
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply });
+  assert.equal(network.reads, 1);
+  assert.equal(kept.messages[1].reply, reply, "the raw reply keeps the link");
+  assert.deepEqual(kept.messages[1].plan!.checked.steps, ["Add DeepSeek Harness · 0 skills"]);
+  const first = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
   const checked = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  assert.equal(checked.digest, first.digest);
   await engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: checked.digest });
+  assert.equal(network.reads, 1, "checks and Apply use the kept image");
+  assert.deepEqual(fs.readFileSync(path.join(homes.packdeck, "agents", "deepseek", "logo")), icon);
   assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.label, "DeepSeek Harness");
 
-  const again = { conversation: kept.id, text: "Use the logo from its website" };
+  network.logo = null;
+  const again = { conversation: kept.id, text: "Use the logo from its new website" };
   const second = await engine.changePlanRequest(again);
-  const relogo = await engine.changePlanReply({ ...again, sha256: second.sha256, reply: replyWith("I can set its logo.", { title: "DeepSeek logo", operations: [{ op: "set", id: "agent:deepseek", key: "logo", value: link }] }) });
+  const relogo = await engine.changePlanReply({ ...again, sha256: second.sha256, reply: replyWith("I can set its logo.", { title: "DeepSeek logo", operations: [{ op: "set", id: "agent:deepseek", key: "logo", value: "https://example.org/new.png" }] }) });
+  assert.equal(network.reads, 2);
   assert.deepEqual(relogo.messages[3].plan!.checked.steps, ["Change DeepSeek Harness logo to a letter tile"]);
   const rechecked = await engine.changePlanCheck({ conversation: kept.id, message: 3 });
   await engine.changePlanDecide({ conversation: kept.id, message: 3, decision: "apply", digest: rechecked.digest });
-  assert.equal(network.reads, 0);
+  assert.equal(network.reads, 2);
   assert.equal(fs.existsSync(path.join(homes.packdeck, "agents", "deepseek", "logo")), false);
   assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.logo, undefined);
 });
