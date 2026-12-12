@@ -1893,3 +1893,22 @@ test("the panel reports a taken ChatGPT return port, quitting stops a running Se
   assert.ok(Date.now() - stoppedAt < 2000);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
+
+// Concurrent refresh creates lock directories beside the account, not inside the file being read.
+test("Linux account reads tolerate competing lock claims but not shared permissions", { skip: process.platform !== "linux" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const saved = connected(accountsHome, homes.packdeck, "grok");
+  let claims = 0;
+  const store = openAccounts(accountsHome, homes.packdeck, {
+    checking(target) {
+      if (target === accountsHome && claims < 3) {
+        fs.mkdtempSync(path.join(accountsHome, ".grok-"));
+        claims++;
+      }
+    },
+  });
+  assert.deepEqual(await store.readYielding("grok"), saved);
+  assert.ok(claims > 0);
+  fs.chmodSync(accountsHome, 0o750);
+  await assert.rejects(store.readYielding("grok"), /can be opened by other users/);
+});
