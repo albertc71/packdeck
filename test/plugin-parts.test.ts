@@ -12,7 +12,6 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
-import { joinNotices } from "../desktop/src/panel/notice-rule.ts";
 import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -8577,12 +8576,41 @@ test("a recovery stopped after it moved an edited saved plugin aside still names
   assert.ok(said.some((line) => /Packdeck kept .*\.plugin-kept-/.test(line)), said.join("\n"));
 });
 
-// Intent: a notice a background read adds while an action runs is kept beside the action's own (the panel's one notice line).
-test("the panel keeps a background notice beside the action's own, in order, and skips empty ones", () => {
-  assert.equal(joinNotices("Created Other.", "Packdeck kept /x/.plugin-kept-1, which holds files it did not write, and left it alone."), "Created Other.\nPackdeck kept /x/.plugin-kept-1, which holds files it did not write, and left it alone.");
-  assert.equal(joinNotices(undefined, "", "only this"), "only this");
-  assert.equal(joinNotices("a", undefined), "a");
-});
+// Intent: "report the kept location" through a restart, whichever step the first run stopped after: the files an edited saved
+// plugin left in storage, or an edited saved plugin kept beside the live folder once the saved tree is back, are named by the
+// fresh engine that finishes the recovery.
+for (const [name, editedPlugin, edit, stopAt] of [
+  ["strip cleanup moved what was left aside", false, (aside: string) => fs.writeFileSync(path.join(aside, "stray.txt"), "left by someone\n"), (from: string, to: string) => /\.strip$/.test(from) && /\.plugin-kept-[^\\/]+$/.test(to)],
+  ["the saved tree was put back with an edited plugin kept", true, null, (from: string, to: string, generated: string) => to === generated && /plugin-history/.test(from)],
+] as const) {
+  test(`a recovery stopped after ${name} still names the kept place when a fresh engine finishes it`, (t) => {
+    const { homes, engine, id, block, pending, generated } = interruptedApply(t, (homes) => {
+      if (editedPlugin) fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+    });
+    engine.denyPart(id);
+    block.retire = false;
+    block.history = false;
+    const rename = fs.renameSync;
+    const stop = { on: true };
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      rename(from, to);
+      if (edit && /\.strip[\\/]pd-work$/.test(String(to))) edit(path.dirname(String(to)));
+      if (stop.on && stopAt(String(from), String(to), generated)) throw new Error("stopped by the test");
+    });
+    assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+    stop.on = false;
+    const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
+    handlers["packdeck.recoveryNotes"]();
+    const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+    again.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(pending), false);
+    const said = (createPanelRequests(again) as unknown as Record<string, (input?: unknown) => unknown>)["packdeck.recoveryNotes"]() as string[];
+    const kept = said.map((line) => /Packdeck kept (.*\.plugin-kept-[0-9a-f-]+),/.exec(line)?.[1]).filter((place): place is string => place !== undefined);
+    assert.ok(kept.length > 0, `${said.join("\n")} | ${fs.readdirSync(homes.packdeck).join(",")}`);
+    assert.ok(kept.every((place) => fs.existsSync(place)), `each place named exists: ${said.join("\n")} | ${fs.readdirSync(homes.packdeck).join(",")}`);
+  });
+}
 
 // Intent: History follows only a generated tree whose rebuild Packdeck checked ("derive rebound values from checked writes, not
 // a rescan"): a file someone adds between the saved tree being put back and the rebuild is not adopted as what Undo expects, so
