@@ -1591,3 +1591,27 @@ test("a pack with a standing yes is removed only after the yes is taken back, un
   assert.ok(engine.plugins.list().some((plugin) => plugin.id === `pack:${pack.id}`));
   for (const { id } of [hook, server]) assert.equal(parts().find((part) => part.id === id)?.status, "needs-yes");
 });
+
+// Intent: Parts deny names one yes; an id no ledger holds withdraws nothing and leaves an interrupted write's record as it was.
+test("denying an id no ledger holds leaves an interrupted write's record untouched", (t) => {
+  const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  saveApprovals(home, [yes("a")]);
+  const ledger = path.join(home, "approvals.json");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(home, () => {
+    const staged = path.join(home, "next.json");
+    fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  const pending = path.join(home, ".plugin-write.json");
+  const before = fs.readFileSync(pending, "utf8");
+  assert.equal(releasePluginRecovery(home, ledger, ["unknown"]), false);
+  assert.equal(fs.readFileSync(pending, "utf8"), before);
+});

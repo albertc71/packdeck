@@ -248,7 +248,9 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   }
   // A set that never touched the ledger still has plugin outputs to rebuild from the yeses that stand, so the obligation is
   // recorded for every interrupted write, not only one with a ledger step.
-  if ((marked || pending.phase === "writing") && (marked || !pending.refresh)) {
+  // An id the ledger does not hold withdraws nothing, so it marks nothing.
+  const standing = ids === "all" || ids.some((id) => (readLedger(file)?.approvals ?? []).some((approval) => approval?.id === id));
+  if ((marked || (pending.phase === "writing" && standing)) && (marked || !pending.refresh)) {
     pending.refresh = true;
     save(home, pending);
   }
@@ -434,12 +436,15 @@ function withholdWhole(step: Step, record: () => void): void {
   if (now === ABSENT) return;
   const identity = node(step.file);
   const earlier = step.old !== ABSENT && now === step.old && identity === step.oldNode;
+  // Put back by an earlier run that stopped before the step was dropped: nothing is left to take away.
+  if (earlier && !stat(step.backup)) return;
   if (!earlier && identity !== step.nextNode) throw new Error(`${step.file} changed outside Packdeck; its recovery copy was kept`);
   step.phase = "restoring";
   step.next = now;
   step.nextNode = identity;
   record();
-  const retired = `${step.backup}.discard`;
+  // An Undo that moved its saved tree into place gets it back where it came from, still the verified source for a retry.
+  const retired = step.returnTo ?? `${step.backup}.discard`;
   checkWriteRoute(retired);
   if (stat(retired)) throw new Error(`the recovery location for replacement ${step.file} is occupied`);
   fs.renameSync(step.file, retired);

@@ -1783,7 +1783,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
       continue;
     }
     const profile = profiles.find((item) => pluginSlug(item.name) === path.basename(file));
-    if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory);
+    if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory, undefined, undefined, undefined, home, "-");
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -1865,7 +1865,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       continue;
     }
     if (!profile) {
-      replacePluginPath(folder);
+      replacePluginPath(folder, undefined, seen === undefined ? {} : { expected: seen });
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
