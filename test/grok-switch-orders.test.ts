@@ -105,47 +105,53 @@ function* orders(depth: number): Generator<Step[]> {
 const sorted = <T>(items: T[], key: (item: T) => string) => [...items].sort((a, b) => key(a).localeCompare(key(b)));
 
 for (const start of starts) {
-  test(`switching tdd on for Grok takes out only Packdeck's own entry, in every order of up to ${DEPTH} steps, from ${start.name}`, () => {
+  test(`switching tdd on for Grok takes out only Packdeck's own entry, in every order of up to ${DEPTH} steps, from ${start.name}`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const root = path.join(dir, "home");
+    const homes = defaultHomes(root);
+    const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const setup = open();
+    const pack = setup.add(packFixture);
+    const file = path.join(homes.grok, "config.toml");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.writeFileSync(file, start.text);
+    if (start.earlier) {
+      setup.skillSwitch("tdd", false, pack.id);
+      setup.skillSwitch("tdd", true, pack.id);
+      earlierRecord(homes.packdeck, file);
+    }
+    // The journal names absolute paths. Recreate the entire starting home at the same
+    // address, then run every step and restore on a fresh engine for this order.
+    const saved = path.join(dir, "saved");
+    fs.renameSync(root, saved);
     let cases = 0;
     for (const order of orders(DEPTH)) {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
-      try {
-        const homes = defaultHomes(root);
-        const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
-        const pack = engine.add(packFixture);
-        const file = path.join(homes.grok, "config.toml");
-        fs.mkdirSync(homes.grok, { recursive: true });
-        fs.writeFileSync(file, start.text);
-        if (start.earlier) {
-          engine.skillSwitch("tdd", false, pack.id);
-          engine.skillSwitch("tdd", true, pack.id);
-          earlierRecord(homes.packdeck, file);
-        }
-        const read = () => fs.readFileSync(file, "utf8");
-        const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
-        let model: Model = { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false };
-        const otherOwn = !start.items.includes("blast-radius");
-        for (const [index, step] of order.entries()) {
-          const where = `${start.name}, after ${order.slice(0, index + 1).join(", ")}`;
-          if (step === "off") engine.skillSwitch("tdd", false, pack.id);
-          if (step === "on") engine.skillSwitch("tdd", true, pack.id);
-          if (step === "other") engine.skillSwitch("blast-radius", false, pack.id);
-          if (step === "hand") fs.writeFileSync(file, handEdit(read(), !model.listed));
-          const next = expect(model, step);
-          const others = [...start.items.map((name) => ({ name, packdeck: false })), ...(next.other && otherOwn ? [{ name: "blast-radius", packdeck: true }] : [])];
-          const tdd = next.listed ? [{ name: "tdd", packdeck: next.mine }] : [];
-          assert.deepEqual(listed(), [...others, ...tdd].map((item) => item.name).sort(), where);
-          assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), sorted([...others, ...tdd], (item) => item.name), `the panel's read, ${where}`);
-          model = next;
-        }
-        const where = `${start.name}, restore after ${order.join(", ")}`;
-        engine.restore();
-        assert.deepEqual(listed(), [...start.items, ...(model.listed && !model.mine ? ["tdd"] : [])].sort(), where);
-        if (!model.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${where}`);
-        cases += 1;
-      } finally {
-        fs.rmSync(root, { recursive: true, force: true });
+      fs.cpSync(saved, root, { recursive: true });
+      const engine = open();
+      const read = () => fs.readFileSync(file, "utf8");
+      const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
+      let model: Model = { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false };
+      const otherOwn = !start.items.includes("blast-radius");
+      for (const [index, step] of order.entries()) {
+        const where = `${start.name}, after ${order.slice(0, index + 1).join(", ")}`;
+        if (step === "off") engine.skillSwitch("tdd", false, pack.id);
+        if (step === "on") engine.skillSwitch("tdd", true, pack.id);
+        if (step === "other") engine.skillSwitch("blast-radius", false, pack.id);
+        if (step === "hand") fs.writeFileSync(file, handEdit(read(), !model.listed));
+        const next = expect(model, step);
+        const others = [...start.items.map((name) => ({ name, packdeck: false })), ...(next.other && otherOwn ? [{ name: "blast-radius", packdeck: true }] : [])];
+        const tdd = next.listed ? [{ name: "tdd", packdeck: next.mine }] : [];
+        assert.deepEqual(listed(), [...others, ...tdd].map((item) => item.name).sort(), where);
+        assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), sorted([...others, ...tdd], (item) => item.name), `the panel's read, ${where}`);
+        model = next;
       }
+      const where = `${start.name}, restore after ${order.join(", ")}`;
+      engine.restore();
+      assert.deepEqual(listed(), [...start.items, ...(model.listed && !model.mine ? ["tdd"] : [])].sort(), where);
+      if (!model.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${where}`);
+      cases += 1;
+      fs.rmSync(root, { recursive: true });
     }
     assert.equal(cases, (4 ** (DEPTH + 1) - 4) / 3);
   });

@@ -13,7 +13,7 @@ import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { describe, type TestContext, type TestOptions } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
@@ -32,6 +32,8 @@ const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
 const packaged = process.env.PACKDECK_DESKTOP_EXE;
+const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
+const parallel = testDisplay && testDisplay === process.env.DISPLAY && !packaged && !shots;
 // A quit has no bound of its own (waitForQuit), so a test's time limit allows this much for each quit it waits on. On a
 // Windows PC with every processor busy and under 1 GB of memory free, one quit took 181 s.
 const QUIT_ROOM_MS = 300_000;
@@ -136,6 +138,40 @@ function loginShell(root: string): NodeJS.ProcessEnv {
   return { SHELL: shell };
 }
 
+async function debuggerAddress(child: ChildProcess, port: number): Promise<string> {
+  if (port !== 0) {
+    const endpoint = `http://127.0.0.1:${port}`;
+    for (let tries = 0; ; tries++) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
+      if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) return endpoint;
+      if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+      await delay(100);
+    }
+  }
+  // Concurrent windows cannot reserve a port by probing it and then closing it. Use the
+  // address Electron bound, as in the gallery, and keep draining stderr after startup.
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error("Desktop app did not open its debugging port")), 30_000);
+    const exited = () => finish(new Error(`Desktop app exited ${exitOf(child)}`));
+    let pending = "";
+    const read = (chunk: Buffer) => {
+      pending += chunk;
+      const address = pending.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)\r?\n/);
+      if (address) finish(address[1]);
+      else pending = pending.slice(pending.lastIndexOf("\n") + 1);
+    };
+    function finish(result: string | Error) {
+      clearTimeout(timer);
+      child.off("exit", exited);
+      child.stderr!.off("data", read).resume();
+      if (typeof result === "string") resolve(result);
+      else reject(result);
+    }
+    child.once("exit", exited);
+    child.stderr!.on("data", read);
+  });
+}
+
 async function freePort(): Promise<number> {
   const server = net.createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -188,13 +224,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop)
   assert.equal(findAgy(env)?.command, path.join(bin, windows ? "agy.exe" : "agy"));
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [appFolder];
-  const port = await freePort();
+  const port = parallel ? 0 : await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
   const child = spawn(exe, [...args, ...offlineArgs, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
     env,
-    stdio: "ignore",
+    stdio: parallel ? ["ignore", "ignore", "pipe"] : "ignore",
     detached: !windows,
   });
   let browser: Browser | undefined;
@@ -205,14 +241,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop)
     await browser?.close().catch(() => undefined);
     return stop();
   });
-  const endpoint = `http://127.0.0.1:${port}`;
-  for (let tries = 0; ; tries++) {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
-    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  browser = await chromium.connectOverCDP(endpoint);
+  browser = await chromium.connectOverCDP(await debuggerAddress(child, port));
   const named = await browserPid(browser);
   if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
   main = named;
@@ -325,7 +354,16 @@ async function on(page: Page, name: string): Promise<boolean> {
   return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
-test("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+// On a private display, run only independent profiles together. Copy needs exclusive
+// focus, and the quit-during-sign-in check must not share port 1455 with Settings.
+// Register those as ordinary top-level tests, outside the concurrent suite.
+const independent: Array<() => void> = [];
+function journey(name: string, options: TestOptions, check: (t: TestContext) => Promise<void>) {
+  if (parallel) independent.push(() => test(name, options, check));
+  else test(name, options, check);
+}
+
+journey("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
@@ -524,7 +562,6 @@ test("desktop window drives every panel action through the shared engine", { tim
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
 // macOS from writing to the person's real clipboard.
-const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
 test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
@@ -558,7 +595,7 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
 });
 
-test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
+journey("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
   // The server's close is registered before the folder's cleanup, so it runs first: a cleanup that throws skips every
   // later one, and a server left listening keeps the test process from exiting.
   let hits = 0;
@@ -655,21 +692,21 @@ function savedPonytail(root: string): boolean {
   return fs.existsSync(library) && fs.readdirSync(library, { recursive: true, encoding: "utf8" }).some((file) => file.endsWith(path.join("ponytail", "SKILL.md")));
 }
 
-test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = await quitDuringGit(t, "slow");
   assert.ok(savedPonytail(root), "the pack finished saving before the app quit");
 });
 
 // A stuck command must not keep the app open: the engine kills it at its time limit even though it ignores SIGTERM,
 // the request fails, and the app then quits.
-test("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = await quitDuringGit(t, "hang", { PACKDECK_COMMAND_TIMEOUT_MS: "3000" });
   assert.equal(alive(recordedPid(root, "git.pid")), false, "the stuck git was killed");
   assert.equal(savedPonytail(root), false, "the failed add saved nothing");
 });
 
 // Requests wait for the login-shell PATH lookup, so a shell whose startup stalls must not hold the panel or the quit.
-test("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   fs.writeFileSync(path.join(root, "stall-shell"), "");
@@ -801,7 +838,7 @@ test("a screen whose file cannot load says so and leaves the panel usable", { sk
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
-test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
+journey("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root, { ...inherited, PATH: "/usr/bin:/bin" }), PACKDECK_REGISTER_CLI: undefined };
   // Only the login shell exposes these logging commands. The inherited stand-ins cannot satisfy the log checks.
@@ -842,7 +879,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
 });
 
 // The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
-test("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
+journey("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const { page } = await launch(root, env);
@@ -1373,7 +1410,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
 });
 
-test("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
+journey("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const blocker = path.join(root, "blocker");
   fs.writeFileSync(blocker, "");
@@ -1385,7 +1422,7 @@ test("a Packdeck folder that cannot be set up is named by step and code in the p
   }
 });
 
-test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
+journey("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const { page } = await launch(root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
   assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
@@ -1395,7 +1432,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // here waits for its sign-in's refresh, held by this test process, with no network call. Its thread ends cancelled only
 // when the quit stopped it; one left waiting names the lock's limit, or nothing when the app exits first. Its claim on
 // the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+journey("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const engine = engineFromEnv(env);
@@ -1516,7 +1553,7 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 });
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
-test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
+journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-zoom-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1570,7 +1607,7 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await quit(t, app2);
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+journey("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1934,7 +1971,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
 // Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop
 // on a busy PC.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
+journey("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
   // Before the scratch folder's cleanup, which fails when the app exited abnormally and so skips later cleanups. A
   // stand-in that cannot be stopped is reported only after the folder's cleanup, so it cannot skip that either.
   const stand: { pid: number; started: string | null }[] = [];
@@ -1974,7 +2011,7 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // Settings disconnects and connects Codex with its sign-in link shown as text. Programs are local stand-ins.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
 // limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
-test("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
+journey("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
@@ -2112,7 +2149,7 @@ test("the window sends and cancels with Claude Code, excludes Antigravity, and c
 });
 
 // PACK-233: a retained Antigravity history must not silently choose a replacement Send route.
-test("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
+journey("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
@@ -2199,4 +2236,8 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   await page.locator(".inspector-drawer").waitFor();
   assert.equal(cli("deny", id).approved, false);
   assert.equal(cli("inspect", id).enabled, false);
+});
+
+if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
+  for (const register of independent) register();
 });
