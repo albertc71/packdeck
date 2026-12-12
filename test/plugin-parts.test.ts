@@ -3810,9 +3810,9 @@ test.skip("restore sends Antigravity no install when either side changes at any 
   fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
     const where = path.resolve(String(file));
     // The writer's own route check comes before it rewrites the plugin, so a change made there is overwritten and is no look.
-    if (installs.length === 0) {
-      const side = inside(where, published) ? "source" : inside(where, copy) ? "copy" : undefined;
-      if (side && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "")) looks.push(`${side}:${kindOf()}`);
+    if (installs.length === 0 && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "")) {
+      if (inside(where, published)) looks.push(`source:${kindOf()}`);
+      else if (inside(where, copy)) looks.push(`copy:${kindOf()}`);
     }
     return (lstat as (...args: unknown[]) => unknown)(file, ...rest);
   }) as typeof fs.lstatSync;
@@ -3889,7 +3889,7 @@ test.skip("restore sends Antigravity no install when either side changes at any 
     let fired = false;
     fs.lstatSync = ((file: fs.PathLike, ...rest: unknown[]) => {
       const where = path.resolve(String(file));
-      if (!fired && installs.length === 0 && (inside(where, published) || inside(where, copy)) && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "")) {
+      if (!fired && installs.length === 0 && !/\b(?:plainPlace|absent|allows|ownPlugin)\b/.test(new Error().stack ?? "") && (inside(where, published) || inside(where, copy))) {
         count += 1;
         if (count === point) {
           fired = true;

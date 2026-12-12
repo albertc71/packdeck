@@ -823,6 +823,7 @@ test("refuses a Git source over the size limit before checking anything out", as
   await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
   const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
+  assert.ok(commands.includes("ls-tree"), commands.join(" "));
   assert.equal(commands.includes("checkout"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
