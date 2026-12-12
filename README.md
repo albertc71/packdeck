@@ -371,7 +371,7 @@ The reply is one JSON object with a `name`, a `description` and `files`: at most
 
 ## Build with your own agent
 
-Packdeck ships a built-in pack, `builtin:packdeck-tools`, with one skill, `packdeck-build`. It lets your own Claude Code, Codex or Antigravity, on your own AI subscription, build a skill or plugin as a Packdeck build draft. Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
+Packdeck ships a built-in pack, `builtin:packdeck-tools`, with one skill, `packdeck-build`. It lets your own Claude Code or Codex, on your own AI subscription, build a skill or plugin as a Packdeck build draft. Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
 
 ```text
 packdeck add builtin:packdeck-tools
@@ -380,7 +380,7 @@ packdeck profile add "Agent tools" --pack builtin:packdeck-tools
 packdeck on "Agent tools"
 ```
 
-The pack is then on like any other profile's, and the agents load `packdeck-build` once they reload.
+The pack is then on like any other profile's, and Claude Code and Codex load `packdeck-build` once they reload. Packdeck does not deliver it to Antigravity.
 
 - Adding it again leaves an up-to-date copy alone and replaces a copy an older Packdeck added; turn its profile off and on to load the new text.
 - Grok Build gets the skill through a switched-on profile that holds it, like Claude Code does.

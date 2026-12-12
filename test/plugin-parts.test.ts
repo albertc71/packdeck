@@ -489,7 +489,7 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
     if (path.resolve(String(args[0])) === unfinished) throw Object.assign(new Error("i/o error"), { code: "EIO" });
     return lstat(...args);
   });
-  const lines = stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), [], [], [unfinished]);
+  const lines = stillActive(homes.packdeck, homes, [], new Map(), loadProfiles(homes.packdeck), true, [], [unfinished]);
   t.mock.restoreAll();
   const about = lines.filter((line) => line.includes(` is still in ${plugin}`));
   assert.ok(about.length > 0, lines.join(String.fromCharCode(10)));
@@ -532,7 +532,7 @@ function auditTree(t: TestContext) {
 for (const blocked of ["unfinished", "unverified"] as const) for (const failing of [0, 1, Infinity]) test(`a copy beside a generated plugin Restore ${blocked === "unfinished" ? "did not finish" : "left"} gets removal advice on every row or none when ${failing === 0 ? "no look fails" : failing === 1 ? "the first look fails" : "every look fails"}`, (t) => {
   const { generated, items, failLooks } = auditTree(t);
   failLooks(failing);
-  const lines = restoreLines(items, [], blocked === "unverified" ? [generated] : [], blocked === "unfinished" ? [generated] : []);
+  const lines = restoreLines(items, blocked === "unverified" ? [generated] : [], blocked === "unfinished" ? [generated] : []);
   t.mock.restoreAll();
   assert.equal(lines.length, items.length, lines.join(String.fromCharCode(10)));
   const advised = lines.filter((line) => line.endsWith("; Packdeck has no verified plugin to replace that copy with, so remove it to take it out"));
@@ -544,7 +544,7 @@ for (const blocked of ["unfinished", "unverified"] as const) for (const failing 
 for (const place of ["outside", "uncertain", "inside"] as const) test(`a verified copy ${place === "outside" ? "outside" : place === "uncertain" ? "that may be in" : "in"} an unfinished generated plugin is reported without reinstall advice`, (t) => {
   const { copy, generated, items, failLooks } = auditTree(t);
   if (place === "uncertain") failLooks(1);
-  const lines = restoreLines(items.map((item) => ({ ...item, antigravity: true as const })), [{ copy, native: true, ok: () => true }], [], [place === "inside" ? path.dirname(copy) : generated]);
+  const lines = restoreLines(items.map((item) => ({ ...item, antigravity: true as const })), [], [place === "inside" ? path.dirname(copy) : generated]);
   t.mock.restoreAll();
   const text = lines.join(String.fromCharCode(10));
   if (place === "outside") assert.deepEqual(lines, items.map((item) => `${item.id} is still in ${item.where}; Antigravity may still use it`));
@@ -1495,8 +1495,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   const listed = byLabel("tool server notes");
   assert.equal(listed.status, "still-active");
   assert.deepEqual(listed.activeIn, [copy]);
-  // The copy was made here, not by Antigravity's install from Packdeck, so restore leaves it as it is and says so, and
-  // names each file in it that still declares or brings the server, without advice to reinstall over a copy it did not install.
+  // Restore leaves the retained copy as it is and names each file that still declares or brings the server.
   const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Antigravity may still use it`;
   assert.deepEqual(engine.restore(), [
     `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`,
