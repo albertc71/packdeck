@@ -46,3 +46,12 @@ test("list succeeds when a file prevents creation of the compile cache directory
   assert.equal(list(home), "[]\n");
   assert.equal(fs.readFileSync(file, "utf8"), "keep");
 });
+
+test("list writes nothing through a linked compile cache folder", (t) => {
+  const home = scratchFolder(t, "packdeck-cli-");
+  const outside = scratchFolder(t, "packdeck-cli-outside-");
+  // Windows needs the junction type to link a folder without elevation; elsewhere the type is ignored.
+  fs.symlinkSync(outside, path.join(home, "compile-cache"), "junction");
+  assert.equal(list(home), "[]\n");
+  assert.deepEqual(fs.readdirSync(outside), []);
+});

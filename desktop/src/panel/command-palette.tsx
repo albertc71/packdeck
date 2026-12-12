@@ -1,4 +1,4 @@
-// Global Ctrl+K Command Palette: fuzzy search across skills, packs/harnesses, profiles, and quick actions.
+// The command palette's results (Ctrl+K), loaded on first open: fuzzy search across skills, packs/harnesses, profiles, and quick actions.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
@@ -11,14 +11,11 @@ import {
   PuzzleIcon,
   RefreshCwIcon,
   ScanLineIcon,
-  SearchIcon,
   ShuffleIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
 
 import { agentList, buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
 import { usePanel, viewOn } from "./panel-state"
@@ -33,13 +30,20 @@ type PaletteItem = {
   run: () => void
 }
 
-export function CommandPaletteDialog() {
+export type PaletteResultsProps = {
+  id: string
+  query: string
+  activeIndex: number
+  setActiveIndex: React.Dispatch<React.SetStateAction<number>>
+  // The dialog's input holds the focus and hands its keys here, and names the highlighted result it is told.
+  keys: React.RefObject<((event: React.KeyboardEvent<HTMLInputElement>) => void) | null>
+  onActive: (id: string | undefined) => void
+}
+
+export function PaletteResults({ id: resultsId, query, activeIndex, setActiveIndex, keys, onActive }: PaletteResultsProps) {
   const { state, set, profiles, packs, installed, tags, enabled, actions } = usePanel()
-  const [query, setQuery] = React.useState("")
-  const [activeIndex, setActiveIndex] = React.useState(0)
 
   const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
-  const resultsId = React.useId()
   const list = React.useRef<HTMLUListElement>(null)
   const close = () => set({ paletteOpen: false })
 
@@ -256,54 +260,33 @@ export function CommandPaletteDialog() {
     }
   }
 
+  React.useLayoutEffect(() => {
+    keys.current = onInputKeyDown
+    onActive(results.length ? `${resultsId}-${clampedIndex}` : undefined)
+  })
+
   return (
-    <Dialog open onOpenChange={(open) => set({ paletteOpen: open })}>
-      <DialogContent
-        showCloseButton={false}
-        aria-label="Command palette"
-        className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"
-      >
-        <DialogTitle className="sr-only">Command palette</DialogTitle>
-        <div className="flex items-center gap-2 border-b px-3 py-2.5">
-          <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
-          <Input
-            autoFocus
-            role="combobox"
-            aria-expanded="true"
-            aria-controls={resultsId}
-            aria-activedescendant={results.length ? `${resultsId}-${clampedIndex}` : undefined}
-            aria-label="Command palette search"
-            placeholder="Search skills, packs, profiles or actions…"
-            className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
-            value={query}
-            onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
-            onKeyDown={onInputKeyDown}
-          />
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
-        </div>
-        <ul ref={list} id={resultsId} role="listbox" aria-label="Command palette results" className="m-0 max-h-[min(360px,62vh)] list-none overflow-auto scroll-py-1.5 p-1.5">
-          {results.length ? results.map((item, idx) => (
-            <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
-              <button
-                type="button"
-                tabIndex={-1}
-                onMouseMove={() => setActiveIndex(idx)}
-                onClick={item.run}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
-              >
-                {item.icon}
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-semibold">{item.title}</div>
-                  <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
-                </div>
-                {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
-              </button>
-            </li>
-          )) : (
-            <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
-          )}
-        </ul>
-      </DialogContent>
-    </Dialog>
+    <ul ref={list} id={resultsId} role="listbox" aria-label="Command palette results" className="m-0 max-h-[min(360px,62vh)] list-none overflow-auto scroll-py-1.5 p-1.5">
+      {results.length ? results.map((item, idx) => (
+        <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
+          <button
+            type="button"
+            tabIndex={-1}
+            onMouseMove={() => setActiveIndex(idx)}
+            onClick={item.run}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
+          >
+            {item.icon}
+            <div className="min-w-0 flex-1">
+              <div className="truncate font-semibold">{item.title}</div>
+              <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
+            </div>
+            {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+          </button>
+        </li>
+      )) : (
+        <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
+      )}
+    </ul>
   )
 }

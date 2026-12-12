@@ -1,5 +1,5 @@
 import { localViews } from "./local-views.ts";
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -62,14 +62,18 @@ const local = localViews(app.isPackaged ? path.join(process.resourcesPath, "runn
 // and the shell runs asynchronously so a slow startup does not hold the window.
 // All but the initial library and draft reads wait for this lookup, so it gives up at its own deadline:
 // a shell that ignores signals, or leaves a program holding its output open, never ends the lookup by itself.
+// A read answered before the lookup lets a person quit while the shell still runs, so the quit stops it, and only the
+// app that holds the single-instance lock starts one.
+const locked = app.requestSingleInstanceLock();
+let lookup: ChildProcess | undefined;
 const mark = "__PACKDECK_PATH__";
 const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
-  if (process.platform === "win32") return resolve(process.env);
+  if (!locked || process.platform === "win32") return resolve(process.env);
   const deadline = setTimeout(() => {
     shell.kill("SIGKILL");
     resolve(process.env);
   }, shellLimit(process.env));
-  const shell = execFile(process.env.SHELL || "/bin/sh", ["-ilc", `printf '${mark}%s${mark}' "$PATH"`], { encoding: "utf8" }, (_error, stdout) => {
+  const shell = lookup = execFile(process.env.SHELL || "/bin/sh", ["-ilc", `printf '${mark}%s${mark}' "$PATH"`], { encoding: "utf8" }, (_error, stdout) => {
     clearTimeout(deadline);
     const found = new RegExp(`${mark}(.*?)${mark}`, "s").exec(stdout ?? "")?.[1];
     resolve(found ? { ...process.env, PATH: found } : process.env);
@@ -148,7 +152,7 @@ function createWindow(): void {
   void window.loadURL(panelUrl);
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!locked) app.quit();
 else {
   app.on("second-instance", () => {
     if (window?.isMinimized()) window.restore();
@@ -186,5 +190,8 @@ else {
   app.on("before-quit", (event) => {
     if (requests.beginQuit()) event.preventDefault();
   });
-  app.on("will-quit", () => requests.stop());
+  app.on("will-quit", () => {
+    lookup?.kill("SIGKILL");
+    requests.stop();
+  });
 }
