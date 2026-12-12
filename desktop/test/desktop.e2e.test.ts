@@ -18,6 +18,7 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
+import { findAgy } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
@@ -54,8 +55,11 @@ function git(root: string, cwd: string, ...args: string[]): void {
 // Scratch Packdeck and agent homes, an installed skill to scan, and a local repository
 // that stands in for a GitHub pack through git's insteadOf rewrite.
 // On macOS and Linux every launch also gets the scratch login shell, never the person's own.
-function scratch(root: string): NodeJS.ProcessEnv {
+function scratch(root: string, base = inherited): NodeJS.ProcessEnv {
+  installProgramStandIns(root);
   const env: NodeJS.ProcessEnv = {
+    ...providerEnv(root, base),
+    PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"),
     PACKDECK_REGISTER_CLI: "0",
     PACKDECK_HOME: path.join(root, "packdeck"),
     ...gitIsolation(root),
@@ -107,8 +111,8 @@ function gitErrors(trace: string, from: number): string[] {
 }
 
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
-// This login shell prints a greeting, as startup files can, and puts a logging git and
-// disposable agent commands first on PATH. The git sleeps while the slow marker exists so the test can quit during a request.
+// This login shell prints a greeting, as startup files can, and puts the logging tools first on PATH.
+// The git sleeps while the slow marker exists so the test can quit during a request.
 // While the hang marker exists it does not finish and ignores SIGTERM, as a stuck command can.
 // It ends by itself once the marker is gone, so the test's teardown stops it without signalling a recorded process id.
 function stuckWhile(marker: string, pidFile: string): string {
@@ -121,9 +125,6 @@ function loginShell(root: string): NodeJS.ProcessEnv {
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const stuckGit = stuckWhile(path.join(root, "hang"), path.join(root, "git.pid"));
   fs.writeFileSync(path.join(tools, "git"), `#!/bin/sh\necho "$1" >> '${root}/git.log'\n${stuckGit}\n[ -e '${root}/slow' ] && sleep 3\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
-  for (const agent of ["claude", "codex", "agy"]) {
-    fs.writeFileSync(path.join(tools, agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
-  }
   const shell = path.join(root, "login-shell");
   // While the stalled-shell marker exists, startup does not finish and ignores SIGTERM.
   const stall = stuckWhile(path.join(root, "stall-shell"), path.join(root, "shell.pid"));
@@ -182,6 +183,12 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
 async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const stops = launched.get(root);
   if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
+  // Fail before Electron can fall through to an installed program if the fixture is missing or shadowed.
+  const bin = programFolder(root);
+  assert.equal(env.HOME, root);
+  assert.equal(env.PATH?.split(path.delimiter)[0], bin);
+  fs.accessSync(path.join(bin, windows ? "claude.exe" : "claude"), fs.constants.X_OK);
+  assert.equal(findAgy(env)?.command, path.join(bin, windows ? "agy.exe" : "agy"));
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
   const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
   const port = await freePort();
@@ -189,7 +196,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
   const child = spawn(exe, [...args, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
-    env: { ...inherited, ...env },
+    env,
     stdio: "ignore",
     detached: !windows,
   });
@@ -721,15 +728,14 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
 test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = scratchRoot(t);
-  const env = { ...scratch(root), HOME: root, PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
-  const bin = path.join(root, ".local", "bin");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.symlinkSync(path.join(root, "tools", "agy"), path.join(bin, "agy"));
+  const env = { ...scratch(root, { ...inherited, PATH: "/usr/bin:/bin" }), PACKDECK_REGISTER_CLI: undefined };
+  // Only the login shell exposes these logging commands. The inherited stand-ins cannot satisfy the log checks.
+  for (const agent of ["claude", "codex"]) {
+    fs.writeFileSync(path.join(root, "tools", agent), `#!/bin/sh\necho "${agent} $*" >> '${root}/agents.log'\n`, { mode: 0o755 });
+  }
   const { page } = await launch(root, env);
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
-  // The clone used the login shell's logging git, so the agent commands come from the same PATH; without it, switching
-  // Daily on below would start the agents installed in /usr/bin.
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   await tab(page, "Profiles");
   await page.getByRole("button", { name: "Create first profile" }).click();
@@ -757,7 +763,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
   assert.match(agents, /^claude plugin marketplace add /m);
   assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
-  assert.doesNotMatch(agents, /^agy /m, "PACK-233: switching profiles never launches Antigravity");
+  assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "PACK-233: switching profiles never launches Antigravity");
 });
 
 // The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
@@ -1316,8 +1322,8 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
 test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
-  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  const engine = engineFromEnv({ ...inherited, ...env });
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
   const imported = engine.stageFolder(path.join(root, "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
   engine.confirmDraft(imported.id);
@@ -1354,7 +1360,7 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   if (await answers(1455, t.signal)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = scratchRoot(t);
-  const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const env = scratch(root);
   const app = await launch(root, env);
   const request = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
   const takenMeanwhile = await answeredDuring(1455, request, t.signal);
@@ -1629,19 +1635,83 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await quit(t, app2);
 });
 
-// Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
-// app never starts the person's own. Each answers as test/claude-stand-in.ts and test/agy-stand-in.mjs describe; the
-// Claude Code stand-in reads CLAUDE_STAND_IN from tools/claude.env on every run, so a test changes how it answers
-// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder, and HOME moves to the
-// scratch folder with agy also in its .local/bin, since Packdeck looks for agy there, then in /opt/homebrew/bin and
-// /usr/local/bin, before PATH. On Windows Packdeck starts only claude.exe and agy.exe, so stand-in-program.cs is built
-// with the .NET Framework compiler and copied under both names, and LOCALAPPDATA moves so Antigravity's own install
-// folder is not searched first.
-function programStandIns(root: string, env: NodeJS.ProcessEnv) {
-  const tools = path.join(root, "tools");
+function programFolder(root: string, platform = process.platform): string {
+  return platform === "win32" ? path.join(root, "programs") : path.join(root, ".local", "bin");
+}
+
+// The worker falls back to Electron's original PATH if the login shell stalls. agy checks the home install
+// before PATH on Unix and LocalAppData before Path on Windows, where differently cased keys are aliases.
+function providerEnv(root: string, base: NodeJS.ProcessEnv, platform = process.platform): NodeJS.ProcessEnv {
+  const env = { ...base };
+  const win = platform === "win32";
+  let search = env.PATH;
+  if (win) {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "PATH") search ??= env[key];
+      if (["HOME", "USERPROFILE", "LOCALAPPDATA", "PATH"].includes(key.toUpperCase())) delete env[key];
+    }
+    env.USERPROFILE = root;
+    env.LOCALAPPDATA = path.join(root, "local-app-data");
+  }
+  env.HOME = root;
+  env.PATH = [programFolder(root, platform), search].filter(Boolean).join(win ? ";" : ":");
+  return env;
+}
+
+// Settings and AI Studio must not run installed providers, even before the login shell supplies its PATH.
+// Only look up the programs: the home and PATH outside the app are disposable competitors, never run.
+test("desktop provider lookup prefers the scratch programs over home and PATH installs", (t) => {
+  const root = scratchRoot(t);
+  const outside = path.join(root, "outside");
+  const listed = path.join(outside, "bin");
+  const local = path.join(outside, "AppData", "Local");
+  const first = path.join(outside, ".local", "bin");
+  const installed = path.join(local, "agy", "bin");
+  for (const dir of [listed, first, installed]) fs.mkdirSync(dir, { recursive: true });
+  for (const name of ["claude", "agy", "claude.exe", "agy.exe"]) fs.writeFileSync(path.join(listed, name), "", { mode: 0o755 });
+  fs.writeFileSync(path.join(first, "agy"), "", { mode: 0o755 });
+  fs.writeFileSync(path.join(installed, "agy.exe"), "");
+
+  const env = scratch(root, { ...inherited, HOME: outside, PATH: listed, LOCALAPPDATA: local });
+  assert.equal(env.HOME, root);
+  if (!windows) {
+    const bin = path.join(root, ".local", "bin");
+    const login = execFileSync(env.SHELL!, ["-ilc", 'printf "%s" "$PATH"'], { env, encoding: "utf8" }).split("\n").at(-1)!;
+    for (const PATH of [env.PATH, login]) {
+      const worker = { ...env, PATH };
+      const claude = execFileSync("/bin/sh", ["-c", "command -v claude"], { env: worker, encoding: "utf8" }).trim();
+      const agy = findAgy(worker)?.command;
+      assert.equal(claude, path.join(bin, "claude"));
+      assert.equal(agy, path.join(bin, "agy"));
+      t.diagnostic(`${PATH === login ? "Login shell" : "Initial"} lookup: ${claude}, ${agy}`);
+    }
+  }
+
+  // On Unix the Windows lookup needs only files with the right names, not a compiler or a Windows process.
+  const bin = path.join(root, "programs");
+  if (!windows) {
+    fs.mkdirSync(bin);
+    for (const name of ["claude.exe", "agy.exe"]) fs.writeFileSync(path.join(bin, name), "");
+  }
+  for (const key of ["PATH", "Path", "path"]) {
+    const child = providerEnv(root, { Home: outside, UserProfile: outside, LocalAppData: local, [key]: listed }, "win32");
+    assert.equal(child.HOME, root);
+    assert.equal(child.USERPROFILE, root);
+    assert.equal(child.LOCALAPPDATA, path.join(root, "local-app-data"));
+    assert.deepEqual(Object.keys(child).filter((name) => name.toUpperCase() === "PATH"), ["PATH"]);
+    const claude = child.PATH!.split(";").map((dir) => path.join(dir, "claude.exe")).find((file) => fs.existsSync(file));
+    const agy = findAgy(child, "win32")?.command;
+    assert.equal(claude, path.join(bin, "claude.exe"));
+    assert.equal(agy, path.join(bin, "agy.exe"));
+    t.diagnostic(`Windows ${key} lookup: ${claude}, ${agy}`);
+  }
+});
+
+// Windows starts only .exe files, so the same .NET Framework launcher dispatches both stand-ins.
+function installProgramStandIns(root: string) {
+  const tools = programFolder(root);
   fs.mkdirSync(tools, { recursive: true });
   const repo = path.resolve(desktop, "..", "test");
-  const record = path.join(root, "claude-run.json");
   const scenario = path.join(root, "agy-scenario.json");
   const signedInFile = path.join(root, "agy-signed-in");
   fs.writeFileSync(scenario, JSON.stringify({ log: path.join(root, "agy.log"), signedInFile }));
@@ -1657,24 +1727,29 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
       fs.copyFileSync(built, path.join(tools, `${name}.exe`));
       fs.writeFileSync(path.join(tools, `${name}.exe.target`), command.join("\n"));
     }
-    const pathKey = Object.keys(inherited).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-    env[pathKey] = `${tools};${inherited[pathKey] ?? ""}`;
-    env.LOCALAPPDATA = path.join(root, "local-app-data");
   } else {
-    const quote = (word: string) => `'${word.replace(/'/g, "'\\''")}'`;
     for (const [name, command] of Object.entries(commands)) {
-      fs.writeFileSync(path.join(tools, name), `#!/bin/sh\nset -a\n. ${quote(path.join(tools, `${name}.env`))}\nset +a\nexec ${command.map(quote).join(" ")} "$@"\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(tools, name), `#!/bin/sh\nset -a\n. ${shellQuote(path.join(tools, `${name}.env`))}\nset +a\nexec ${command.map(shellQuote).join(" ")} "$@"\n`, { mode: 0o755 });
     }
     fs.writeFileSync(path.join(tools, "agy.env"), "");
-    const bin = path.join(root, ".local", "bin");
-    fs.mkdirSync(bin, { recursive: true });
-    fs.symlinkSync(path.join(tools, "agy"), path.join(bin, "agy"));
-    env.HOME = root;
+    // Registration is tested only through the login shell. Never fall through to an installed codex.
+    fs.writeFileSync(path.join(tools, "codex"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   }
+  programStandIns(root).claude("signed-out");
+}
+
+function shellQuote(word: string): string {
+  return `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+// The Claude Code stand-in reads its mode on each run, so a test can change answers between Sends.
+function programStandIns(root: string) {
+  const tools = programFolder(root);
+  const record = path.join(root, "claude-run.json");
   return {
     record,
     claude(mode: string) {
-      fs.writeFileSync(path.join(tools, "claude.env"), `CLAUDE_STAND_IN=${mode}\nCLAUDE_STAND_IN_RECORD=${record}\n`);
+      fs.writeFileSync(path.join(tools, "claude.env"), `CLAUDE_STAND_IN=${mode}\nCLAUDE_STAND_IN_RECORD=${windows ? record : shellQuote(record)}\n`);
     },
   };
 }
@@ -1731,10 +1806,10 @@ test("quitting during a Send to Claude Code started from the request card stops 
   t.after(() => { for (const { pid, started } of stand) try { if (running(pid, started)) signal(pid, "SIGTERM"); } catch (error) { unstopped.push(error); t.diagnostic(`could not stop the stand-in's process ${pid}: ${error}`); } });
   const root = scratchRoot(t);
   t.after(() => { if (unstopped.length) throw new AggregateError(unstopped, "the cleanup could not stop every stand-in process"); });
-  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  const programs = programStandIns(root, env);
+  const env: NodeJS.ProcessEnv = scratch(root);
+  const programs = programStandIns(root);
   programs.claude("hang");
-  const engine = engineFromEnv({ ...inherited, ...env });
+  const engine = engineFromEnv(env);
   const imported = engine.stageFolder(path.join(root, "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
   engine.confirmDraft(imported.id);
@@ -1765,10 +1840,10 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
 test("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
-  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  const programs = programStandIns(root, env);
+  const env: NodeJS.ProcessEnv = scratch(root);
+  const programs = programStandIns(root);
   programs.claude("hang");
-  const engine = engineFromEnv({ ...inherited, ...env });
+  const engine = engineFromEnv(env);
   const imported = engine.stageFolder(path.join(root, "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
   engine.confirmDraft(imported.id);
@@ -1903,10 +1978,10 @@ test("the window sends and cancels with Claude Code, excludes Antigravity, and c
 // PACK-233: a retained Antigravity history must not silently choose a replacement Send route.
 test("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
   const root = scratchRoot(t);
-  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
-  const programs = programStandIns(root, env);
+  const env: NodeJS.ProcessEnv = scratch(root);
+  const programs = programStandIns(root);
   programs.claude("signed-in");
-  const engine = engineFromEnv({ ...inherited, ...env });
+  const engine = engineFromEnv(env);
   const imported = engine.stageFolder(path.join(root, "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
   engine.confirmDraft(imported.id);
