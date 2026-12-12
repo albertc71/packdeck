@@ -60,7 +60,7 @@ const local = localViews(app.isPackaged ? path.join(process.resourcesPath, "runn
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
 // Its startup files may print text of their own, so the value travels between markers,
 // and the shell runs asynchronously so a slow startup does not hold the window.
-// Requests wait for this lookup, and quitting waits for requests, so it gives up at its own deadline:
+// All but the initial library and draft reads wait for this lookup, so it gives up at its own deadline:
 // a shell that ignores signals, or leaves a program holding its output open, never ends the lookup by itself.
 const mark = "__PACKDECK_PATH__";
 const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
@@ -78,7 +78,7 @@ const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
 
 const requests = createRequests({
   env: workerEnv,
-  fork: (env) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), [], { serviceName: "Packdeck engine", env }) as EngineProcess,
+  fork: (env, pathReady) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), pathReady ? ["--path-ready"] : [], { serviceName: "Packdeck engine", env }) as EngineProcess,
   quit: () => app.quit(),
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
 });
@@ -155,6 +155,7 @@ else {
     window?.focus();
   });
   app.whenReady().then(() => {
+    requests.launch();
     // The panel needs only its own files; nothing else loads, so the page stays offline.
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.

@@ -8,17 +8,66 @@ import { Spinner } from "@/components/ui/spinner"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
-import { CommandPalette } from "./command-palette"
 import { request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel, shownView } from "./panel-state"
+import { PanelProvider, usePanel, shownView, viewOn } from "./panel-state"
 import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
-import { Reader } from "./reader"
-import { Settings } from "./settings"
 import { PanelSidebar, TopBar } from "./shell"
-import { Studio } from "./ai-studio"
 import { Skills } from "./skills"
+
+declare const INLINE_PANEL: boolean
+
+// React 19 can delay revealing a suspended screen even after its module has loaded.
+function onFirstOpen(load: () => Promise<React.ComponentType>) {
+  let loaded: React.ComponentType | undefined
+  async function get() {
+    loaded ??= await load()
+    return loaded
+  }
+  // The classic script already contains every screen. Its callers can open a form and use it in the same event.
+  if (INLINE_PANEL) void get()
+  return function Screen({ open = true }: { open?: boolean }) {
+    const [Component, setComponent] = React.useState(() => loaded)
+    React.useEffect(() => {
+      if (open && !Component) void get().then((screen) => setComponent(() => screen))
+    }, [open, Component])
+    return Component ? <Component /> : null
+  }
+}
+
+const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
+const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
+const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader))
+const CommandPaletteDialog = onFirstOpen(() => import("./command-palette").then((m) => m.CommandPaletteDialog))
+
+function CommandPalette() {
+  const { state, set } = usePanel()
+  const on = viewOn(state.data, "command-palette")
+
+  React.useEffect(() => {
+    if (!on) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
+        const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
+        if (search) {
+          event.preventDefault()
+          search.focus()
+          search.select()
+        }
+      }
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault()
+        set((s) => ({ paletteOpen: !s.paletteOpen }))
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
+
+  return state.paletteOpen && on ? <CommandPaletteDialog /> : null
+}
 
 // A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
 const NARROW = "(max-width: 900px)"
@@ -106,7 +155,7 @@ function Panel() {
             <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
           ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
         </main>
-        <Reader />
+        <Reader open={!!state.reader} />
         <CommandPalette />
         {state.confirmOff ? <ConfirmOff /> : null}
         <ZoomHud />

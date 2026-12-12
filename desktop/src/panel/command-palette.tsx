@@ -33,36 +33,7 @@ type PaletteItem = {
   run: () => void
 }
 
-export function CommandPalette() {
-  const { state, set } = usePanel()
-  const on = viewOn(state.data, "command-palette")
-
-  React.useEffect(() => {
-    if (!on) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
-      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
-        const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
-        if (search) {
-          event.preventDefault()
-          search.focus()
-          search.select()
-        }
-      }
-      if (event.key.toLowerCase() === "k") {
-        event.preventDefault()
-        set((s) => ({ paletteOpen: !s.paletteOpen }))
-      }
-    }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
-
-  if (!state.paletteOpen || !on) return null
-  return <CommandPaletteDialog />
-}
-
-function CommandPaletteDialog() {
+export function CommandPaletteDialog() {
   const { state, set, profiles, packs, installed, tags, enabled, actions } = usePanel()
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
@@ -161,13 +132,7 @@ function CommandPaletteDialog() {
       subtitle: "Sign in or check which agents can receive requests",
       badge: "Settings",
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
-      run: () => {
-        close()
-        actions.go("settings")
-        const section = document.getElementById("ai-connections")
-        section?.focus()
-        section?.scrollIntoView?.({ block: "start" })
-      },
+      run: () => { close(); set({ view: "settings", reader: null, confirmPack: "", confirmRestore: false, focusConnections: true }) },
     },
     {
       id: "action:restore",
@@ -176,7 +141,7 @@ function CommandPaletteDialog() {
       subtitle: "Open Settings to restore Packdeck settings and quarantined folders",
       badge: "Action",
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "settings", reader: null, confirmRestore: true }) },
+      run: () => { close(); set({ view: "settings", reader: null, confirmRestore: true, focusConnections: false }) },
     },
     {
       id: "action:plugins",
