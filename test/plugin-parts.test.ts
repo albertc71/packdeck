@@ -7795,6 +7795,24 @@ test("recovery of a whole generated tree refuses a saved copy that was edited an
   assert.ok(fs.existsSync(pending), "the record is kept");
 });
 
+// Intent: "recovery discards no data Packdeck did not write": a live tree that holds a file nobody in the set wrote is moved
+// beside the folder and kept, not deleted with the set's own leftovers.
+test("recovery of a whole generated tree keeps a live tree that holds something the set never wrote", (t) => {
+  const { homes, engine, id, generated, pending, block } = interruptedApply(t);
+  engine.denyPart(id);
+  const mine = path.join(generated, "marketplace", "mine.txt");
+  fs.writeFileSync(mine, "not Packdeck's\n");
+  block.retire = false;
+  block.history = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1, "the tree is kept beside the folder");
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, kept[0]!, "marketplace", "mine.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(generated, "marketplace", "mine.txt")), false, "it is off the live path");
+});
+
 // Intent: a recovery interrupted after the live tree was taken away, then started by an engine that has made an empty
 // generated folder again, still finishes without ever publishing the withdrawn part ("make startup respect the pending move").
 test("recovery of a whole generated tree resumes after a new engine made an empty folder in its place", (t) => {
