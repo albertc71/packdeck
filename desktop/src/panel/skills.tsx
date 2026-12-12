@@ -270,6 +270,9 @@ function BatchToolbar({
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
     .map((item) => ({ name: item.name, packId: item.packId, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const activeLibraryTargets = batchLibraryOn ? libraryTargets : []
+  const sharedFolders = activeHarness
+    ? selectedItems.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === activeHarness && s.canToggle && switchesSharedFolder(s))).length
+    : 0
   const skippedLibraryCount = batchLibraryOn ? 0 : libraryTargets.length
   const profileTargets = selectedItems
     .filter((item) => item.packId !== "installed:grok" && !item.pack.libraryOnly && !item.system)
@@ -289,7 +292,7 @@ function BatchToolbar({
         Clear
       </Button>
       <div className="flex items-center gap-1 border-l border-brand-border pl-2">
-        {activeHarness ? <span className="text-xs">{HARNESS_LABELS[activeHarness]} only</span> : null}
+        {activeHarness ? <span className="text-xs">{HARNESS_LABELS[activeHarness]}{sharedFolders ? "" : " only"}</span> : null}
         <Button
           type="button"
           variant="outline"
@@ -309,6 +312,12 @@ function BatchToolbar({
           Disable
         </Button>
       </div>
+      {sharedFolders ? (
+        <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
+          <TriangleAlertIcon className="size-3 shrink-0" />
+          {`${count(sharedFolders, "selected skill")} ${sharedFolders === 1 ? "is" : "are"} in a shared folder: switching moves the folder for every agent that reads it.`}
+        </span>
+      ) : null}
       {skippedLibraryCount > 0 ? (
         <span className="text-[11px] text-muted-foreground">
           {`${skippedLibraryCount} library ${skippedLibraryCount === 1 ? "skill" : "skills"} skipped (enable in Settings)`}
@@ -502,6 +511,11 @@ function SkillCompactRow(props: SkillProps) {
 
 function movesSharedFolder(state: HarnessSkillState) {
   return state.status === "on" && state.mode === "quarantine" && state.detail?.startsWith("Moves shared folder")
+}
+
+// Disabling moves a shared folder away and enabling moves a quarantined one back, for every agent that reads it.
+function switchesSharedFolder(state: HarnessSkillState) {
+  return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 }
 
 function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
