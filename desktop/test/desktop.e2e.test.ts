@@ -1995,9 +1995,11 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   assert.equal(cli("inspect", id).approved, false);
   await press("review");
   await field.pressSequentially("yes");
+  for (const key of ["Enter", "ArrowLeft", "Escape"]) await field.press(key);
   await capture("review", local.getByTestId("local-review"));
   await press("apply");
-  await local.locator('[data-local-view="open"]').waitFor();
+  await local.getByRole("alert").or(local.locator('[data-local-view="open"]')).waitFor();
+  assert.equal(await local.getByRole("alert").count(), 0, await local.innerText());
   assert.equal(cli("inspect", id).enabled, true);
   await press("open");
   const result = local.getByRole("region", { name: "Plugin result" });
@@ -2005,8 +2007,10 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   assert.match(await result.innerText(), /tdd/);
   assert.equal(await result.locator("input,textarea,iframe,a,img").count(), 0);
   await capture("result", result);
-  assert.equal(cli("off", id).enabled, false);
-  assert.equal(cli("on", id).enabled, true);
+  cli("off", id);
+  assert.equal(cli("inspect", id).enabled, false);
+  cli("on", id);
+  assert.equal(cli("inspect", id).enabled, true);
   await press("navigate");
   await local.getByRole("alert").waitFor();
   assert.equal(await page.locator(".inspector-drawer").count(), 0);

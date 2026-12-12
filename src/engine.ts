@@ -1221,7 +1221,18 @@ export function openEngine(options: EngineOptions) {
     restore: () => {
       let trouble: string | null = null;
       let stopping = "";
-      const notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => { stopping = withdrawViews(options.home); });
+      let withdrawal = "";
+      let notices: string[];
+      try {
+        notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
+          try { stopping = withdrawViews(options.home); }
+          catch (error) { withdrawal = (error as Error).message; }
+        });
+      } catch (error) {
+        if (withdrawal) throw new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
+        throw error;
+      }
+      if (withdrawal) throw new PackdeckError([withdrawal, ...notices, trouble].filter(Boolean).join(" "));
       if (stopping) notices.push(stopping);
       return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
     },

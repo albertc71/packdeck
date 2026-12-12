@@ -42,12 +42,12 @@ window.addEventListener("keydown", event => {
   if (!event.isTrusted || !(input instanceof HTMLInputElement) || input.id !== "local-view-answer") return;
   if (field !== input || typed !== input.value) typed = "";
   field = input;
-  if (event.key === "Tab" || event.key === "Shift") return;
+  if (event.key.length !== 1 && event.key !== "Backspace" && event.key !== "Delete") return;
   if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.repeat) typed = "";
   else if (event.key === "Backspace") typed = typed.slice(0, -1);
   else typed = /^[yes]$/.test(event.key) ? (typed + event.key).slice(0, 4) : "";
 }, true);
-window.addEventListener("beforeinput", event => {
+window.addEventListener("input", event => {
   if (event.target === field && !["insertText", "deleteContentBackward"].includes((event as InputEvent).inputType)) typed = "";
 }, true);
 window.addEventListener("click", event => {
@@ -55,13 +55,14 @@ window.addEventListener("click", event => {
   gesture = event.target.closest<HTMLButtonElement>("button[data-local-view]") ?? undefined;
   setTimeout(() => { gesture = undefined; }, 0);
 }, true);
+contextBridge.exposeInMainWorld("packdeckViewSupported", process.platform === "linux" && process.arch === "x64");
 contextBridge.exposeInMainWorld("packdeckLocalView", async (action: string, value = "") => {
   if (action !== "list" && action !== "close") {
     const button = gesture;
     gesture = undefined;
     if (!button || button.dataset.localView !== action || button.disabled) throw Error("Use the button in Plugins");
     if (action === "apply" && (!field?.isConnected || typed !== "yes" || field.value !== typed || field.dataset.package !== value)) {
-      throw Error("Clear the field and type yes on your keyboard");
+      throw Error("Open Review again and type yes on your keyboard");
     }
   }
   if (action !== "list") { typed = ""; field = undefined; }

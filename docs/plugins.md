@@ -97,6 +97,8 @@ Undo is all or nothing. It is refused, and writes nothing, when:
 
 ```
 packdeck plugins [list] [--kind <kind>]
+packdeck plugins inspect <code:id>
+packdeck plugins deny <code:id>
 packdeck plugins on <id>
 packdeck plugins off <id>
 packdeck plugins check <file>
@@ -105,8 +107,8 @@ packdeck plugins history
 packdeck plugins undo
 ```
 
-`on` and `off` apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
 
 ## What this does not change
 
-Restore, the blocking checks, the typed yes for hooks and tool servers, the Save rule for drafts and the import safeguards work as before, and none of them can be switched off here.
+Restore first withdraws local code permissions. If that fails, Packdeck still attempts settings repair and reports the withdrawal failure. The blocking checks, the typed yes for hooks and tool servers, the Save rule for drafts and the import safeguards work as before, and none of them can be switched off here.

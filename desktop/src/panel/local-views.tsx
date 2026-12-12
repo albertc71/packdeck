@@ -5,7 +5,7 @@ import { usePanel } from "./panel-state"
 import { Cap } from "./parts"
 
 declare global {
-  interface Window { packdeckLocalView?: (action: string, value?: string) => Promise<any> }
+  interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<any> }
 }
 type RecordView = { id: string; enabled: boolean; approved: boolean; version: string; error?: string }
 type Review = { id: string; origin: string; version: string; digest: string; home: string; installation: string; policy: number }
@@ -78,11 +78,13 @@ export function LocalViews() {
   return <section aria-label="Local code views" className="flex flex-col gap-2 text-xs [overflow-wrap:anywhere]">
     <Cap>Local code views · {list.length}</Cap>
     <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
-      <p className="text-muted-foreground">Add a local WebAssembly folder. Code stays off until you approve it and runs only when you open the view.</p>
-      <div className="flex items-center gap-2">
-        <Input aria-label="Local view folder" placeholder="Absolute folder path" value={source} onChange={e => setSource(e.target.value)} />
-        {control("add", "Add view", source, !source)}
-      </div>
+      {window.packdeckViewSupported ? <>
+        <p className="text-muted-foreground">Add a local WebAssembly folder. Code stays off until you approve it and runs only when you open the view.</p>
+        <div className="flex items-center gap-2">
+          <Input aria-label="Local view folder" placeholder="Absolute folder path" value={source} onChange={e => setSource(e.target.value)} />
+          {control("add", "Add view", source, !source)}
+        </div>
+      </> : <p>Code off: only the Linux x64 worker is verified.</p>}
       {message && <p role="alert">{message}</p>}
       {list.map(item => <div key={item.id} className="flex flex-col gap-2 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -91,9 +93,9 @@ export function LocalViews() {
         </div>
         {item.error && <p>{item.error}</p>}
         <div className="flex flex-wrap gap-1.5">
-          {!item.error && !item.approved && control("review", "Review", item.id)}
-          {item.enabled && control("open", "Open view", item.id)}
-          {item.approved && control(item.enabled ? "off" : "on", item.enabled ? "Off" : "Resume", item.id)}
+          {window.packdeckViewSupported && !item.error && !item.approved && control("review", "Review", item.id)}
+          {window.packdeckViewSupported && item.enabled && control("open", "Open view", item.id)}
+          {window.packdeckViewSupported && item.approved && control(item.enabled ? "off" : "on", item.enabled ? "Off" : "Resume", item.id)}
           {control("deny", "Revoke", item.id)}{control("remove", "Remove", item.id)}
         </div>
         {review?.id === item.id && <div className="flex flex-col gap-2 rounded-md border bg-background p-3" data-testid="local-review">
