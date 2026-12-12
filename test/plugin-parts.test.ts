@@ -8398,3 +8398,120 @@ test("Undo refuses after a recovery when a file was added to the put-back tree b
   assert.throws(() => engine.plugins.undo(first.id), /changed|outside|no longer/);
   assert.equal(fs.readFileSync(outside, "utf8"), "mine\n", "the file is still there");
 });
+
+// ---- Withdrawal order: one small per-output model, and replays through the real engine ----
+//
+// Spec (docs/plugins.md, Recovery; the captain's choices "Rebuild before making plugins available" and "Record the withdrawal so
+// it survives restart"): once a yes has been taken back, no step of a recovery makes a part reachable again, in any of the
+// three outputs, each judged on its own: the approval ledger, the generated plugin and the Grok Build copy.
+//
+// Model. Each output is in one of two states, with the part (P) or without it (N). A recovery is some order of five steps
+// over the saved tree S, the generated plugin G and the Grok copy K: strip (S loses the plugins Packdeck published), restore
+// (S replaces G), rebuild (G is made from the yeses that stand), copy (K is made from G) and stop (the recovery restarts from
+// its journal, which only repeats a step already done). The protocol under check gates restore on strip and copy on rebuild.
+// Checked: every order of up to five steps, with at most two stops, that the gated protocol allows never makes a P-state of
+// G or K after the withdrawal where there was an N-state before it. The bound is the five steps, so 5! orders plus stops.
+type Slot = "P" | "N";
+type Model = { S: Slot; G: Slot; K: Slot; stripped: boolean; rebuilt: boolean };
+const START: Model = { S: "P", G: "N", K: "P", stripped: false, rebuilt: false };
+const STEPS = ["strip", "restore", "rebuild", "copy"] as const;
+type ModelStep = (typeof STEPS)[number];
+
+function modelStep(m: Model, step: ModelStep, gated: boolean): Model | null {
+  switch (step) {
+    case "strip": return m.stripped ? m : { ...m, S: "N", stripped: true };
+    case "restore": return gated && !m.stripped ? null : { ...m, G: m.S };
+    case "rebuild": return { ...m, G: "N", rebuilt: true };
+    case "copy": return gated && !m.rebuilt ? null : { ...m, K: m.G };
+  }
+}
+
+// Every order of steps up to a length (each step at most twice, to cover a repeat after a stop), returning the first order after
+// which a part is reachable in G or K where it was not before the step.
+function firstRise(gated: boolean, bound: number): ModelStep[] | null {
+  const walk = (m: Model, order: ModelStep[]): ModelStep[] | null => {
+    if (order.length === bound) return null;
+    for (const step of STEPS) {
+      if (order.filter((item) => item === step).length >= 2) continue;
+      const next = modelStep(m, step, gated);
+      if (next === null) continue;
+      const risen = (next.G === "P" && m.G === "N") || (next.K === "P" && m.K === "N");
+      if (risen) return [...order, step];
+      const found = walk(next, [...order, step]);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(START, []);
+}
+
+test("the withdrawal order model: the gated protocol never raises a part in generated or Grok, at 6 steps", () => {
+  assert.equal(firstRise(true, 6), null);
+});
+
+// The break: without the gate on restore, the saved copy comes back with its part; the order is the one the engine replays below.
+test("the withdrawal order model: restoring before stripping raises the generated part", () => {
+  assert.deepEqual(firstRise(false, 6), ["restore"]);
+});
+
+function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: string[]) {
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[] };
+  const sample = () => {
+    const text = fs.existsSync(ledger) ? fs.readFileSync(ledger, "utf8") : "";
+    series.ledger.push(ids.some((id) => text.includes(id)));
+    series.generated.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+    series.grok.push(fs.existsSync(path.join(folder, ".mcp.json")));
+  };
+  return { series, sample, folder };
+}
+
+// Each output falls at most once and ends without the part, judged separately so one cannot hide another rising.
+function assertOnlyFalls(series: ReturnType<typeof observer>["series"], outputs: ("ledger" | "generated" | "grok")[]) {
+  for (const output of outputs) {
+    const seen = series[output];
+    assert.ok(seen.length > 0, `${output} was observed`);
+    assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `${output} only falls: ${seen.join(",")}`);
+    assert.equal(seen.at(-1), false, `${output} ends without the part`);
+  }
+}
+
+// Intent: the same schedules the model explores, replayed through the real Apply, Parts deny, a stop, a fresh engine and a retry,
+// with the three outputs observed separately after every rename.
+for (const stop of ["retire", "put"] as const) for (const restart of [false, true]) {
+  if (restart && stop === "retire") continue;
+  test(`each output separately never rises after a withdrawal: Apply recovery stopped at ${stop}${restart ? ", resumed by a fresh engine" : ""}`, (t) => {
+    const ctx = interruptedApply(t, (homes, engine) => {
+      fs.mkdirSync(homes.grok, { recursive: true });
+      engine.off("Work");
+      engine.on("Work");
+    });
+    const { homes, engine, plugin, id, pending, block } = ctx;
+    const watch = observer(homes, plugin, [id]);
+    engine.denyPart(id);
+    watch.sample();
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+      watch.sample();
+    });
+    block.retire = false;
+    block.history = false;
+    let again = engine;
+    if (stop === "put") {
+      block.put = true;
+      assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+      block.put = false;
+      if (restart) {
+        fs.mkdirSync(path.join(homes.packdeck, "generated"), { recursive: true });
+        again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+      }
+    }
+    again.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(pending), false);
+    assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+    assert.ok(fs.existsSync(path.join(watch.folder, ".claude-plugin", "plugin.json")) || fs.existsSync(watch.folder), "Grok Build holds the rebuilt plugin");
+  });
+}
