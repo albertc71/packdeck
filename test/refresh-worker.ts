@@ -4,4 +4,4 @@ import { freshAccount } from "../src/sign-in.ts";
 
 const [accountsHome, library, endpoints] = process.argv.slice(2);
 const account = await freshAccount(openAccounts(accountsHome, library), "grok", { endpoints: JSON.parse(endpoints) });
-process.stdout.write(account.access);
+process.stdout.write(JSON.stringify({ access: account.access, refresh: account.refresh }));

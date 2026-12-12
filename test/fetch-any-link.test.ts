@@ -819,10 +819,11 @@ test("refuses a Git source over the size limit before checking anything out", as
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // Zeros compress to almost nothing, so only the tree's listed sizes show the 101 MB file.
-  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)));
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)), undefined, undefined, { keepCompression: true });
   await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
   const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
+  assert.ok(commands.includes("ls-tree"), commands.join(" "));
   assert.equal(commands.includes("checkout"), false);
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
@@ -1491,11 +1492,12 @@ test("a Git download over the size limit stops while it is still arriving", asyn
   // Random bytes do not compress, so the pack is about 150 MB; Packdeck's check of what Git
   // stored would refuse it too, but only after all of it had arrived.
   const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(150 * 1024 * 1024)));
-  const seen = { sent: 0 };
-  await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /10,000-file or 100 MB limit/);
-  // The fixture's server stops once the forwarder stops at 100 MB, with at most a few megabytes
-  // already in flight.
-  assert.ok(seen.sent < 110 * 1024 * 1024, `the server sent ${seen.sent} bytes`);
+  const connections: net.Socket[] = [];
+  await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], { sent: 0, connections }), /10,000-file or 100 MB limit/);
+  // Loopback buffers can hold megabytes the server sent but the forwarder never read.
+  const bytesRead = connections.reduce((sum, socket) => sum + socket.bytesRead, 0);
+  assert.ok(bytesRead > 90 * 1024 * 1024, `the forwarder read ${bytesRead} bytes`);
+  assert.ok(bytesRead < 101 * 1024 * 1024, `the forwarder read ${bytesRead} bytes`);
   const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
   assert.equal(commands.includes("ls-tree"), false);

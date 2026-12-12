@@ -19,22 +19,12 @@ import { getPrompt } from "../src/prompts.ts";
 import type { DraftRequest } from "../src/draft-requests.ts";
 import { FILES_REPLY_LIMITS, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { CODEX_CLIENT_ID, connectCodex, connectGrok, freshAccount, XAI_CLIENT_ID, type SignInEvent } from "../src/sign-in.ts";
-import { codexAccess, codexEvents, json, providerStandIn, replying, stream, token, type Answer } from "./provider-stand-in.ts";
+import { deadHolder } from "./dead-holder.ts";
+import { codexAccess, codexEvents, grokPollClock, json, providerStandIn, replying, stream, token, type Answer } from "./provider-stand-in.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
 const cli = path.resolve(here, "../src/cli.ts");
-
-// The process number a dead lock holder's record names, which must name no process while a test runs. The number
-// of a process that just ended will not do: a busy Windows PC can hand it to a new process, and a spawn that fails
-// under load returns 0. Either reads as a live holder, so the lock is waited out for its whole minute. Linux and
-// macOS give out no number this large, and Windows takes its numbers from a table of live processes and threads
-// that never grows this far.
-function deadHolder(): number {
-  const pid = 2 ** 30;
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  return pid;
-}
 
 function scratch(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ai-"));
@@ -854,12 +844,13 @@ test("a ChatGPT token that names no ChatGPT account is refused", async (t) => {
 test("the Grok sign-in shows only an https device link, honours slow_down and saves the account", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let polls = 0;
+  const { clock } = grokPollClock(t, [1000, 6000]);
   const pollAt: number[] = [];
   let link = "https://accounts.x.ai/device?user_code=WDJB-MJHT";
   const provider = await providerStandIn({
     "POST /oauth2/device/code": (_seen, response) => json(200, { device_code: "dev-123", user_code: "WDJB-MJHT", verification_uri: "https://accounts.x.ai/device", verification_uri_complete: link, expires_in: 600, interval: 1 })(_seen, response),
     "POST /oauth2/token": (_seen, response) => {
-      pollAt.push(performance.now());
+      pollAt.push(clock.now());
       polls += 1;
       if (polls === 1) return json(400, { error: "authorization_pending" })(_seen, response);
       if (polls === 2) return json(400, { error: "slow_down", interval: 2 })(_seen, response);
@@ -872,12 +863,13 @@ test("the Grok sign-in shows only an https device link, honours slow_down and sa
   await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined }), /not https/);
   link = "https://accounts.x.ai/device?user_code=WDJB-MJHT";
   const events: SignInEvent[] = [];
-  const account = await connectGrok(store, { endpoints: provider.endpoints, emit: (event) => events.push(event) });
+  const account = await connectGrok(store, { endpoints: provider.endpoints, now: clock.now, emit: (event) => events.push(event) });
   assert.deepEqual(events[0], { event: "device-code", route: "grok", url: link, code: "WDJB-MJHT", expiresIn: 600 });
   const start = new URLSearchParams(provider.seen[1].body);
   assert.equal(start.get("client_id"), XAI_CLIENT_ID);
   assert.equal(start.get("scope"), "openid profile email offline_access grok-cli:access api:access");
   assert.equal(new URLSearchParams(provider.seen[2].body).get("grant_type"), "urn:ietf:params:oauth:grant-type:device_code");
+  assert.deepEqual(clock.waits, [1000, 1000, 6000]);
   assert.ok(pollAt[2] - pollAt[1] >= 1900, `waited ${pollAt[2] - pollAt[1]} ms after slow_down`);
   assert.equal(account.label, "grok@example.com");
   assert.equal(store.read("grok")!.refresh, "xai-refresh");
@@ -885,11 +877,12 @@ test("the Grok sign-in shows only an https device link, honours slow_down and sa
 
 test("an expiring sign-in is refreshed once and written back whole, and a refused refresh leaves it as it was", async (t) => {
   const { homes, accountsHome } = scratch(t);
+  const access = codexAccess(undefined, 3600);
   let refuse: unknown = null;
   const provider = await providerStandIn({
     "POST /oauth/token": (seen, response) => refuse
       ? json(400, refuse)(seen, response)
-      : json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 864000 })(seen, response),
+      : json(200, { access_token: access, refresh_token: "rt_codex_2", expires_in: 3600 })(seen, response),
   });
   t.after(provider.close);
   const store = openAccounts(accountsHome, homes.packdeck);
@@ -898,6 +891,7 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   assert.equal(provider.seen.length, 1);
   const form = new URLSearchParams(provider.seen[0].body);
   assert.deepEqual(Object.fromEntries(form), { grant_type: "refresh_token", refresh_token: "rt_codex_1", client_id: CODEX_CLIENT_ID });
+  assert.equal(fresh.access, access);
   assert.equal(fresh.refresh, "rt_codex_2");
   assert.equal(fresh.connectedAt, old.connectedAt);
   assert.deepEqual(store.read("codex"), fresh);
@@ -913,20 +907,34 @@ test("an expiring sign-in is refreshed once and written back whole, and a refuse
   assert.deepEqual(store.read("codex"), expiring);
 });
 
+// The holder renamed its claim to grok.lock. Keep its reply pending until every other process has read
+// the expiring token and made a competing claim, even when the workers start far apart.
+async function refreshContended(home: string, others: number, stillFirst: () => boolean): Promise<boolean> {
+  const deadline = performance.now() + 30_000;
+  while (stillFirst() && performance.now() < deadline) {
+    const claims = fs.readdirSync(home).filter((name) => name.startsWith(".grok-claim-"));
+    if (claims.length === others && claims.every((name) => fs.existsSync(path.join(home, name, "owner.json")))) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
 // Formal verification: the lock's every order of three processes and up to two crashes is explored by a spec
 // check kept with this change's evidence; these replay its orders on the real code. When the provider grants
 // the refresh with a token that outlives the run, for 2, 3 and 4 Packdeck processes that find the same sign-in
 // expiring at once, with the lock free and with a lock left by a holder that died, exactly one refresh call
-// reaches the provider and every process ends with the token it returned. A refused refresh is the next test's.
+// reaches the provider and every process ends with both tokens it returned. A refused refresh is the next test's.
 test("processes that refresh one sign-in at once make one refresh call between them, after a holder that died too", async (t) => {
   const { homes, accountsHome } = scratch(t);
   let issued = 0;
+  let others = 0;
+  let contended = false;
   const provider = await providerStandIn({
     "POST /oauth2/token": async (seen, response) => {
       issued += 1;
       const number = issued;
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      json(200, { access_token: `xai-access-${number}`, refresh_token: `xai-refresh-${number}`, expires_in: 3600 })(seen, response);
+      if (number === 1) contended = await refreshContended(accountsHome, others, () => issued === 1 && !response.destroyed);
+      json(200, { access_token: `xai-access-${number + 1}`, refresh_token: `xai-refresh-${number + 1}`, expires_in: 3600 })(seen, response);
     },
   });
   t.after(provider.close);
@@ -934,6 +942,8 @@ test("processes that refresh one sign-in at once make one refresh call between t
   const dead = deadHolder();
   for (const [count, leftByDead] of [2, 3, 4].flatMap((count) => [[count, false], [count, true]] as const)) {
     issued = 0;
+    others = count - 1;
+    contended = false;
     provider.seen.length = 0;
     connected(accountsHome, homes.packdeck, "grok", Date.now() - 1000);
     if (leftByDead) {
@@ -945,12 +955,16 @@ test("processes that refresh one sign-in at once make one refresh call between t
       let out = "";
       child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
       child.stderr.on("data", (chunk: Buffer) => { out += chunk; });
-      child.on("exit", (code: number) => code === 0 ? resolve(out.trim()) : reject(new Error(out)));
+      child.on("close", (code: number) => code === 0 ? resolve(out.trim()) : reject(new Error(out)));
     })));
     assert.equal(provider.seen.filter((seen) => seen.path === "/oauth2/token").length, 1, `${count} processes, lock left by a dead holder: ${leftByDead}`);
+    assert.ok(contended, "all other processes tried to refresh before the first reply");
     assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
-    assert.deepEqual(runs, Array(count).fill("xai-access-1"));
-    assert.equal(openAccounts(accountsHome, homes.packdeck).read("grok")!.refresh, "xai-refresh-1");
+    const first = { access: "xai-access-2", refresh: "xai-refresh-2" };
+    assert.deepEqual(runs.map((run) => JSON.parse(run)), Array(count).fill(first));
+    const saved = openAccounts(accountsHome, homes.packdeck).read("grok")!;
+    assert.equal(saved.access, first.access);
+    assert.equal(saved.refresh, first.refresh);
   }
 });
 
@@ -1153,15 +1167,16 @@ test("a failure removing a lock's leftovers neither changes the call's outcome n
 
 // Intent: the approved plan's "one refresh per account at a time" holds when the provider refuses: of two
 // Packdeck processes that find the sign-in expiring, the second waits for the first's refused call to end
-// before it makes its own. Each call is held a second, so two calls that overlap show in the trace.
+// before it makes its own.
 test("when a refresh is refused, the next process's refresh call starts only after it ended", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const calls: { start: number; end?: number }[] = [];
+  let contended = false;
   const provider = await providerStandIn({
     "POST /oauth2/token": async (seen, response) => {
       const call: { start: number; end?: number } = { start: Date.now() };
       calls.push(call);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (calls.length === 1) contended = await refreshContended(accountsHome, 1, () => calls.length === 1 && !response.destroyed);
       call.end = Date.now();
       json(400, { error: "invalid_grant" })(seen, response);
     },
@@ -1174,7 +1189,7 @@ test("when a refresh is refused, the next process's refresh call starts only aft
     let out = "";
     child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
     child.stderr.on("data", (chunk: Buffer) => { out += chunk; });
-    child.on("exit", (code: number) => resolve({ code, out }));
+    child.on("close", (code: number) => resolve({ code, out }));
   })));
   for (const run of runs) {
     assert.notEqual(run.code, 0, run.out);
@@ -1183,6 +1198,7 @@ test("when a refresh is refused, the next process's refresh call starts only aft
   assert.equal(calls.length, 2);
   const [first, second] = [...calls].sort((a, b) => a.start - b.start);
   assert.ok(second.start >= first.end!, `the calls overlapped: ${JSON.stringify(calls)}`);
+  assert.ok(contended, "the second process tried to refresh before the first refusal");
   assert.equal(openAccounts(accountsHome, homes.packdeck).read("grok")!.refresh, "xai-refresh-1");
 });
 
@@ -1306,28 +1322,38 @@ test("the panel signs in to Grok as a session: start answers with the device cod
   });
   t.after(provider.close);
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints }));
+  const { clock, restore } = grokPollClock(t);
+  const before = clock.now();
   const cancelled = await requests["packdeck.account.connect"]({ route: "grok" });
   requests["packdeck.account.connect.cancel"]({ session: cancelled.session });
-  // A cancelled sign-in must stop polling: wait past two of its one-second intervals and count the polls.
-  await new Promise((resolve) => setTimeout(resolve, 2500));
-  assert.equal(polls, 0);
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: cancelled.session }), /sign-in cancelled/);
+  // A zero-delay poll would have fired before this turn if cancellation had left it armed.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(clock.waits, [1000]);
+  assert.equal(clock.now(), before);
+  assert.equal(polls, 0);
+  restore();
   assert.equal((await requests["packdeck.routes"]())[1].state, "off");
+  const approved = grokPollClock(t);
   const started = await requests["packdeck.account.connect"]({ route: "grok" });
   assert.deepEqual(started.event, { event: "device-code", route: "grok", url: "https://accounts.x.ai/device?user_code=QXRT-PLMN", code: "QXRT-PLMN", expiresIn: 600 });
   approve = true;
   assert.deepEqual(await requests["packdeck.account.connect.wait"]({ session: started.session }), { connected: "grok", account: null });
+  approved.restore();
+  assert.deepEqual(approved.clock.waits, [1000]);
+  assert.equal(polls, 1);
   assert.equal((await requests["packdeck.routes"]())[1].state, "ready");
 });
 
 test("a disconnect waits for a running refresh, so the refresh cannot write the account back", async (t) => {
   const { homes, accountsHome } = scratch(t);
+  const access = codexAccess(undefined, 3600);
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   const provider = await providerStandIn({
     "POST /oauth/token": async (seen, response) => {
       await held;
-      json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 864000 })(seen, response);
+      json(200, { access_token: access, refresh_token: "rt_codex_2", expires_in: 3600 })(seen, response);
     },
   });
   t.after(provider.close);
@@ -1340,7 +1366,9 @@ test("a disconnect waits for a running refresh, so the refresh cannot write the 
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(removed, false, "the disconnect waited for the refresh");
   release();
-  assert.equal((await refreshing).refresh, "rt_codex_2");
+  const fresh = await refreshing;
+  assert.equal(fresh.access, access);
+  assert.equal(fresh.refresh, "rt_codex_2");
   assert.deepEqual(await removing, { disconnected: "codex" });
   assert.equal(store.read("codex"), null);
 });
@@ -1384,7 +1412,7 @@ test("a preview that expires or is cancelled while the sign-in refreshes is not 
   const provider = await providerStandIn({
     "POST /oauth/token": async (seen, response) => {
       await held;
-      json(200, { access_token: codexAccess(), refresh_token: "rt_codex_2", expires_in: 60 })(seen, response);
+      json(200, { access_token: codexAccess(undefined, 60), refresh_token: "rt_codex_2", expires_in: 60 })(seen, response);
     },
     "POST /backend-api/codex/responses": stream("codex-mix-reply.sse"),
   });
@@ -1421,22 +1449,19 @@ test("a Grok refresh answer with a null refresh token keeps the one it has", asy
   assert.equal(fresh.refresh, "xai-refresh-1");
 });
 
-// Poll times are read on the monotonic clock (performance.now), which a step of the wall clock cannot move. A test
-// that counts polls also hands the sign-in this wall clock, which never steps, so a step of the computer's own clock,
-// such as the second-long steps seen under WSL, cannot add or cut a poll.
-const steadyWall = () => performance.timeOrigin + performance.now();
-
 test("the Grok sign-in never polls sooner than the interval and stops at the code's expiry", async (t) => {
   const { homes, accountsHome } = scratch(t);
+  const { clock } = grokPollClock(t);
   const pollAt: number[] = [];
   const provider = await providerStandIn({
     "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 2.5, interval: 1 }),
-    "POST /oauth2/token": (seen, response) => { pollAt.push(performance.now()); json(400, { error: "authorization_pending" })(seen, response); },
+    "POST /oauth2/token": (seen, response) => { pollAt.push(clock.now()); json(400, { error: "authorization_pending" })(seen, response); },
   });
   t.after(provider.close);
   const store = openAccounts(accountsHome, homes.packdeck);
-  const started = performance.now();
-  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: steadyWall }), /the xAI sign-in code expired/);
+  const started = clock.now();
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: clock.now }), /the xAI sign-in code expired/);
+  assert.deepEqual(clock.waits, [1000, 1000]);
   const gaps = [pollAt[0] - started, ...pollAt.slice(1).map((at, index) => at - pollAt[index])];
   assert.equal(pollAt.length, 2, `polls at ${gaps.join(", ")} ms apart`);
   assert.ok(gaps.every((gap) => gap >= 950), `polls at ${gaps.join(", ")} ms apart`);
@@ -1446,31 +1471,34 @@ test("the Grok sign-in never polls sooner than the interval and stops at the cod
 // names a shorter interval, and no poll is made once the code has expired, even when a timer fires late.
 test("the Grok sign-in slows down by five seconds after slow_down and makes no poll after a late timer passes the expiry", async (t) => {
   const { homes, accountsHome } = scratch(t);
+  const { clock } = grokPollClock(t, [1000, 6000]);
   const pollAt: number[] = [];
   const provider = await providerStandIn({
     "POST /oauth2/device/code": json(200, { device_code: "dev-1", user_code: "ABCD-EFGH", verification_uri_complete: "https://accounts.x.ai/device?user_code=ABCD-EFGH", expires_in: 600, interval: 1 }),
     "POST /oauth2/token": (seen, response) => {
-      pollAt.push(performance.now());
+      pollAt.push(clock.now());
       if (pollAt.length === 1) json(400, { error: "slow_down", interval: 1 })(seen, response);
       else json(200, { access_token: "xai-access-1", refresh_token: "xai-refresh-1", expires_in: 3600 })(seen, response);
     },
   });
   t.after(provider.close);
   const store = openAccounts(accountsHome, homes.packdeck);
-  await connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined });
+  await connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: clock.now });
+  assert.deepEqual(clock.waits, [1000, 6000]);
   assert.equal(pollAt.length, 2);
   assert.ok(pollAt[1] - pollAt[0] >= 5950, `second poll ${pollAt[1] - pollAt[0]} ms after the first`);
 
-  // The clock jumps ten minutes while the first wait runs, as when the computer sleeps. The jump's timer starts
-  // when the device code is shown, which the sign-in does just before its first wait, so the jump always lands in it.
+  // The computer sleeps through expiry after the first timer is armed but before its callback runs.
   pollAt.length = 0;
-  let skipped = 0;
-  let late: NodeJS.Timeout | undefined;
-  t.after(() => clearTimeout(late));
-  const shown = (event: SignInEvent) => { if (event.event === "device-code") late = setTimeout(() => { skipped = 10 * 60 * 1000; }, 500); };
-  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: shown, now: () => steadyWall() + skipped }), /the xAI sign-in code expired/);
+  clock.waits.length = 0;
+  clock.lateBy = 10 * 60 * 1000;
+  await assert.rejects(connectGrok(store, { endpoints: provider.endpoints, emit: () => undefined, now: clock.now }), /the xAI sign-in code expired/);
+  assert.deepEqual(clock.waits, [1000]);
   assert.equal(pollAt.length, 0);
 });
+
+// Only the injected steps should move this wall clock relative to the steady clock.
+const steadyWall = () => performance.timeOrigin + performance.now();
 
 // Intent: RFC 8628 as the approved plan cites it (never poll sooner than the interval, and make no poll once the code
 // has expired), held whatever the computer's wall clock does: a wall clock stepped back 1.1 s, as seen under WSL, must

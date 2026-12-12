@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { CHECK_TIMEOUT_MS, installedClaude } from "../src/claude-code.ts";
+import { CHECK_TIMEOUT_MS, installedClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -281,8 +281,7 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
   // close, not exit: only then has all of its error output been read.
   const exited = new Promise<number | null>((resolve) => cli.on("close", resolve));
   t.after(() => cli.kill("SIGKILL"));
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number; descendant: number };
+  const run = await claudeRun<{ pid: number; descendant: number }>(t, record, exited);
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
   cli.kill("SIGINT");
@@ -361,31 +360,33 @@ test("when Packdeck cannot confirm claude stopped, a cancelled Send, a cancelled
   }
 });
 
-// Intent: docs/ai-routes.md, the Send's time limit ends claude and everything in its job or group. The route check
-// and, on Windows, PowerShell's job launches come before claude starts and can outlast both the Send's limit and the
-// route check's own on a busy PC. Restarting those timers while waiting for claude is not enough: when the main
-// thread is held past the limit just as the limit's timer list comes due, Node runs the limit before the wait can
-// restart it. So the test holds back both timers' callbacks until claude has started, then restarts the Send's
-// limit, which counts from there; restarting a timer whose held-back callback already ran sets it again. The check's
-// timer is cleared once the check ends, so it cannot run after claude starts. The test's own time limit cancels the
-// Send, so a Send its 8-second limit fails to end cannot keep the test file running.
+// The route check and Windows job launches can outlast either timer on a busy PC. The test's own
+// deadline still cancels the Send if the stand-in never starts or the Send fails to end it.
 test("a Claude Code Send that claude does not answer in time ends the program and reports the time limit", { timeout: 180_000 }, async (t) => {
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
-  let claudeStarted = false;
+  let limit: { timer: NodeJS.Timeout; fire: () => void } | undefined;
   const realSetTimeout = globalThis.setTimeout;
-  const setTimer = t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
-    realSetTimeout(ms === 8000 || ms === CHECK_TIMEOUT_MS ? () => { if (claudeStarted) callback(...args); } : callback, ms, ...args)) as typeof setTimeout);
+  const realClearTimeout = globalThis.clearTimeout;
+  const setTimer = t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 8000 && ms !== CHECK_TIMEOUT_MS) return realSetTimeout(callback, ms, ...args);
+    const timer = realSetTimeout(() => {}, ms).unref();
+    if (ms === 8000) limit = { timer, fire: () => callback(...args) };
+    return timer;
+  }) as typeof setTimeout);
+  const clearTimer = t.mock.method(globalThis, "clearTimeout", (timer: Parameters<typeof clearTimeout>[0]) => {
+    if (timer === limit?.timer) limit = undefined;
+    realClearTimeout(timer);
+  });
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000, signal: t.signal });
   const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending);
-  const limit = setTimer.mock.calls.find((call) => call.arguments[1] === 8000)?.result as NodeJS.Timeout | undefined;
   setTimer.mock.restore();
+  clearTimer.mock.restore();
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
-  assert.ok(limit, "the Send set a timer for its 8-second limit by the time claude started");
-  claudeStarted = true;
-  limit.refresh();
+  assert.ok(limit, "the Send's timer for its 8-second limit was still set when claude started");
+  limit.fire();
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
   assert.equal(alive(run.descendant), false);
@@ -475,11 +476,22 @@ test("a Claude Code Send whose output a program outside claude's process group h
   const { engine, record } = scratch(t, "outside-group-holds-output");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
+  // Help and auth also arm a confirmation timer on exit. Only the Send has published its record.
+  const realSetTimeout = globalThis.setTimeout;
+  let confirmed = false;
+  t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== STOP_CONFIRM_MS || !fs.existsSync(record)) return realSetTimeout(callback, ms, ...args);
+    return realSetTimeout(() => {
+      confirmed = true;
+      callback(...args);
+    }, 0);
+  }) as typeof setTimeout);
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 40_000 });
-  while (!fs.existsSync(record)) await new Promise((resolve) => setTimeout(resolve, 20));
-  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { descendant: number };
+  const run = await claudeRun<{ descendant: number }>(t, record, sending);
   endAfter(t, run.descendant);
   await assert.rejects(sending, /^PackdeckError: Packdeck could not confirm that Claude Code and the programs it started have stopped$/);
+  assert.ok(confirmed, "the wait for the open output reached its deadline");
+  assert.ok(alive(run.descendant), "the program outside the group still holds the output open");
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
 });
 
