@@ -21,8 +21,11 @@ import { SendProgress } from "./send-progress"
 export function operationText(op: ChangeOperation): string {
   switch (op.op) {
     case "switch": return `Switch ${op.id} ${op.enabled ? "on" : "off"}`
-    case "set": return op.value === null ? `Go back to the built-in text of ${op.id}` : `Keep your own text for ${op.id} (${count([...op.value].length, "character")})`
-    case "add": return `Add ${op.id}${op.draft ? ` from draft ${op.draft}` : ""}`
+    case "set":
+      // The check keeps only a logo given inline as an image; it never downloads a link from a reply.
+      if (op.key === "logo") return op.value?.startsWith("data:image/") ? `Change the logo of ${op.id}` : `Give ${op.id} a letter tile`
+      return op.value === null ? `Go back to the built-in text of ${op.id}` : `Keep your own text for ${op.id} (${count([...op.value].length, "character")})`
+    case "add": return `Add ${op.id}${op.manifest ? ` (${op.manifest.name})` : op.draft ? ` from draft ${op.draft}` : ""}`
     case "remove": return `Remove ${op.id}`
     case "add-member": return `Add ${op.pack}${op.skill ? `/${op.skill}` : ""} to ${op.profile}`
     case "remove-member": return `Remove ${op.pack}${op.skill ? `/${op.skill}` : ""} from ${op.profile}`

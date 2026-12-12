@@ -40,14 +40,16 @@ The checks also warn about these, which a person must read before saving; avoid 
 - hooks and tool servers; a tool server started through a package runner is never switched on`;
 
 // What a change set may hold, as the plugin list's own parser and check read it.
-const CHANGE_SET_FORMAT = `A change set is {"title": "<up to 200 characters>", "operations": [<1 to 200 operations>]}. Packdeck checks the operations in order, so a later one can name a profile an earlier one added, and refuses the whole set if any operation is refused. The operations:
+const CHANGE_SET_FORMAT = `A change set is {"title": "<up to 200 characters>", "operations": [<1 to 200 operations>]}. Packdeck checks the operations in order, so a later one can name a profile or Agent an earlier one added, and refuses the whole set if any operation is refused. The operations:
 - {"op": "switch", "id": "<id>", "enabled": true or false} switches an agent, link source, warning, route, view or profile on or off. A pack is switched through a profile that holds it, a prompt is edited rather than switched, and a locked plugin never changes.
 - {"op": "set", "id": "prompt:<name>", "key": "text", "value": "<the whole new prompt text>"} keeps the person's own copy of a prompt; "value": null goes back to the built-in text.
+- {"op": "set", "id": "agent:<id>", "key": "logo", "value": null} gives an Agent a letter tile. Packdeck does not download a logo link from this reply; the person chooses a logo on the Agent's row.
 - {"op": "add", "id": "profile:<name>"} adds an empty profile, which starts off.
-- {"op": "remove", "id": "profile:<name>"} removes a profile that is off; {"op": "remove", "id": "pack:<id>"} removes a pack no profile holds.
+- {"op": "add", "id": "agent:<id>", "manifest": {"id": "<id>", "name": "<name>", "skills": [{"path": "~/<folder>", "switch": "quarantine"}], "reload": "<how to reload it>"}} registers an Agent whose skill folders already exist below the person's home; "hooks" and "agents" take folder lists of the same shape. The id is new, lowercase letters, digits or hyphens.
+- {"op": "remove", "id": "profile:<name>"} removes a profile that is off; {"op": "remove", "id": "pack:<id>"} removes a pack no profile holds; {"op": "remove", "id": "agent:<id>"} removes an Agent the person added.
 - {"op": "add-member", "profile": "profile:<name>", "pack": "pack:<id>", "skill": "<skill name>"} adds a pack, or one skill of it when "skill" is given, to a profile.
 - {"op": "remove-member", "profile": "profile:<name>", "pack": "pack:<id>", "skill": "<skill name>"} takes it out again; give "skill" exactly as it was added, or leave it out for the whole pack.
-No other operations or keys exist.`;
+Use only these operations and keys; Packdeck refuses any other.`;
 
 const CHANGE_PLAN_REPLY = `{"answer": "<your answer, plain text>", "changeSet": {"title": "<short title>", "operations": [{"op": "switch", "id": "<id>", "enabled": false}]}}
 The answer is 1 to 8000 characters. Give at most one change set; leave "changeSet" out when the message needs no change, or when you cannot make the change from the list, and say why in the answer.`;
