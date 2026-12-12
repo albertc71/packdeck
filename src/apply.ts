@@ -938,7 +938,7 @@ const CODEX_SERVERS = "codex-mcp.json";
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: string): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -1203,7 +1203,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
     if (!pluginWriteActive()) removeTree(directory, true);
-    replacePluginPath(directory, staging);
+    replacePluginPath(directory, staging, replacing === undefined ? {} : { expected: replacing });
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
     // it was made, and that folder holds exactly the files Packdeck created in it, each with the bytes it wrote, and only
     // the folders those files sit in, so what the record vouches for is Packdeck's whatever the folder itself is. Each
@@ -1777,6 +1777,11 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const inventory: Inventory = new Map();
   for (const file of withheld) {
     if (path.dirname(path.resolve(file)) !== plugins) continue;
+    // The slot was emptied by recovery; whatever is there now is not Packdeck's to replace.
+    if (fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined) {
+      left.push(`Packdeck left ${file} as it is: something else is there now`);
+      continue;
+    }
     const profile = profiles.find((item) => pluginSlug(item.name) === path.basename(file));
     if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory);
   }
@@ -1831,6 +1836,8 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     }
     const folder = path.join(plugins, slot.name);
     const profile = profiles.get(slot.name);
+    // The bytes this pass checks are the bytes a rebuild replaces: a change in between refuses the replacement.
+    const seen = managedOnly ? writeDigest(folder) : undefined;
     const expected = new Map<string, Buffer>();
     if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected);
     const source = folderSource(folder);
@@ -1862,7 +1869,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
-      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output));
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen));
       verify();
     }
   }

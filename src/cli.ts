@@ -18,6 +18,15 @@ async function main(): Promise<void> {
   if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   const engine = engineFromEnv();
+  try {
+    await run(engine);
+  } finally {
+    for (const line of engine.recoveryNotices()) console.error(visible(line));
+  }
+}
+
+async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
+  const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
     const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
     emit(imported);
