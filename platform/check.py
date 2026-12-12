@@ -10,6 +10,11 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+from output import checked
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -37,15 +42,20 @@ def main():
         (work / 'home').mkdir(mode=0o700)
         repo = work / 'repo'
         fingerprint = hashlib.sha256()
-        # Omit .git, untracked local files, installed modules and ignored build output.
-        for name in subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0'):
-            if not name:
-                continue
-            if Path(name).resolve() != Path.cwd().resolve() / name or not Path(name).is_file():
-                raise ValueError('Expected regular project files')
-            (repo / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(name, repo / name)
-            fingerprint.update(name.encode() + b'\0' + hashlib.sha256((repo / name).read_bytes()).digest())
+        # Read committed blobs, never an index, smudge filter, symlink or edited working file.
+        listing = subprocess.check_output(['git', 'ls-tree', '-rz', revision])
+        for entry in listing.rstrip(b'\0').split(b'\0'):
+            header, raw_name = entry.split(b'\t', 1)
+            mode, kind, oid = header.decode().split()
+            name = Path(raw_name.decode())
+            if mode not in ('100644', '100755') or kind != 'blob' or name.is_absolute() or '..' in name.parts:
+                raise ValueError('Expected regular committed files')
+            data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
+            location = repo / name
+            location.parent.mkdir(parents=True, exist_ok=True)
+            location.write_bytes(data)
+            location.chmod(int(mode, 8) & 0o777)
+            fingerprint.update(entry + b'\0')
         shutil.copytree(options.cache, work / 'cache')
         kind = None
         if options.manifest:
@@ -57,13 +67,13 @@ def main():
         with socket.create_connection(('127.0.0.1', port), 2):
             outside.accept()[0].close()
         from linux import command
-        cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind)
+        cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
         print(f'tree {revision} {sys.platform} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         result = subprocess.run([*cmd, options.mode, str(port), revision], cwd=repo, capture_output=True, timeout=5400)
         for line in result.stdout.splitlines():
-            if line.startswith(b'CHECK ') and len(line) < 512:
-                print(line.decode('ascii'))
+            if line.startswith(b'CHECK '):
+                print(checked(line.decode('ascii')))
         if result.returncode or b'CHECK complete' not in result.stdout.splitlines():
             raise RuntimeError('Missing completion evidence or failed check')
 

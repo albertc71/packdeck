@@ -4,7 +4,7 @@ import { built, staged, install } from './packages.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { decoys, requireDenied, requireDrained } from './boundary.mjs';
+import { deniedRoutes, requireNoAttempts, decoys, requireDenied, requireDrained } from './boundary.mjs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 
@@ -14,13 +14,27 @@ const cache = path.join(root, 'cache');
 const home = path.join(root, 'home');
 const linux = process.platform === 'linux';
 const win = process.platform === 'win32';
+let localLookups = 0;
 let phase = 'containment';
 function run(label, args, env = process.env) {
   phase = label;
+  const graphical = ['icons', 'ui', 'e2e', 'source-journey', 'package-journey'].includes(label) && mode !== 'cli';
+  const audit = path.join(home, 'connect.log');
+  if (graphical) {
+    fs.rmSync(audit, { force: true });
+    args = ['strace', '-f', '--seccomp-bpf', '-qq', '-yy', '-e', 'status=failed', '-e', 'trace=connect', '-o', audit, ...args];
+  }
   const result = spawnSync(win && args[0] === 'npm' ? 'cmd.exe' : args[0],
     win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
     { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 1800000 });
   assert.equal(result.status, 0, label);
+  if (graphical) {
+    // Chromium probes for a local IPv6 source address via UDP connect. No packet is sent. Never exempt
+    // a TCP connection, sendto, another destination, or a route miss without that exact syscall.
+    const lines = fs.readFileSync(audit, 'utf8').split('\n');
+    fs.unlinkSync(audit);
+    localLookups += lines.filter(line => /^\d+\s+connect\(\d+<UDPv6:\[\d+\]>, \{sa_family=AF_INET6, sin6_port=htons\(443\), sin6_flowinfo=htonl\(0\), inet_pton\(AF_INET6, "2001:4860:4860::8888", &sin6_addr\), sin6_scope_id=0\}, 28\) = -1 ENETUNREACH /.test(line)).length;
+  }
   console.log('CHECK ' + label);
   return result.stdout;
 }
@@ -77,12 +91,21 @@ async function main() {
   const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
   const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
   run('guards', [node, '--test', 'desktop/platform/guards.test.mjs']);
+  const routes = deniedRoutes();
   if (mode === 'guards') return checkDecoys();
   for (const tool of ['npm', 'git']) {
     const version = run(tool, [tool, '--version']).match(/\b\d+\.\d+\.\d+/)[0];
     console.log(`CHECK ${tool} ${version}`);
   }
   run('root-install', ['npm', 'ci']);
+  fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify({ contained: true, port, revision }));
+  if (mode === 'cli') {
+    journey();
+    checkDecoys();
+    await requireDrained();
+    requireNoAttempts(routes + localLookups);
+    return;
+  }
   run('desktop-install', npm('ci'));
   const electron = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
   assert.match(electron, /^\d+\.\d+\.\d+$/);
@@ -95,12 +118,11 @@ async function main() {
   };
   if (mode === 'broad' || mode === 'full') {
     suite('root', ['npm', 'test']);
-    suite('icons', npm('run', 'test:icons'));
+    suite('icons', display(npm('run', 'test:icons')));
     suite('ui', display(npm('run', 'test:ui')));
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'));
   }
   run('build', npm('run', 'build'));
-  fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify({ contained: true, port, revision }));
   function journey(candidate) {
     const env = { ...process.env };
     if (candidate) env.PACKDECK_DESKTOP_EXE = candidate.exe;
@@ -131,6 +153,7 @@ async function main() {
   phase = 'cleanup';
   checkDecoys();
   await requireDrained();
+  requireNoAttempts(routes + localLookups);
   console.log('CHECK workers-drained');
 }
 main().then(() => console.log('CHECK complete'), () => { console.log(`CHECK failed ${phase}`); process.exitCode = 1; });

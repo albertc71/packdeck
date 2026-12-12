@@ -20,11 +20,22 @@ export function decoys(home) {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, token, { flag: 'wx' });
   }
+  const roots = ['.claude', '.codex', '.gemini', '.grok', '.packdeck', '.pi', '.agents', '.cursor', '.copilot',
+    '.kimi', '.kimi-code', '.config/agents', '.config/opencode', '.local/state/packdeck'];
+  const snapshot = () => roots.flatMap(relative => {
+    const directory = path.join(home, relative);
+    if (!fs.existsSync(directory)) return [];
+    assert.ok(fs.lstatSync(directory).isDirectory());
+    return ['', ...fs.readdirSync(directory, { recursive: true }).sort()].map(child => {
+      const file = path.join(directory, child);
+      const { mode, ino, ctimeMs } = fs.lstatSync(file);
+      return [relative, child, mode, ino, ctimeMs];
+    });
+  });
+  const initial = snapshot();
   return () => {
-    for (const file of defaults) {
-      const location = path.join(home, file);
-      assert.ok(fs.lstatSync(location).isFile() && fs.readFileSync(location, 'utf8') === token, 'default location changed');
-    }
+    assert.deepEqual(snapshot(), initial, 'default tree changed');
+    for (const file of defaults) assert.equal(fs.readFileSync(path.join(home, file), 'utf8'), token);
     console.log('CHECK decoys-intact');
   };
 }
@@ -46,4 +57,17 @@ export async function requireDrained() {
     await delay(100);
   }
   throw Error('worker remained after exit');
+}
+
+// Network namespace counters include descendants even when their launchers ignore connection errors.
+export function deniedRoutes() {
+  const [keys, values] = fs.readFileSync('/proc/net/snmp', 'utf8').split('\n').map(line => line.split(/\s+/));
+  const ipv4 = Number(values[keys.indexOf('OutNoRoutes')]);
+  const ipv6 = Number(fs.readFileSync('/proc/net/snmp6', 'utf8').match(/^Ip6OutNoRoutes\s+(\d+)/m)?.[1]);
+  assert.ok(Number.isSafeInteger(ipv4 + ipv6));
+  return ipv4 + ipv6;
+}
+
+export function requireNoAttempts(start) {
+  assert.equal(deniedRoutes(), start, 'unexpected network attempt');
 }
