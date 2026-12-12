@@ -2,3 +2,6 @@ node_modules/
 dist/
 release/
 dist-gallery/
+dist-runner/
+dist-runner-validation/
+release-runner-validation.json
