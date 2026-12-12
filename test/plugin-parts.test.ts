@@ -8869,9 +8869,21 @@ test("the observer throws when an output cannot be read and reads a missing one 
     fs.mkdirSync(plugin);
     const watch = observer(homes, plugin, ["a"]);
     watch.sample();
-    assert.deepEqual(watch.series, { ledger: [false], generated: [false], grok: [false] });
+    assert.deepEqual({ ...watch.series, errors: undefined }, { ledger: [false], generated: [false], grok: [false], errors: undefined });
     fs.mkdirSync(path.join(plugin, ".mcp.json"));
     assert.throws(() => watch.sample(), /EISDIR/);
+    // A replay that catches the product's refusal around the call that sampled must still fail on the missed observation.
+    fs.rmSync(path.join(plugin, ".mcp.json"), { recursive: true });
+    fs.mkdirSync(homes.grok, { recursive: true });
+    const fell = observer(homes, plugin, ["a"]);
+    fs.writeFileSync(path.join(plugin, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    fell.sample();
+    fs.writeFileSync(path.join(plugin, ".mcp.json"), "{");
+    try { fell.sample(); } catch { /* the product's refusal would be swallowed here */ }
+    fs.rmSync(path.join(plugin, ".mcp.json"));
+    fell.sample();
+    assert.throws(() => assertNeverRises(fell.series, ["generated"]), /every sample could be taken/);
+    assert.throws(() => assertEachFalls(fell), /every sample could be taken/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -8880,8 +8892,11 @@ test("the observer throws when an output cannot be read and reads a missing one 
 function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: string[], servers: Record<string, string> = {}) {
   const folder = path.join(homes.grok, "plugins", "pd-work");
   const ledger = path.join(homes.packdeck, "approvals.json");
-  const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[] };
-  const each: Record<string, typeof series> = Object.fromEntries(ids.map((id) => [id, { ledger: [], generated: [], grok: [] }]));
+  // A failed observation is kept on every series as well as thrown: the replays call the sampler from rename hooks inside calls
+  // whose product refusals they catch, and a catch must not turn a missed observation into a pass. The assertions below read it.
+  const errors: unknown[] = [];
+  const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[], errors } as { ledger: boolean[]; generated: boolean[]; grok: boolean[]; errors?: unknown[] };
+  const each: Record<string, typeof series> = Object.fromEntries(ids.map((id) => [id, { ledger: [], generated: [], grok: [], errors }]));
   // Only ENOENT is absence; an unreadable or unparsable file throws, so a failed observation never reads as "the part is gone".
   const read = (file: string): string | null => {
     try { return fs.readFileSync(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
@@ -8891,6 +8906,9 @@ function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: s
     return text === null ? [] : Object.keys(JSON.parse(text).mcpServers ?? {});
   };
   const sample = () => {
+    try { observe(); } catch (error) { errors.push(error); throw error; }
+  };
+  const observe = () => {
     const text = read(ledger) ?? "";
     const has = (dir: string) => read(path.join(dir, ".mcp.json")) !== null;
     series.ledger.push(ids.some((id) => text.includes(id)));
@@ -8916,6 +8934,7 @@ function assertEachFalls(watch: ReturnType<typeof observer>, from = 0) {
 
 // A refusal leaves the three outputs as they were: no output ever rises, and none changes its bytes.
 function assertNeverRises(series: ReturnType<typeof observer>["series"], outputs: ("ledger" | "generated" | "grok")[], from = 0) {
+  assert.deepEqual(series.errors ?? [], [], "every sample could be taken");
   for (const output of outputs) {
     const seen = series[output].slice(from);
     assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `${output} never rises: ${seen.join(",")}`);
@@ -8926,6 +8945,7 @@ function assertNeverRises(series: ReturnType<typeof observer>["series"], outputs
 // with the part, so an output that never held it cannot pass by staying empty.
 // from is the first sample after the withdrawal, for a replay whose earlier samples include the refused set's own moves.
 function assertOnlyFalls(series: ReturnType<typeof observer>["series"], outputs: ("ledger" | "generated" | "grok")[], from = 0) {
+  assert.deepEqual(series.errors ?? [], [], "every sample could be taken");
   for (const output of outputs) {
     assert.ok(series[output].length > 0, `${output} was observed`);
     assert.equal(series[output][0], true, `${output} held the part before the withdrawal`);
