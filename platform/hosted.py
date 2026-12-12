@@ -45,7 +45,11 @@ def main(out):
             file = folder + 'package-lock.json'
             blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
             (inputs / file).write_bytes(blob)
-        prepare(inputs, cache, mode in ('broad', 'unpacked'), mode == 'cli')
+        broad = mode in ('broad', 'unpacked')
+        if broad:
+            (inputs / 'runner').mkdir()
+            (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
+        prepare(inputs, cache, broad, mode == 'cli')
         result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode], capture_output=True, text=True)
         for line in result.stdout.splitlines():
             if line.startswith('CHECK '):

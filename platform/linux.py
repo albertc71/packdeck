@@ -55,6 +55,14 @@ def command(work, node, kind, mode):
             args.extend(['--setenv', 'PACKDECK_TIMEOUT_BACKPORT', '1'])
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
+    if mode in ('broad', 'unpacked'):
+        rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
+        args.extend(['--ro-bind', str(rust / 'lib'), '/opt/rust/lib', '--setenv', 'CARGO_HOME', '/trial/cache/cargo',
+                     '--setenv', 'CARGO_BUILD_JOBS', '2', '--setenv', 'CARGO_NET_OFFLINE', 'true'])
+        for tool in ('cargo', 'rustc'):
+            args.extend(['--ro-bind', str(rust / 'bin' / tool), '/opt/rust/bin/' + tool])
+        for tool in ('cc', 'ld', 'as'):
+            args.extend(['--ro-bind', str((Path('/usr/bin') / tool).resolve()), '/usr/bin/' + tool])
     if kind == 'deb':
         args.extend(['--ro-bind', '/opt/Packdeck', '/opt/Packdeck'])
     if kind == 'AppImage':
@@ -72,7 +80,7 @@ def command(work, node, kind, mode):
     (work / 'resolv.conf').write_text('nameserver 192.0.2.53\noptions attempts:1 timeout:1\n')
     for name in ('passwd', 'hosts', 'resolv.conf'):
         args.extend(['--ro-bind', str(work / name), '/etc/' + name])
-    for key, value in {'HOME': '/trial/home', 'PATH': '/opt/node/bin:/usr/bin', 'LANG': 'C.UTF-8',
+    for key, value in {'HOME': '/trial/home', 'PATH': '/opt/node/bin:/opt/rust/bin:/usr/bin', 'LANG': 'C.UTF-8',
                        'SHELL': '/bin/sh', 'TMPDIR': '/tmp', 'USER': 'trial', 'XDG_CACHE_HOME': '/trial/cache',
                        'OUTSIDE_NET': os.readlink('/proc/self/ns/net'), 'OUTSIDE_PID': os.readlink('/proc/self/ns/pid')}.items():
         args.extend(['--setenv', key, value])

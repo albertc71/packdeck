@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tarfile
+import tomllib
 import urllib.request
 
 
@@ -18,9 +19,45 @@ class RegistryOnly(urllib.request.HTTPRedirectHandler):
 
 def fetch(url, file):
     file.parent.mkdir(parents=True, exist_ok=True)
-    opener = urllib.request.build_opener(RegistryOnly) if url.startswith('https://registry.npmjs.org/') else urllib.request.build_opener()
+    opener = urllib.request.build_opener(RegistryOnly) if url.startswith(('https://registry.npmjs.org/', 'https://static.crates.io/')) else urllib.request.build_opener()
     with opener.open(url, timeout=120) as response, file.open('xb') as out:
         shutil.copyfileobj(response, out)
+
+
+def worker(root, cache):
+    # Use Cargo's directory source format. Networked Cargo would resolve proposed manifests and config.
+    vendor = cache / 'cargo/vendor'
+    vendor.mkdir(parents=True)
+    lock = tomllib.loads((root / 'runner/Cargo.lock').read_text())
+    for item in lock['package']:
+        if 'source' not in item and item['name'] == 'packdeck-worker':
+            continue
+        name, version = item['name'], item['version']
+        if (item['source'] != 'registry+https://github.com/rust-lang/crates.io-index'
+                or not re.fullmatch(r'[a-zA-Z0-9_-]+', name) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version)):
+            raise ValueError('Expected locked crates.io dependency')
+        package = f'{name}-{version}'
+        archive = vendor / (package + '.crate')
+        fetch(f'https://static.crates.io/crates/{name}/{archive.name}', archive)
+        with archive.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != item['checksum']:
+                raise ValueError('Crate digest mismatch')
+        files = {}
+        with tarfile.open(archive, 'r:gz') as crate:
+            for member in crate:
+                path = Path(member.name)
+                if not member.isfile() or path.parts[0] != package or '..' in path.parts:
+                    raise ValueError('Expected regular crate file')
+                dest = vendor / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                data = crate.extractfile(member).read()
+                with dest.open('xb') as output:
+                    output.write(data)
+                files[str(path.relative_to(package))] = hashlib.sha256(data).hexdigest()
+        archive.unlink()
+        (vendor / package / '.cargo-checksum.json').write_text(json.dumps(dict(package=item['checksum'], files=files)))
+    (vendor.parent / 'config.toml').write_text(
+        '[source.crates-io]\nreplace-with = "locked"\n[source.locked]\ndirectory = "/trial/cache/cargo/vendor"\n')
 
 
 def prepare(root, cache, broad, cli=False):
@@ -67,6 +104,8 @@ def prepare(root, cache, broad, cli=False):
             raise ValueError('Electron archive mismatch')
     (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
     if broad:
+        if sys.platform == 'linux':
+            worker(root, cache)
         # The locked builder verifies these archives against its own checksums before extraction.
         tools = [('7zip@1.0.0', '7zip-' + target.replace('win32', 'win') + '.tar.gz')]
         if sys.platform == 'linux':
