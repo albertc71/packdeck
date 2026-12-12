@@ -2245,6 +2245,7 @@ test("Agent scan retirement never removes a configured source beside its metadat
     engine.scan();
     root.path = path.join(home, "empty");
     engine.scan();
+    engine.scan();
     assert.deepEqual(tree(folder), before);
     assert.equal(fs.existsSync(path.join(slot, "pack.json")), false);
   }
@@ -2262,9 +2263,21 @@ test("Agent scanning leaves a legacy installed-prefixed copy to explicit removal
   const saved = tree(slot);
   engine.scan();
   assert.deepEqual(tree(slot), saved);
-  config.homes.skillRoots.push({ id: "older", path: source });
+  const root = { id: "older", path: source };
+  config.homes.skillRoots.push(root);
   assert.throws(() => engine.scan(), /conflicts/);
   assert.deepEqual(tree(slot), saved);
+  config.homes.skillRoots.pop();
+  const skill = pack.skills[0].directory;
+  const moved = path.join(dir, "moved");
+  fs.renameSync(skill, moved);
+  const incomplete = tree(slot);
+  engine.scan();
+  assert.deepEqual(tree(slot), incomplete);
+  config.homes.skillRoots.push(root);
+  assert.throws(() => engine.scan(), /conflicts/);
+  assert.deepEqual(tree(slot), incomplete);
+  fs.renameSync(moved, skill);
   engine.removePack(id);
   assert.equal(fs.existsSync(slot), false);
 });
@@ -2352,6 +2365,41 @@ test("Agent disclosure still lists native plugins of inactive readers", (t) => {
   const hook = engine.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
   assert.ok(hook && "hash" in hook);
   assert.deepEqual(hook.nativePlugins, [native]);
+});
+
+// An Agent ID must be new for the whole set: rebinding a root would lose its Restore destination on Undo.
+test("Agent IDs cannot be reused after removal within a set", (t) => {
+  for (const registered of [true, false]) {
+    const { engine, dir } = scratch(t);
+    const other = path.join(dir, "other-skills");
+    fs.mkdirSync(path.join(dir, ".deepseek/skills"), { recursive: true });
+    fs.mkdirSync(other);
+    const first = addAgent(agentManifest);
+    if (registered) engine.plugins.apply(first);
+    const replacement = addAgent({ ...agentManifest, skills: [agentFolder(other)] });
+    const set = { operations: [...(registered ? [] : first.operations), ...removeAgent.operations, ...replacement.operations] };
+    const before = tree(dir, true);
+    assert.equal(engine.plugins.check(set).ok, false);
+    refusal(() => engine.plugins.apply(set), /new, matching Agent/);
+    assert.deepEqual(tree(dir, true), before);
+  }
+});
+
+// Undo may not leave an unregistered source selectable in the library or erase a later scan.
+test("Agent Undo refuses a later inventory even before it has a dependent", (t) => {
+  const { engine, dir } = scratch(t);
+  const skills = path.join(dir, ".deepseek/skills");
+  fs.mkdirSync(skills, { recursive: true });
+  const added = engine.plugins.apply(addAgent(agentManifest));
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+  engine.scan();
+  const before = tree(dir, true);
+  refusal(() => engine.plugins.undo(added.id), /pack.json changed after this set/);
+  assert.deepEqual(tree(dir, true), before);
+  fs.renameSync(path.join(skills, "tdd"), path.join(dir, "tdd"));
+  engine.scan();
+  engine.plugins.undo(added.id);
+  assert.equal(engine.list().packs.some((pack) => pack.source === skills), false);
 });
 
 // An empty scan has no pack.json to change, but its registration can acquire dependencies later.

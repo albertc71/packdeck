@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, harnessesForRoot, insideSource, libraryRoot, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
+import { encodePackId, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -77,7 +77,7 @@ export function checkPackSlot(home: string, id: string, inventory = id.startsWit
   // A built-in can be configured to scan its own slot or its files subtree. It owns only pack.json.
   if (inventory && source && insideSource(source, dir) && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
   const owner = routeLeaf(file, dir)?.isFile() && readJson<PackRecord>(file);
-  if (!owner || owner.id !== id || inventory !== isInventory(home, owner)) throw new PackdeckError(`${id} conflicts with an existing library folder`);
+  if (!owner || owner.id !== id || packStorage(home, owner) !== (inventory ? "inventory" : "copy")) throw new PackdeckError(`${id} conflicts with an existing library folder`);
 }
 
 // An empty inventory has no pack.json yet, but the next scan will still need its slot.
@@ -642,11 +642,14 @@ export const INSTALLED_AUTHOR = "already on this computer";
 
 // Older scans have no origin. Metadata can mimic a scan's author, but a copy's files lie in
 // its own library folder, outside its source. A configured scan can itself be under the library.
-export function isInventory(home: string, pack: PackRecord): boolean {
-  if (pack.origin === "installed") return true;
-  if (!pack.id.startsWith("installed:") || pack.author !== INSTALLED_AUTHOR || pack.commit !== null || pack.branch !== null) return false;
+export function packStorage(home: string, pack: PackRecord): "inventory" | "copy" | "unknown" {
+  if (pack.origin === "installed") return "inventory";
+  if (!pack.id.startsWith("installed:") || pack.author !== INSTALLED_AUTHOR || pack.commit !== null || pack.branch !== null) return "copy";
+  if (pack.skills.some((skill) => insideSource(skill.directory, pack.source))) return "inventory";
+  // A missing or linked skill does not prove ownership in either direction. Mix reads use
+  // the stricter scan boundary, but neither a scan nor a pack write may claim this slot.
   const files = packFilesRoot(home, pack.id);
-  return pack.skills.some((skill) => insideSource(skill.directory, pack.source)) || pack.skills.some((skill) => reachedThroughLink(skill.directory, files));
+  return pack.skills.length && pack.skills.every((skill) => !reachedThroughLink(skill.directory, files)) ? "copy" : "unknown";
 }
 
 export function retireInventory(home: string, id: string): void {
@@ -661,7 +664,7 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   const quarantine = loadQuarantine(home);
   const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
   for (const existing of loadPacks(home)) {
-    if (isInventory(home, existing) && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
+    if (packStorage(home, existing) === "inventory" && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
       checkPackSlot(home, existing.id);
       retireInventory(home, existing.id);
     }
@@ -701,9 +704,12 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
 
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home)): SkillRecord[] {
   const packId = `installed:${root.id}`;
-  checkPackSlot(home, packId, true, root.path);
   const skills = rootSkills(root, quarantine);
-  if (skills.length === 0 && !referenced.has(packId)) {
+  const retire = skills.length === 0 && !referenced.has(packId);
+  // A retired built-in slot can still hold the user's source, without any metadata to remove.
+  if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
+  checkPackSlot(home, packId, true, root.path);
+  if (retire) {
     retireInventory(home, packId);
     return [];
   }

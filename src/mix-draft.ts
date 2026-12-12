@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
-import { assertUniqueNames, isInventory, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { assertUniqueNames, packStorage, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
@@ -48,7 +48,7 @@ function boundaryFor(home: string, roots: Roots, packs: PackRecord[]): (packId: 
     const cached = known.get(packId);
     if (cached !== undefined) return cached;
     const pack = packs.find((item) => item.id === packId);
-    const scanned = pack && isInventory(home, pack);
+    const scanned = pack && packStorage(home, pack) !== "copy";
     const boundary = scanned ? roots.find((root) => `installed:${root.id}` === packId && root.path.trim())?.path ?? "" : libraryRoot(home);
     known.set(packId, boundary);
     return boundary;
