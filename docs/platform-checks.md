@@ -1,0 +1,75 @@
+# Packdeck platform checks
+
+Run only reviewed code. Use the launcher, **not** a test file, `npm test` or an installer directly on a personal desktop. The test can write settings and launch programs. A different `HOME`, a VM snapshot or a network proxy alone is not isolation. Use an empty unprivileged identity, no agents or sign-ins, private display, no shared clipboard, folders, microphone, host services or key stores. Never use the real Antigravity program, even to check its version. Disposable stand-ins in the existing tests are intentional.
+
+**Current limits:** Only Linux has a verified isolation adapter. The Windows and Mac checks stop before running the project. Standard hosted images do not supply a private loopback and unprivileged desktop. The instructions below for those targets are prerequisites and a test protocol, not working coverage. Do not remove a guard to run them.
+
+## Prepare once, run offline
+
+Use a clean checkout on the target's native filesystem, Git, Python 3.11+, and the official Node 24 distribution including npm on PATH (not a version-manager shim). From the project root:
+
+```sh
+python3 -B platform/prepare.py /path/to/new-cache --broad
+python3 -B platform/check.py /path/to/new-cache smoke
+python3 -B platform/check.py /path/to/new-cache full
+python3 -B platform/check.py /path/to/new-cache broad
+```
+
+Use a new empty **destination name** outside the checkout for each OS, CPU, Node and lockfile combination. Preparation needs public npm and GitHub downloads. It copies only the two manifest pairs to a temporary directory, disables lifecycle scripts, checks registry origins and integrity, and stages Electron and (with `--broad`) builder archives. No project scripts run in that step. Protect the cache like code. Do not reuse an interrupted cache. Disconnect the guest before the second command. Each run copies tracked files and caches, removes the trial afterwards, and runs `npm ci` and `npm --prefix desktop ci` offline, including required install scripts. A missing archive is a block, not permission to reconnect.
+
+* `guards` exercises the containment and evidence checks alone. A controller listens outside the boundary and verifies it answers. A child must fail to reach it before running project tests. A second, reachable listener inside must make that same guard reject the run. Default-home decoys must survive.
+* `cli` links with `npm link` into a disposable prefix. From a Unicode folder outside the checkout, `packdeck` (`packdeck.cmd` on Windows) adds a local pack, creates Daily and adds the pack to it.
+* `smoke` also builds and opens the source window. Check the palette, enable Daily, quit normally, change an unrelated Codex setting, reopen the same profile, and restore. Require the original Unicode CRLF settings bytes, private POSIX mode, retained later edit and a second clean exit. Cleanup signals or taskkill are not quit evidence.
+* `full` includes the current root `npm test`, desktop `test:icons`, `test:ui` and `test:e2e` (`test:e2e:xvfb` on Linux). These include file locks, native access controls and platform-specific process cases. Do not substitute a frozen filename list or fixed test total.
+* `unpacked` on Linux builds both formats and runs the matching unpacked app, flags and packaged tests. This is separate evidence, never an AppImage or deb installation pass.
+* `broad` includes full suites and `npm --prefix desktop run dist` on the build OS. No publishing, credentials, signing identity, notarisation or release change. Keep build, direct launch, unpacked flags and installation separate. `installed` consumes an already approved candidate without rebuilding it.
+
+## Exact files
+
+Record the final clean Git revision and SHA-256 before reuse, independently of the test. Use `sha256sum`, `shasum -a 256` or `Get-FileHash -Algorithm SHA256`. Keep the manifest outside the checkout beside the files. Replace the placeholders; digests are lowercase. Only AppImage needs the `unpacked` member (the matching executable from `linux-unpacked`, not a second build).
+
+```json
+{
+  "revision": "<40 hex characters>",
+  "kind": "AppImage",
+  "package": {"path": "Packdeck.AppImage", "sha256": "<64 hex characters>"},
+  "unpacked": {"path": "linux-unpacked/packdeck-desktop", "sha256": "<64 hex characters>"}
+}
+```
+
+```sh
+python3 -B platform/check.py /path/to/new-cache installed --manifest /path/to/candidate.json
+```
+
+`kind` is `AppImage`, `deb`, `exe` (NSIS installer) or `dmg`. The runner checks the staged hash before use, sets `PACKDECK_DESKTOP_EXE` to the actual app and runs package tests and the linked journey. Never pass Setup as the app. The Windows test uses a new per-user destination. For deb, install the exact file first in an approved clean guest; compare the installed binary and ASAR with that file. For AppImage, check the six fuses on the paired unpacked file and match its hash to the running Electron process. Run the AppImage directly with FUSE and sandboxing intact. Extraction and `--no-sandbox` are not substitutes. On a Mac, mount read-only, copy the bundle outside the checkout, eject and test the copy, including Command+K and Quit. Reuse **one** DMG on both versions only when transfer is separately authorised and free. Another build is a different candidate.
+
+## Desktop runs, after separate setup approval
+
+Use one clean KVM snapshot at a time (start with 4 vCPU, 8 GiB; allow 100 GB on Windows). Use an isolated console, not a shared host session. Stage only approved files and verify the hashes inside. Keep the test identity away from personal files, credentials, devices, agents and processes. Disconnect the network, prove the boundary, and revert after each app. A guest is not proof of physical hardware.
+
+**Linux x64.** Require Bubblewrap with unprivileged user, mount, network and PID namespaces, Xvfb, XKB data, xauth, setpriv, script, Python, Git, GTK/NSS/audio libraries and a working Electron sandbox. Check `timeout --version` on each image: GNU 9.5 or later; use an independently verified distribution backport only with the project's documented override. The launcher exposes selected tools, not the host PATH or login shell. Confirm the isolated run reports only loopback, no agent lookup, protected decoys and a private display. Ubuntu and Debian need `dpkg-deb` and a clean installation for the deb check. Run the same AppImage separately on all five distributions. FUSE 2, `/dev/fuse` and permission to mount inside the boundary are required for the legacy runtime. If refused, record blocked; do not relax the boundary. Record actual Wayland vs XWayland on dated Arch/Omarchy and real X11 in a guest separately from Xvfb. Check physical graphics and suspend only on the native host in a clean session.
+
+**Windows x64.** Confirm Windows 11 26H2 licence rights, virtual TPM 2.0 and Secure Boot capability first. Use an unlocked standard-user session, Windows Node and NTFS, never WSL or Wine. The guest must already enforce per-user outbound denial and isolate other local listeners, including the controller; the launcher currently refuses every Windows session until a verified adapter is available. After the boundary is supported, use PowerShell with `python -B platform/prepare.py C:\Trial\Cache --broad` in preparation, then offline `python -B platform/check.py C:\Trial\Cache full` and `python -B platform/check.py C:\Trial\Cache installed --manifest C:\Trial\candidate.json`. A reachable controller blocks the run. Check file sharing violations and ACLs under that account. Windows Server automation cannot prove consumer setup, shortcuts or a pre-submission Windows root result.
+
+**Hands-on protocol.** In the approved isolated desktop session, verify installer prompts, shortcuts and launch outside the checkout. Check picker, clipboard, scaling, both themes, palette, search, an in-use file and the error after a denied write. Release the lock, retry, quit normally, and confirm no remaining worker or profile lock. Upgrade from the previous approved file, check library and edits, uninstall and record remaining files. Label simulated upgrades. Track origin metadata and download trust separately; never bypass security prompts. Automated Mac runs do not check Finder, Gatekeeper or physical Macs.
+
+## Public checks and result sheet
+
+The public-only workflow uses standard runners, read-only checkout without saved credentials, and no artifact upload. Recheck public/free eligibility before use. Pull requests and merge groups request patched Node 24 on Ubuntu 26.04 x64. Packaging changes and changed scheduled runs add separate `full` and `unpacked` jobs (not direct installation) plus Node 22.18.0 and 26 CLI coverage. The summary marks Server 2025 x64, macOS 26 arm64 and broader macOS 27 (`xcode-27`) blocked, not passed. No job runs project code on those images. Hosted Linux also reports the direct AppImage check blocked: a capability-free private namespace cannot assume mount permission. Local `broad` still requires actual direct launch. The pull-request root/type baseline belongs to a separate workflow: **missing until independently reported**. Broad root results do not fill that cell. A label drift, unavailable window, failed probe, unexpected skip, wrong hash, leaked worker, unintended write or missing assertion is not green.
+
+Expected skips: disconnected Antigravity cases, tests for another OS's permissions, job launcher, login shell or process groups, incompatible filesystem case or birth-time semantics and the Windows pseudo-terminal limitation. Source and AppImage skip the existing packaged-fuse assertion; AppImage still requires the separate unpacked check. Only private Linux Xvfb covers the automated clipboard. Record the count and reason for each class. Treat any unrecognised skip as failed, not a waiver. Do not publish raw logs, paths, stores, machine names or screenshots. Retain only sanitised summaries unless further storage is explicitly authorised and free.
+
+Copy this sheet per candidate. `—` means **not run**, never passed. Replace cells independently with pass, fail, blocked or not applicable and a short reason plus evidence reference. Recheck affected cells after rebuilding. Record date, head, actual tested revision, image/build, OS/CPU, display/session, Node/npm/Git/Electron versions, file and SHA-256, passed/skipped counts and reasons, normal exit, upgrade/removal and gaps beside each row.
+
+| Target | Linked CLI | Source window | Installed / direct | Hands-on | Download trust |
+|---|---|---|---|---|---|
+| Arch/Omarchy x64 (date) | — | — | AppImage — | — | — |
+| Ubuntu 24.04 LTS x64 | — | — | deb — / AppImage — | — | — |
+| Ubuntu 26.04 LTS x64 | — | — | deb — / AppImage — | — | — |
+| Debian 13 x64 | — | — | deb — / AppImage — | — | — |
+| Fedora 45 x64 | — | — | AppImage — | — | — |
+| Windows 11 26H2 x64 | blocked | blocked | NSIS blocked | — | — |
+| macOS 26 arm64 | blocked | blocked | copied DMG blocked | — | — |
+| macOS 27 arm64 | blocked | blocked | same DMG blocked | — | — |
+
+Record hosted Windows Server 2025 separately: CLI blocked, window blocked, NSIS blocked. Neither a container, a cross-build nor a waiver fills an installation cell.
