@@ -2,30 +2,71 @@
 
 Packdeck keeps one list of what it is made of. Each entry is a plugin with an id (`kind:name`), a kind, where it came from, whether it is on, its settings and whether it is locked. Parts of Packdeck are changed by applying a set of operations to this list, never by editing a file by hand.
 
-## Local code views
+## Local code plugins
 
-Only the Linux x64 desktop with the [verified worker](plugin-worker.md) can run these. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code.
+A local code plugin either shows a view of your skills or [switches one skill in an Agent's settings file](#settings-switches). Only the Linux x64 desktop with the [verified worker](plugin-worker.md) can run these. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code.
 
-1. In **Plugins → Local code views**, enter the absolute path of a plain local folder and press **Add view**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
+1. In **Plugins → Local code plugins**, enter the absolute path of a plain local folder and press **Add plugin**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
 2. Press **Review**. Check the source, version, ID, library, requested data and full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the view or approve a hook, server, Send, draft or settings edit.
-3. Choose **Open view** to run once. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
+3. For a view, choose **Open view** to run once. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
 4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit open. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
 
-The CLI uses the same library. `packdeck plugins list --kind view` includes local views. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant or run command exists.
+The CLI uses the same library. `packdeck plugins list --kind view` includes local code plugins of both kinds. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant or run command exists, so a switch can only be proposed and applied in the desktop.
 
 ### Package and data contract
 
-Use exactly two plain files with no links: `view.wasm` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)) and `manifest.json` (at most 4096 bytes). Use compact UTF-8 JSON in this exact order with no trailing newline:
+A view uses exactly two plain files with no links: `view.wasm` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)) and `manifest.json` (at most 4096 bytes). Use compact UTF-8 JSON in this exact order with no trailing newline:
 
 ```json
 {"schema":1,"id":"code:profile-groups","version":"1.0.0","point":"view","permissions":["skills:status"],"destination":"library"}
 ```
 
-Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local views. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, on Open.
+Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local code plugins. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, on Open.
 
-Input is a compact JSON object such as `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions. No routes, link parsers or harness changes in this contract.
+Input is a compact JSON object such as `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions. A view has no routes, link parsers or settings changes.
 
 Treat `.code-views` as private local state, not a portable backup. Approvals are separate from `plugins.json`, History, Undo and hook approvals. A missing, damaged, replaced or mismatched installation or permission cannot inherit a built-in default. A changed digest or scope needs a new review. This assumes a trusted desktop, OS and user account; it does not defend against someone controlling the account, its debugger or the entire disk.
+
+## Settings switches
+
+Some harnesses turn a skill on or off in their own settings file instead of by moving its folder. A switch plugin lets Packdeck make that one edit for an [Agent you added](#adding-an-agent). The Agent keeps its folder rules, name and logo, and adding, removing or using it needs no code.
+
+1. Add the plugin as above and press **Review**. The review names the Agent, the settings file, the field and the template. Type `yes` and press **Apply**. This writes nothing to the settings.
+2. Press **Choose skill**, then **Turn off** or **Turn on** beside one skill. The code runs once and Packdeck shows the affected lines as they are now and as they would be. Nothing is written yet.
+3. Press **Apply** to write them, then make the Agent load the change as the result tells you. **Cancel** writes nothing.
+
+### The target
+
+The package names an Agent and one of four templates. Packdeck derives the file from that Agent's registered folders: all of its own skill folders must sit directly in one folder below your home folder, and the settings file is in that folder. A plugin cannot name a file, a key or a path. Built-in harnesses, Packdeck's home, and folders shared with another Agent are refused.
+
+| Template | File | Recognised form |
+| --- | --- | --- |
+| `json-disabled-list` | `settings.json` | `"skills": { "disabled": ["name"] }` |
+| `json-boolean` | `settings.json` | `"skills": { "name": { "enabled": true } }` |
+| `toml-disabled-list` | `config.toml` | `[skills]` with `disabled = ["name"]` |
+| `toml-boolean` | `config.toml` | `[skills.name]` with `enabled = true` |
+
+The template must match what the harness really reads. Packdeck checks the shape of the file, not the harness. The list, or the skill's `enabled` key, must already exist: Packdeck never creates a file, a table or a field.
+
+Packdeck refuses a folder that holds both `settings.json` and `config.toml`; a linked, hard-linked or redirected file; a file over 256 KiB or not UTF-8; JSON with comments or a repeated key; and settings that mix the list and boolean forms. A skill whose folder is a link, whose name another of the Agent's skills shares, or whose name is not 1 to 64 letters, digits, dots, hyphens or underscores starting with a letter or digit is listed but cannot be switched. An Agent with more than 256 skills is refused.
+
+### What the code sees
+
+The second file is `harness.wasm` in place of `view.wasm`, with the same limits. The manifest is compact JSON in this order:
+
+```json
+{"schema":1,"id":"code:orbit-switches","version":"1.0.0","point":"harness","permissions":["skill:switch"],"destination":"agent:orbit","template":"json-disabled-list"}
+```
+
+The input is `{"skill":"…","current":true,"desired":false,"field":"member"}`: an opaque ID for this call, the current and wanted state, and `member` for a list or `boolean` for a key. The only accepted output is the matching change, `{"skill":"…","member":true}` to add the skill to the disabled list (`false` removes it) or `{"skill":"…","value":false}` to set the key, in that order. Anything else is refused and nothing changes. The code gets no skill name, path or file contents.
+
+### Apply, Undo and Restore
+
+Apply rechecks the permission, the Agent, the skill folder and the settings file under the library write lock, and refuses if any of them changed since the preview. It edits only that skill's entry and keeps the rest of the file, including comments and line endings. The yes covers one installation and one target: replacing the package or the settings folder, or changing the Agent's folders, needs a new review. Switching the Agent off refuses new switches.
+
+Each switch is one set in [History](#history-and-undo), and Packdeck records what it wrote in `harness-switches.json` in its home, up to 256 switches. **Undo** puts the file back as it was, and refuses if anything changed it since. **Restore** (`packdeck restore`) works through the recorded switches newest first. It puts an entry back only where it still holds what Packdeck wrote, keeps your later edits, and names anything it could not restore, which stays on record for another try. Neither needs the plugin, its permission or the Agent: you can remove all three first. Neither gives back a withdrawn yes.
+
+The Skills view and profiles do not read these settings, so a skill switched off here still shows as installed. A program that writes the settings at the very moment Packdeck replaces the file can lose its edit, so close the harness first. A write that is killed midway can leave a `.tmp` file beside the settings; it is safe to delete.
 
 ## The list
 

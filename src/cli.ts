@@ -391,7 +391,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
             views.push({ ...view, kind: "view", name: view.id, locked: false, settings: {} });
           }
         } catch (error) {
-          views.push({ kind: "view", name: "Local code views", enabled: false, locked: true, error: (error as Error).message });
+          views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
         }
       }
       emit([...records, ...views]);
