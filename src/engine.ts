@@ -1,3 +1,4 @@
+import { withdrawViews } from "./code-views.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -1219,7 +1220,20 @@ export function openEngine(options: EngineOptions) {
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     restore: () => {
       let trouble: string | null = null;
-      const notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      let stopping = "";
+      let withdrawal = "";
+      let notices: string[];
+      try {
+        notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
+          try { stopping = withdrawViews(options.home); }
+          catch (error) { withdrawal = (error as Error).message; }
+        });
+      } catch (error) {
+        if (withdrawal) throw new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
+        throw error;
+      }
+      if (withdrawal) throw new PackdeckError([withdrawal, ...notices, trouble].filter(Boolean).join(" "));
+      if (stopping) notices.push(stopping);
       return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
     },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
@@ -1257,10 +1271,10 @@ function record(write: () => unknown): void {
 const kept = (note: string) => note.startsWith("Packdeck kept ");
 const recoveryLine = (note: string) => (kept(note) ? note : `Packdeck finished an interrupted plugin write. ${note}`);
 function lockedFor(home: string) {
-  return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void): T => {
+  return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T => {
     let result: T;
     try {
-      result = withWriteLock(home, run, undefined, onRecoveryTrouble);
+      result = withWriteLock(home, run, undefined, onRecoveryTrouble, beforeRecovery);
     } catch (error) {
       const said = takeRecoveryNotes(home);
       if (said.length > 0 && error instanceof Error) error.message = `${error.message}. ${said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`)).join(". ")}`;

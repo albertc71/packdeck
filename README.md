@@ -128,6 +128,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 
 `packdeck restore`:
 
+- first withdraws every [local code view](docs/plugins.md#local-code-views) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
 - puts Packdeck's settings entries back;
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
@@ -237,6 +238,7 @@ packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
+packdeck plugins inspect|deny <code:id>
 packdeck plugins check|apply <file>
 packdeck plugins history
 packdeck plugins undo
@@ -245,6 +247,8 @@ packdeck parts allow <part-id>
 packdeck parts deny <part-id>
 packdeck restore
 ```
+
+For [local WebAssembly views](docs/plugins.md#local-code-views), only the Linux x64 desktop can approve and open code. The CLI can inspect, pause, resume or revoke it.
 
 Installed skills and status:
 
