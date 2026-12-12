@@ -63,7 +63,8 @@ const layouts = {
   },
 };
 
-// The X connection setup's first reply byte: 1 is success, 0 is refusal.
+// An X connection setup: reply settles on the first reply byte, 1 for success and 0 for refusal, and the connection stays
+// open until close.
 function setup(socket, cookie) {
   const name = Buffer.from(cookie ? "MIT-MAGIC-COOKIE-1" : "");
   const data = cookie ?? Buffer.alloc(0);
@@ -73,11 +74,13 @@ function setup(socket, cookie) {
   head.writeUInt16LE(11, 2);
   head.writeUInt16LE(name.length, 6);
   head.writeUInt16LE(data.length, 8);
-  return new Promise((resolve, reject) => {
-    const connection = net.createConnection(socket, () => connection.write(Buffer.concat([head, padded(name), padded(data)])));
-    connection.once("data", (reply) => { connection.destroy(); resolve(reply[0]); });
+  const connection = net.createConnection(socket, () => connection.write(Buffer.concat([head, padded(name), padded(data)])));
+  const reply = new Promise((resolve, reject) => {
+    connection.once("data", (bytes) => resolve(bytes[0]));
     connection.once("error", reject);
+    connection.once("close", () => reject(new Error("closed before replying")));
   });
+  return { reply, close: () => connection.destroy() };
 }
 
 // The cookie libxcb would send for a display given as a socket path, which it looks up as display 0 on this host.
@@ -101,9 +104,15 @@ if (mode === "probe") {
   const cookie = cookieFor(process.env.XAUTHORITY);
   const display = process.env.DISPLAY;
   // A display that cannot be reached reports why in place of a reply byte, so the names seen still reach the test.
-  const reply = (key) => setup(display, key).catch((error) => error.code ?? String(error));
-  const admitted = cookie ? await reply(cookie) : "no cookie for a socket path display";
-  const without = await reply();
+  const why = (error) => error.code ?? error.message;
+  // The admitted client stays connected while the other one tries: an X server resets once its last client leaves, and
+  // drops a connection that arrives during the reset.
+  const admittedClient = cookie ? setup(display, cookie) : undefined;
+  const admitted = admittedClient ? await admittedClient.reply.catch(why) : "no cookie for a socket path display";
+  const refusedClient = setup(display);
+  const without = await refusedClient.reply.catch(why);
+  admittedClient?.close();
+  refusedClient.close();
   console.log(JSON.stringify({ during, display, testDisplay: process.env.PACKDECK_TEST_DISPLAY, admitted, without }));
 } else if (mode === "case") {
   const [first, second, launcher] = rest;
