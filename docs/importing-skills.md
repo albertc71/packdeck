@@ -50,7 +50,7 @@ packdeck stage import <link> --source code:<name>
 packdeck stage import <link> --source code:<name> --destination <value>
 ```
 
-The first prints the source, any pin and the value that fetches it; nothing is fetched yet. The download keeps every safeguard below, and every redirect and Git connection must stay on the declared host. The parser's approval and the switch for that kind of link are checked again as each lookup, request and connection starts and before the draft is kept; taking either back stops the import. The result is an ordinary draft for you to check and Save. A link given to a parser has no query, no part after `#` and no credential, and nothing imported is run.
+The first prints the source, any pin and the value that fetches it; nothing is fetched yet. The download keeps every safeguard below, and every redirect and Git connection must stay on the declared host. The parser's approval and the switch for that kind of link are checked again as each lookup, request and connection starts and before the draft is kept. Taking the parser's approval back stops the import. The switch is read only at those points: switched off it stops the next one, but switched off and on again between two of them it does not stop a download already under way. The result is an ordinary draft for you to check and Save. A link given to a parser has no query, no part after `#` and no credential, percent-encoded or not, and its host is not a private name such as one without a dot; the source a parser names meets the same rules. Nothing imported is run.
 
 ## A draft's version
 

@@ -81,6 +81,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const request = engine.draftRequest(id, text, { fix, review });
     const route = rest.includes("--route") ? required(flag(rest, "--route"), "--route needs a code:name") : undefined;
     const chosen = route === undefined ? undefined : await engine.routeChoice(id, { route, text, fix, review });
+    if (chosen && chosen.request !== (request as { sha256?: string }).sha256) throw new PackdeckError("the request changed while the route chose; run packdeck request again");
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
       const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };

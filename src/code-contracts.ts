@@ -1,5 +1,6 @@
 // What a code route and a link source parser are given and may answer. Neither guest performs anything: each answer
 // is checked here, then Packdeck makes the one call itself under the same approval.
+import net from "node:net";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -31,6 +32,13 @@ export function purposeOf(promptId: string): Purpose {
   throw new PackdeckError("A code route takes only build, fix, review and mix requests");
 }
 
+// A provider may answer as a dated release of the chosen model, and Claude Code resolves a family name to a version.
+export function answersAs(chosen: string, answered: string): boolean {
+  const name = answered.replace(/\[1m\]$/, "");
+  if (name === chosen || (name.startsWith(chosen) && /^-(?:\d{8}|\d{4}-\d{2}-\d{2})$/.test(name.slice(chosen.length)))) return true;
+  return /^(?:opus|sonnet|haiku|fable)$/.test(chosen) && new RegExp(`^claude-(?:\\d+-)*${chosen}(?:-\\d+)*$`).test(name);
+}
+
 // The digest a person's Send or fetch carries: anything shown that changes gives another one.
 export function binding(parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex");
@@ -52,11 +60,26 @@ export function chooseRoute(plugins: CodePlugins, id: string, purpose: Purpose, 
   });
 }
 
+// What a parser is given or names goes further than a fetch's address check: the guest reads it, and a person reads
+// the destination. checkLink knows only some names a network answers for itself, and an encoded credential passes a
+// scan of the encoded text.
+function assertDisclosable(url: URL, what: string): void {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!net.isIP(host) && (!host.includes(".") || host.endsWith(".") || host.endsWith(".home.arpa"))) throw new PackdeckError("private and loopback addresses are refused");
+  let text = url.href;
+  for (;;) {
+    assertNoCredential(text, what);
+    const decoded = text.replace(/%([0-9a-f]{2})/gi, (_, byte) => String.fromCharCode(parseInt(byte, 16)));
+    if (decoded === text) return;
+    text = decoded;
+  }
+}
+
 export function publicLink(value: unknown): string {
   if (typeof value !== "string" || value.length > 2048) throw new PackdeckError("enter a public https link");
   const url = checkLink(value.trim());
   if (url.search || url.hash) throw new PackdeckError("a link for a source parser has no query and no part after #");
-  assertNoCredential(url.href, "the link");
+  assertDisclosable(url, "the link");
   return url.href;
 }
 
@@ -79,7 +102,7 @@ function sourceAnswer(value: object, host: string): { source: string; pin: strin
   if (!source.startsWith("https://")) throw refuse("answered with a source that is not an https link");
   const url = checkLink(source);
   if (url.hostname !== host || url.port || url.search || url.hash) throw refuse(`may name only plain links on ${host}`);
-  assertNoCredential(url.href, "the parser's source");
+  assertDisclosable(url, "the parser's source");
   const parsed = parseLink(url.href);
   if (parsed.kind === "marketplace" || parsed.kind === "skills-sh") throw refuse("may not name a marketplace or a catalog page");
   if (pin !== undefined) {

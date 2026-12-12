@@ -100,7 +100,7 @@ export interface ClaudeState {
 // with Anthropic as the provider; an API key or a cloud provider is no plan, and there is no paid fallback.
 // Aborting the signal ends the check's program and rejects with the signal's reason; the check's own time limit
 // leaves the route off instead. A check whose stop Packdeck could not confirm rejects with StopNotConfirmed.
-export async function claudeState(program: ClaudeProgram | null | undefined, signal?: AbortSignal): Promise<ClaudeState> {
+export async function claudeState(program: ClaudeProgram | null | undefined, signal?: AbortSignal, dispatch: <T>(start: () => T) => T = (start) => start()): Promise<ClaudeState> {
   const off = (note: string): ClaudeState => ({ state: "off", account: null, note });
   if (!program) return off(NOT_FOUND);
   signal?.throwIfAborted();
@@ -108,7 +108,7 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
   const timer = setTimeout(() => timeout.abort(new PackdeckError(`Claude Code did not answer within ${CHECK_TIMEOUT_MS / 1000} seconds`)), CHECK_TIMEOUT_MS);
   const limits = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   try {
-    return await inScratch((cwd) => checkProgram(program, cwd, limits, off));
+    return await inScratch((cwd) => checkProgram(program, cwd, limits, off, dispatch));
   } catch (error) {
     if (error instanceof StopNotConfirmed) throw error;
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled");
@@ -120,8 +120,9 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
   }
 }
 
-async function checkProgram(program: ClaudeProgram, cwd: string, signal: AbortSignal, off: (note: string) => ClaudeState): Promise<ClaudeState> {
-  const help = await runProgram(program, ["--help"], { cwd, stdin: "", signal, stdoutLimit: CHECK_OUTPUT_BYTES });
+async function checkProgram(program: ClaudeProgram, cwd: string, signal: AbortSignal, off: (note: string) => ClaudeState, dispatch: <T>(start: () => T) => T): Promise<ClaudeState> {
+  const run = (args: string[]) => dispatch(() => runProgram(program, args, { cwd, stdin: "", signal, stdoutLimit: CHECK_OUTPUT_BYTES }));
+  const help = await run(["--help"]);
   if (help.code !== 0) return off(`Claude Code did not start (exit code ${help.code})`);
   // A flag counts only where the help defines it, at the start of an option line; the descriptions of other
   // options also name --tools.
@@ -129,7 +130,7 @@ async function checkProgram(program: ClaudeProgram, cwd: string, signal: AbortSi
   if (missing.length > 0) return off(`this Claude Code has no ${missing.join(", ")}, which a Send with tools off needs; update Claude Code`);
   // Asked with the same isolation as a Send: otherwise the Claude home's settings could name an API key helper or
   // a cloud provider, and the answer would describe a sign-in the Send never uses.
-  const status = await runProgram(program, ["--setting-sources", "", "--strict-mcp-config", "auth", "status", "--json"], { cwd, stdin: "", signal, stdoutLimit: CHECK_OUTPUT_BYTES });
+  const status = await run(["--setting-sources", "", "--strict-mcp-config", "auth", "status", "--json"]);
   let parsed: Record<string, unknown> | null = null;
   try {
     const value = JSON.parse(status.stdout);

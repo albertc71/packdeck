@@ -124,7 +124,7 @@ export function createRunner(options: RunnerOptions) {
           send: async (spec) => {
             // The route is checked inside the Send's limits, so its cancel and time limit reach the check too.
             const reply = await withLimits(spec, async (signal) => {
-              const claude = await claudeState(program, signal);
+              const claude = await claudeState(program, signal, spec.dispatch);
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
               await spec.beforeCall?.(signal);
               signal.throwIfAborted();
@@ -176,7 +176,7 @@ function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoint
 async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, signal: AbortSignal, now?: () => number): Promise<SendResult> {
   const model = spec.model ?? DEFAULT_MODELS[route];
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
-  const account = await freshAccount(store, route, { endpoints, signal, now });
+  const account = await freshAccount(store, route, { endpoints, signal, now, dispatch: spec.dispatch });
   await spec.beforeCall?.(signal);
   signal.throwIfAborted();
   const headers: Record<string, string> = {
