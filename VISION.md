@@ -10,19 +10,22 @@ It owns exactly one thing: switching agent skills and plugins on one computer, a
 Packdeck edits only the entries it added to an agent's settings, and it reads a settings file again just before it writes.
 A file or folder that someone edited by hand is left as it is and named, never overwritten or removed.
 Packdeck does not edit the text of a skill file a person already has; where an agent has no settings switch, it moves the whole folder to quarantine and records the move.
+For Cursor, Packdeck switches a skill through Cursor's own settings file, under the same ownership rule.
 Packdeck removes a duplicate skill copy only after it shows that copy to the person, and never silently.
 Restore puts back the exact bytes of a settings file that held nothing else, and it undoes only Packdeck's own items.
 
-## Code runs only on a typed yes for its exact bytes
+## Code runs only on a yes for its exact bytes
 
 A hook or tool server runs only after a person gives a yes for its exact config and files, typed for each part or given by one press on a pack's full list shown on screen, and a changed file needs a new yes.
-A pack part is refused when it starts through a package runner, a program that downloads code, or a wrapper such as env or cmd, unless the person has turned package runners on in settings; the yes still binds its exact bytes.
+A pack part is refused when it starts through a program that downloads code, or through a wrapper such as env or cmd.
+A pack part that starts through a package runner is refused unless the person has turned package runners on in settings; the yes still binds its exact bytes.
 An interpreter runs only a script inside the pack, and a file outside the pack is refused.
 A local code view runs only in the isolated Linux worker, and on macOS only once that worker is verified there, after a person reviews its full SHA-256 and types yes.
+Hooks, yes prompts and restore paths stay visible to every person and are never hidden to simplify the app.
 
 ## Nothing leaves the computer unless the person chooses it
 
-Packdeck sends a request to an agent only when a person presses Send on the request they can read, or when the person has turned on an automatic safety check in settings.
+Packdeck sends a request to an agent only when a person presses Send on the request they can read, or, for the safety check alone, when the person has turned that automatic check on in settings.
 A person may sync profiles to a second computer; approvals and history stay on each computer and are never synced.
 
 ## Failures are named, never guessed
