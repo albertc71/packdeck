@@ -1,4 +1,5 @@
 import { withdrawViews } from "./code-views.ts";
+import { restoreSwitches } from "./harness-switch.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -1660,14 +1661,18 @@ export function openEngine(options: EngineOptions) {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
-      const { notices, profiles, version } = restore(options.home, (settings) => {
+      // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
+      const switched = restoreSwitches(options.home);
+      const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
           const { homes, all } = registry(base.homes);
           current = { ...options, homes, allowRoots: [...base.allowRoots, ...all.filter((root) => root.manifest).map((root) => root.path)] };
         }
         return current;
-      });
+      }), switched);
+      const { profiles, version } = cleaned;
+      const notices = [...switched, ...cleaned.notices];
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
       try {
         // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
@@ -1764,6 +1769,15 @@ export function openEngine(options: EngineOptions) {
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
   };
+}
+
+// A refusal after the harness switches still says what Restore could not put back there.
+function restored<T>(run: () => T, said: string[]): T {
+  try { return run(); }
+  catch (error) {
+    if (said.length > 0 && error instanceof Error) error.message += `; ${said.join("; ")}`;
+    throw error;
+  }
 }
 
 function record(write: () => unknown): void {
