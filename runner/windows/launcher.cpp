@@ -1,6 +1,11 @@
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
 #include <windows.h>
 #include <userenv.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <objbase.h>
+#pragma comment(lib, "crypt32.lib")
 #include <string>
 #include <vector>
 #pragma comment(lib, "userenv.lib")
@@ -20,17 +25,73 @@ static bool restricted(HANDLE token, PSID expected) {
     return sid && EqualSid(sid, expected);
 }
 
-// This broker and the LPAC worker are the same pinned executable. No process
-// receives a module until the suspended child's token and job have been checked.
+// Keep the broker image pinned against replacement and require the suspended
+// process image to have the same file identity, not merely the same path.
+static HANDLE image(HANDLE process, wchar_t *path, FILE_ID_INFO &id) {
+    DWORD size = 32768;
+    if (!QueryFullProcessImageNameW(process, 0, path, &size)) return INVALID_HANDLE_VALUE;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id))) return INVALID_HANDLE_VALUE;
+    return file;
+}
+
+static bool pinned(HANDLE file, const wchar_t *expected) {
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > (32 << 20)) return false;
+    std::vector<BYTE> bytes(size.LowPart);
+    BYTE digest[32];
+    DWORD count, length = sizeof(digest);
+    if (!ReadFile(file, bytes.data(), size.LowPart, &count, nullptr) || count != size.LowPart ||
+        !CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, nullptr, bytes.data(), count, digest, &length)) return false;
+    wchar_t hex[65];
+    for (int i = 0; i < 32; ++i) swprintf_s(hex + 2*i, 3, L"%02x", digest[i]);
+    return !wcscmp(hex, expected);
+}
+
+// The native validation build probes a disposable, known-readable file, not
+// a guest-supplied path. This mode never enters the interpreter.
+static int probe(const wchar_t *canary) {
+    HANDLE file = CreateFileW(canary, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED) return 71;
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 71;
+    if (socket(AF_INET, SOCK_STREAM, 0) != INVALID_SOCKET || WSAGetLastError() != WSAEACCES) return 71;
+    wchar_t exe[32768], command[] = L"packdeck-worker";
+    STARTUPINFOW start{};
+    PROCESS_INFORMATION child{};
+    start.cb = sizeof(start);
+    if (!GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe)) ||
+        CreateProcessW(exe, command, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &start, &child)) return 71;
+    return GetLastError() == ERROR_ACCESS_DENIED ? 0 : 71;
+}
+
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 70;
+    if (argc != 3 && argc != 4) return 70;
     PSID sid = nullptr;
-    if (FAILED(DeriveAppContainerSidFromAppContainerName(L"Packdeck.IsolatedWorker.v1", &sid))) return 70;
     if (!wcscmp(argv[1], L"worker")) {
         BOOL inJob = FALSE;
-        if (!restricted(GetCurrentProcessToken(), sid) || !IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 70;
-        return packdeck_stdio();
+        if (FAILED(DeriveAppContainerSidFromAppContainerName(argv[2], &sid)) ||
+            !restricted(GetCurrentProcessToken(), sid) || !IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 70;
+        return argc == 4 ? probe(argv[3]) : packdeck_stdio();
     }
+    HANDLE lease = CreateMutexW(nullptr, TRUE, L"Local\\Packdeck.Worker.v1");
+    if (!lease || GetLastError() == ERROR_ALREADY_EXISTS) return 70;
+    GUID guid;
+    wchar_t nonce[40];
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, nonce, ARRAYSIZE(nonce))) return 70;
+    auto identity = std::wstring(L"Packdeck.Worker.") + std::wstring(nonce + 1, 36);
+    if (FAILED(DeriveAppContainerSidFromAppContainerName(identity.c_str(), &sid))) return 70;
+    auto command = std::wstring(L"packdeck-worker worker ") + identity;
+    if (argc == 4) {
+        if (wcschr(argv[3], L'"')) return 70;
+        command += std::wstring(L" \"") + argv[3] + L"\"";
+    }
+    wchar_t exe[32768], loaded[32768];
+    FILE_ID_INFO original{}, actual{};
+    HANDLE file = image(GetCurrentProcess(), exe, original);
+    if (file == INVALID_HANDLE_VALUE || !pinned(file, argv[2])) return 70;
+    ULONGLONG deadline = GetTickCount64() + 2000;
     HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, wcstoul(argv[1], nullptr, 10));
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -61,20 +122,28 @@ int wmain(int argc, wchar_t** argv) {
     start.StartupInfo.hStdInput = pipes[0];
     start.StartupInfo.hStdOutput = pipes[1];
     start.lpAttributeList = attrs;
-    wchar_t exe[32768], cwd[MAX_PATH], env[2] = {}, command[] = L"packdeck-worker worker";
-    DWORD n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    wchar_t cwd[MAX_PATH], env[2] = {};
     UINT c = GetSystemDirectoryW(cwd, ARRAYSIZE(cwd));
     PROCESS_INFORMATION child{};
-    if (!n || n >= ARRAYSIZE(exe) || !c || c >= ARRAYSIZE(cwd) ||
-        !CreateProcessW(exe, command, nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW |
+    if (!c || c >= ARRAYSIZE(cwd) ||
+        !CreateProcessW(exe, command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW |
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, env, cwd, &start.StartupInfo, &child)) return 70;
     HANDLE token;
     BOOL member = FALSE;
-    if (!OpenProcessToken(child.hProcess, TOKEN_QUERY, &token) || !restricted(token, sid) ||
+    if (image(child.hProcess, loaded, actual) == INVALID_HANDLE_VALUE || memcmp(&original, &actual, sizeof(actual)) ||
+        !OpenProcessToken(child.hProcess, TOKEN_QUERY, &token) || !restricted(token, sid) ||
         !IsProcessInJob(child.hProcess, job, &member) || !member || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT ||
         ResumeThread(child.hThread) != 1) return 70;
     HANDLE watch[] = {parent, child.hProcess};
-    DWORD code;
-    if (WaitForMultipleObjects(2, watch, FALSE, 2000) != WAIT_OBJECT_0 + 1 || !GetExitCodeProcess(child.hProcess, &code)) return 70;
-    return code == 0 ? 0 : 72;
+    while (GetTickCount64() < deadline) {
+        DWORD result = WaitForMultipleObjects(2, watch, FALSE, 10);
+        if (result == WAIT_OBJECT_0 + 1) {
+            DWORD code;
+            if (!GetExitCodeProcess(child.hProcess, &code)) return 70;
+            return code == 0 ? 0 : 72;
+        }
+        DWORD state;
+        if (result != WAIT_TIMEOUT || !GetNamedPipeHandleStateW(pipes[1], &state, nullptr, nullptr, nullptr, nullptr, 0)) return 70;
+    }
+    return 70;
 }

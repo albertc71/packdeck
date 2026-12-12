@@ -4,6 +4,12 @@
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <sandbox.h>
+#include <sys/socket.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <crt_externs.h>
+#include "deadline.h"
 
 extern size_t packdeck_request(const void *, size_t, void *);
 static atomic_bool connected;
@@ -21,14 +27,35 @@ static bool confined(void) {
     CFRelease(code);
     struct rlimit memory = {192 << 20, 192 << 20};
     struct rlimit core = {0, 0};
-    return exact && !setrlimit(RLIMIT_AS, &memory) && !setrlimit(RLIMIT_CORE, &core);
+    if (!exact || setrlimit(RLIMIT_AS, &memory) || setrlimit(RLIMIT_CORE, &core)) return false;
+    char **environment = *_NSGetEnviron();
+    while (environment && *environment) {
+        char *name = strdup(*environment);
+        char *split = name ? strchr(name, '=') : NULL;
+        if (!split) return false;
+        *split = 0;
+        if (unsetenv(name)) return false;
+        free(name);
+        environment = *_NSGetEnviron();
+    }
+    // App Sandbox by itself still grants access to a persistent container.
+    // If a second, computation-only sandbox cannot be installed, refuse.
+    return sandbox_init(kSBXProfilePureComputation, SANDBOX_NAMED, NULL) == 0;
+}
+
+static bool denied(const char *canary) {
+    if (open(canary, O_RDONLY) != -1 || (errno != EACCES && errno != EPERM)) return false;
+    if (socket(AF_INET, SOCK_STREAM, 0) != -1 || (errno != EPERM && errno != EACCES)) return false;
+    pid_t pid = fork();
+    if (!pid) _exit(71);
+    return pid < 0 && (errno == EPERM || errno == EACCES);
 }
 
 int main(void) {
-    if (!confined()) return 70;
+    if (!deadline()) return 70;
     xpc_main(^(xpc_connection_t peer) {
         if (atomic_exchange(&connected, true) || xpc_connection_get_euid(peer) != geteuid()) _exit(70);
-        alarm(2);
+        if (xpc_connection_set_peer_team_identity_requirement(peer, "dev.packdeck.worker-client") != 0 || !confined()) _exit(70);
         xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
             if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) _exit(70);
             xpc_object_t reply = xpc_dictionary_create_reply(event);
@@ -40,6 +67,14 @@ int main(void) {
                 return;
             }
             if (step != 1) _exit(70);
+            const char *canary = xpc_dictionary_get_string(event, "canary");
+            if (canary) {
+                if (!denied(canary)) _exit(71);
+                xpc_dictionary_set_data(reply, "result", "PDOK", 4);
+                xpc_connection_send_message(peer, reply);
+                xpc_connection_send_barrier(peer, ^{ _exit(0); });
+                return;
+            }
             size_t len = 0;
             const void *data = xpc_dictionary_get_data(event, "request", &len);
             if (!data || !len || len > (5 << 20) + (256 << 10) + 8) _exit(70);
