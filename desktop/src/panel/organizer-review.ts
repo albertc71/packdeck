@@ -2,7 +2,7 @@ import type { State } from "./panel-state"
 
 export type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
-export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; replyWarning?: string; sendable: string[]; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
+export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; replyWarning?: string; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
 export type OrganizerSelections = Record<string, { reply: string; picked: string[] }>
 
 type Batch = Pick<OrganizerRequest, "sha256" | "snapshot" | "page">

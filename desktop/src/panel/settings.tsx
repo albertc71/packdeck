@@ -272,7 +272,7 @@ export function Settings() {
         <section ref={restore} className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Restore the settings Packdeck changed, turn off profiles, reset skill switches and return quarantined folders. This also removes hooks and tool servers from generated plugins and clears their approvals. Your library stays intact.">
+            <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved AI Studio copies. It turns profiles off, restores quarantined folders, takes hooks and tool servers out of generated plugins, forgets every yes given to them and puts back the settings Packdeck changed. Packdeck reports any Codex skill settings it cannot verify and leaves them for a later retry. Your library stays.">
               {state.confirmRestore ? (
                 <>
                   <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>

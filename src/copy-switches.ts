@@ -1,6 +1,6 @@
 import type { HarnessId, SkillSwitch } from "./types.ts";
 
-export const COPY_HARNESSES = ["claude", "codex", "antigravity"] as const;
+export const COPY_HARNESSES = ["claude", "codex", "antigravity", "grok"] as const;
 type CopyHarness = typeof COPY_HARNESSES[number];
 type CopyPack = { id: string; disabledOnSave?: string[] };
 

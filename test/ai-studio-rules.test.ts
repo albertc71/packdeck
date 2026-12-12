@@ -87,18 +87,18 @@ test("a revise reply writes a file only inside a skill folder the request showed
 // PACK-233: Antigravity is excluded even when stale route data says it is ready; the other routes retain their rules.
 // Bound: every built-in prompt, draft kind, route state and last route (or none).
 test("Send excludes Antigravity for every request and route state", () => {
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send"];
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize"];
   const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
   const states = ["ready", "off", "not set up"];
   let cases = 0;
   for (const prompt of prompts) {
-    for (const draft of ["build", "import", "mix"]) {
+    for (const draft of ["build", "import", "mix", "converse", "organize"]) {
       const current = sendableAgents({ prompt, draft });
       assert.ok(!current.includes("antigravity"));
-      const sendable = prompt === "revise" ? current : [...current, "antigravity"];
+      const sendable = [...current, "antigravity"];
       for (let mask = 0; mask < states.length ** agents.length; mask++) {
         const routes = agents.map(([agent, label, route], i) => ({ agent, label, route, state: states[Math.floor(mask / states.length ** i) % states.length], model: null }));
-        const allowed = (agent: string) => prompt !== "revise" && agent !== "antigravity";
+        const allowed = (agent: string) => agent !== "antigravity";
         const ready = routes.filter((r) => r.state === "ready" && allowed(r.agent));
         for (const last of [undefined, ...agents.map(([, , route]) => route)]) {
           const offered = sendRoutes({ ask: {}, sendable }, routes, last ? [last] : []);

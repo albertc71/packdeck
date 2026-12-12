@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -23,8 +23,9 @@ import {
   tagBadgeClass,
   type HarnessId,
 } from "./model"
-import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { usePanel, viewOn, type InspectorTab } from "./panel-state"
+import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -125,6 +126,7 @@ export function Reader() {
     const timer = window.setTimeout(() => setCopyResult(null), 2000)
     return () => window.clearTimeout(timer)
   }, [copyStatus, copyResult])
+  const [copyName, setCopyName] = React.useState("")
 
   if (!r) return null
 
@@ -215,7 +217,7 @@ export function Reader() {
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
-            {r.draft ? null : (
+            {r.draft || !viewOn(state.data, "studio") ? null : (
               <>
                 <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve")}>
                   <SparklesIcon data-icon="inline-start" />Improve with AI

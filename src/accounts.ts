@@ -32,6 +32,7 @@ export interface AccountSummary {
 }
 
 export const LOCK_WAIT_MS = 60_000;
+export const CHECK_TIMEOUT_MS = 60_000;
 const LOCK_POLL_MS = 50;
 
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
@@ -812,7 +813,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       return { seen, verify, refreshScanHome };
     }
 
-    async function present(names?: string[], signal?: AbortSignal) {
+    async function present(names: string[], signal?: AbortSignal) {
       try {
         assertPlainFolder();
         assertPlain();
@@ -822,7 +823,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         if (plainStat(home)) return { found: [] as string[], ...await inspect([parents[0]], signal) };
         return { found: [] as string[], seen: new Map<string, fs.BigIntStats>(), verify: () => {}, refreshScanHome: () => undefined };
       }
-      const found = (names ?? fs.readdirSync(folder).filter((file) => file.endsWith(".json"))).filter((file) => {
+      const found = names.filter((file) => {
         try {
           if (!fs.lstatSync(path.join(folder, file)).isFile()) throw new PackdeckError(`${whatFile(file)} is not a plain file; remove it`);
           return true;
@@ -889,7 +890,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         return prefixes;
       },
       async read(names, signal) {
-        const { found, seen, verify } = await present(names, signal);
+        const selected = names ?? await namesUpTo((file) => file.endsWith(".json"), Infinity, signal);
+        const { found, seen, verify } = await present(selected, signal);
         const texts = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => ({ name: file, text: fs.readFileSync(fd, "utf8") })));
         throwIfCancelled(signal);
         verify();

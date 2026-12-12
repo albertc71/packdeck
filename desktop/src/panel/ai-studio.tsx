@@ -16,7 +16,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
-import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
+import { usePanel, type Compose, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, type SendRoute } from "./send-rule"
 import { DiffCard } from "./improve-diff"
@@ -45,7 +45,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
 // current folder is not one: the engine's process has no folder the person chose.
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
-type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; revision?: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
   // What the request was rendered from and the agents a Send may take it to; a request kept before Send has neither.
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
@@ -149,29 +149,26 @@ function Composer() {
     }
   }
   const building = mode === "build-skill" || mode === "build-plugin"
-  if (mode === "organize" || mode === "ask") {
-    return (
-      <div className="flex max-w-[760px] flex-col gap-3.5">
-        <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
-          {COMPOSE.map(([id, label, Icon]) => (
-            <Button key={id} type="button" variant={mode === id ? "secondary" : "outline"} size="sm" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
-              <Icon data-icon="inline-start" />{label}
-            </Button>
-          ))}
-        </div>
-        {mode === "ask" ? <Ask /> : <Organizer />}
-      </div>
-    )
-  }
-  return (
-    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
-      <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
+  const modes = (
+    <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
         {COMPOSE.filter(([id]) => id !== "mix" || mixOn).map(([id, label, Icon]) => (
           <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
       </div>
+  )
+  if (mode === "organize" || mode === "ask") {
+    return (
+      <div className="flex max-w-[760px] flex-col gap-3.5">
+        {modes}
+        {mode === "ask" ? <Ask /> : <Organizer />}
+      </div>
+    )
+  }
+  return (
+    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
+      {modes}
       {mode === "review" ? (
         <label className="flex flex-col gap-1.5 text-xs font-medium">
           Link or folder
@@ -371,10 +368,6 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
   const setReply = (text: string) => setPasted({ key: pasteKey, text })
   const sendable = Boolean(message.ask && message.sendable?.length)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
-  // A retired last route requires an explicit new choice rather than selecting a replacement.
-  const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route
-  const offered = sendRoutes(message, state.routes, lastRoute)
-  const menu = sendMenu(message, state.routes, lastRoute)
   const sending = state.sending[id]
   const send = (route: SendRoute) => void actions.send(id, message, route).then((checked) => { if (checked) onChecked() })
   const copy = async () => {
@@ -396,26 +389,8 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
         <Badge variant="secondary" className="font-mono text-[10.5px]">{`${message.prompt.id} v${message.prompt.version}`}</Badge>
         <span className="text-xs text-muted-foreground">{bytes(message.bytes)}</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
-          {offered.length && !sending ? (
-            <ButtonGroup aria-label="Send">
-              {lastRoute !== "antigravity" ? <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button> : null}
-              <DropdownMenu>
-                <DropdownMenuTrigger render={<Button size="sm" aria-label={lastRoute === "antigravity" ? "Choose a Send route" : "Other ways to send"} className="px-1.5" />}>{lastRoute === "antigravity" ? "Choose a Send route" : <ChevronDownIcon />}</DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-64">
-                  {menu.map((r) => (
-                    <DropdownMenuItem key={r.agent} disabled={r.status !== "ready"} onClick={() => send(r)} className="flex-col items-start gap-0">
-                      <span>{`Send to ${r.label}`}</span>
-                      <span className="text-xs text-muted-foreground">{menuState(r)}</span>
-                    </DropdownMenuItem>
-                  ))}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => void copy()}><CopyIcon />Copy prompt instead</DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </ButtonGroup>
-          ) : null}
-          <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+          <SendControls message={message} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
+            sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} />
         </div>
       </div>
       {progress}

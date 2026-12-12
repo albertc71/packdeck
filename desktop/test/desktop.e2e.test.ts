@@ -1877,7 +1877,8 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   const root = scratchRoot(t);
   const replyFile = path.join(root, "organizer-answer.json");
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
-  programStandIns(root, env).claude("signed-in");
+  programStandIns(root).claude("signed-in");
+  fs.appendFileSync(path.join(programFolder(root), "claude.env"), `CLAUDE_STAND_IN_REPLY_FILE=${windows ? replyFile : shellQuote(replyFile)}\n`);
   const installed = path.join(env.PACKDECK_CLAUDE_SKILLS!, "ub-mode", "SKILL.md");
   const duplicate = path.join(env.PACKDECK_CODEX_SKILLS!, "ub-mode", "SKILL.md");
   fs.mkdirSync(path.dirname(duplicate), { recursive: true });
@@ -1909,7 +1910,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   await pick(app.page).waitFor();
   assert.equal(await pick(app.page).getAttribute("aria-checked"), "true");
   await view.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
-  await quitWithin(app, await mainPid(app), 60_000);
+  await quit(t, app);
 
   const restarted = await launch(root, env);
   const restored = await open(restarted.page);

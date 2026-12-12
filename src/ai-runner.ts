@@ -11,7 +11,6 @@ export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
 export function sendableAgents(purpose: SendPurpose): AgentId[] {
-  if (purpose.prompt === "revise") return [];
   return AGENTS.filter((agent) => agent !== "antigravity");
 }
 
@@ -40,7 +39,7 @@ export interface SendSpec {
   signal?: AbortSignal;
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
-  beforeCall?: () => void;
+  beforeCall?: (signal: AbortSignal) => void | Promise<void>;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
