@@ -2031,7 +2031,8 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
   engine.confirmDraft(imported.id);
   const grokOff = () => engine.plugins.off().includes("route:grok");
-  const { page } = await launch(root, env);
+  const app = await launch(root, env);
+  const { page } = app;
   const dock = page.locator('[aria-label="Ask Packdeck dock"]');
   const card = dock.locator('[data-testid="ask-change-card"]');
   const size = page.viewportSize() ?? { width: 1180, height: 760 };
@@ -2103,6 +2104,18 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   await page.keyboard.press("Control+j");
   await dock.waitFor({ state: "detached" });
 
+  // Ctrl+J does nothing while a confirmation is open.
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Turn off all skills");
+  await page.getByRole("option", { name: /Turn off all skills/ }).click();
+  const confirmation = page.getByRole("dialog", { name: "Turn off all skills?" });
+  await confirmation.waitFor();
+  await page.keyboard.press("Control+j");
+  await idle(page);
+  assert.equal(await dock.count(), 0, "Ctrl+J does nothing while a confirmation is open");
+  await confirmation.getByRole("button", { name: "Cancel" }).click();
+  await confirmation.waitFor({ state: "detached" });
+
   // Settings' Talk panel moves Ask Packdeck into an AI Studio thread.
   await tab(page, "Settings");
   await idle(page);
@@ -2116,6 +2129,24 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   assert.equal(await dock.count(), 0);
   await idle(page);
   await sweep("ask-studio-thread");
+
+  // After a restart the Talk panel choice stays, and the conversation shows each answer and what became of its set.
+  await quit(t, app);
+  assert.equal(engineFromEnv(env).status().askPanel, "studio");
+  const reopened = await launch(root, env);
+  await tab(reopened.page, "Library");
+  await reopened.page.keyboard.press("Control+j");
+  const kept = reopened.page.locator('#content [aria-label="Ask Packdeck"]');
+  await kept.waitFor();
+  assert.equal(await reopened.page.locator('[aria-label="Ask Packdeck dock"]').count(), 0);
+  await kept.getByLabel("Choose a conversation").selectOption({ index: 1 });
+  const cards = kept.locator('[data-testid="ask-change-card"]');
+  await cards.nth(1).waitFor();
+  assert.match(await cards.nth(0).innerText(), /Applied, then undone/);
+  assert.match(await cards.nth(1).locator('[aria-label="Checks"]').innerText(), /Refused: operation 1: core:library is locked/);
+  assert.equal(grokOff(), false);
+  await idle(reopened.page);
+  await shot(reopened.page, "ask-restart-thread");
 });
 
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
