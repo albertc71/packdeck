@@ -361,7 +361,13 @@ export function openEngine(options: EngineOptions) {
   const checkPlan = (set: Parameters<typeof checkChangeSet>[0]) => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
   // An Agent logo link in a reply is fetched once, as the Plugins view prepares a set, and the conversation keeps the
   // fetched image (or a letter tile when the fetch fails), so a later check or Apply never reaches the link again.
-  const withLogos = async (answer: ChangePlanAnswer): Promise<ChangePlanAnswer> => answer.set ? { ...answer, set: await prepareLogos(answer.set, options.network) } : answer;
+  // A Send cancelled during the fetch stops there, keeping nothing, rather than keeping letter tiles for its links.
+  const withLogos = async (answer: ChangePlanAnswer, signal?: AbortSignal): Promise<ChangePlanAnswer> => {
+    if (!answer.set) return answer;
+    const set = await prepareLogos(answer.set, options.network, signal);
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    return { ...answer, set };
+  };
   const organizerPreviews = new Map<string, OrganizerRequest>();
   const organizerPreviewKey = (page: number, snapshot: string, digest: string) => `${page}:${snapshot}:${digest}`;
   const organizerStale = (next: string) => new PackdeckError(`the library changed since the request was shown; ${next}`);
@@ -884,7 +890,7 @@ export function openEngine(options: EngineOptions) {
       });
       input.onStage?.("checking");
       await shown();
-      const answer = await withLogos(parseChangePlanReply(result.text));
+      const answer = await withLogos(parseChangePlanReply(result.text), input.signal);
       const conversation = await withTranscripts(async (files) => {
         const current = asShown(await planRequestFrom(files, input, input.signal));
         return keepPlanExchange(files, input.conversation, input.text, answer, result.text, answer.set && checkPlan(answer.set), { sha256: current.sha256, promptVersion: current.prompt.version, route: result.route }, input.signal);

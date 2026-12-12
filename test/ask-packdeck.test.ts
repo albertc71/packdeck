@@ -30,11 +30,17 @@ function workspace(t: import("node:test").TestContext) {
   const env = { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: path.join(root, "claude-run.json"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
   const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env };
   // Every network read the engine makes goes through this stand-in, which counts them and serves logo, when set.
+  // With held set, a read calls it and then answers nothing until the read's signal stops it, as a stalled site would;
+  // stoppedBy names what stopped it: AbortError for the caller's cancel, TimeoutError for a time limit.
   const network = {
-    reads: 0, logo: null as Buffer | null,
+    reads: 0, logo: null as Buffer | null, held: null as (() => void) | null, stoppedBy: null as string | null,
     lookup: async () => [{ address: "93.184.216.34", family: 4 }],
-    transport: async () => {
+    transport: async (_url: URL, _address: unknown, signal: AbortSignal) => {
       network.reads++;
+      if (network.held) {
+        network.held();
+        return new Promise<never>((_resolve, reject) => signal.addEventListener("abort", () => { network.stoppedBy = signal.reason?.name; reject(signal.reason); }, { once: true }));
+      }
       const bytes = network.logo;
       if (!bytes) throw new Error("no network in this test");
       return { status: 200, headers: {}, body: (async function* () { yield bytes; })(), close() {} };
@@ -182,6 +188,27 @@ test("a logo link in a reply is fetched once when the reply arrives, and Apply s
   assert.equal(network.reads, 2);
   assert.equal(fs.existsSync(path.join(homes.packdeck, "agents", "deepseek", "logo")), false);
   assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.logo, undefined);
+});
+
+// Intent: Cancel or quitting stops a running Send at once (packdeck.stop-ai and the desktop README), and that holds
+// while Packdeck fetches a logo link in the reply, after the AI has answered.
+test("a Send cancelled while it fetches a reply's logo link stops at once and keeps nothing", async (t) => {
+  const { engine, replyFile, written, network } = workspace(t);
+  const manifest = { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }], logo: "https://example.org/icon.png" };
+  fs.writeFileSync(replyFile, replyWith("I can register DeepSeek Harness.", { title: "Add DeepSeek", operations: [{ op: "add", id: "agent:deepseek", manifest }] }));
+  const input = { conversation: null, text: "Add my DeepSeek harness with its logo" };
+  const shown = await engine.changePlanRequest(input);
+  const before = written();
+  const fetching = new Promise<void>((resolve) => { network.held = resolve; });
+  const controller = new AbortController();
+  const sent = engine.changePlanSend({ ...input, agent: "claude", sha256: shown.sha256, signal: controller.signal });
+  await Promise.race([fetching, sent]);
+  controller.abort();
+  await assert.rejects(sent, /^PackdeckError: Send cancelled$/);
+  assert.equal(network.stoppedBy, "AbortError", "the cancel stops the logo fetch, not the fetch's own time limit");
+  assert.equal(network.reads, 1);
+  assert.deepEqual(await engine.conversations.list(), [], "a cancelled Send keeps no answer");
+  assert.deepEqual(written(), before);
 });
 
 test("a reply that is not text plus at most one change set is refused and keeps nothing", async (t) => {
