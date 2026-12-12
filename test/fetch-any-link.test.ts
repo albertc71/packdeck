@@ -1600,11 +1600,15 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   // at the first commit: Git prints each of them when asked for HEAD or that branch by name. A host
   // speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's own
   // negotiation as well as in each listing: here more than a fifth of the 100 MB.
+  // Fixed-width indices keep these two ranges in Git's byte order. Mark the
+  // file sorted so each upload-pack need not sort all 316,000 refs again.
   const refs = [
     ...Array.from({ length: 300000 }, (_, index) => `${head} refs/heads/n/${String(index).padStart(6, "0")}/HEAD\n`),
     ...Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`),
   ].join("");
-  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs);
+  const packed = path.join(repo, ".git", "packed-refs");
+  if (!fs.existsSync(packed)) fs.writeFileSync(packed, "# pack-refs with: sorted \n");
+  fs.appendFileSync(packed, refs);
   assert.ok(refs.length > 20 * 1024 * 1024);
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {

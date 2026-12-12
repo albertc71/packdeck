@@ -17,7 +17,7 @@ import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState, saveState } from "../src/store.ts";
-import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
+import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload, type Inventory } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 import { standInPath, useStandInPath } from "./agent-env.ts";
@@ -6182,9 +6182,12 @@ test("restore reads and changes a plugin only after an accepted route check, and
   }) as typeof fs.readSync;
   const lstat = fs.lstatSync;
   const approvals = loadApprovals(homes.packdeck);
+  // Only the source pack is immutable. Keep its parsed parts across refusals,
+  // never the generated plugin, its publication record or any route observation.
+  const inventory: Inventory = new Map();
   // refused(index) says whether the index-th route check of the run is refused; fresh publishes the plugin again first.
   const runWith = (refused: (index: number) => boolean, fresh: boolean) => {
-    if (fresh) writeProfilePlugins(homes.packdeck, approvals);
+    if (fresh) writeProfilePlugins(homes.packdeck, approvals, inventory);
     const events: RouteEvent[] = [];
     const skipped: string[] = [];
     let checks = 0;
@@ -6208,7 +6211,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
     trace = events;
     let notices: string[];
     try {
-      notices = writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped });
+      notices = writeProfilePlugins(homes.packdeck, [], inventory, new Map(), { allows, absent: () => false, skipped });
     } finally {
       trace = null;
     }
