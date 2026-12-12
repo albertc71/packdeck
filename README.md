@@ -79,7 +79,7 @@ The `packdeck` command and the desktop app share the same engine.
 | --- | --- | --- |
 | Claude Code | Yes | Yes |
 | Codex | Yes | Yes |
-| Antigravity | Yes | Yes |
+| Antigravity | Yes | Existing skills and installed-plugin settings only |
 | Grok Build CLI | Yes | Yes |
 | Pi | Yes | Skills only |
 | GitHub Copilot CLI | Yes | Skills only |
@@ -443,11 +443,11 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 
 ## Plugin parts
 
-A profile that holds a pack whole also carries the pack's plugin parts. One generated plugin folder serves every agent, and each agent reads the parts it knows:
+A profile that holds a pack whole also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and Grok Build, but not Antigravity:
 
-- Commands go to Claude Code as commands; Codex and Antigravity get each command as a skill.
-- Subagents go to Claude Code, Antigravity and Grok Build.
-- Hooks and tool servers go to Claude Code, Codex, Antigravity and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
+- Commands go to Claude Code as commands; Codex gets each command as a skill.
+- Subagents go to Claude Code and Grok Build.
+- Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
 - Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.

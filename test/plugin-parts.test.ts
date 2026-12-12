@@ -544,7 +544,7 @@ for (const blocked of ["unfinished", "unverified"] as const) for (const failing 
 for (const place of ["outside", "uncertain", "inside"] as const) test(`a verified copy ${place === "outside" ? "outside" : place === "uncertain" ? "that may be in" : "in"} an unfinished generated plugin is reported without reinstall advice`, (t) => {
   const { copy, generated, items, failLooks } = auditTree(t);
   if (place === "uncertain") failLooks(1);
-  const lines = restoreLines(items, [{ copy, native: true, ok: () => true }], [], [place === "inside" ? path.dirname(copy) : generated]);
+  const lines = restoreLines(items.map((item) => ({ ...item, antigravity: true as const })), [{ copy, native: true, ok: () => true }], [], [place === "inside" ? path.dirname(copy) : generated]);
   t.mock.restoreAll();
   const text = lines.join(String.fromCharCode(10));
   if (place === "outside") assert.deepEqual(lines, items.map((item) => `${item.id} is still in ${item.where}; Antigravity may still use it`));
@@ -1497,7 +1497,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   assert.deepEqual(listed.activeIn, [copy]);
   // The copy was made here, not by Antigravity's install from Packdeck, so restore leaves it as it is and says so, and
   // names each file in it that still declares or brings the server, without advice to reinstall over a copy it did not install.
-  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
+  const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Antigravity may still use it`;
   assert.deepEqual(engine.restore(), [
     `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`,
     // Its Codex manifest still names the server file, which Packdeck no longer writes once the yes is gone.
@@ -1506,7 +1506,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
     held("tool server notes without a current yes", "codex-mcp.json"),
     held("tool server notes without a current yes", "mcp_config.json"),
     held("a file no part with a current yes brings", `parts/${alias}/servers/notes.js`),
-    `${notes.id} is still in ${copy}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`,
+    `${notes.id} is still in ${copy}; Antigravity may still use it`,
   ]);
   assert.ok(fs.existsSync(path.join(copy, ".packdeck-parts.json")));
   fs.rmSync(copy, { recursive: true });

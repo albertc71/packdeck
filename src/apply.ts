@@ -79,14 +79,12 @@ export function apply(
   let codexPlace = "";
   let marketplace: string;
   let notices: string[];
-  // An Antigravity copy Packdeck did not install is left as it is: neither installed over nor switched on or off. It
-  // is checked again right before each change to it or its setting, since the steps before take time and the copy may
-  // be replaced meanwhile; one found foreign stays so for the rest of the switch.
+  // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
   const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const foreign = new Set<string>();
-  // The Antigravity home's place as the switch starts: every check, command and record of its copies is for it.
+  // Keep the Antigravity home's original place for copy checks and settings writes.
   const gemini = placeKey(options.homes.gemini);
   const mayChange = (slug: string) => {
     if (foreign.has(slug)) return false;
@@ -174,17 +172,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
   const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
-    if (verified === undefined) {
-      const geminiHomes = [homes.gemini, ...(loadState(home).agentHomes?.gemini ?? [])].map(placeKey);
-      return items.map((item) => {
-        const antigravity = geminiHomes.some((folder) => {
-          const relative = path.relative(folder, item.copy ?? item.where);
-          return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-        });
-        if (!antigravity || item.kept) return activeLine(item);
-        return item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it`;
-      });
-    }
+    if (verified === undefined) return items.map(activeLine);
     return [...restoreLines(items, verified, unverified, unfinished), ...unfinishedLines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
@@ -195,9 +183,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
 // What Restore says about each copy the audit found, given the plugins it verified, the generated plugins it left and
 // those it did not finish.
 export function restoreLines(items: ReturnType<typeof activeCopies>, verified: Verified[], unverified: string[], unfinished: string[]): string[] {
-  // Restore passes the copies it verified a plugin for. Each is checked again here, after the audit, and only a copy
-  // the audit found still holding a part, with its plugin still the clean one, is told to be reinstalled; a location
-  // the audit could not check is only said to be unchecked, and any other copy is only said to be left.
+  // Restore passes the copies it verified a plugin for; unchecked locations are reported without removal advice.
   const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
   // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
   // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
@@ -216,10 +202,7 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
     }
     return answer;
   };
-  // Each row is placed once against the folders Restore left or did not finish, and that one answer decides both its
-  // line and its part in the advice: looked up twice, a folder that could not be looked at the first time and could the
-  // second would leave a row in neither. A copy's advice then takes all of its rows, since rows placed on their own can
-  // still come apart when one look fails.
+  // Place each row once so an intermittent lookup cannot give inconsistent answers to the same audit.
   const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
     let answer: "in" | "maybe" | "out" = "out";
     for (const folder of folders) {
@@ -232,11 +215,9 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
   };
   const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
   const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
-  // A copy is told to be reinstalled, by the command or in general, only when its plugin and home still check out and
-  // every row the audit found for it was read; for any other the rows are only named.
+  // A copy's verified status applies only while its plugin and home still check out and all its rows were read.
   const ready = verified.filter((entry) => entry.ok());
   const whole = ready.filter((entry) => entry.native).filter((entry) => items.filter((item) => inside(item, entry.copy)).every((item) => !item.unverified && settled(item)));
-  const advice = whole.flatMap((entry) => (entry.advice !== undefined && items.some((item) => inside(item, entry.copy)) ? [entry.advice] : []));
   // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
   // belong to the copy the audit found them in.
   const groupOf = (item: { where: string; copy?: string }) => item.copy ?? item.where;
@@ -252,11 +233,12 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
     if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
     if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
     if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
-    if (whole.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}; Antigravity may still use it`;
+    if (item.antigravity) return activeLine(item);
+    if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
     if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
     return unreadable.has(groupOf(item)) || held.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
   });
-  return [...advice, ...lines];
+  return lines;
 }
 
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -304,9 +286,8 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
 }
 
 // A copy restore verified a plugin for, and whether that plugin is still the clean one Packdeck wrote.
-export type Verified = { copy: string; ok: () => boolean; native: boolean; advice?: string };
+export type Verified = { copy: string; ok: () => boolean; native: boolean };
 
-// A copy restore verified no plugin to replace it with is not told to be reinstalled.
 // What is at the name a write builds a generated plugin under is no copy agents load, so no one is told to remove it;
 // it is named by that name alone, since Packdeck does not look at what it is. One Packdeck could not compare
 // with the writer's spelling may be such a name, and is said to be one it could not check; that mark is apart from the
@@ -323,15 +304,14 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
 // Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
 export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null } {
   assertCommandsStopped(home);
-  // Packdeck's home as it resolves before the writer publishes anything: the plugin is written, read and handed to agy by
-  // this route, and a home that leads elsewhere by then is no source.
+  // Resolve Packdeck's home before publishing so a redirected home is not used as a source.
   const homePlace = placeKey(home);
   // Every yes is withdrawn on record first, before any other file is read, so neither a failure on the way nor a record
   // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
@@ -424,7 +404,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (!kept) {
       const files = written.get(slug);
       const read = files ? readPayload(filesSource(new Map([...files].filter((entry): entry is [string, Buffer] => Buffer.isBuffer(entry[1]))))) : null;
-      const problem = !read ? `Packdeck wrote no plugin ${slug} to replace it with` : read.unreadable.length > 0 ? `Packdeck could not read ${read.unreadable.map((item) => item.file).join(", ")} as it wrote ${slug}` : null;
+      const problem = !read ? `Packdeck wrote no generated plugin ${slug}` : read.unreadable.length > 0 ? `Packdeck could not read ${read.unreadable.map((item) => item.file).join(", ")} as it wrote ${slug}` : null;
       const references = read && !problem ? read.declarations.filter((item) => item.reference) : [];
       kept = { expected: { declarations: references, files: new Map(), unreadable: [] }, problem };
       baseline.set(slug, kept);
@@ -432,20 +412,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     return kept;
   };
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
-  // Each copy is looked at, replaced and recorded under the one place the Antigravity home has as restore starts.
+  // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of profiles ?? loadProfiles(home)) {
     const slug = pluginSlug(profile.name);
-    // A copy is read only on a route checked to hold no link; one that cannot be checked is named unread. The guard
-    // comes after that read, just before agy installs into the home it opens.
+    // Read only a copy whose route has no link; name one that cannot be checked without following it.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
     const present = copy === null ? [] : holding(copy, slug);
     if (copy !== null && present.length === 0) continue;
-    // The plugin agy would install from is read as it is now and held to everything the writer wrote: each file there
-    // as written, none missing and none more, in one walk under one reading budget. It is read before the ownership
-    // check, which comes next because that scan can outlast the read, and once more after it, so agy is sent only a
-    // plugin read just now. The copy is stamped before the first read and after the last, so a copy edited in place
-    // while the plugin is read is not installed over either.
+    // Compare the generated plugin with what the writer wrote, and stamp the retained copy on both sides of the read.
     // The plugin is read only on the route the writer wrote it by: Packdeck's home still where it was when restore began
     // and nothing from there down to the plugin a link. The folder is stamped before and after each walk, so a file
     // changed while it was read is no clean source, and the route is checked again after the last stamp.
@@ -500,21 +475,17 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       };
       if (!walk(".")) found.push("the plugin folder cannot be read");
       for (const file of want.keys()) if (!seen.has(file)) found.push(`${file} is missing`);
-      return found.length > 0 ? `Packdeck's plugin ${slug} is not the clean plugin Packdeck wrote where agy would install it from: ${found.join(", ")}` : null;
+      return found.length > 0 ? `Packdeck's generated plugin ${slug} differs from what it wrote: ${found.join(", ")}` : null;
     };
     const stamped = copy === null ? null : copyStamp(copy);
     let problem = copy === null ? null : sourceProblem();
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) notices.push(refusal);
     if (copy === null || refusal) continue;
-    // A copy that has gone since it was read has nothing to replace.
+    // A copy that has gone since it was read has nothing left to report.
     if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
     problem ??= sourceProblem();
-    // The last observation of each side comes just before the handoff, the copy's after the source read it follows, as one
-    // stamp of its folders and files rather than a scan that would leave the source read stale: a copy gone by then is
-    // finished cleanup, one changed since it was checked is left as it is, and so is one whose home no longer leads
-    // where it was checked. What happens between this look and the native install command cannot be observed from here.
-    // The route is checked before the copy is listed, so nothing is listed through a redirected ancestor, and again after.
+    // Stamp the copy after the source read and check its route on both sides, so a redirected ancestor is not followed.
     // A copy that is not there is told apart from one whose route cannot be checked: only the second is left unchecked.
     // What the last unchecked look observed, for the notice that names it.
     let fault = "";
@@ -525,9 +496,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       fault = checked.fault;
       return "unchecked";
     };
-    // One observation: the route, then the parent as it resolves and the leaf identity, then the route again, so what
-    // dispatch, the ownership record and the advice rest on is one plain route seen on both sides of it. The key is built
-    // from the parent that was resolved, never from a lexical fallback, and the parent must resolve to the same place after.
+    // The resolved parent and leaf identity must agree on both sides of the route check.
     const observe = (): { state: "plain"; identity: string; key: string } | { state: "absent" | "unchecked" | "unreadable" | "changed" } => {
       const first = route();
       if (first !== "plain") return { state: first };
@@ -585,7 +554,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     problem ??= sourceIdentityProblem();
     if (problem) {
-      notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
+      notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}; Packdeck did not run agy or replace it. ${problem}`);
       continue;
     }
     // Compare both route observations with the stamped copy before reporting its contents.
@@ -1745,8 +1714,14 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] {
-  const found: { id: string; where: string; unverified?: true; kept?: true; unchecked?: true; slug?: string }[] = [];
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] {
+  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] = [];
+  const markAntigravity = <T>(read: () => T): T => {
+    const start = found.length;
+    const result = read();
+    for (const item of found.slice(start)) item.antigravity = true;
+    return result;
+  };
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
   // missing counts as holding none only when the folders on the way to it were seen plainly.
   const linked = (folder: string, within: string) => {
@@ -1840,7 +1815,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     return [...kept.values()];
   };
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
-  const geminiHomes = known(homes.gemini, state.agentHomes?.gemini);
+  const geminiHomes = markAntigravity(() => known(homes.gemini, state.agentHomes?.gemini));
   const grokHomes = known(homes.grok, state.agentHomes?.grok);
   const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
   // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
@@ -1876,7 +1851,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.
-    for (const geminiHome of geminiHomes) if (there(path.join(geminiHome, "plugins", slug), geminiHome)) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
+    for (const geminiHome of geminiHomes) if (markAntigravity(() => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
     // Grok Build loads a plugin folder of its own plugins folder and runs the hooks and tool servers in it.
     for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), moved: false });
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
@@ -1897,7 +1872,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      for (const { what, file } of unexpectedPayload(copy, expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...(moved ? { antigravity: true as const } : {}), ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;
@@ -1907,10 +1882,10 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         parts = null;
       }
       if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true });
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...(moved ? { antigravity: true as const } : {}) });
         continue;
       }
-      for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder, copy: folder });
+      for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder, copy: folder, ...(moved ? { antigravity: true as const } : {}) });
     }
   }
   return found;
@@ -3393,18 +3368,8 @@ function sameFile(a: string, b: string): boolean {
   }
 }
 
-// Antigravity's install replaces its copy whole, so Packdeck installs over a copy only while it is still the very
-// folder Packdeck's own install left; anything else there, including a copy from before Packdeck kept that record, is
-// left as it is and named.
-// Every name a generated plugin can have is guarded, however a change to it is reached: a native plugin a profile takes
-// over is switched as Packdeck always has, unless its name is one a generated plugin could have, since then it is in
-// the same folder. A takeover matched by name never lifts the guard.
-// Ownership is kept for each copy's own folder, so installing a profile in one Antigravity home leaves the record of
-// its copy in another as it was.
-// home is the Antigravity home's place, found once by the caller, so every check of one switch or restore is of the
-// same copy. configured is the home as agy and the settings reach it; once it no longer leads to home, as when its link
-// was pointed elsewhere or a folder above it became a link, the copy agy or a settings write would change is not the
-// one checked, so nothing is changed.
+// A generated plugin name may also name an existing native plugin. Protect its setting unless its copy still matches
+// Packdeck's historical ownership record, and refuse a redirected home before any settings write.
 function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): string | null {
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
@@ -3504,10 +3469,6 @@ function antigravityHomeFault(configured: string, place: string): string | null 
   if (now === null) return "the way to the Antigravity home could not be resolved";
   return now === place ? null : "the Antigravity home now leads elsewhere";
 }
-
-const missingAfterInstall = (copy: string) => `Antigravity's copy at ${copy} is not there after its install, so Packdeck records none as its own`;
-
-const uncheckedAfterInstall = (copy: string, fault: string) => `Antigravity's copy at ${copy} could not be checked after its install, since ${fault}, so Packdeck does not count it as its own; it may still run hooks or tool servers`;
 
 // Checks each copy whose setting is about to be written once more, after the work since it was first checked, so a
 // copy replaced meanwhile keeps its setting as it is: nothing in the file is written. geminiHome is the settings

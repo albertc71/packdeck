@@ -12,18 +12,27 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { ANTIGRAVITY_SENDS } from "../src/antigravity.ts";
+import { compatibilityFor, PACKDECK_WRITES } from "../src/compatibility.ts";
 
 test("every formerly admitted purpose excludes Antigravity and backend refuses before lookup", () => {
   let lookups = 0;
   const runner = createRunner({
     accounts: () => { lookups++; throw new Error("accounts accessed"); },
-    agy: () => { lookups++; throw new Error("agy discovered"); },
   });
   for (const purpose of ANTIGRAVITY_SENDS) {
     assert.equal(sendableAgents(purpose).includes("antigravity"), false);
     assert.throws(() => runner.backend("antigravity"), /Antigravity route is disabled/);
   }
   assert.equal(lookups, 0);
+  assert.throws(() => runner.backend("unknown"), /--agent needs codex, grok or claude/);
+});
+
+test("compatibility and consent descriptions do not claim Antigravity delivery", () => {
+  const fit = compatibilityFor(["skills", "commands", "agents", "hooks", "mcpServers"]);
+  const antigravity = fit.agents.find((agent) => agent.agent === "antigravity")!;
+  assert.ok(antigravity.parts.length > 0);
+  assert.ok(antigravity.parts.every((part) => !part.throughPackdeck));
+  assert.ok(Object.values(PACKDECK_WRITES).every((agents) => agents.every((agent) => !agent.includes("Antigravity"))));
 });
 
 test("legacy CLI Send and sign-in refuse before creating a home or running an available agy", { skip: process.platform === "win32" ? "POSIX stand-in; Windows uses a native executable" : false }, (t) => {
@@ -48,8 +57,7 @@ test("engine and panel refuse stale Antigravity requests before touching drafts 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-engine-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
-  let lookups = 0;
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], accountsHome: path.join(root, "accounts"), agy: () => { lookups++; throw new Error("agy discovered"); } });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], accountsHome: path.join(root, "accounts") });
   const panel = createPanelRequests(engine);
   const before = fs.readdirSync(homes.packdeck).sort();
   const id = "00000000-0000-0000-0000-000000000000";
@@ -58,7 +66,6 @@ test("engine and panel refuse stale Antigravity requests before touching drafts 
   await assert.rejects(engine.antigravityStatus(new AbortController().signal), /Antigravity status is disabled/);
   await assert.rejects(panel["packdeck.send"]({ id, agent: "antigravity", request: "0".repeat(64) }), /Antigravity route is disabled/);
   await assert.rejects(panel["packdeck.account.antigravity"](), /Antigravity status is disabled/);
-  assert.equal(lookups, 0);
   assert.equal(fs.existsSync(path.join(root, "accounts")), false);
   assert.deepEqual(fs.readdirSync(homes.packdeck).sort(), before);
 });
@@ -97,7 +104,8 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   assert.ok(part.id && part.hash);
   engine.allowPart(part.id, part.hash);
   const effects = engine.on("Work").effects;
-  engine.denyPart(part.id);
+  const revoked = engine.denyPart(part.id);
+  assert.ok(!JSON.stringify(revoked).includes("reinstall the plugin there"));
   engine.off("Work");
   const notices = engine.restore();
   assert.ok(effects.some((line) => line.includes("may still run hooks or tool servers")));
