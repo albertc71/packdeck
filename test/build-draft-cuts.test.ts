@@ -207,16 +207,24 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
   for (const earlier of [false, true]) {
     for (const firstMode of ["fails", "stops"] as const) {
       for (let first = 1; ; first += 1) {
-        let reached = true;
+        const id = (engine.stageBuild("Keep notes", [], "skill") as { id: string }).id;
+        const folder = path.join(drafts, id);
+        if (earlier) engine.validateDraft(id, reply(1));
+        const prefix = `${earlier ? "with" : "without"} an earlier preview, ${firstMode} at write ${first}`;
+        const reached = cut(id, 2, first, firstMode, prefix) >= first;
+        const after = holds(id, folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], prefix);
+        const before = tree(folder);
+        // Every recovery starts at the same cut, including any dead writer's
+        // lock outside drafts. Keep the original paths the draft recorded.
+        const checkpoint = path.join(path.dirname(env.PACKDECK_HOME), "checkpoint");
+        fs.cpSync(env.PACKDECK_HOME, checkpoint, { recursive: true });
         for (const secondMode of ["fails", "stops"] as const) {
           for (let second = 1; ; second += 1) {
-            const id = (engine.stageBuild("Keep notes", [], "skill") as { id: string }).id;
-            const folder = path.join(env.PACKDECK_HOME, "drafts", id);
-            if (earlier) engine.validateDraft(id, reply(1));
-            const label = `${earlier ? "with" : "without"} an earlier preview, ${firstMode} at write ${first}, then ${secondMode} at write ${second}`;
-            if (cut(id, 2, first, firstMode, label) < first) reached = false;
-            const after = holds(id, folder, earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."], label);
-            const before = tree(folder);
+            if (secondMode !== "fails" || second !== 1) {
+              fs.rmSync(env.PACKDECK_HOME, { recursive: true });
+              fs.cpSync(checkpoint, env.PACKDECK_HOME, { recursive: true });
+            }
+            const label = `${prefix}, then ${secondMode} at write ${second}`;
             const made = cut(id, 3, second, secondMode, label);
             // A cut before the commit leaves every entry the first cut left, leftovers included, as it was.
             if (holds(id, folder, [after, "Round 3."], label) === after) {
@@ -233,6 +241,7 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
           }
           if (!reached) break;
         }
+        fs.rmSync(checkpoint, { recursive: true });
         if (!reached) break;
       }
     }
