@@ -475,7 +475,7 @@ export function describePack(
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length > 0) {
     const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
-    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
+    return { id, source, ...(subpath ? { sourceSubpath: subpath } : {}), author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
   const discovered = discoverSkills(directory, id, fallback, false, check);
   const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);

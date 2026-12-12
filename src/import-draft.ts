@@ -1165,7 +1165,7 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   return owner !== undefined && chosen.includes(owner.code);
 }
 
-export type StudioSource = { root: string; standalone: boolean; skills: string[] };
+export type StudioSource = { root: string; standalone: boolean; skills: string[]; subpath?: string; gitId?: string };
 
 // Read declaration paths, never the programs they name. The local declaration budget is
 // independent of the selected skill's content budget, including for sibling declarations.
@@ -1175,6 +1175,9 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
   const local = (file: string) => path.relative(source, file).split(path.sep).join("/");
   const folder = local(root);
   if (folder === ".." || folder.startsWith("../") || path.isAbsolute(folder) || !routeLeaf(root, boundary)?.isDirectory()) throw refused;
+  const subpath = pack?.subpath ?? "";
+  if (subpath && (local(path.resolve(source, subpath)) !== subpath || (folder !== subpath && !folder.startsWith(`${subpath}/`)))) throw refused;
+  const sourceTops = [subpath];
   const seen = new Map<string, fs.BigIntStats | null>();
   const configs = new Map<string, string>();
   let remaining = 128 * 1024;
@@ -1197,8 +1200,13 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
     }
     configs.set(local(file), text);
   };
+  const ancestors = new Set<string>();
   for (let at = path.resolve(root), depth = 0; ; at = path.dirname(at)) {
     if (++depth > 64) throw refused;
+    ancestors.add(at);
+    // Older Git packs stored the source folder only as a suffix of their id. Apply
+    // exclusions at every matching ancestor rather than guessing where the repo name ends.
+    if (!subpath && pack?.gitId?.endsWith(`/${local(at)}`)) sourceTops.push(local(at));
     for (const file of [...MANIFESTS, "hooks/hooks.json", ".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json"]) config(path.join(at, file));
     if (at === path.resolve(source)) break;
   }
@@ -1241,11 +1249,20 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
       for (const file of part.named) named.add(local(path.join(base, file)));
     }
   };
+  // Only an enclosing root can name a file here. Group declarations by their own
+  // nearest manifest, including loose ancestor skills whose own folder is their root.
   const plugin = pluginRootOf(source, root, reader);
-  if (plugin) {
-    const siblings = (pack?.skills ?? []).filter((dir) => dir !== root && pluginRootOf(source, dir, reader) === plugin);
-    inspect(plugin, siblings, false);
+  const groups = new Map<string, string[]>();
+  if (plugin) groups.set(plugin, []);
+  for (const dir of pack?.skills ?? []) {
+    if (dir === root || (!plugin && !ancestors.has(dir))) continue;
+    const base = pluginRootOf(source, dir, reader);
+    if (base && ancestors.has(base)) {
+      if (!groups.has(base)) groups.set(base, []);
+      groups.get(base)!.push(dir);
+    } else if (!base && ancestors.has(dir)) inspect(dir, [dir], true);
   }
+  for (const [base, skills] of groups) inspect(base, skills, false);
   const entryPoint = (text: string) => {
     const file = path.join(root, "SKILL.md");
     configs.set(local(file), text);
@@ -1261,7 +1278,7 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
       if (at === ".") break;
     }
     if (directory && ["SKILL.md", ...MANIFESTS].some((entry) => routeLeaf(path.join(file, entry), boundary))) return false;
-    return skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets, pack?.standalone);
+    return sourceTops.every((top) => skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets, pack?.standalone, top));
   };
   const verify = () => {
     for (const [file, stat] of seen) if (stat ? !sameEntry(stat, routeLeaf(file, boundary)) : !missingPlainly(file, boundary)) throw refused;
