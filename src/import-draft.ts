@@ -370,6 +370,9 @@ export function describeTree(home: string, id: string, source: string, publicSou
 export interface StageOptions {
   network?: NetworkOptions;
   entry?: string;
+  // Set when a source parser chose the source: parsed is what it named (with its pin), origin the one site every
+  // download must stay on, signal its approval being taken back, and commit saves only while that approval stands.
+  chosen?: { parsed: LinkSource; origin: string; signal: AbortSignal; commit: (save: () => void) => void };
 }
 
 export interface CatalogListing {
@@ -388,6 +391,8 @@ interface StageContext {
   signal: AbortSignal;
   abort: (reason: PackdeckError) => void;
   totals: SourceTotals;
+  // The one site every download must stay on, when a source parser chose the source.
+  origin?: string;
   // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
   received: number;
   // With onLine, Git's output is handed over a line at a time as it arrives, and not kept.
@@ -400,7 +405,7 @@ interface StageContext {
 async function fetchFor(context: StageContext, link: string | URL, options: { maxBytes?: number; sameOrigin?: string; discardBody?: boolean } = {}) {
   const left = FETCH_LIMIT_BYTES - context.received;
   if (left <= 0) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
-  const fetched = await fetchPublic(link, context.network, { ...options, signal: context.signal, maxBytes: Math.min(options.maxBytes ?? FETCH_LIMIT_BYTES, left) });
+  const fetched = await fetchPublic(link, context.network, { ...options, sameOrigin: context.origin ?? options.sameOrigin, signal: context.signal, maxBytes: Math.min(options.maxBytes ?? FETCH_LIMIT_BYTES, left) });
   context.received += fetched.bytes.length;
   return fetched;
 }
@@ -884,7 +889,8 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
 }
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void, options: StageOptions = {}): Promise<ImportDraft | CatalogListing> {
-  const parsed = parseLink(source);
+  const { chosen } = options;
+  const parsed = chosen?.parsed ?? parseLink(source);
   const network = options.network ?? {};
   if (parsed.kind === "marketplace" && options.entry === undefined) {
     const entries = marketplace(parsed.url, (await fetchPublic(rawGithubFile(parsed.url), network, { maxBytes: SMALL_FILE_BYTES })).bytes);
@@ -904,8 +910,11 @@ export async function stageImport(home: string, source: string, started?: (id: s
   const begun = Date.now();
   const cleanups: (() => void)[] = [];
   const deadline = setTimeout(() => abort(new PackdeckError("import took too long")), FETCH_TIMEOUT_MS);
+  const withdrawn = () => abort(chosen!.signal.reason as PackdeckError);
+  chosen?.signal.addEventListener("abort", withdrawn, { once: true });
   let watcher: fs.FSWatcher | undefined;
   try {
+    if (chosen?.signal.aborted) withdrawn();
     watcher = fs.watch(dir, cancelled);
     started?.(id);
     cancelled();
@@ -958,7 +967,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
       };
       controller.signal.addEventListener("abort", stop, { once: true });
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, received: 0, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, ...(chosen ? { origin: chosen.origin } : {}), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     const retained = withRetention(home, draft, () => inTime(context.totals));
     draft.checks = runChecks(home, draft, retained, () => inTime(context.totals));
@@ -966,7 +975,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     // Hashing and skill discovery run without yielding, so the timer may not have fired yet.
     if (Date.now() - begun > FETCH_TIMEOUT_MS) abort(new PackdeckError("import took too long"));
     if (controller.signal.aborted) throw stopReason(controller.signal);
-    save(home, draft);
+    (chosen?.commit ?? ((keep) => keep()))(() => save(home, draft));
     fs.rmSync(path.join(dir, "running"), { force: true });
     if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
     return draft;
@@ -978,6 +987,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
     clearTimeout(deadline);
     for (const cleanup of cleanups) cleanup();
     watcher?.close();
+    chosen?.signal.removeEventListener("abort", withdrawn);
   }
 }
 

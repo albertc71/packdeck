@@ -40,6 +40,8 @@ export interface SendSpec {
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
   beforeCall?: (signal: AbortSignal) => void | Promise<void>;
+  // Starts the one call itself; a code route's approval is held while it does. A throw there sends nothing.
+  dispatch?: <T>(start: () => T) => T;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -126,7 +128,7 @@ export function createRunner(options: RunnerOptions) {
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
               await spec.beforeCall?.(signal);
               signal.throwIfAborted();
-              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
+              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal, dispatch: spec.dispatch });
             });
             return { route: "claude-code", ...reply };
           },
@@ -201,9 +203,11 @@ async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec,
       max_output_tokens: GROK_OUTPUT_TOKENS,
     };
   }
+  const post = () => fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+  const sending = spec.dispatch ? spec.dispatch(post) : post();
   let response: Response;
   try {
-    response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+    response = await sending;
   } catch (error) {
     if (signal.aborted) throw error;
     throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);

@@ -155,6 +155,7 @@ export interface ClaudeSend {
   model: string;
   maxOutputBytes: number;
   signal: AbortSignal;
+  dispatch?: <T>(start: () => T) => T;
 }
 
 // Runs one Send and reads claude's JSON result. Aborting the signal ends the program and what it started in its
@@ -166,7 +167,10 @@ export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): 
   // JSON escaping can at most sextuple the reply (\u0000 for each byte); the rest is claude's own fields.
   const stdoutLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   try {
-    const run = await inScratch((cwd) => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit }));
+    const run = await inScratch((cwd) => {
+      const start = () => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit });
+      return spec.dispatch ? spec.dispatch(start) : start();
+    });
     return readResult(run, spec);
   } catch (error) {
     if (error instanceof StartFailure) throw new PackdeckError(error.notFound ? "Claude Code was not found on this computer" : `Claude Code did not start (${error.code})`);

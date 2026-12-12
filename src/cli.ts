@@ -37,8 +37,25 @@ async function main(): Promise<void> {
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
-    const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
-    emit(imported);
+    const link = required(rest[1], "import needs a public https link or owner/repo");
+    const running = (id: string) => console.error(`draft ${id} is running`);
+    if (!rest.includes("--source")) {
+      if (rest.includes("--destination")) throw new PackdeckError("--destination goes with --source");
+      emit(await engine.stageImport(link, running, flag(rest, "--entry")));
+      return;
+    }
+    const parser = required(flag(rest, "--source"), "--source needs a code:name");
+    const destination = flag(rest, "--destination");
+    if (destination === undefined) {
+      // Shown first; nothing is fetched until the same link is given again with this destination.
+      const choice = await engine.sourceChoice(link, parser);
+      emit(choice);
+      console.error(`Nothing was fetched. To fetch ${choice.source}: packdeck stage import <link> --source ${parser} --destination ${choice.destination}`);
+      return;
+    }
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.stageImport(link, running, flag(rest, "--entry"), { parser, destination, signal: controller.signal }));
     return;
   }
   if (command === "stage" && rest[0] === "folder") {
@@ -62,6 +79,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const id = required(rest[0], "request needs a draft id");
     const { text, fix, review } = requestOptions(rest);
     const request = engine.draftRequest(id, text, { fix, review });
+    const route = rest.includes("--route") ? required(flag(rest, "--route"), "--route needs a code:name") : undefined;
+    const chosen = route === undefined ? undefined : await engine.routeChoice(id, { route, text, fix, review });
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
       const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
@@ -69,11 +88,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
-      console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
+      const options = review ? ` --review ${review}` : fix ? " --fix" : "";
+      if (chosen) console.error(`${chosen.plugin.id} v${chosen.plugin.version} (sha256 ${chosen.plugin.sha256}) chose ${chosen.backend} with model ${chosen.model}.\nSend it: packdeck send ${id} --route ${route} --request ${sha256} --destination ${chosen.destination}${options}`);
+      else console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${options}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
-    emit(request);
+    emit(chosen ? { ...(request as object), route: chosen } : request);
     return;
   }
   if (command === "validate") {
@@ -180,7 +201,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude"),
+      ...(rest.includes("--route")
+        ? { route: required(flag(rest, "--route"), "--route needs a code:name"), destination: required(flag(rest, "--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: flag(rest, "--agent") }
+        : { agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: flag(rest, "--destination") }),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
       ...requestOptions(rest),
@@ -385,14 +408,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const kind = flag(rest, "--kind");
       const records = engine.plugins.list().filter((item) => kind === undefined || item.kind === kind);
       const views: object[] = [];
-      if (kind === undefined || kind === "view") {
-        try {
-          for (const view of codeViews(homesFromEnv(process.env).packdeck).list()) {
-            views.push({ ...view, kind: "view", name: view.id, locked: false, settings: {} });
-          }
-        } catch (error) {
-          views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
+      try {
+        for (const plugin of codeViews(homesFromEnv(process.env).packdeck).list()) {
+          const point = "point" in plugin ? plugin.point : "view";
+          // A harness switch plugin stays with the views it is reviewed beside.
+          const listed = point === "source" ? "link-source" : point === "harness" ? "view" : point;
+          if (kind === undefined || kind === listed) views.push({ ...plugin, kind: listed, name: plugin.id, locked: false, settings: {} });
         }
+      } catch (error) {
+        if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
       return;
