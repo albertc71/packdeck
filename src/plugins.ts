@@ -6,7 +6,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { HARNESSES } from "./harnesses.ts";
 import { pluginSlug } from "./paths.ts";
-import { checkWriteRoute, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, onPluginRebound, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertUniqueNames, PackdeckError, profileSkills } from "./store.ts";
@@ -758,6 +758,27 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   } catch { /* the next set tries again */ }
   return { id, steps: checked.steps.map((step) => step.text), effects: [...effects], commands, ...(checked.note ? { note: checked.note } : {}) };
 }
+
+// Recovery rebuilt the generated folder an interrupted write put back, which gives it new ownership records: the set whose end
+// state was that folder now ends in the rebuilt one, so Undo still sees what Packdeck itself left and nothing else.
+onPluginRebound((home, file, from, to) => {
+  const historyPath = path.join(home, HISTORY_FILE);
+  const text = readText(historyPath);
+  if (text === null) return;
+  const history = readHistory(home);
+  let moved = false;
+  for (const entry of history.sets) {
+    for (const target of entry.targets) {
+      if (path.resolve(target.path) === path.resolve(file) && target.after === from) {
+        target.after = to;
+        moved = true;
+      }
+    }
+  }
+  if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
+    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it");
+  });
+});
 
 const changed = (item: Saved) => item.undo !== false && item.before !== item.after;
 
