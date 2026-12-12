@@ -14,6 +14,12 @@ The README gives the ten-minute limit and how to stop a Send. Each reply is limi
 
 - Provider errors are shown by their error code, such as `invalid_grant`, never by the provider's own words, which could repeat a token.
 
+## Code routes
+
+A [local code plugin](plugins.md#local-code-plugins) of the route kind picks the backend and model for one Send from the choices its manifest declares, knowing only whether the request builds, fixes, reviews or mixes. In the desktop app, choose it from the Send menu; the choice is shown with the plugin's version, backend, model and request before **Send**. In the command line, `packdeck request <draft-id> --route code:<name>` (with the request's own options) prints the choice and the command that sends it: `packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value>`, again with the same options.
+
+The destination value binds the draft, the request, the plugin installation and approval, and the chosen backend and model, so a change to any of them refuses the Send and you read the choice again. The call is the same single, tool-free call a Send with `--agent` makes, under the same limits and checks, with no other backend tried if it fails. The backend's own switch in Plugins still applies. Antigravity and Grok Build are never offered to a route.
+
 ## What a Send records
 
 Each Send that is applied is recorded on the draft under `sends`, in the same write as the reply:
