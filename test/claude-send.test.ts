@@ -15,6 +15,7 @@ import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../s
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { CHECK_TIMEOUT_MS, installedClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
+import { standInPath } from "./agent-env.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -265,9 +266,10 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types --no-warnings "${standIn}" "$@"\n`, { mode: 0o755 });
+  fs.accessSync(path.join(bin, "claude"), fs.constants.X_OK);
   const record = path.join(root, "claude-run.json");
   const env = {
-    ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}`, CLAUDE_STAND_IN: "group-cannot-stop", CLAUDE_STAND_IN_RECORD: record,
+    ...process.env, HOME: path.join(root, "home"), PATH: standInPath(bin, "python3"), CLAUDE_STAND_IN: "group-cannot-stop", CLAUDE_STAND_IN_RECORD: record,
     PACKDECK_HOME: path.join(root, "library"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"),
     PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"),
     PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), PACKDECK_REGISTER_CLI: "0",
