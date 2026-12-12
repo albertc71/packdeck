@@ -681,13 +681,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
         }
       }
-      if (journal.backup && fs.existsSync(journal.backup)) {
+      // TOML edits can add a missing final line ending. JSON edits leave it alone, and the first backup may
+      // have a different ending from the file at the start of this cycle.
+      if (journal.path.endsWith(".toml") && journal.backup && fs.existsSync(journal.backup)) {
         const original = fs.readFileSync(journal.backup, "utf8");
-        // Edits can add a missing final line ending; restore the backup bytes if only trailing endings differ.
         if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
       }
-      // Undoing Packdeck's entries leaves an emptied object on lines of its own, such as {\n}, so a file that held no
-      // settings gets its own bytes back once nothing is left in it.
+      // A blank JSON file becomes an object on first write. Restore its bytes only if no settings remain.
       if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
       if (grokJournal && next !== read) grokTouched = true;
       const grokSlugs = grokJournal
