@@ -57,7 +57,13 @@ def command(work, node, kind, mode):
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('broad', 'unpacked'):
         rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
-        args.extend(['--ro-bind', str(rust / 'lib'), '/opt/rust/lib', '--setenv', 'CARGO_HOME', '/trial/cache/cargo',
+        # A distro sysroot can be /usr. Never remount the unmasked system library tree.
+        lib = rust / 'lib'
+        args.extend(['--ro-bind', str(lib / 'rustlib'), '/opt/rust/lib/rustlib'])
+        for library in lib.iterdir():
+            if library.is_file() and re.fullmatch(r'lib(rustc_driver-|LLVM[-.])[A-Za-z0-9._+-]+', library.name):
+                args.extend(['--ro-bind', str(library.resolve()), '/opt/rust/lib/' + library.name])
+        args.extend(['--setenv', 'CARGO_HOME', '/trial/cache/cargo',
                      '--setenv', 'CARGO_BUILD_JOBS', '2', '--setenv', 'CARGO_NET_OFFLINE', 'true'])
         for tool in ('cargo', 'rustc'):
             args.extend(['--ro-bind', str(rust / 'bin' / tool), '/opt/rust/bin/' + tool])
