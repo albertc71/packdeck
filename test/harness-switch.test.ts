@@ -308,11 +308,48 @@ for (const [when, target] of [["before the settings are written", "settings.json
   });
 }
 
+// Intent (the task's goal): "never restore withdrawn consent". The desktop applies in a process with no engine open, which
+// cannot rebuild generated plugins, so it must leave an interrupted write for one that can.
+test("Apply leaves an interrupted write that owes a rebuild to a process with an engine", only, (t) => {
+  const made = scratch(t);
+  made.approve();
+  const script = `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import path from "node:path";
+    import { codeViews } from ${JSON.stringify(new URL("../src/code-views.ts", import.meta.url).href)};
+    import { releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
+    const home = process.argv[1];
+    const offered = codeViews(home, () => JSON.parse(process.argv[2])).switches(${JSON.stringify(id)});
+    const shown = await offered.propose(offered.rows[0].ref, async (m, p, g, input, s, dispatch) => { await null; dispatch(() => {}); return { skill: JSON.parse(input).skill, member: true }; }, new AbortController().signal);
+    // Another write stops after changing the record of yeses, cannot put it back, and then a yes is taken back.
+    const ledger = path.join(home, "approvals.json");
+    fs.writeFileSync(ledger, JSON.stringify({ version: 1, approvals: [{ id: "a", packId: "matt", kind: "server", config: "c", key: "a", hash: "h", at: "2026-01-01T00:00:00Z" }] }));
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => { if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("blocked"); rename(from, to); };
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.json");
+      fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [] }));
+      replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /blocked|recovery/);
+    assert.equal(releasePluginRecovery(home, ledger, "all"), true);
+    fs.renameSync = rename;
+    const state = () => [".plugin-write.json", "approvals.json", "plugin-history.json", process.argv[3]].map((name) => fs.readFileSync(path.resolve(home, name), "utf8"));
+    const before = state();
+    assert.equal(JSON.parse(before[0]).refresh, true);
+    assert.throws(() => shown.apply(), /Finish interrupted library recovery/);
+    assert.deepEqual(state(), before);
+  `;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script, made.home, JSON.stringify(made.homes), made.file], { env: { ...made.env, PATH: "", PACKDECK_REGISTER_CLI: "0" }, encoding: "utf8", timeout: 30_000 });
+  assert.equal(child.status, 0, child.stderr);
+});
+
 // Intent: "Cover ... CLI journeys"; the CLI inspects, pauses, resumes, revokes, undoes and restores, and never approves.
 test("the CLI journey inspects, switches and revokes permission, then undoes and restores without it", only, async (t) => {
   const made = scratch(t);
   made.views.add(switchPackage(made.dir));
-  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", path.resolve(import.meta.dirname, "../src/cli.ts"), ...args, "--json"], { env: { ...made.env, PATH: process.env.PATH }, encoding: "utf8" }));
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", path.resolve(import.meta.dirname, "../src/cli.ts"), ...args, "--json"], { env: { ...made.env, PATH: "", PACKDECK_REGISTER_CLI: "0" }, encoding: "utf8" }));
   const shown = cli("plugins", "inspect", id);
   assert.deepEqual([shown.approved, shown.binding.file, shown.binding.field], [false, made.file, "skills.disabled"]);
   assert.throws(() => cli("plugins", "on", id));
