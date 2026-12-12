@@ -193,11 +193,12 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
-  let main: number | undefined;
+  // A directly launched Electron is the test's own child; only a packaged app's Electron is read from the debugger.
+  let main = packaged ? undefined : child.pid;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or when the
-    // debugger never named Electron, the cleanup reports only how the launched process exited.
+    // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or for a
+    // packaged app the debugger never named, the cleanup reports only how the launched process exited.
     const judged = main === child.pid;
     const who = judged ? "the app" : "the launched process, whose exit is not read as Electron's,";
     // Only the cleanup's own taskkill may end the app with a failing exit code; an app that ended before the cleanup, as
@@ -232,7 +233,9 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(endpoint);
-  main = await browserPid(browser);
+  const named = await browserPid(browser);
+  if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
+  main = named;
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
