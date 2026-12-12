@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.packdeck.worker</string>
+  <key>CFBundleExecutable</key><string>packdeck-worker</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>XPCService</key><dict><key>ServiceType</key><string>Application</string></dict>
+</dict></plist>
