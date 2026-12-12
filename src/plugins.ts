@@ -6,7 +6,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { HARNESSES } from "./harnesses.ts";
 import { pluginSlug } from "./paths.ts";
-import { checkWriteRoute, onPluginRebound, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertUniqueNames, PackdeckError, profileSkills } from "./store.ts";
@@ -761,6 +761,28 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
 
 // Recovery rebuilt the generated folder an interrupted write put back, which gives it new ownership records: the set whose end
 // state was that folder now ends in the rebuilt one, so Undo still sees what Packdeck itself left and nothing else.
+// A refused Undo's saved copy came back to History after Undo had rebuilt it from the yeses that stand, so the entry's saved
+// source is the tree that came back, which Undo's next try checks and rebuilds again.
+onPluginReturned((home, set, file, to) => {
+  const historyPath = path.join(home, HISTORY_FILE);
+  const text = readText(historyPath);
+  if (text === null) return;
+  const history = readHistory(home);
+  let moved = false;
+  for (const entry of history.sets) {
+    if (entry.id !== set) continue;
+    for (const target of entry.targets) {
+      if (path.resolve(target.path) === path.resolve(file) && target.before !== to) {
+        target.before = to;
+        moved = true;
+      }
+    }
+  }
+  if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
+    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it");
+  });
+});
+
 onPluginRebound((home, file, from, to) => {
   const historyPath = path.join(home, HISTORY_FILE);
   const text = readText(historyPath);

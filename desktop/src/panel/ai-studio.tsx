@@ -231,7 +231,7 @@ function ThreadView({ id }: { id: string }) {
       if (open && summary?.status !== "staging" && summary?.status !== "cancelling") {
         // What a recovery that this background read ran left alone is shown even when the view has changed since.
         const answer = await (window.packdeckRequestWithNotes?.("packdeck.draft.inspect", { id }) ?? request("packdeck.draft.inspect", { id }).then((value) => ({ ok: true, value, notes: [] as string[] }))).catch(() => null)
-        if (answer?.notes?.length) set({ notice: answer.notes.join("\n") })
+        if (answer?.notes?.length) set((s) => ({ notice: [s.notice, ...answer.notes].filter(Boolean).join("\n") }))
         d = answer?.ok ? answer.value : null
       }
       if (live) { setThread(t); setDraft(d) }

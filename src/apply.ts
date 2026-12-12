@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -1773,15 +1773,18 @@ export function savedPluginPublished(home: string, saved: string, slug: string, 
 
 // Whether a saved plugin folder Packdeck cannot vouch for still lists a part that has no standing yes: it is then kept off every
 // live path rather than put back, since nothing shows its payload is the one that was approved.
-export function savedPluginUnsafe(home: string, saved: string, slug: string, folder: string): boolean {
+export function savedPluginUnsafe(home: string, saved: string, slug: string, folder: string, withdrawn: string[] | "all" = []): boolean {
   if (publishedAsWritten(home, slug, folder, plainUnder(saved), saved)) return false;
   try {
-    const record = folderSource(folder).read(PARTS_RECORD);
-    if (record === null) return false;
+    const source = folderSource(folder);
+    const record = source.read(PARTS_RECORD);
+    // Without a parts list, any hook or tool server in the folder is unverified payload.
+    if (record === null) return unexpectedPayload(readPayload(source), readPayload(filesSource(new Map()))).length > 0;
     if (record === "unreadable") return true;
     const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
     if (!Array.isArray(parts)) return true;
-    const standing = new Set(loadApprovals(home).map(({ id, hash }) => `${id}\0${hash}`));
+    // The yeses standing now, less the ones the interrupted write's record says were taken back, even if the ledger was not written.
+    const standing = new Set(loadApprovals(home).filter(({ id }) => withdrawn !== "all" && !withdrawn.includes(id)).map(({ id, hash }) => `${id}\0${hash}`));
     return !parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
   } catch { return true; }
 }
@@ -1888,8 +1891,12 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       // A folder that changed while its payload was read is not what was verified, so no copy is made from it.
       if (!rebuilt && seen !== undefined && writeDigest(folder) !== seen.digest) return;
       const before = writeDigest(folder);
+      // A rebuilt folder must hold what the transaction wrote, as it tracked it, not whatever a fresh read finds.
+      let wrote: string | undefined;
+      if (rebuilt) { try { wrote = pluginExpectedDigest(folder); } catch { /* not tracked by this write; stability below */ } }
+      if (wrote !== undefined && before !== wrote) return;
       const hash = wholeCopyHash(folder);
-      // The hash handed to the Grok Build copy is of bytes that did not move while it was taken, rebuilt or not.
+      // The hash handed to the Grok Build copy is of bytes that did not move while it was taken.
       if (hash !== null && writeDigest(folder) === before) verified?.set(slot.name, hash);
     };
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
@@ -2800,14 +2807,15 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   const dest = path.join(folder, slug);
   const key = copyKey(dest);
   let before: Custody | null = null;
-  // The folder, or the empty slot, this publication checks custody of: the write inside a set replaces only that.
-  const observed = pathExists(dest) ? { digest: writeDigest(dest), node: writeNode(dest) } : { digest: "-", node: null };
+  let observed: { digest: string; node: string | null } = { digest: "-", node: null };
   if (pathExists(dest)) {
     if (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory()) return `Grok Build has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for Grok Build`;
     before = antigravityCopy(dest);
     if (!sameCustody(before, state.grokPlugins?.[key] ?? null)) {
       return `Grok Build already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for Grok Build`;
     }
+    // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
+    observed = { digest: writeDigest(dest), node: writeNode(dest) };
     if (before!.hash === sourceHash) return null;
   }
   const stage = path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`);
