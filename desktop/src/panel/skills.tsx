@@ -198,7 +198,7 @@ function AllSkills() {
   const Skill = grid ? SkillCard : SkillCompactRow
   const results = filtered.map((item) => (
     <Skill
-      key={item.key}
+      key={item.skill.studioKey ?? item.key}
       item={item}
       selected={selected.has(item.key)}
       busy={busy}

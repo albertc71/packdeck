@@ -3,13 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { insideSource, packDir, skillLinkName } from "./paths.ts";
-import { checkImportSlot, checkPackSlot, describePack, loadPacks, PackdeckError } from "./store.ts";
+import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
+import { describePack, loadPacks, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
-import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
+import { declaredPartTargets, partConfigName, attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { pluginEffects } from "./plugins.ts";
 import { promptVersions } from "./prompts.ts";
@@ -18,7 +18,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
+import { MANIFESTS, ROOT_WORD, gateFrontMatter, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -1163,6 +1163,68 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   return owner !== undefined && chosen.includes(owner.code);
+}
+
+// Unlike a staged import, an attachment has no trusted inventory. Read only bounded declarations
+// on the selected route and apply the same ownership rules before opening a companion file.
+export function studioOwnership(root: string, boundary: string, source = boundary) {
+  const refused = new PackdeckError("could not verify which files belong to this skill");
+  const local = (file: string) => path.relative(source, file).split(path.sep).join("/");
+  const folder = local(root);
+  if (folder === ".." || folder.startsWith("../") || path.isAbsolute(folder) || !routeLeaf(root, boundary)?.isDirectory()) throw refused;
+  const seen = new Map<string, fs.BigIntStats | null>();
+  const configs = new Map<string, string>();
+  let remaining = 128 * 1024;
+  const config = (file: string) => {
+    if (seen.has(file)) return;
+    const stat = routeLeaf(file, boundary);
+    seen.set(file, stat);
+    if (!stat && missingPlainly(file, boundary)) return;
+    if (!stat?.isFile() || stat.nlink !== 1n || stat.size > remaining) throw refused;
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const count = readPlain(file, boundary, stat, (fd) => fs.readSync(fd, bytes, 0, bytes.length, null));
+    if (count !== bytes.length - 1) throw refused;
+    remaining -= count;
+    const text = bytes.toString("utf8", 0, count);
+    if (path.basename(file) === "plugin.json") {
+      let manifest: unknown;
+      try { manifest = JSON.parse(text); } catch { throw refused; }
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw refused;
+    }
+    configs.set(local(file), text);
+  };
+  for (let at = path.resolve(root), depth = 0; ; at = path.dirname(at)) {
+    if (++depth > 64) throw refused;
+    for (const file of [...MANIFESTS, "hooks/hooks.json", ".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json"]) config(path.join(at, file));
+    if (at === path.resolve(source)) break;
+  }
+  const targets = declaredPartTargets(configs);
+  for (const target of targets) if (target.endsWith(".json") && !configs.has(target)) config(path.join(source, target));
+  // A launch can name an entire folder. Where the selected files alone cannot establish
+  // its support set, do not guess which other files are safe to send.
+  let support = [...configs.values()].some((text) => {
+    try { return JSON.stringify(JSON.parse(text)).includes(ROOT_WORD); } catch { return text.includes(ROOT_WORD); }
+  });
+  const entryPoint = (text: string) => {
+    const front = gateFrontMatter(Buffer.from(text));
+    if (front && [...front.values.values()].some((value) => JSON.stringify(value)?.includes(ROOT_WORD))) support = true;
+  };
+  const choices = [{ code: "selected", folder }];
+  const owns = (file: string, directory: boolean) => {
+    const relative = local(file);
+    if (support && file !== path.join(root, "SKILL.md")) throw refused;
+    if (partConfigName(path.basename(file))) return false;
+    for (let at = relative; ; at = path.posix.dirname(at)) {
+      if (targets.has(at)) return false;
+      if (at === ".") break;
+    }
+    if (directory && ["SKILL.md", ...MANIFESTS].some((entry) => routeLeaf(path.join(file, entry), boundary))) return false;
+    return skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets);
+  };
+  const verify = () => {
+    for (const [file, stat] of seen) if (stat ? !sameEntry(stat, routeLeaf(file, boundary)) : !missingPlainly(file, boundary)) throw refused;
+  };
+  return { owns, verify, entryPoint };
 }
 
 function importRecord(draft: ImportDraft, dir: string, target: string) {

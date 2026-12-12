@@ -3,6 +3,7 @@
 // kept until deletion; Forget only leaves the history out of later requests. Keeping an answer has no effect on the
 // library. The library may be shared, so transcripts use this account's verified private files instead.
 import { createHash, randomUUID } from "node:crypto";
+import { studioOwnership } from "./import-draft.ts";
 import type { PrivateFiles } from "./accounts.ts";
 import { AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt, type PromptCopies } from "./prompts.ts";
@@ -56,7 +57,7 @@ export type ConverseInput = { conversation: string | null; text: string; library
 
 export class AskRequestChanged extends PackdeckError {}
 
-type Attachment = { directory: string; boundary: string };
+type Attachment = { directory: string; boundary: string; sourceRoot?: string };
 type LibraryLine = { line: string; target?: ConverseTarget };
 
 const ID = /^[0-9a-f-]{36}$/;
@@ -159,7 +160,11 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   const names = [...new Set(rows.map(({ line, target }) => `${clean(line)}${target ? ` [can switch off: ${target.id}]` : ""}`))].sort();
   let shared: Awaited<ReturnType<typeof shareSkillFiles>>["shared"] = [], omitted: Awaited<ReturnType<typeof shareSkillFiles>>["omitted"] = [];
   if (attachment) {
-    try { ({ shared, omitted } = await shareSkillFiles(attachment.directory, attachment.boundary, pause)); }
+    try {
+      const owner = studioOwnership(attachment.directory, attachment.boundary, attachment.sourceRoot);
+      ({ shared, omitted } = await shareSkillFiles(attachment.directory, attachment.boundary, pause, owner));
+      owner.verify();
+    }
     catch (error) {
       await pause();
       if (error instanceof PackdeckError) throw new AskRequestChanged(error.message);

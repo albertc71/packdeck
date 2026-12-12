@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { studioOwnership } from "./import-draft.ts";
 import type { CheckReport } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { pluginEffects } from "./plugins.ts";
@@ -485,18 +486,21 @@ function unsafeText(text: string, relative: string): string | undefined {
 
 // Reads the chosen files under root for sharing. Only regular UTF-8 text files within the caps are shared, never
 // through a link; everything else is listed as left out with the reason.
-export function shareFiles(root: string, relatives: string[], verified?: { boundary: string; observed: Map<string, fs.BigIntStats> }): { shared: SharedFile[]; omitted: Omitted[] } {
+export function shareFiles(root: string, relatives: string[], verified?: { boundary: string; observed: Map<string, fs.BigIntStats>; owner: ReturnType<typeof studioOwnership> }): { shared: SharedFile[]; omitted: Omitted[] } {
   const shared: SharedFile[] = [];
   const omitted: Omitted[] = [];
   let total = 0;
   // ignoreBOM keeps a leading byte-order mark in the shared text, so a file handed back as shown is saved byte for
   // byte; the request shows the mark as an escape.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  for (const relative of [...relatives].sort()) {
+  const ordered = [...relatives].sort();
+  if (verified) ordered.sort((a, b) => Number(b === "SKILL.md") - Number(a === "SKILL.md"));
+  for (const relative of ordered) {
     const leave = (reason: string) => omitted.push({ path: maskedPath(relative), reason });
     if (credentialName(relative)) { leave("a file that holds credentials by name"); continue; }
     if (credentialIn(relative)) { leave("its path looks like it holds a credential"); continue; }
     const file = path.join(root, ...relative.split("/"));
+    if (verified && !verified.owner.owns(file, false)) continue;
     const seen = verified?.observed.get(file);
     let stat: fs.Stats | fs.BigIntStats;
     try { stat = seen ?? fs.lstatSync(file); } catch { leave("missing"); continue; }
@@ -518,6 +522,7 @@ export function shareFiles(root: string, relatives: string[], verified?: { bound
       }) : fs.readFileSync(file);
       text = decoder.decode(bytes);
     } catch { leave(verified ? "unreadable or not UTF-8 text" : "not UTF-8 text"); continue; }
+    if (relative === "SKILL.md") verified?.owner.entryPoint(text);
     if (text.includes("\0")) { leave("not text"); continue; }
     const reason = unsafeText(text, relative);
     if (reason) { leave(reason); continue; }
@@ -534,7 +539,7 @@ const ATTACHMENT_BYTES = 128 * 1024;
 const ATTACHMENT_ENTRIES = 512;
 const ATTACHMENT_DEPTH = 8;
 
-export async function shareSkillFiles(root: string, boundary: string, pause: () => Promise<void>): Promise<{ shared: SharedFile[]; omitted: Omitted[] }> {
+export async function shareSkillFiles(root: string, boundary: string, pause: () => Promise<void>, owner: ReturnType<typeof studioOwnership>): Promise<{ shared: SharedFile[]; omitted: Omitted[] }> {
   const rejected = new PackdeckError("the attached skill is not a readable plain folder or changed while being read; choose it again");
   const shared: SharedFile[] = [], omitted: Omitted[] = [];
   const observed = new Map<string, fs.BigIntStats>();
@@ -566,6 +571,7 @@ export async function shareSkillFiles(root: string, boundary: string, pause: () 
         const relative = names.join("/");
         const leave = (reason: string) => omitted.push({ path: maskedPath(relative), reason });
         const full = path.join(folder, entry.name);
+        if (!owner.owns(full, entry.isDirectory())) { leave("belongs to another skill or plugin part"); continue; }
         if (credentialName(relative) || credentialIn(relative)) { leave("a name that may hold credentials"); continue; }
         if (entry.isDirectory() && names.length <= ATTACHMENT_DEPTH) { await visit(full, names); continue; }
         if (!entry.isFile()) { leave(entry.isDirectory() ? "folder is too deep" : "not a plain file"); continue; }
@@ -589,6 +595,7 @@ export async function shareSkillFiles(root: string, boundary: string, pause: () 
         let text: string;
         try { text = decoder.decode(buffer.subarray(0, count)); } catch { leave("not UTF-8 text"); continue; }
         if (text.includes("\0")) { leave("not text"); continue; }
+        if (relative === "SKILL.md") owner.entryPoint(text);
         const reason = unsafeText(text, relative);
         if (reason) { leave(reason); continue; }
         shared.push({ path: relative, text });

@@ -28,6 +28,8 @@ export interface OrganizerSkill {
   harnesses: string[];
   directory: string;
   boundary?: string;
+  sourceRoot?: string;
+  auditOnly?: boolean;
   tags: string[];
   installed?: { packId: string; relativePath: string; harness: HarnessId };
 }
@@ -272,7 +274,7 @@ const BATCH_ENTRIES = ORGANIZER_LIMITS.inventoryEntries + 1;
 type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string; entries: number };
 
 function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<ReturnType<typeof inventory>>): OrganizerEntry | null {
-  if (!checked?.metadata || !skill.key || skill.key.trim() !== skill.key) return null;
+  if (skill.auditOnly || !checked?.metadata || !skill.key || skill.key.trim() !== skill.key) return null;
   const { name, description: whole } = checked.metadata;
   try { assertNoCredential(`${name}\n${skill.tags.join("\n")}`, "the request"); } catch { return null; }
   let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);

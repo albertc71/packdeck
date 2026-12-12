@@ -7,6 +7,7 @@ export interface SkillRecord {
   directory: string;
   rootId?: string;
   relativePath?: string;
+  studioKey?: string;
   folderName?: string;
   isSymlink?: boolean;
   symlinkTarget?: string;

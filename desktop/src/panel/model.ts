@@ -32,7 +32,7 @@ export type InstalledSkill = {
 }
 export type CustomSkillRoot = { id: string; path: string }
 
-export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
+export type Skill = { studioKey?: string; name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
   builtWithAi?: {
