@@ -235,7 +235,8 @@ export function openEngine(options: EngineOptions) {
     if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
     const matches = addressed(pack).filter((item) => item.name === name && (!relativePath || item.relativePath === relativePath)
       && (studioKey === undefined || item.studioKey === studioKey));
-    if (matches.length !== 1) throw new PackdeckError(`no unique skill ${name} in ${packId}`);
+    if (!matches.length) throw new PackdeckError(`no skill ${name} in ${packId}`);
+    if (matches.length > 1) throw new PackdeckError(`more than one skill ${name} in ${packId}; choose a folder`);
     return matches[0];
   };
   const catalog = () => {
