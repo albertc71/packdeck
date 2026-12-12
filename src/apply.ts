@@ -84,7 +84,7 @@ export function apply(
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) {
       foreign.add(slug);
-      foreignNotices.push(refusal);
+      foreignNotices.push(refusal.notice);
     }
     return refusal === null;
   };
@@ -495,7 +495,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const stamped = copy === null ? null : copyStamp(copy);
     let problem = copy === null ? null : sourceProblem();
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
-    if (refusal) notices.push(refusal);
+    if (refusal) notices.push(refusal.notice);
     if (copy === null || refusal) continue;
     // A copy that has gone since it was read has nothing left to report.
     if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
@@ -593,6 +593,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // A journal holding Codex installs is Codex's by its own verified record, whatever the Codex home leads to now.
       const codexJournal = journal.codexInstalls !== undefined || sameFile(journal.path, path.join(options.homes.codex, "config.toml"));
       const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
+      const antigravityHome = path.basename(journal.path) === "config.json" ? path.dirname(journal.path) : null;
       const read = fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
@@ -645,15 +646,25 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           left.unshift(entry);
           continue;
         }
-        // Antigravity's own setting for a copy Packdeck did not install is left as it is, like the copy, in whichever
-        // Antigravity home the setting is, checked as it is about to change.
-        const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
-        const refusal = plugin && path.basename(journal.path) === "config.json" ? foreignAntigravityCopy(path.dirname(journal.path), path.dirname(journal.path), state, plugin) : null;
-        if (refusal) {
-          notices.push(refusal);
-          continue;
+        if (antigravityHome) {
+          // Children are undone first. Keep the container Packdeck created until its last deferred child is gone.
+          if (entry.pointer === "json:plugins" && left.length > 0) {
+            left.unshift(entry);
+            continue;
+          }
+          const plugin = /^json:plugins\/([^/]+)$/.exec(entry.pointer)?.[1];
+          if (plugin) {
+            const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
+            if (refusal) {
+              notices.push(refusal.notice);
+              if (refusal.status === "unchecked") left.unshift(entry);
+              continue;
+            }
+            // Reinstating a previous value replaces the whole object. A retry must not overwrite an intervening edit.
+            if (entry.before !== "absent" && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) continue;
+            undone.push(plugin);
+          }
         }
-        if (plugin && path.basename(journal.path) === "config.json") undone.push(plugin);
         const list = tomlArrayOf(entry.pointer);
         // A list put back whole from its snapshot needs no item-by-item reversal over it.
         if (list !== null && listRestored.has(list)) continue;
@@ -696,8 +707,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         fs.rmSync(journal.path, { force: true });
         writeOptions[writes]?.push({ file: journal.path, before: next, after: null, confirm: () => confirmAntigravity(path.dirname(journal.path), state, undone) });
       }
-      if (retry) moved[key] = { ...retry, entries: left };
-      else if (grokJournal && left.length > 0) moved[key] = { ...journal, entries: left };
+      if (retry || ((grokJournal || antigravityHome) && left.length > 0)) moved[key] = { ...journal, entries: left };
     }
     state.files = moved;
     saveState(home, state);
@@ -2159,7 +2169,7 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
       if (!refusal) continue;
       if (value !== undefined && jsonValue(text, [], "plugins") === undefined) text = setJsonKey(text, [], "plugins", {});
       if (value !== undefined || jsonValue(text, [], "plugins") !== undefined) text = setJsonKey(text, ["plugins"], slug, value);
-      held.push(refusal);
+      held.push(refusal.notice);
       kept.add(`json:plugins/${slug}`);
     }
     // Restore must still recognise the settings Packdeck wrote but could not safely put back now.
@@ -3775,31 +3785,35 @@ function sameFile(a: string, b: string): boolean {
 
 // A generated plugin name may also name an existing native plugin. Protect its setting unless its copy still matches
 // Packdeck's historical ownership record, and refuse a redirected home before any settings write.
-function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): string | null {
+function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string) {
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
   // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
   // for names a profile plugin can have.
   const copy = path.join(home, "plugins", slug);
+  const refuse = (status: "unchecked" | "foreign", reason: string) => ({
+    status,
+    notice: `Antigravity's copy at ${copy} ${reason}, so Packdeck left it as it is; it may still run hooks or tool servers`,
+  });
   const homeFault = antigravityHomeFault(configured, home);
-  if (homeFault !== null) return `Antigravity's copy at ${copy} could not be checked, since ${homeFault}, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (homeFault !== null) return refuse("unchecked", `could not be checked, since ${homeFault}`);
   if (!isPluginSlug(slug)) return null;
   try {
     fs.lstatSync(copy);
   } catch (error) {
     // No copy, so nothing to leave alone, only when the plugins folder on the way was seen plainly.
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(home, "plugins"))) return null;
-    return `Antigravity's copy at ${copy} could not be checked (${errorMessage(error)}), so Packdeck left it as it is; it may still run hooks or tool servers`;
+    return refuse("unchecked", `could not be checked (${errorMessage(error)})`);
   }
-  if (reachedThroughLink(copy, home)) return `Antigravity's copy at ${copy} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  if (reachedThroughLink(copy, home)) return refuse("unchecked", "could not be checked, since a folder on the way to it is a link or could not be checked");
   const recorded = state.antigravityCopies?.[copyKey(copy)];
   if (recorded && typeof recorded === "object") {
     const now = antigravityCopy(copy);
-    if (now === null) return `Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+    if (now === null) return refuse("unchecked", "could not be read to confirm it is the one Packdeck installed");
     const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
     if (now.identity === identity && now.hash === hash) return null;
   }
-  return `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  return refuse("foreign", "is not the one Packdeck installed");
 }
 
 // A copy's folders and files as one string, by identity, size and change time, without opening any file; null when it
@@ -3880,7 +3894,7 @@ function antigravityHomeFault(configured: string, place: string): string | null 
 // file's own folder, already checked to be the place written.
 function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
   const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
-  if (refusal) throw new PackdeckError(`${refusal}; Antigravity's settings were not written`);
+  if (refusal) throw new PackdeckError(`${refusal.notice}; Antigravity's settings were not written`);
 }
 
 function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
