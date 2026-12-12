@@ -111,6 +111,10 @@ function askInput({ conversation, text, library, attachment }: AskInput) {
   return { conversation: conversation ?? null, text, library: library === true, attachment };
 }
 
+function planInput({ conversation, text }: { conversation?: string | null; text: string }) {
+  return { conversation: conversation ?? null, text };
+}
+
 async function checkAskPreview<T>(operation: () => Promise<T>): Promise<T | { status: "stale-preview"; message: string }> {
   try { return await operation(); }
   catch (error) {
@@ -297,6 +301,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
+    "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath, studioKey),
     "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
@@ -342,6 +347,20 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
       checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
         .finally(() => { if (send !== undefined) stages.delete(send); }),
+    // Ask Packdeck: each message is a change-plan request shown whole before it is copied or sent. A reply's change set
+    // changes nothing until the person presses Apply on the check they were shown.
+    "packdeck.plan.request": async (input: { conversation?: string | null; text: string }) => {
+      const shown = await engine.changePlanRequest(planInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "change-plan", draft: "change-plan" }) };
+    },
+    "packdeck.plan.reply": ({ request, reply, ...input }: { conversation?: string | null; text: string; request: string; reply: unknown }) =>
+      checkAskPreview(() => engine.changePlanReply({ ...planInput(input), sha256: request, reply })),
+    "packdeck.plan.send": async ({ agent, request, model, send, ...input }: { conversation?: string | null; text: string; agent: string; request: string; model?: string; send?: string }) =>
+      checkAskPreview(() => tracked("packdeck.plan.send", { agent }, (signal) => engine.changePlanSend({ ...planInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.plan.check": (input: { conversation: string; message: number }) => engine.changePlanCheck(input),
+    "packdeck.plan.decide": (input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) => engine.changePlanDecide(input),
+    "packdeck.plan.undo": (input: { conversation: string; message: number }) => engine.changePlanUndo(input),
     "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import": ({ source, entry, parser, destination }: { source: string; entry?: string; parser?: string; destination?: string }) => {
       if (parser === undefined && destination !== undefined) throw new PackdeckError("a destination goes with the parser that named it");
