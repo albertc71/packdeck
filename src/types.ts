@@ -18,6 +18,8 @@ export interface SkillRecord {
 export interface PackRecord {
   manifestHome?: string;
   id: string;
+  // Repository-relative source selected by the import, before individual skill choices.
+  sourceSubpath?: string;
   source: string;
   author: string;
   commit: string | null;

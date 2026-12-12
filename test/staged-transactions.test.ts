@@ -95,6 +95,18 @@ test("a review of a skill imported from a repository's subfolder shares its skil
   const printed = run(env, "request", preview.id, "--review", "security");
   assert.equal(printed.status, 0, printed.stderr);
   assert.deepEqual(JSON.parse(printed.stdout).shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"]);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const reopened = engineFromEnv(env);
+  const ask = await reopened.converseRequest({ conversation: null, text: "How are notes recorded?", library: false, attachment: `${saved.id}:notes` });
+  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "reference.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = reopened.stageImprove({ pack: saved.id, skill: "notes", mode });
+    const request = reopened.draftRequest(copy.id, "Clarify the date format.", { revise: true });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path).sort(), [`${copy.preview!.name}/SKILL.md`, `${copy.preview!.name}/reference.md`]);
+    assert.match(request.prompt.text, /Notes are dated/);
+    assert.doesNotMatch(request.prompt.text, /Deploy the notes site|Help with notes|MIT License|mcpServers/);
+  }
 });
 
 // A review holds the files of the chosen skills only; a source@skill import hides the source's other skills and

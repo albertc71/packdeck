@@ -245,7 +245,10 @@ export function openEngine(options: EngineOptions) {
     const library = path.resolve(libraryRoot(options.home));
     const localSkills = (pack: PackRecord): OrganizerSkill[] => {
       if (pack.origin === "installed" || pack.id.startsWith("installed:")) return [];
-      const sourceRoot = { root: packFilesRoot(options.home, pack.id), standalone: pack.builtWithAi?.kind === "skill", skills: pack.skills.map((s) => s.directory) };
+      const sourceRoot = {
+        root: packFilesRoot(options.home, pack.id), standalone: pack.builtWithAi?.kind === "skill", skills: pack.skills.map((s) => s.directory),
+        subpath: pack.sourceSubpath, gitId: pack.commit ? pack.id : undefined,
+      };
       return addressed(pack).map((skill) => {
         const key = skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`;
         return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, sourceRoot, auditOnly: !!skill.studioKey, tags: tags[key] ?? [] };

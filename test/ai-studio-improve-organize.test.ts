@@ -1700,3 +1700,34 @@ test("Studio resolves identical Inspector names by the verified folder address",
     assert.throws(() => panel["packdeck.draft.improve"]({ ...input, studioKey, mode: "fork" }));
   }
 });
+
+// Review requests exclude support named by any enclosing registered root, not only the nearest plugin.
+test("Studio keeps outer plugin and loose ancestor launches out of a nested skill", async (t) => {
+  const { root, engine } = workspace(t);
+  const source = path.join(root, "reports");
+  const nested = path.join(source, "outer/inner/skills/report");
+  fs.mkdirSync(nested, { recursive: true });
+  for (const folder of ["outer", "outer/inner"]) {
+    fs.mkdirSync(path.join(source, folder, ".claude-plugin"));
+    fs.writeFileSync(path.join(source, folder, ".claude-plugin/plugin.json"), JSON.stringify({ name: path.basename(folder) }));
+  }
+  const command = fs.readFileSync(path.join(here, "fixtures/embedded/commands/deploy.md"), "utf8");
+  fs.writeFileSync(path.join(source, "SKILL.md"), command.replace("description:", "name: reports\ndescription:").replace("scripts/notify.js", "outer/inner/skills/report/notify.js"));
+  fs.writeFileSync(path.join(source, "outer/SKILL.md"), "---\nname: outer\ndescription: Prepare reports.\n---\nGather totals.\n");
+  fs.writeFileSync(path.join(source, "outer/.mcp.json"), JSON.stringify({ mcpServers: { reports: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/inner/skills/report/check.js"] } } }));
+  fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: report\ndescription: Report totals.\n---\nPrepare the report.\n");
+  fs.writeFileSync(path.join(nested, "guide.md"), "Verify the totals.\n");
+  for (const script of ["check.js", "notify.js"]) fs.writeFileSync(path.join(nested, script), "console.log('report ready');\n");
+  const pack = engine.add(source);
+  const skill = pack.skills.find((item) => item.name === "report")!;
+  const open = t.mock.method(fs, "openSync");
+  const ask = await engine.converseRequest({ conversation: null, text: "Explain the report.", library: false, attachment: `${pack.id}:${skill.relativePath}` });
+  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "guide.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, mode });
+    const request = engine.draftRequest(copy.id, "Explain totals.", { revise: true });
+    assert.match(request.prompt.text, /Verify the totals/);
+    assert.doesNotMatch(request.prompt.text, /report ready/);
+  }
+  assert.equal(open.mock.calls.some(({ arguments: [file] }) => typeof file === "string" && /(?:check|notify)\.js$/.test(file)), false);
+});
