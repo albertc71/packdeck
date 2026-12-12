@@ -39,10 +39,11 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Xvfb in its private /tmp sees no other server, so the number is chosen here: one no X server on this computer shows
-# any sign of using, with no lock file, no socket file, and no listening socket of that name in /proc/net/unix, which
-# also lists abstract names and sockets whose file was removed. A stale lock or socket file counts as in use, since its
-# server may be alive in another PID namespace. A client that falls back to the number alone then reaches no server.
+# Xvfb in its private /tmp sees no other server, so the number is chosen here: one no X server this script can see,
+# through its own /tmp and network namespace, shows any sign of using, with no lock file, no socket file, and no
+# listening socket of that name in /proc/net/unix, which also lists abstract names and sockets whose file was removed.
+# A stale lock or socket file counts as in use, since its server may be alive in another PID namespace. A client with
+# the same view that falls back to the number alone then reaches no server.
 n=0
 while [ -e "/tmp/.X$n-lock" ] || [ -e "/tmp/.X11-unix/X$n" ] || [ -L "/tmp/.X11-unix/X$n" ] ||
   grep -Eq " @?/tmp/\\.X11-unix/X$n\$" /proc/net/unix 2>/dev/null; do
