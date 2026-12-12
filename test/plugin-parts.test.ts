@@ -2666,6 +2666,34 @@ test("Undo of a Grok Build switch-off refuses a generated plugin that changed or
   }
 });
 
+// Intent: the guard just before Undo copies a generated plugin into Grok Build: a plugin that changes or vanishes after Undo
+// verified it, and before it is copied, is refused with nothing published. The damage is made at that boundary, so no earlier check can refuse it.
+test("Undo of a Grok Build switch-off refuses a generated plugin that changes or vanishes between its check and its copy", (t) => {
+  for (const damage of ["changed", "vanished"] as const) {
+    const { homes, engine } = withRunner(t, () => {});
+    const folder = path.join(homes.grok, "plugins", "pd-work");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+    const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+    const copy = fs.cpSync;
+    let injected = false;
+    t.mock.method(fs, "cpSync", (from: fs.PathLike, to: fs.PathLike, options?: fs.CopySyncOptions) => {
+      // Undo of an unchanged plugin copies the saved folder it just compared with the generated one.
+      if (!injected && String(from).startsWith(path.join(homes.packdeck, "plugin-history")) && fs.statSync(from).isDirectory()) {
+        injected = true;
+        if (damage === "changed") fs.writeFileSync(path.join(String(from), "edited-outside.txt"), "not approved\n");
+        else fs.rmSync(from, { recursive: true, force: true });
+      }
+      return copy(from, to, options);
+    });
+    assert.throws(() => engine.plugins.undo(set.id), damage === "changed" ? /changed while Undo copied it/ : /ENOENT|changed while Undo copied it/, damage);
+    t.mock.restoreAll();
+    assert.ok(injected, `${damage}: the change was made at the copy`);
+    assert.equal(fs.existsSync(folder), false, `${damage}: nothing reached Grok Build`);
+  }
+});
+
 // The stopped setting belongs to the replacement now, even when the replacement has no executable parts.
 test("Undo leaves the setting of a same-name Antigravity replacement unchanged", (t) => {
   const { homes, engine } = withRunner(t, (homes, agent, args) => {
@@ -7709,12 +7737,12 @@ for (const stoppedAt of ["the whole tree", "a plugin inside it"] as const) test(
 // Intent: the finished recovery of a whole generated tree "preserves unowned or changed files" (docs/plugins.md, Recovery): it
 // takes out only the plugins Packdeck published, so a folder someone else put in the marketplace stays.
 // Interrupts a real Apply so the saved whole generated tree is put back after a Parts deny.
-function interruptedApply(t: test.TestContext, between?: (homes: ReturnType<typeof defaultHomes>) => void) {
+function interruptedApply(t: test.TestContext, between?: (homes: ReturnType<typeof defaultHomes>, engine: ReturnType<typeof openEngine>) => void) {
   const ctx = withRunner(t, () => {});
   const { homes, engine, plugin, notes } = ctx;
   const id = notes().id;
   engine.allowPart(id, notes().hash);
-  between?.(homes);
+  between?.(homes, engine);
   const generated = path.join(homes.packdeck, "generated");
   const pending = path.join(homes.packdeck, ".plugin-write.json");
   const history = path.join(homes.packdeck, "plugin-history.json");
@@ -7825,6 +7853,51 @@ test("Undo of the newest set still works after a recovery rebuilt the generated 
   assert.ok(rebuilt, "the set recorded the generated tree");
   assert.equal(engine.plugins.undo(first.id).id, first.id);
 });
+
+// Spec (docs/plugins.md, Recovery, and the captain's choice "Rebuild before making plugins available"): once a yes has been taken
+// back, no step of recovery makes the part reachable again. Checked over every schedule of three choices (where the
+// interrupted Apply's recovery stops, whether a new engine made an empty generated folder before it resumed, whether Grok
+// Build holds a copy), 6 in all (a restart is only possible once the live tree was taken away), by replaying each through the real engine and observing the generated plugin and the Grok Build
+// folder after every rename. Reachability may fall once and never rise; the ledger, the generated plugin and the Grok Build folder end without the part.
+for (const stop of ["retire", "put"] as const) for (const restart of [false, true]) for (const grok of [false, true]) {
+  if (restart && stop === "retire") continue;
+  test(`withdrawn approval never makes a part reachable again: recovery stopped at ${stop}${restart ? ", resumed by a new engine" : ""}${grok ? ", Grok Build holds a copy" : ""}`, (t) => {
+    const ctx = interruptedApply(t, (homes, engine) => {
+      if (!grok) return;
+      fs.mkdirSync(homes.grok, { recursive: true });
+      engine.off("Work");
+      engine.on("Work");
+    });
+    const { homes, engine, plugin, id, generated, pending, block } = ctx;
+    const folder = path.join(homes.grok, "plugins", "pd-work");
+    const reachable = () => fs.existsSync(path.join(plugin, ".mcp.json")) || fs.existsSync(path.join(folder, ".mcp.json"));
+    const seen: boolean[] = [];
+    engine.denyPart(id);
+    seen.push(reachable());
+    const watch = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      (watch as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+      seen.push(reachable());
+    });
+    block.retire = false;
+    block.history = false;
+    if (stop === "put") {
+      block.put = true;
+      assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+      if (restart) fs.mkdirSync(generated);
+      block.put = false;
+    }
+    engine.createProfile("Another");
+    t.mock.restoreAll();
+    // A set already holding the part may stay reachable until recovery takes it away; after that it only stays gone.
+    assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `reachability only falls: ${seen.join(",")}`);
+    assert.equal(seen.at(-1), false);
+    assert.equal(fs.existsSync(pending), false);
+    assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(id), false, "the yes stays taken back");
+    assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+    if (grok) assert.ok(fs.existsSync(folder), "Grok Build holds the rebuilt plugin");
+  });
+}
 
 // Intent: a rebuild that refuses part way (here Grok Build's copy, after the generated plugin was rebuilt) never puts the
 // plugin it replaced, with its withdrawn part, back on its live path; the rebuild stays owed and the retry finishes it.
