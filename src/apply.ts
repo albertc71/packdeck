@@ -1779,7 +1779,8 @@ export function savedPluginUnsafe(home: string, saved: string, slug: string, fol
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     // A manifest alone is inert, so the empty-payload route comparison (which names every manifest as pointing elsewhere)
-    // is not applied: only an unreadable place, a hook or tool server, or a file a manifest sends an agent to is payload.
+    // is not applied: only an unreadable place, a hook or tool server declaration, or a file under parts/ is payload. A command
+    // or skill file a manifest routes to, with no executable declaration, is not itself payload.
     const payload = () => {
       const read = readPayload(source);
       return read.unreadable.length > 0 || read.declarations.length > 0 || read.files.size > 0;
