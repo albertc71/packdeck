@@ -1490,7 +1490,8 @@ test("a Git download over the size limit stops while it is still arriving", asyn
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // Random bytes do not compress, so the pack is about 150 MB; Packdeck's check of what Git
   // stored would refuse it too, but only after all of it had arrived.
-  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(150 * 1024 * 1024)));
+  // Keep compression on so the forwarder can stop the server before it sends 110 MB.
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), randomBytes(150 * 1024 * 1024)), undefined, undefined, { keepCompression: true });
   const seen = { sent: 0 };
   await assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /10,000-file or 100 MB limit/);
   // The fixture's server stops once the forwarder stops at 100 MB, with at most a few megabytes
