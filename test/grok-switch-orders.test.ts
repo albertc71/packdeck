@@ -40,8 +40,8 @@ type Step = "off" | "on" | "other" | "hand";
 // - listed: tdd is in [skills].disabled;
 // - mine: the entry is the one Packdeck wrote and has not taken out since;
 // - off: Packdeck's saved switch has tdd off, so every switch Packdeck makes writes tdd again where it is missing;
-// - ghost: the person took Packdeck's entry out and Packdeck has not run since, so putting it back leaves the file
-//   exactly as Packdeck wrote it, which Packdeck cannot tell from its own entry;
+// - ghost: the person took Packdeck's entry out and Packdeck has not run since, so putting it back lists tdd again as
+//   Packdeck last wrote it, perhaps in another place in the list, which Packdeck cannot tell from its own entry;
 // - other: Packdeck has switched blast-radius off;
 // - edited: the person changed the file.
 type Model = { listed: boolean; mine: boolean; off: boolean; ghost: boolean; other: boolean; edited: boolean };
@@ -81,16 +81,16 @@ function handEdit(text: string, add: boolean): string {
   return `${text}\n[skills]\ndisabled = ["tdd"]\n`;
 }
 
-// Puts back the record an earlier version kept after its own switch off and on of tdd: the same journal this version
-// keeps, with tdd's entry still standing before the list's snapshot (read from that version's state.json).
-function earlierRecord(home: string, grokFile: string): void {
+// Puts back the record an earlier version kept after its own switch off and on of a skill: the same journal this version
+// keeps, with the skill's entry still standing before the list's snapshot (read from that version's state.json).
+function earlierRecord(home: string, grokFile: string, name = "tdd"): void {
   const file = path.join(home, "state.json");
   const state = JSON.parse(fs.readFileSync(file, "utf8")) as StateFile;
   const book = Object.values(state.files).find((journal) => journal.path === fs.realpathSync(grokFile));
   assert.ok(book, "the switch left a record of Grok's settings");
   const raw = book.entries.findIndex((entry) => entry.pointer === "tarr-raw:skills/disabled");
-  assert.ok(raw >= 0 && !book.entries.some((entry) => entry.pointer === "tarr:skills.disabled/tdd"));
-  book.entries.splice(raw, 0, { pointer: "tarr:skills.disabled/tdd", before: "absent" });
+  assert.ok(raw >= 0 && !book.entries.some((entry) => entry.pointer === `tarr:skills.disabled/${name}`));
+  book.entries.splice(raw, 0, { pointer: `tarr:skills.disabled/${name}`, before: "absent" });
   fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
 }
 
@@ -150,3 +150,61 @@ for (const start of starts) {
     assert.equal(cases, (4 ** (DEPTH + 1) - 4) / 3);
   });
 }
+
+// The same rule where Grok's home has moved since Packdeck switched tdd off and on in the earlier one, as GROK_HOME can
+// move it: restore still undoes Packdeck's record of the earlier home's settings, and leaves the person's tdd there.
+for (const earlier of [false, true]) {
+  test(`restore keeps a tdd the person wrote in a Grok home that ${earlier ? "an earlier version" : "Packdeck"} switched before Grok's home moved`, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-moved-"));
+    try {
+      const homes = defaultHomes(root);
+      const work = path.join(homes.grok, "work");
+      const file = path.join(work, "config.toml");
+      fs.mkdirSync(work, { recursive: true });
+      fs.writeFileSync(file, PERSON);
+      const before = openEngine({ home: homes.packdeck, homes: { ...homes, grok: work }, allowRoots: [root], registerWithCli: false });
+      const pack = before.add(packFixture);
+      before.skillSwitch("tdd", false, pack.id);
+      before.skillSwitch("tdd", true, pack.id);
+      if (earlier) earlierRecord(homes.packdeck, file);
+      const person = handEdit(fs.readFileSync(file, "utf8"), true);
+      fs.writeFileSync(file, person);
+      openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+      assert.equal(fs.readFileSync(file, "utf8"), person);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// A skill's name may run over two lines, as a block value in its SKILL.md's front matter can, and Grok's settings list it
+// with the line break written as \n. An entry the person writes for it after an earlier version's switch off and on is
+// theirs too, for the panel, a switch on and restore.
+test("a two-line skill name the person lists after an earlier version switched it off and on stays theirs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-two-lines-"));
+  try {
+    const homes = defaultHomes(root);
+    const name = "tdd\nnotes";
+    const source = path.join(root, "two-lines");
+    fs.cpSync(packFixture, source, { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", "tdd", "SKILL.md"), "---\nname: |\n  tdd\n  notes\ndescription: pstack's test-driven workflow.\n---\n\n# tdd\n\nRed, then green.\n");
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const pack = engine.add(source);
+    const file = path.join(homes.grok, "config.toml");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.writeFileSync(file, PERSON);
+    engine.skillSwitch(name, false, pack.id);
+    assert.deepEqual(tomlStringArrayItems(fs.readFileSync(file, "utf8"), "skills", "disabled").map((item) => item.value), ["blast-radius", name]);
+    engine.skillSwitch(name, true, pack.id);
+    earlierRecord(homes.packdeck, file, name);
+    const person = `${CLI}\n[skills]\ndisabled = ["blast-radius", "tdd\\nnotes"]\n`;
+    fs.writeFileSync(file, person);
+    assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), [{ name: "blast-radius", packdeck: false }, { name, packdeck: false }]);
+    engine.skillSwitch(name, true, pack.id);
+    assert.equal(fs.readFileSync(file, "utf8"), person);
+    engine.restore();
+    assert.equal(fs.readFileSync(file, "utf8"), person);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
