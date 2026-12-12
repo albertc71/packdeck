@@ -179,6 +179,9 @@ function usePanelState() {
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
     } finally {
+      // What an interrupted plugin write's recovery left alone shows beside the answer of the action that ran it.
+      const said = window.packdeckNotes?.() ?? []
+      if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
       set(done)
     }
