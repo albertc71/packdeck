@@ -48,7 +48,7 @@ export const AGY_OLDEST = "1.5.20";
 // The protocol's answer for a session that needs a sign-in first (ACP auth_required).
 const AUTH_REQUIRED = -32000;
 const OPEN_WAIT_MS = 2 * 60 * 1000;
-const CHECK_WAIT_MS = 20_000;
+export const CHECK_WAIT_MS = 20_000;
 const CANCEL_GRACE_MS = 2_000;
 // The longest line the sign-in check reads. A Send reads lines up to six times its reply limit, since JSON
 // can spell one character in six, and SEND_LINES such lines in all; past either the program is stopped, so a

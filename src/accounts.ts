@@ -30,7 +30,7 @@ export interface AccountSummary {
   expires: number;
 }
 
-const LOCK_WAIT_MS = 60_000;
+export const LOCK_WAIT_MS = 60_000;
 const LOCK_POLL_MS = 50;
 
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
