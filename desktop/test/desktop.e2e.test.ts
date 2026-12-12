@@ -187,13 +187,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     stdio: "ignore",
     detached: !windows,
   });
-  const stop = watchElectron(child);
   let browser: Browser | undefined;
   // A directly launched Electron is the test's own child; only a packaged app's Electron is read from the debugger.
   let main = packaged ? undefined : child.pid;
+  const stop = watchElectron(child, () => main);
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    return stop(main);
+    return stop();
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
