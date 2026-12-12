@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, utilityProcess } from "electron";
-import { createRequests, type EngineProcess } from "./requests.ts";
+import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -66,7 +66,7 @@ const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
   const deadline = setTimeout(() => {
     shell.kill("SIGKILL");
     resolve(process.env);
-  }, 5000);
+  }, shellLimit(process.env));
   const shell = execFile(process.env.SHELL || "/bin/sh", ["-ilc", `printf '${mark}%s${mark}' "$PATH"`], { encoding: "utf8" }, (_error, stdout) => {
     clearTimeout(deadline);
     const found = new RegExp(`${mark}(.*?)${mark}`, "s").exec(stdout ?? "")?.[1];
