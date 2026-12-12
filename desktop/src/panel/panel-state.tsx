@@ -1,4 +1,6 @@
 import * as React from "react"
+import { AgentContext, harnessIconKeyFromPackId } from "@/components/harness-icons"
+import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
@@ -172,10 +174,13 @@ function usePanelState() {
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false }
     try {
-      const result = report(await action())
+      const result = report(await action(), state.data?.agents)
       done.notice = result.notice
       if (result.reload.length) done.reload = result.reload
       done.data = await request("packdeck.snapshot")
+      const selected = ({ id }: { id: string }) => id === state.installedHarness
+      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -187,7 +192,7 @@ function usePanelState() {
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
     }
-  }, [set])
+  }, [set, state.data, state.installedHarness])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -232,7 +237,13 @@ function usePanelState() {
   const sendCount = React.useRef(0)
 
   const profiles = state.data?.profiles ?? []
-  const packs = state.data?.packs ?? []
+  const agents = React.useMemo(() => state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom"), [state.data])
+  const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
+  const packs = React.useMemo(() => (state.data?.packs ?? []).map((pack) => {
+    const id = harnessIconKeyFromPackId(pack.id, agents)
+    const agent = id && agents.find((agent) => agent.id === id)
+    return agent ? { ...pack, agent } : pack
+  }), [state.data, agents])
   const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
   const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
   const packFor = (id: string) => packMap.get(id)
@@ -457,7 +468,7 @@ function usePanelState() {
 
   return {
     state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
-    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
+    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
   }
 }
 
@@ -467,7 +478,7 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
   React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
-  return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
+  return <PanelContext.Provider value={panel}><AgentContext.Provider value={panel.agents}>{children}</AgentContext.Provider></PanelContext.Provider>
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
 // hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing

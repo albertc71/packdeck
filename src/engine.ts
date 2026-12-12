@@ -8,7 +8,8 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
-import { harnessReports } from "./harnesses.ts";
+import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
+import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -108,6 +109,21 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
+  const initial = options;
+  const baseHomes = initial.homes;
+  options = { ...initial };
+  const registry = (base = baseHomes, images = false) => {
+    let records;
+    try { records = loadPlugins(options.home).plugins; }
+    catch { records = []; } // A broken plugin list must not prevent Restore or scanning the built-ins.
+    return agentRegistry(base, records, images);
+  };
+  const refreshAgents = () => {
+    const { homes, all } = registry();
+    options.homes = homes;
+    options.allowRoots = [...initial.allowRoots, ...all.filter((root) => root.manifest || root.custom).map((root) => root.path)];
+  };
+  refreshAgents();
   onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   const promptCopies = () => pluginEffects(options.home).prompts;
   const assertOn = (id: string, what: string) => {
@@ -136,7 +152,11 @@ export function openEngine(options: EngineOptions) {
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
-  const locked = lockedFor(options.home);
+  const takeLock = lockedFor(options.home);
+  const locked = <T>(run: () => T, onTrouble?: (error: unknown) => void, beforeRecovery?: () => void) => takeLock(() => {
+    refreshAgents();
+    return run();
+  }, onTrouble, beforeRecovery);
   const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
@@ -159,6 +179,7 @@ export function openEngine(options: EngineOptions) {
     const quarantine = loadQuarantine(options.home);
     const switches = loadSwitches(options.home);
     return {
+      homes: baseHomes, held: quarantine,
       packs: loadPacks(options.home),
       profiles: loadProfiles(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
@@ -168,7 +189,7 @@ export function openEngine(options: EngineOptions) {
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
-      checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
+      checkQuarantine: (id, only) => quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
       packStamp: (id) => digest(packDir(options.home, id)),
     };
   };
@@ -216,6 +237,7 @@ export function openEngine(options: EngineOptions) {
   const pluginHost = (): Host => ({
     targets: pluginTargets,
     profiles: () => loadProfiles(options.home),
+    useAgents: (homes) => { options.homes = homes; },
     createProfile: (name) => void engine.createProfile(name),
     removeProfile: (name) => {
       const profiles = loadProfiles(options.home);
@@ -240,8 +262,8 @@ export function openEngine(options: EngineOptions) {
       return engine.removeFromProfile(name, packId, skillName).report;
     },
     switchProfile: (name, on) => setProfile(options, name, on),
-    restoreQuarantined: (packId, reviewed) => {
-      const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId);
+    restoreQuarantined: (packId, reviewed, only) => {
+      const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId && (!only || only.includes(entry.id)));
       if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots).stamp !== reviewed[i])) {
         throw new PackdeckError("the checked quarantine restores changed; review the set again");
       }
@@ -315,7 +337,7 @@ export function openEngine(options: EngineOptions) {
       const switchedOff = named.find((agent) => off.has(`agent:${agent}`));
       if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
       // No agent named means every agent that is on.
-      const chosen = named.length === 0 ? ["claude", "codex", "antigravity", "grok"].filter((agent) => !off.has(`agent:${agent}`)) : named;
+      const chosen = named.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : named;
       if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
       return stageBuild(options.home, text, chosen, kind, made);
     },
@@ -726,7 +748,7 @@ export function openEngine(options: EngineOptions) {
 
       let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
-      const quarantineOps: Array<{ skill: SkillRecord; enabled: boolean }> = [];
+      const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean }> = [];
 
       for (const target of targets) {
         const matches = allPackSkills.filter(
@@ -736,7 +758,10 @@ export function openEngine(options: EngineOptions) {
         for (const skill of matches) {
           const harness = target.harness;
           const rel = skill.relativePath ?? path.basename(skill.directory);
-          const { harnesses, configHarnesses: allowedConfig } = skillRootMeta(skill);
+          const { harnesses, configHarnesses } = skillRootMeta(skill);
+          const allowedConfig = configHarnesses.filter((id) => !options.homes.inactiveAgents?.includes(id));
+          if (harness && options.homes.inactiveAgents?.includes(harness)) throw new PackdeckError(`agent:${harness} is switched off in Plugins`);
+          if (!skill.packId.startsWith("installed:") && !allowedConfig.length) throw new PackdeckError("no Agent is switched on for library skills");
           if (harness && !harnesses.includes(harness)) {
             throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
           }
@@ -778,7 +803,7 @@ export function openEngine(options: EngineOptions) {
               enabled: target.enabled,
             });
           } else {
-            quarantineOps.push({ skill, enabled: target.enabled });
+            quarantineOps.push({ skill, harness, enabled: target.enabled });
           }
         }
       }
@@ -791,7 +816,7 @@ export function openEngine(options: EngineOptions) {
           if (!op.enabled) {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (!existing) {
-              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots);
+              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots, op.harness);
               appliedQuarantine.push({ entry, action: "quarantine" });
             }
           } else {
@@ -852,7 +877,7 @@ export function openEngine(options: EngineOptions) {
                 relativePath: done.entry.relativePath,
                 isSymlink: done.entry.isSymlink,
                 symlinkTarget: done.entry.symlinkTarget,
-              }, allSkills, options.allowRoots);
+              }, allSkills, options.allowRoots, done.entry.harness);
             }
           } catch (rollbackError) {
             rollbackErrors.push(rollbackError);
@@ -866,11 +891,16 @@ export function openEngine(options: EngineOptions) {
 
       if (quarantineOps.length > 0) {
         scanInstalled(options.homes, options.home);
+        const touched = new Set(quarantineOps.map((op) => op.skill.rootId));
+        for (const spec of registry().specs) {
+          if (spec.manifest && spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id)) report.effects.push(`${spec.label}: ${spec.reload}`);
+        }
       }
       return report;
     },
     harnesses() {
-      return harnessReports(options.homes);
+      const { homes, all, specs } = registry(baseHomes, true);
+      return harnessReports({ ...homes, skillRoots: all }, specs);
     },
     installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home);
@@ -944,7 +974,7 @@ export function openEngine(options: EngineOptions) {
         options.homes.gemini,
         options.homes.grok,
         ...(options.homes.pi ? [options.homes.pi] : []),
-        ...options.homes.skillRoots.map((r) => path.resolve(r.path)),
+        ...registry().all.map((r) => path.resolve(r.path)),
       ];
       if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
         throw new PackdeckError(`Custom folder overlaps an existing Packdeck or agent folder: ${resolved}`);
@@ -959,8 +989,8 @@ export function openEngine(options: EngineOptions) {
       }
       const next = [...existing, { id, path: resolved }];
       saveSettings(options.home, { ...current, customSkillRoots: next });
-      options.homes.skillRoots.push({ id, path: resolved, harnesses: ["custom"], configHarnesses: [], custom: true });
-      if (!options.allowRoots.includes(resolved)) options.allowRoots.push(resolved);
+      baseHomes.skillRoots.push({ id, path: resolved, harnesses: ["custom"], configHarnesses: [], custom: true });
+      refreshAgents();
       return engine.scan();
     },
     removeCustomSkillRoot(id: string) {
@@ -971,7 +1001,8 @@ export function openEngine(options: EngineOptions) {
       const existing = current.customSkillRoots ?? [];
       const next = existing.filter((r) => r.id !== id);
       saveSettings(options.home, { ...current, customSkillRoots: next });
-      options.homes.skillRoots = options.homes.skillRoots.filter((r) => r.id !== id);
+      baseHomes.skillRoots = baseHomes.skillRoots.filter((r) => r.id !== id || !r.custom);
+      refreshAgents();
       return engine.scan();
     },
     read(packId: string, skillName: string, file?: string, relativePath?: string): { files: string[]; text?: string } {
@@ -1143,18 +1174,22 @@ export function openEngine(options: EngineOptions) {
     // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
     plugins: {
       list: () => listAll(options.home, pluginLibrary()),
-      check: (set: unknown) => checkChangeSet(parseChangeSet(set), loadPlugins(options.home).plugins, pluginLibrary()),
+      prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
+      check: (set: unknown) => {
+        refreshAgents();
+        return checkChangeSet(parseChangeSet(set), loadPlugins(options.home).plugins, pluginLibrary());
+      },
       // What is switched off, without reading the library.
       off: () => [...pluginEffects(options.home).off],
       // digest, when given, is the one the person was shown; id, when given, is the History entry they pressed Undo on.
       apply: (set: unknown, digest?: string) => {
-        const applied = applyChangeSet(options.home, pluginHost(), parseChangeSet(set), pluginLibrary(), digest);
-        return applied;
+        try { return applyChangeSet(options.home, pluginHost(), parseChangeSet(set), pluginLibrary(), digest); }
+        finally { refreshAgents(); }
       },
       history: () => describeHistory(options.home),
       undo: (id?: string) => {
-        const undone = undoNewest(options.home, pluginHost(), id);
-        return undone;
+        try { return undoNewest(options.home, pluginHost(), id); }
+        finally { refreshAgents(); }
       },
     },
     // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
@@ -1163,7 +1198,14 @@ export function openEngine(options: EngineOptions) {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
-      const { notices, profiles, version } = restore(options.home, (settings) => (current = options.settingsRoots ? { ...options, ...options.settingsRoots(settings) } : options));
+      const { notices, profiles, version } = restore(options.home, (settings) => {
+        if (options.settingsRoots) {
+          const base = options.settingsRoots(settings);
+          const { homes, all } = registry(base.homes);
+          current = { ...options, homes, allowRoots: [...base.allowRoots, ...all.filter((root) => root.manifest).map((root) => root.path)] };
+        }
+        return current;
+      });
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
       try {
         // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned

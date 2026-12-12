@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { checkedLogo, image } from "../src/agent-logo.ts";
 import { newCommandRecord } from "../src/command-records.ts";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { onWithdrawnRecovery, recoverPluginWrites, releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
@@ -45,7 +46,7 @@ function addPack(engine: Engine, fixture: string): string {
 
 // Every file under a folder by relative path and content, links by their target: what "byte for byte as before"
 // compares. Copies of sets History no longer names are leftovers for the next cleanup, not state, so they are left out.
-function tree(root: string): Record<string, string> {
+function tree(root: string, includeUnusedHistory = false): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (folder: string) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
@@ -57,6 +58,7 @@ function tree(root: string): Record<string, string> {
     }
   };
   walk(root);
+  if (includeUnusedHistory) return out;
   const history = Object.keys(out).find((key) => key.endsWith("plugin-history.json"));
   const named = history ? (JSON.parse(fs.readFileSync(path.join(root, history), "utf8")) as { sets: { id: string }[] }).sets.map((set) => set.id) : [];
   for (const key of Object.keys(out)) {
@@ -135,7 +137,7 @@ test("check names every refusal and refuses the whole set", (t) => {
       { op: "switch", id: "view:skills", enabled: false },
       { op: "switch", id: "core:library", enabled: false },
       { op: "switch", id: "view:nowhere", enabled: false },
-      { op: "remove", id: "agent:claude" },
+      { op: "remove", id: "view:skills" },
       { op: "add", id: "agent:fresh" },
       { op: "add-member", profile: "profile:Later", pack: "pack:matt" },
       { op: "switch", id: "pack:matt", enabled: true },
@@ -1840,3 +1842,197 @@ for (const [name, damage, expected] of ledgerCases) {
     assert.deepEqual(fs.readdirSync(home).filter((name) => name.endsWith(".merge")), []);
   });
 }
+
+const agentFolder = (dir: string) => ({ path: dir, switch: "quarantine" });
+const agentManifest = {
+  id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session",
+  skills: [agentFolder("~/.deepseek/skills")],
+};
+const addAgent = (manifest: Record<string, unknown>) => ({ operations: [{ op: "add", id: "agent:deepseek", manifest }] });
+const removeAgent = { operations: [{ op: "remove", id: "agent:deepseek" }] };
+const fixtureLogo = fs.readFileSync(path.join(root, "desktop/assets/icon-256.png"));
+const logoUri = (bytes: Buffer, type = "png") => `data:image/${type};base64,${bytes.toString("base64")}`;
+
+// Agent manifests must be new, data only, and confined in all three lists, including on the second check under the lock.
+test("Agent manifest checks every folder and refuses a stale skill preview without writes", (t) => {
+  const { dir, home, engine } = scratch(t);
+  const base = path.join(dir, ".deepseek");
+  const skills = path.join(base, "skills");
+  fs.mkdirSync(skills, { recursive: true });
+  const allowed = path.join(base, "more");
+  fs.mkdirSync(allowed);
+  const link = path.join(dir, "alias");
+  fs.symlinkSync(base, link, process.platform === "win32" ? "junction" : "dir");
+  const before = tree(dir);
+  for (const field of ["skills", "hooks", "agents"]) {
+    for (const folder of [allowed, "~/missing", dir, path.dirname(dir), home, path.join(home, "library"), "~/.deepseek/../.deepseek/more", path.join(link, "more")]) {
+      for (const mode of ["quarantine", "settings"]) {
+        const set = addAgent({ ...agentManifest, [field]: [{ path: folder, switch: mode }] });
+        if (folder === allowed && mode === "quarantine") assert.equal(engine.plugins.check(set).ok, true);
+        else assert.throws(() => engine.plugins.apply(set), PackdeckError, `${field} ${folder} ${mode}`);
+      }
+    }
+  }
+  for (const invalid of [{ id: "claude" }, { id: "other" }, { id: "../new" }, { command: "deepseek" }, { skills: [] }, { skills: [{ ...agentFolder(skills), run: "open" }] }]) {
+    assert.throws(() => engine.plugins.apply(addAgent({ ...agentManifest, ...invalid })), PackdeckError);
+  }
+  const set = addAgent({ ...agentManifest, hooks: [agentFolder(allowed)] });
+  const empty = engine.plugins.check(set);
+  assert.equal(empty.ok, true);
+  assert.deepEqual(tree(dir), before);
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+  assert.throws(() => engine.plugins.apply(set, empty.digest), /differs from what was shown/);
+  const reviewed = engine.plugins.check(set);
+  assert.deepEqual(reviewed.steps[0].agent?.skills, [{ name: "tdd", folder: path.join(skills, "tdd") }]);
+  fs.renameSync(allowed, `${allowed}-old`);
+  fs.mkdirSync(allowed);
+  assert.throws(() => engine.plugins.apply(set, reviewed.digest), /differs from what was shown/);
+  assert.equal(engine.plugins.history().sets.length, 0);
+  engine.plugins.apply(set);
+  assert.match(engine.plugins.check(set).refusals[0].text, /new, matching/);
+  assert.deepEqual(engine.harnesses().find((item) => item.id === "deepseek")?.hooks, [allowed]);
+  fs.renameSync(skills, `${skills}-old`);
+  fs.symlinkSync(`${skills}-old`, skills, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(engine.installed().length, 0, "a previously approved root replaced by a link is not scanned");
+});
+
+// Removing an Agent must restore its own quarantine before scanning stops. History must reverse the entire change.
+test("Agent removal and Undo round-trip every file with two roots, on or off, with and without a logo", (t) => {
+  for (const logo of [undefined, logoUri(fixtureLogo)]) for (const enabled of [true, false]) for (let mask = 0; mask < 4; mask++) {
+    const { dir, home, config, engine } = scratch(t);
+    const folders = ["skills", "extras"].map((name) => path.join(dir, ".deepseek", name));
+    for (const folder of folders) fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(folder, "tdd"), { recursive: true });
+    const original = tree(path.join(dir, ".deepseek"));
+    engine.plugins.apply(addAgent({ ...agentManifest, skills: folders.map(agentFolder), logo }));
+    const installed = engine.installed({ harness: "deepseek" });
+    assert.equal(installed.length, 2);
+    for (const [i, skill] of installed.entries()) if (mask & (1 << i)) {
+      const result = engine.toggleInstalledSkill({ packId: skill.packId, relativePath: "tdd", harness: "deepseek", enabled: false });
+      assert.ok(result.effects.includes("DeepSeek Harness: open a fresh session"));
+      assert.equal(fs.existsSync(skill.directory), false);
+    }
+    if (!enabled) engine.plugins.apply({ operations: [{ op: "switch", id: "agent:deepseek", enabled }] });
+    assert.equal(engine.installed().length, enabled ? 2 : 0);
+    const before = tree(dir, true);
+    const removed = openEngine(config).plugins.apply(removeAgent);
+    assert.deepEqual(tree(path.join(dir, ".deepseek")), original);
+    assert.equal(engine.plugins.list().some((item) => item.id === "agent:deepseek"), false);
+    assert.equal(engine.installed().length, 0);
+    assert.equal(fs.existsSync(path.join(home, "agents/deepseek/logo")), false);
+    openEngine(config).plugins.undo(removed.id);
+    assert.deepEqual(tree(dir, true), before, JSON.stringify({ enabled, mask, logo: !!logo }));
+  }
+});
+
+// Removal must not overwrite a replacement, discard a profile's source, or restore another reader's shared-folder switch.
+test("Agent removal respects conflicts, dependencies and the owner of a shared quarantine", (t) => {
+  const { dir, engine, config } = scratch(t);
+  const shared = config.homes.skillRoots.find((item) => item.id === "agents")!.path;
+  const local = path.join(dir, ".deepseek/skills");
+  const skill = path.join(fixtures, "matt/skills/tdd");
+  for (const folder of [path.join(local, "tdd"), path.join(shared, "first"), path.join(shared, "second")]) fs.cpSync(skill, folder, { recursive: true });
+  const added = engine.plugins.apply(addAgent({ ...agentManifest, skills: [agentFolder(local), agentFolder(shared)] }));
+  const packId = engine.installed().find((item) => item.directory.startsWith(local))!.packId;
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", packId);
+  assert.match(engine.plugins.check(removeAgent).refusals[0]?.text ?? "", /profile:Daily/);
+  assert.throws(() => engine.plugins.undo(added.id), /profile Daily/);
+  engine.removeFromProfile("Daily", packId);
+  for (const [relativePath, harness] of [["first", "deepseek"], ["second", "kimi"]]) {
+    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath, harness, enabled: false });
+  }
+  const occupied = path.join(shared, "first");
+  fs.mkdirSync(occupied);
+  const before = tree(dir);
+  assert.throws(() => engine.plugins.apply(removeAgent), /already exists/);
+  assert.deepEqual(tree(dir), before);
+  fs.rmdirSync(occupied);
+  engine.plugins.apply(removeAgent);
+  assert.deepEqual(tree(occupied), tree(skill));
+  assert.equal(fs.existsSync(path.join(shared, "second")), false);
+  engine.restore();
+  assert.deepEqual(tree(path.join(shared, "second")), tree(skill));
+});
+
+// Logos may be linked or chosen locally, but only the reviewed image may be installed, never a later response.
+test("Agent logo review keeps bounded image bytes, replaces them locally, and falls back after a failed link", async (t) => {
+  const { dir, home, config } = scratch(t);
+  fs.mkdirSync(path.join(dir, ".deepseek/skills"), { recursive: true });
+  let reads = 0;
+  const engine = openEngine({ ...config, network: {
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    transport: async () => ({ status: 200, headers: {}, body: (async function* () { reads++; yield fixtureLogo; })(), close() {} }),
+  } });
+  const set = await engine.plugins.prepare(addAgent({ ...agentManifest, logo: "https://example.org/icon.png" }));
+  const checked = engine.plugins.check(set);
+  assert.equal(checked.steps[0].agent?.logo, logoUri(fixtureLogo));
+  const saved = path.join(home, "agents/deepseek/logo");
+  assert.equal(fs.existsSync(saved), false);
+  engine.plugins.apply(set, checked.digest);
+  assert.equal(reads, 1);
+  assert.deepEqual(fs.readFileSync(saved), fixtureLogo);
+  const replace = (value: string) => ({ operations: [{ op: "set", id: "agent:deepseek", key: "logo", value }] });
+  // A 12px WebP export of desktop/assets/icon-256.png.
+  const webp = Buffer.from("UklGRroAAABXRUJQVlA4WAoAAAAQAAAACwAACwAAQUxQSCMAAAABHyAQSJSnXSeNiAgLCiJZqY4/ammiEscIEf3PYpXhW5nHAgBWUDggcAAAADACAJ0BKgwADAACADQloAJ0AQtPQMkXLB8AAP77m3dg+yBtPLxxsbgp0/VagTmeA3M0L+mfXjOmQISe7EnS7fxyit7fdH3/KkpLGj7UhtO27hVMPjAD9PUDgD0chD8lM//f97dodU8OBehQPxYXAAA=", "base64");
+  engine.plugins.apply(replace(logoUri(webp, "webp")));
+  assert.deepEqual(fs.readFileSync(saved), webp);
+  assert.equal(openEngine(config).harnesses().find((spec) => spec.id === "deepseek")?.logo, logoUri(webp, "webp"));
+  const failed = await engine.plugins.prepare(replace("https://127.0.0.1/icon.png"));
+  engine.plugins.apply(failed);
+  assert.equal(reads, 1);
+  assert.equal(fs.existsSync(saved), false);
+  assert.equal(engine.harnesses().find((spec) => spec.id === "deepseek")?.logo, undefined);
+});
+
+// The image boundary is 256 KiB, even for a valid SVG. Rebuild static shapes without script or external references.
+test("Agent logo validation rejects non-images, strips active SVG content and bounds both input and output", () => {
+  const icon = fs.readFileSync(path.join(root, "desktop/assets/icon.svg"), "utf8");
+  assert.equal(image(Buffer.from("not an image")), undefined);
+  assert.equal(image(fixtureLogo.subarray(0, -2)), undefined);
+  assert.equal(checkedLogo(logoUri(fixtureLogo, "webp")), undefined);
+  const boundary = 256 * 1024;
+  for (const bytes of [boundary - 1, boundary, boundary + 1]) {
+    assert.equal(Boolean(image(Buffer.from(icon.padEnd(bytes)))), bytes <= boundary, `SVG of ${bytes} bytes`);
+  }
+  const extra = [
+    '<script>alert(1)</script>', '<use href="https://example.org/part.svg"/>',
+    '<image xlink:href="file:///outside.png"/>', '<foreignObject><p>outside</p></foreignObject>',
+    '<style>@import "https://example.org/css"</style>', '<animate attributeName="href" to="https://example.org"/>',
+  ];
+  for (const nested of extra) for (const attr of ['onload="alert(1)"', 'fill="url(https://example.org)"', 'style="background:url(//example.org)"']) {
+    const svg = icon.replace('</svg>', `<g ${attr}>${nested}</g></svg>`);
+    const uri = image(Buffer.from(svg));
+    assert.ok(uri?.startsWith('data:image/svg+xml;base64,'));
+    const saved = Buffer.from(uri.split(',')[1], 'base64').toString();
+    assert.doesNotMatch(saved, /alert|script|onload|style|href|outside|file:|example.org|foreignObject|animate/i);
+    assert.match(saved, /<rect .*fill="url\(#pd-tile-a\)"/);
+    assert.equal(checkedLogo(uri), uri, "a saved logo can be checked again without changing its bytes");
+  }
+});
+
+// A built-in switched off before a profile operation must not write its settings. Removal leaves its files and Restore intact.
+test("Agent switches govern profile changes in the same set and built-in removal preserves Restore", (t) => {
+  const { engine, config } = scratch(t);
+  addPack(engine, "matt");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  const claude = path.join(config.homes.claude, "settings.json");
+  fs.mkdirSync(config.homes.claude, { recursive: true });
+  fs.copyFileSync(path.join(fixtures, "settings/claude-settings.json"), claude);
+  const original = fs.readFileSync(claude);
+  const set = { operations: [{ op: "switch", id: "agent:claude", enabled: false }, { op: "switch", id: "profile:Daily", enabled: true }] };
+  const checked = engine.plugins.check(set);
+  assert.equal(checked.ok, true);
+  engine.plugins.apply(set, checked.digest);
+  assert.deepEqual(fs.readFileSync(claude), original);
+  assert.match(fs.readFileSync(path.join(config.homes.codex, "config.toml"), "utf8"), /daily/);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:claude", enabled: true }] });
+  engine.off("Daily");
+  const updated = fs.readFileSync(claude);
+  assert.notDeepEqual(updated, original);
+  engine.plugins.apply({ operations: [{ op: "remove", id: "agent:claude" }] });
+  assert.equal(engine.harnesses().some((spec) => spec.id === "claude"), false);
+  assert.deepEqual(fs.readFileSync(claude), updated);
+  engine.restore();
+  assert.deepEqual(fs.readFileSync(claude), original);
+});

@@ -38,6 +38,7 @@ cd packdeck
 ### The packdeck command
 
 ```text
+npm ci --omit=dev                           # installs the SVG reader for the command
 npm link                                    # puts the packdeck command on your PATH
 packdeck scan                               # lists the skills your agents already have
 packdeck add <github-link-or-folder>        # adds a pack of skills and prints its id
@@ -456,6 +457,8 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 ## Plugins
 
 Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` lists it, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole, applies in one step and can undo with `packdeck plugins undo`.
+
+To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins.md#adding-an-agent). The preview lists its folders and discovered skills. Choose a logo or keep the letter tile, then press Apply.
 
 [Plugins](docs/plugins.md) gives the list, the operations, what each switch does, what Undo restores and when it cannot.
 

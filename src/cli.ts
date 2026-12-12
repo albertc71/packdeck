@@ -405,9 +405,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "check" || action === "apply") {
       const file = required(rest[1], `plugins ${action} needs a change set file`);
-      const set = readChangeSetFile(file);
+      const set = await engine.plugins.prepare(readChangeSetFile(file));
       if (action === "apply") {
-        const applied = engine.plugins.apply(set);
+        const applied = engine.plugins.apply(set, flag(rest, "--digest"));
         emit(applied);
         printReport(applied);
         return;

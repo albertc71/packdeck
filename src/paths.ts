@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
+import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -39,7 +39,7 @@ export function harnessesForRoot(rootId: string): HarnessId[] {
 }
 
 export function configHarnessesForRoot(packId: string): HarnessId[] {
-  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity", "grok"];
+  if (!packId.startsWith("installed:")) return HARNESSES.filter((spec) => spec.profile !== "none").map((spec) => spec.id);
   const rootId = packId.slice("installed:".length);
   return rootConfigHarnesses(rootId);
 }
@@ -50,7 +50,7 @@ export function skillRootMeta(skill: { packId: string; rootId?: string; harnesse
   configHarnesses: HarnessId[];
 } {
   const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity", "grok"]);
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : configHarnessesForRoot(skill.packId));
   const configHarnesses = configHarnessesForRoot(skill.packId);
   return { rootId, harnesses, configHarnesses };
 }
@@ -75,6 +75,7 @@ export function pathsOverlap(a: string, b: string): boolean {
 
 export function defaultHomes(home = os.homedir()): Homes {
   return {
+    userHome: home,
     packdeck: path.join(home, ".packdeck"),
     claude: path.join(home, ".claude"),
     codex: path.join(home, ".codex"),
@@ -105,6 +106,7 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     return fallbackPath;
   };
   return {
+    userHome: fallback,
     packdeck: env.PACKDECK_HOME ?? base.packdeck,
     claude,
     codex,
