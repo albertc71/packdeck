@@ -1,5 +1,8 @@
 import * as React from "react"
-import { type CatalogSkill, type HarnessSkillState } from "./model"
+import {
+  agentStatusText, SHARED_FOLDER_WARNING, sharedSwitchText, skillSwitchText,
+  type CatalogSkill, type HarnessSkillState,
+} from "./model"
 
 const gap = 12
 const paddingX = 18
@@ -10,62 +13,136 @@ export function movesSharedFolder(state: HarnessSkillState) {
   return state.status === "on" && state.mode === "quarantine" && state.detail?.startsWith("Moves shared folder")
 }
 
-// Flex wraps whole controls. Dividing their total width by the available width misses partly filled lines.
-function lines(width: number, widths: number[], spacing: number) {
-  let used = 0, count = 1
-  for (const size of widths) {
-    if (used && used + size > width) {
-      count++
-      used = 0
-    }
-    used += size + spacing
+type TextWidth = (text: string, size: number, weight?: number) => number
+type Box = [width: number, height: number]
+
+const approximateWidth: TextWidth = (text, size) => text.length * (size === 14 ? 9 : 7)
+
+function fontWidths(context: CanvasRenderingContext2D, family: string): TextWidth {
+  const cache = new Map<string, number>()
+  return (text, size, weight = 400) => {
+    const key = `${size}/${weight}/${text}`
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+    context.font = `${weight} ${size}px ${family}`
+    const width = context.measureText(text).width
+    cache.set(key, width)
+    return width
   }
-  return count
 }
 
-// Reserve the description before its file arrives. Cards and both variable-content cells also scroll
-// when a fallback font or an unusually wide label exceeds the estimate for the bundled font.
-function rowHeight(catalog: CatalogSkill[], width: number, grid: boolean, labels: Record<string, string>) {
-  const agentWidth = Math.max(1, grid ? width - 28 : width * 0.4 - 16)
-  const infoWidth = Math.max(1, grid ? width - 28 : width * 0.6 - 40 - 116 - 16)
-  let height = 0
+// Each flex line is only as tall as its tallest child. In particular, badges are shorter than buttons.
+function wrappedHeight(width: number, boxes: Box[], spacing: number) {
+  let used = 0, line = 0, height = 0
+  for (const [w, h] of boxes) {
+    if (used && used + w > width) {
+      height += line + spacing
+      used = line = 0
+    }
+    used += w + spacing
+    line = Math.max(line, h)
+  }
+  return height + line
+}
+
+function warningHeight(width: number, text: TextWidth) {
+  // The icon and its gap take 16px on every line of the adjacent text block.
+  let line = "", lines = 1
+  for (const word of SHARED_FOLDER_WARNING.split(" ")) {
+    const next = line ? `${line} ${word}` : word
+    if (line && text(next, 11) > width - 16) {
+      lines++
+      line = word
+    } else line = next
+  }
+  return lines * 16
+}
+
+function agentBox(item: CatalogSkill, state: HarnessSkillState, labels: Record<string, string>, text: TextWidth): Box {
+  const name = labels[state.harness] ?? state.harness
+  const status = agentStatusText(state.status)
+  if (item.installed && state.canToggle) {
+    // The button's borders, padding, icon and gap add 30px to its medium-weight label.
+    return [30 + text(state.status === "on" ? name : `${name} ${status}`, 11, 500), 24]
+  }
+  const suffix = item.kept.includes(state.harness) ? "kept on" : state.status === "on" ? "" : status
+  return [26 + text(name, 11) + (state.canToggle ? 0 : 16) + (suffix ? 4 + text(suffix, 11) : 0), 20]
+}
+
+function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth): Box[] {
+  const boxes: Box[] = [[Math.min(width, 20 + text(item.sourceLabel, 12)), 16]]
+  const badge = (label: string) => boxes.push([18 + text(label, 12, 500), 20])
+  if (item.system) badge("System")
+  const shared = item.canToggle && sharedSwitchText(item.packId, item.copies, item.reach)
+  if (shared) badge(shared)
+  if (item.quarantined) badge("Quarantined")
+  if (item.isSymlink) badge("Linked")
+  if (item.pack.builtWithAi) badge("Built with AI")
+  return boxes
+}
+
+export const selectionWidth = 40
+
+function rowLayout(catalog: CatalogSkill[], width: number, grid: boolean, labels: Record<string, string>, text: TextWidth) {
+  // Cards have independent switches. The table must reserve the widest one, plus both 12px cell insets.
+  const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
+  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item)), 0))
+  const agentWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.4 - 16))
+  const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.6 - selectionWidth - switchWidth - 16))
+  let height = 1, warning = 0
   for (const item of catalog) {
-    const badges = item.states.map((state) => {
-      const status = state.status === "on" ? (item.kept.includes(state.harness) ? 8 : 0)
-        : state.status === "off-packdeck" ? 4 : state.status === "off-external" ? 13 : state.status.length + 1
-      return 34 + (state.canToggle ? 0 : 16) + 7 * ((labels[state.harness] ?? state.harness).length + status)
-    })
-    const warning = item.states.some(movesSharedFolder) ? 4 + 18 * Math.ceil(300 / Math.max(1, agentWidth - 16)) : 0
-    const agents = lines(agentWidth, badges, 4) * 28 - 4 + warning
-    const source = [Math.min(infoWidth, 22 + 7 * item.sourceLabel.length)]
-    if (item.system) source.push(66)
-    if (item.canToggle && (item.copies > 1 || item.reach.length)) source.push(item.copies > 1 && item.reach.length ? 236 : 152)
-    if (item.quarantined) source.push(104)
-    if (item.isSymlink) source.push(64)
-    if (item.pack.builtWithAi) source.push(92)
-    const title = item.name.length * 9
-    const tags = item.tags.length ? 26 : 0
+    const badges = item.states.map((state) => agentBox(item, state, labels, text))
+    let agents = wrappedHeight(agentWidth, badges, 4)
+    if (item.states.some(movesSharedFolder)) {
+      warning ||= warningHeight(agentWidth, text)
+      agents += 4 + warning
+    }
+    const info = sourceBoxes(item, infoWidth, text)
+    const title = text(item.name, 14, 600)
+    // Reserve descriptions before their reads finish. Only the complete height of one skill can set the maximum.
     if (grid) {
-      const metadata = lines(infoWidth, [...source, tags ? 80 : 52], 6) * 26 - 2
-      // Padding, two title lines, description, three gaps and the agent divider.
-      height = Math.max(height, 28 + 40 + 36 + 18 + 9 + metadata + tags + agents)
+      const header = title > infoWidth - 16 - 2 * 8 - controlWidth(item) ? 40 : 20
+      info.push([26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500), 24])
+      const metadata = wrappedHeight(infoWidth, info, 6)
+      const tags = item.tags.length ? 20 + 6 : 0
+      height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + tags + agents)
     } else {
-      const metadata = lines(infoWidth, [Math.min(infoWidth, title), ...source], 6) * 26 - 6
-      const info = metadata + (title > infoWidth ? 20 : 0) + tags + 18
-      height = Math.max(height, 18 + Math.max(info, agents))
+      info.unshift([Math.min(infoWidth, title), title > infoWidth ? 40 : 20])
+      if (item.tags.length) {
+        const tags = item.tags.reduce((sum, tag) => sum + 14 + text(tag, 11, 500), 4 * (item.tags.length - 1))
+        info.push([Math.min(infoWidth, tags), 20])
+      }
+      height = Math.max(height, 18 + Math.max(wrappedHeight(infoWidth, info, 6) + 18, agents))
     }
   }
-  return Math.max(1, height)
+  return { height, switchWidth }
 }
 
 export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], grid: boolean, filters: string, labels: Record<string, string>, readerKey?: string) {
   const ref = React.useRef<HTMLDivElement>(null)
+  const [textWidth, setTextWidth] = React.useState<TextWidth>(() => approximateWidth)
   const [view, setView] = React.useState<{ width: number; height: number; top: number } | null>(null)
   const [focusKey, setFocusKey] = React.useState<string>()
   const measure = React.useCallback(() => {
     if (!ref.current) return
     const { clientWidth: width, clientHeight: height, scrollTop: top } = ref.current
     setView((old) => old && old.width === width && old.height === height && old.top === top ? old : { width, height, top })
+  }, [])
+
+  React.useLayoutEffect(() => {
+    // jsdom reports an error for getContext even when the caller handles a null result.
+    if (typeof CanvasRenderingContext2D === "undefined") return
+    const context = document.createElement("canvas").getContext("2d")
+    if (!context) return
+    const node = ref.current!
+    const refresh = () => {
+      const widths = fontWidths(context, getComputedStyle(node).fontFamily)
+      setTextWidth(() => widths)
+    }
+    refresh()
+    // A web font can replace the fallback without resizing the scroll container.
+    document.fonts?.addEventListener("loadingdone", refresh)
+    return () => document.fonts?.removeEventListener("loadingdone", refresh)
   }, [])
 
   React.useLayoutEffect(() => {
@@ -99,7 +176,9 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
   const noLayout = view?.width === 0 && view.height === 0
   const measured = view !== null
   const rowWidth = grid ? (noLayout ? minColumn : (width + gap) / columns - gap) : Math.max(480, width)
-  const height = React.useMemo(() => measured ? rowHeight(catalog, rowWidth, grid, labels) : 1, [catalog, rowWidth, grid, labels, measured])
+  const { height, switchWidth } = React.useMemo(() => measured
+    ? rowLayout(catalog, rowWidth, grid, labels, textWidth)
+    : { height: 1, switchWidth: 80 }, [catalog, rowWidth, grid, labels, textWidth, measured])
   const stride = height + (grid ? gap : 0)
   const total = Math.max(0, count * stride - (grid ? gap : 0))
   const top = Math.max(0, Math.min((view?.top ?? 0) - paddingY, total - (view?.height ?? 0) + paddingY))
@@ -119,5 +198,5 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
     }
     return [...indices].sort((a, b) => a - b)
   }, [items, columns, count, start, end, focusKey, readerKey, measured])
-  return { ref, measure, rows, count, columns, height, stride, total }
+  return { ref, measure, rows, count, columns, height, stride, total, switchWidth }
 }
