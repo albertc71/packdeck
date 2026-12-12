@@ -162,9 +162,9 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
   const kinds: Record<string, Work> = {
     "no AI work": { request: null, input: {}, program: false, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
     "a Claude Code Send": send("packdeck.send", { draftId: "d1", agent: "claude" }),
-    "an Antigravity Send": send("packdeck.send", { draftId: "d1", agent: "antigravity" }),
+    "an Antigravity Send": programFree("packdeck.send", { draftId: "d1", agent: "antigravity" }, { ok: false, message: "Antigravity is disabled" }),
     "a routes check": send("packdeck.routes", {}),
-    "an Antigravity sign-in check": { ...send("packdeck.account.antigravity", {}), answer: { ok: false, message: "sign-in cancelled" } },
+    "an Antigravity sign-in check": programFree("packdeck.account.antigravity", {}, { ok: false, message: "Antigravity is disabled" }),
     "a link import": imported,
     "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
     // A sign-in answers with its link and waits on for the person, inside the engine process.

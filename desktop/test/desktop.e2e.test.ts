@@ -18,10 +18,10 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
-import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
+import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1702,12 +1702,11 @@ test("quitting during a Send to Claude Code started from the request card stops 
 
 // Intent: part 4 of the approved AI routes plan, in the real window: Send sits beside Copy prompt for each agent whose
 // route is ready, takes the full request on screen bound to its sha256, shows progress and Cancel, and lands the
-// reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
-// disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
-// are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
+// reply in the same check view as a paste; PACK-233 requires Antigravity to be absent from Send and Settings.
+// Settings disconnects and connects Codex with its sign-in link shown as text. Programs are local stand-ins.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
 // limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
+test("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1728,10 +1727,10 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const text = (await card.locator("pre").textContent())!;
   const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
   assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
-  // Codex has a saved sign-in, so it comes first; Claude Code is signed in; Grok Build has none and Antigravity takes mixes.
+  // Codex has a saved sign-in, Claude Code is signed in and Grok Build has none.
   await card.getByRole("button", { name: "Send to Codex" }).waitFor({ timeout: ROUTES_CHECK_MS });
   const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
-  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", grokOff, "Copy prompt instead"]);
   await shot(page, "send-split-button");
 
   // A Send to a Claude Code that never answers shows its progress and stops on Cancel, applying nothing.
@@ -1777,7 +1776,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await click(page, "Save profile");
   await page.locator(".list .row-main", { hasText: "Mix: Combined" }).getByText(/Saved/).waitFor({ timeout: 30_000 });
 
-  // A build request offers Antigravity; its AI security review request does not.
+  // Neither a build nor its security review offers Antigravity.
   await tab(page, "AI Studio");
   await click(page, "New thread");
   await click(page, "Build skill");
@@ -1787,7 +1786,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   // The last Send went to Claude Code, and its draft is saved and gone, so the split button names it now.
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
   const claudeLast = "Send to Claude Code: Ready, used last · sonnet";
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Copy prompt instead"]);
   const skill = "---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\nGroup the git log by change type.\n";
   await card.locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
   await click(page, "Check reply");
@@ -1795,25 +1794,22 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await click(page, "AI security review");
   await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Copy prompt instead"]);
   await page.getByRole("button", { name: "Other ways to send" }).click();
   await page.getByRole("menu").waitFor();
   await shot(page, "send-review-menu");
   await page.keyboard.press("Escape");
-  assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "offering Antigravity did not start it");
+  assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "no Antigravity program was started");
 
-  // Settings: each agent's route, Antigravity's sign-in asked only on Check sign-in, then Codex out and back in.
+  // Settings omits Antigravity; Codex can still be disconnected and connected.
   await tab(page, "Settings");
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
-  await row("Antigravity").waitFor({ timeout: ROUTES_CHECK_MS });
+  await row("Claude Code").waitFor({ timeout: ROUTES_CHECK_MS });
   assert.match((await row("Claude Code").textContent())!, /Found and signed in as person@example\.com/);
   assert.match((await row("Codex").textContent())!, /readyperson@example\.com/);
   assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
-  assert.match((await row("Antigravity").textContent())!, /Found; press Check sign-in/);
-  await row("Antigravity").getByRole("button", { name: "Check sign-in" }).click();
-  // Check sign-in waits for Antigravity to answer, up to its own check limit, and leaves the same room as a routes check.
-  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: ANTIGRAVITY_CHECK_MS + 30_000 });
+  assert.equal(await row("Antigravity").count(), 0);
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
@@ -1844,5 +1840,33 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
   const codexOff = "Send to Codex: Off: see AI connections in Settings (off)";
-  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Copy prompt instead"]);
+});
+
+// PACK-233: a retained Antigravity history must not silently choose a replacement Send route.
+test("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("signed-in");
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const historical = "11111111-1111-4111-8111-111111111111";
+  createThread(env.PACKDECK_HOME!, historical, "mix", "Previous mix");
+  addMessage(env.PACKDECK_HOME!, historical, { role: "event", text: "Sent to Antigravity; the reply was checked", route: "antigravity" });
+  closeThread(env.PACKDECK_HOME!, historical, "saved", "Saved");
+  const { page } = await launch(root, env);
+  await stageMixInWindow(page);
+  const card = page.locator("[aria-label=Request]");
+  const choose = card.getByRole("button", { name: "Choose a Send route" });
+  await choose.waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(await card.getByRole("button", { name: /^Send to / }).count(), 0);
+  await choose.click();
+  await page.getByRole("menu").waitFor();
+  assert.deepEqual(await page.getByRole("menuitem").allTextContents(), ["Send to Claude CodeReady · sonnet", "Send to CodexOff: see AI connections in Settings", "Send to Grok BuildOff: see AI connections in Settings", "Copy prompt instead"]);
+  assert.equal(fs.existsSync(path.join(root, "agy.log")), false);
 });

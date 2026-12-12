@@ -1,6 +1,6 @@
 # AI routes and Send in detail
 
-The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code and Antigravity routes run their programs.
+The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code route runs its program.
 
 ## Limits of a Send
 
@@ -44,14 +44,6 @@ An address from another sign-in is refused, and so is a sign-in that names no Ch
 
 `packdeck account connect grok` signs in to xAI with a device code: it prints an `https` link and a short code to enter there, then waits for your approval.
 
-### Antigravity
-
-`packdeck account connect antigravity` first asks the installed Antigravity program whether it is signed in, by opening and closing a session with no prompt.
-
-If it is not, it runs the program's own sign-in, `agy acp --login`, in your terminal: the program prints Google's sign-in link and asks for the code Google's page shows.
-
-The program keeps that sign-in for your whole user account, so a sign-in in Antigravity itself also counts. Packdeck never reads, copies or stores it, and `account list` and `account disconnect` do not show or remove it.
-
 ### Listing and removing accounts
 
 - `packdeck account list` shows each connected account's email and expiry, never a token.
@@ -83,35 +75,9 @@ Access:
 - It checks the folder and any saved account files before a sign-in starts, and checks the new account file again before writing to it. So on Windows a sign-in can still be refused at that last step in a folder that does not pass its access on to new files.
 - It does not change the access of a folder it finds.
 
-## The Antigravity route
+## Antigravity compatibility
 
-Antigravity's route is ready when Packdeck finds `agy`:
-
-- in `%LOCALAPPDATA%\agy\bin` on Windows;
-- in `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` on macOS and Linux;
-- or on the search path.
-
-Send needs `agy` 1.5.20 or later.
-
-Each Send starts `agy acp` once, with these limits:
-
-- It runs in a folder Packdeck owns, `antigravity` inside the accounts folder, never your own `~/.gemini`, with the program's default customizations off. Your own Antigravity rules, skills, hooks and tool servers do not load.
-- A custom agent in that folder, `packdeck-send`, has the Send prompt as its whole system prompt and leaves out the program's own tools.
-- The working folder is a new empty folder, removed afterwards.
-- Packdeck offers no tool servers and no file or terminal access. It refuses every permission question and stops the Send, applying nothing, at the first tool the program reports using. These are Packdeck's refusals: what the program does on its own before it reports a tool is up to the program, and the custom agent is what keeps its own tools out.
-- Packdeck opens one session, sends one prompt, collects the reply and stops the program.
-
-Also:
-
-- The program keeps its own copy of each Send's conversation in that folder.
-- `--model` picks another model the program offers on your sign-in; by default the program's own choice answers.
-- Packdeck removes `GEMINI_API_KEY`, `GOOGLE_API_KEY` and the Google Cloud variables from the program's environment, so a Send is never billed to an API key.
-
-### What Antigravity takes
-
-Antigravity takes only requests that carry no downloaded files: building a skill or a plugin, fixing the findings of an AI-built draft, and mixing profiles.
-
-A security or compatibility review of a build or an import, or a fix of an imported draft, is refused before the program starts, because the program's own tools could be loaded if it failed to load Packdeck's agent. Send those through Codex, Grok Build or Claude Code, or copy them into your own AI app.
+Packdeck does not offer Antigravity Send, sign-in or sign-in checks. Old selections are refused without switching routes. Existing local skills, manifests, drafts, Send history and sign-in data remain available. Packdeck does not run `agy` for plugin operations; installed copies and hooks can remain active and are reported when found.
 
 ## The Claude Code route
 

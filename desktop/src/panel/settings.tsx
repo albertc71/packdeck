@@ -25,31 +25,19 @@ function Setting({ title, detail, children }: { title: string; detail: string; c
   )
 }
 
-// Not asked yet, being asked, or its answer: whether the installed Antigravity program is signed in.
-type Antigravity = null | "checking" | { signedIn: boolean } | { error: string }
-
 const message = (error: unknown) => (error as Error)?.message || String(error)
 // The engine's route note tells a terminal user which command signs in; here the row's own Connect button does.
 const connectNote = (note: string) => note.replace(/; run packdeck account connect \w+$/, "; press Connect")
 
 // Which way each agent's AI work can go and the sign-in behind it. Codex and Grok Build sign in to Packdeck here: the
 // link or device code is shown as text to open in your own browser, as the panel opens no page itself. Claude Code
-// and Antigravity use their installed program's own sign-in, made in that program. The routes are checked again each
-// time Settings opens, so a sign-in made elsewhere shows.
+// uses its installed program's own sign-in. The routes are checked again each time Settings opens.
 function AiConnections() {
   const { state, set, run, actions } = usePanel()
   const signIn = state.signIn
   const [address, setAddress] = React.useState("")
-  const [antigravity, setAntigravity] = React.useState<Antigravity>(null)
   React.useEffect(() => { void actions.loadRoutes(true) }, [])
   React.useEffect(() => { setAddress("") }, [signIn?.session])
-  // Asking starts the Antigravity program, so it runs only when Check sign-in is pressed, as listing routes never
-  // starts it.
-  const checkAntigravity = () => {
-    setAntigravity("checking")
-    request("packdeck.account.antigravity").then((value) => setAntigravity({ signedIn: value?.signedIn === true }), (e) => setAntigravity({ error: message(e) }))
-  }
-
   const copy = async (text: string, said: string) => {
     try { await navigator.clipboard.writeText(text); set({ notice: said }) } catch (error) { set({ error: message(error) }) }
   }
@@ -60,12 +48,7 @@ function AiConnections() {
   // A route note already says when a program is not found, or Claude Code is not signed in, and where to sign in.
   const program = (r: Route) => {
     if (r.state !== "ready") return null
-    if (r.route === "claude-code") return `Found and signed in${r.account ? ` as ${r.account}` : ""}`
-    if (antigravity === null) return "Found; press Check sign-in to ask whether it is signed in"
-    if (antigravity === "checking") return "Found; asking whether it is signed in…"
-    if ("error" in antigravity) return `Found; could not ask whether it is signed in: ${antigravity.error}`
-    if (antigravity.signedIn) return "Found and signed in"
-    return "Found, not signed in: sign in inside Antigravity, or run packdeck account connect antigravity in a terminal"
+    return r.route === "claude-code" ? `Found and signed in${r.account ? ` as ${r.account}` : ""}` : null
   }
 
   const routes = state.routes
@@ -87,7 +70,7 @@ function AiConnections() {
                 <TableCell colSpan={4} className="px-3 text-xs text-muted-foreground" role="status">Checking subscription routes…</TableCell>
               </TableRow>
             ) : null}
-            {(routes ?? []).map((r) => {
+            {(routes ?? []).filter((r) => r.route !== "antigravity" && r.agent !== "antigravity").map((r) => {
               const packdeckSignIn = r.route === "codex" || r.route === "grok"
               const found = packdeckSignIn ? null : program(r)
               return (
@@ -102,7 +85,6 @@ function AiConnections() {
                     {packdeckSignIn ? (r.state === "ready"
                       ? <Button variant="outline" size="xs" disabled={busy} onClick={() => disconnect(r.route)}>Disconnect</Button>
                       : <Button variant="outline" size="xs" disabled={busy} onClick={() => void actions.connect(r.route, r.label)}>Connect</Button>) : null}
-                    {r.route === "antigravity" && r.state === "ready" ? <Button variant="outline" size="xs" disabled={busy || antigravity === "checking"} onClick={checkAntigravity}>Check sign-in</Button> : null}
                   </TableCell>
                 </TableRow>
               )
