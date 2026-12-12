@@ -3,15 +3,22 @@
 # connections, and admits only clients holding this run's cookie. The command never starts unless that display is up.
 set -eu
 
-# Xvfb's supervision below needs GNU timeout; others, such as BusyBox's, treat a duration of 0 as a deadline and stop
-# their command through a separate watcher that signals its saved process ID.
-case "$(timeout --version 2>/dev/null)" in
-  *"GNU coreutils"*) ;;
-  *)
-    echo "This command needs the timeout from GNU coreutils." >&2
-    exit 1
-    ;;
-esac
+# Xvfb's supervision below needs GNU timeout 9.5 or later. Earlier releases can leave their command running, or signal
+# an unrelated process after a failed fork, when a signal arrives as they start it. Others, such as BusyBox's, treat a
+# duration of 0 as a deadline and stop their command through a separate watcher that signals its saved process ID.
+# PACKDECK_TIMEOUT_BACKPORT=1 accepts an earlier GNU release whose distribution has applied 9.5's two timeout fixes.
+gnu=$(timeout --version 2>/dev/null | sed -n '1s/^timeout (GNU coreutils) \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+if [ -z "$gnu" ]; then
+  echo "This command needs the timeout from GNU coreutils 9.5 or later." >&2
+  exit 1
+fi
+major=${gnu% *}
+minor=${gnu#* }
+if { [ "$major" -lt 9 ] || { [ "$major" -eq 9 ] && [ "$minor" -lt 5 ]; }; } && [ "${PACKDECK_TIMEOUT_BACKPORT:-}" != 1 ]; then
+  echo "This command needs the timeout from GNU coreutils 9.5 or later; this one is $major.$minor." >&2
+  echo "Set PACKDECK_TIMEOUT_BACKPORT=1 if your distribution has applied 9.5's two timeout race fixes to it." >&2
+  exit 1
+fi
 
 # Without DRM devices, probing NVIDIA's EGL vendor can abort Xvfb during GLX startup.
 glx=""
