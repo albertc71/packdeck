@@ -657,11 +657,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
             const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
             if (refusal) {
               notices.push(refusal.notice);
-              if (refusal.status === "unchecked") left.unshift(entry);
+              if (refusal.status === "unchecked") {
+                // Only reinstating a previous value replaces the whole object. Guard that retry against intervening edits.
+                left.unshift(entry.before === "absent" ? entry : { ...entry, restoreIfUnchanged: true });
+              }
               continue;
             }
-            // Reinstating a previous value replaces the whole object. A retry must not overwrite an intervening edit.
-            if (entry.before !== "absent" && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) continue;
+            if (entry.restoreIfUnchanged && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) continue;
             undone.push(plugin);
           }
         }
@@ -3493,6 +3495,7 @@ function remember(state: StateFile, file: string, pointer: string, before: strin
   if (wrote !== undefined) {
     existing.wrote = wrote;
     delete existing.undoHeld;
+    delete existing.restoreIfUnchanged;
   }
   return existing.before;
 }
