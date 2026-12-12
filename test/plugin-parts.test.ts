@@ -12,11 +12,11 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
-import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
+import { activeCopies, activeLine, copyDigest, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
-import { loadProfiles, loadState } from "../src/store.ts";
+import { loadProfiles, loadState, saveState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
@@ -2732,20 +2732,27 @@ test("Undo of a Grok Build switch-off refuses a generated plugin that changes or
   }
 });
 
+// Antigravity launches are disabled, so a copy an earlier version installed is written here as that version left it: the
+// generated plugin's folder and the ownership record taken from it.
+function earlierCopy(home: string, agentHome: string): string {
+  const copy = path.join(agentHome, "plugins", "pd-work");
+  fs.cpSync(path.join(home, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  const state = loadState(home);
+  state.antigravityCopies = { ...state.antigravityCopies, [copy]: grokCustodyOf(home, copy).custody! };
+  saveState(home, state);
+  return copy;
+}
+
 // The stopped setting belongs to the replacement now, even when the replacement has no executable parts.
 test("Undo leaves the setting of a same-name Antigravity replacement unchanged", (t) => {
-  const { homes, engine } = withRunner(t, (homes, agent, args) => {
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
-  });
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
   const settings = path.join(homes.gemini, "config.json");
   const enabled = () => JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"].enabled;
   assert.equal(enabled(), true);
   const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
   assert.equal(enabled(), false);
-  const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.renameSync(copy, path.join(homes.gemini, "previous-work"));
   fs.mkdirSync(copy);
   fs.copyFileSync(path.join(homes.gemini, "previous-work", "plugin.json"), path.join(copy, "plugin.json"));
@@ -2756,20 +2763,17 @@ test("Undo leaves the setting of a same-name Antigravity replacement unchanged",
   assert.match(undone.effects.join("\n"), /not the one Packdeck installed/);
   assert.deepEqual(undone.commands, []);
   assert.deepEqual(fs.readFileSync(path.join(copy, "plugin.json")), original);
+  assert.ok(!launched.includes("agy"));
 });
 
 // A same-name replacement that arrives after Undo prepared the settings must still keep its setting.
 test("Undo refuses an Antigravity replacement that arrives at the settings write", (t) => {
-  const { homes, engine } = withRunner(t, (homes, agent, args) => {
-    if (agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
-  });
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
   const settings = path.join(homes.gemini, "config.json");
   const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
   const active = fs.readFileSync(settings);
-  const copy = path.join(homes.gemini, "plugins", "pd-work");
   const rename = fs.renameSync;
   let replaced = false;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
@@ -2788,23 +2792,19 @@ test("Undo refuses an Antigravity replacement that arrives at the settings write
   assert.deepEqual(fs.readFileSync(settings), active);
   assert.equal(engine.status().profiles[0].on, false);
   assert.equal(engine.plugins.history().sets[0].id, set.id);
+  assert.ok(!launched.includes("agy"));
 });
 
 // Restore must be able to verify the same recorded copy after a transient read failure during Undo.
 test("Undo retains verified Antigravity ownership when a copy cannot be read", (t) => {
-  let installs = false;
-  const { homes, engine } = withRunner(t, (homes, agent, args) => {
-    if (!installs || agent !== "agy" || args[0] !== "plugin" || args[1] !== "install") return;
-    const copy = path.join(homes.gemini, "plugins", path.basename(args[2]));
-    fs.rmSync(copy, { recursive: true, force: true });
-    fs.cpSync(args[2], copy, { recursive: true });
-  });
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
   engine.off("Work");
-  installs = true;
   const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  // The install came with the set, so the record is newer than what History saved before it.
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
   const prior = loadState(homes.packdeck).antigravityCopies;
   assert.equal(Object.keys(prior ?? {}).length, 1);
-  const copy = Object.keys(prior!)[0];
   const manifest = path.join(copy, "plugin.json");
   const read = fs.readFileSync;
   const inaccessible = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
@@ -2822,11 +2822,13 @@ test("Undo retains verified Antigravity ownership when a copy cannot be read", (
   const notices = engine.restore();
   assert.ok(!notices.some((line) => line.includes("is not the one Packdeck installed")), notices.join("\n"));
   assert.equal(fs.existsSync(settings) ? enabled() : undefined, undefined);
+  assert.ok(!launched.includes("agy"));
 });
 
 // Undo must preserve deferred Restore work and keep previous agent homes in the Parts audit (docs/plugin-parts.md).
 test("Undo keeps a deferred Antigravity setting, backup and audit across an older set in another home", (t) => {
-  const { homes } = withRunner(t, () => {});
+  const launched: string[] = [];
+  const { homes } = withRunner(t, (_homes, agent) => launched.push(agent));
   const root = path.dirname(homes.packdeck);
   const first = { ...homes, gemini: path.join(root, "first-gemini") };
   const earlier = openEngine({ home: homes.packdeck, homes: first, allowRoots: [root], registerWithCli: false });
@@ -2841,13 +2843,10 @@ test("Undo keeps a deferred Antigravity setting, backup and audit across an olde
   const original = '{\n  "theme": "dark"\n}\n';
   fs.mkdirSync(other.gemini);
   fs.writeFileSync(file, original);
-  const copy = path.join(other.gemini, "plugins", "pd-work");
-  const runner: CommandRunner = { run(agent, args) {
-    if (agent === "agy" && args[0] === "plugin" && args[1] === "install") fs.cpSync(args[2], copy, { recursive: true });
-    return success;
-  } };
+  const runner: CommandRunner = { run: (agent) => (launched.push(agent), success) };
   const later = openEngine({ home: homes.packdeck, homes: other, allowRoots: [root], registerWithCli: true, runner });
   const newest = later.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const copy = earlierCopy(homes.packdeck, other.gemini);
   const state = () => loadState(homes.packdeck);
   const book = () => Object.values(state().files).find((item) => item.path === file);
   const prior = book();
@@ -2877,6 +2876,7 @@ test("Undo keeps a deferred Antigravity setting, backup and audit across an olde
   inaccessible.mock.restore();
   later.restore();
   assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.ok(!launched.includes("agy"));
 });
 
 // docs/plugin-parts.md requires naming a redirected historical home without inspecting its new destination.
