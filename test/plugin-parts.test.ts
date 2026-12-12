@@ -8980,6 +8980,8 @@ test("two Parts denials of yeses held only by an interrupted set are both honour
   engine.allowPart(second.id, second.hash);
   const first = notes();
   engine.allowPart(first.id, first.hash);
+  const watch = observer(homes, plugin, [first.id, second.id]);
+  watch.sample();
   const ledger = path.join(homes.packdeck, "approvals.json");
   const rename = fs.renameSync;
   const block = { ledger: true, any: false };
@@ -9009,7 +9011,7 @@ test("two Parts denials of yeses held only by an interrupted set are both honour
   block.any = false;
   assert.ok(saves.some((owed) => owed.includes(first.id) && owed.includes(second.id)), `one journal save owes both withdrawals: ${JSON.stringify(saves)}`);
   block.ledger = false;
-  const watch = observer(homes, plugin, [first.id, second.id]);
+  watch.sample();
   const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
   again.createProfile("Other");
   watch.sample();
