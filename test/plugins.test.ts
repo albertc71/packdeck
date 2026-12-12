@@ -11,6 +11,7 @@ import { newCommandRecord } from "../src/command-records.ts";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { onWithdrawnRecovery, recoverPluginWrites, releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { openEngine, type EngineOptions } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -2058,6 +2059,93 @@ test("Agent inventory refuses a local pack's directory, including an empty scan"
   assert.throws(() => engine.add(source), /conflicts/);
   assert.throws(() => engine.confirmDraft(draft.id), /conflicts/);
   assert.deepEqual(engine.installed({ harness: "deepseek" }), []);
+});
+
+// Undo of a removal must not re-register a reader over an import made outside History.
+test("Agent Undo protects an empty slot claimed after removal and can retry", (t) => {
+  for (const state of ["active", "paused", "missing"]) {
+    const { engine, dir } = scratch(t);
+    const folder = path.join(dir, ".deepseek/skills");
+    fs.mkdirSync(folder, { recursive: true });
+    engine.plugins.apply(addAgent(agentManifest));
+    if (state === "paused") engine.plugins.apply({ operations: [switchPlugin("agent:deepseek", false)] });
+    if (state === "missing") fs.rmdirSync(folder);
+    const removed = engine.plugins.apply(removeAgent);
+    const source = path.join(dir, "installed--agent-deepseek-0");
+    fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+    engine.add(source);
+    const before = tree(dir, true);
+    refusal(() => engine.plugins.undo(removed.id), /conflicts|changed after/);
+    assert.deepEqual(tree(dir, true), before);
+    engine.removePack(path.basename(source));
+    engine.plugins.undo(removed.id);
+    if (state === "missing") fs.mkdirSync(folder);
+    assert.ok(engine.harnesses().some((item) => item.id === "deepseek"));
+    assert.deepEqual(engine.installed(), []);
+  }
+});
+
+// Settings and Undo must check ownership before either can commit a conflicting panel configuration.
+test("Agent custom folder conflicts leave Settings, imports and the panel usable", (t) => {
+  const { engine, dir, config } = scratch(t);
+  const panel = createPanelRequests(engine);
+  const source = path.join(dir, "installed--custom-team");
+  const folder = path.join(dir, "team");
+  fs.mkdirSync(folder);
+  fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+  const pack = engine.add(source);
+  const before = tree(dir, true);
+  refusal(() => panel["packdeck.customRoot.add"]({ path: folder }), /conflicts/);
+  assert.deepEqual(tree(dir, true), before);
+  assert.deepEqual(panel["packdeck.snapshot"]().customSkillRoots, []);
+  assert.equal(createPanelRequests(openEngine(config))["packdeck.snapshot"]().packs[0].id, pack.id);
+  const removed = engine.plugins.apply({ operations: [{ op: "remove", id: `pack:${pack.id}` }] });
+  panel["packdeck.customRoot.add"]({ path: folder });
+  const saved = tree(dir, true);
+  refusal(() => engine.plugins.undo(removed.id), /conflicts/);
+  assert.deepEqual(tree(dir, true), saved);
+  panel["packdeck.customRoot.remove"]({ id: "custom-team" });
+  engine.plugins.undo(removed.id);
+  assert.equal(panel["packdeck.snapshot"]().packs[0].id, pack.id);
+});
+
+// A missing folder must lose access but keep its inventory name, including every alias on this volume.
+test("Agent reservations survive missing folders and match the library's spelling rules in either order", (t) => {
+  for (const spelling of ["installed--agent-deepseek-0", "Installed--Agent-DeepSeek-0"]) {
+    const { engine, dir, home } = scratch(t);
+    const source = path.join(dir, spelling);
+    fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+    const folder = path.join(dir, ".deepseek/skills");
+    fs.mkdirSync(folder, { recursive: true });
+    const draft = engine.stageFolder(source);
+    engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+    const pack = { op: "add", id: `pack:${spelling}`, draft: draft.id };
+    const [agent] = addAgent(agentManifest).operations;
+    const conflict = spelling === spelling.toLowerCase() || fs.existsSync(path.join(home, "LIBRARY"));
+    for (const operations of [[agent, pack], [pack, agent]]) {
+      const checked = engine.plugins.check({ operations });
+      assert.equal(checked.ok, !conflict);
+      if (conflict) assert.match(checked.refusals[0].text, /conflicts/);
+    }
+    engine.plugins.apply({ operations: [agent] });
+    fs.renameSync(folder, `${folder}-moved`);
+    assert.equal(engine.harnesses().some((item) => item.id === "deepseek"), false);
+    if (conflict) {
+      refusal(() => engine.add(source), /conflicts/);
+      refusal(() => engine.confirmDraft(draft.id), /conflicts/);
+      for (const operations of [[pack], [...removeAgent.operations, pack]]) {
+        assert.match(engine.plugins.check({ operations }).refusals[0].text, /conflicts/);
+      }
+    } else {
+      engine.confirmDraft(draft.id);
+      engine.removePack(spelling);
+      engine.add(source);
+    }
+    fs.renameSync(`${folder}-moved`, folder);
+    assert.deepEqual(engine.installed(), []);
+    engine.plugins.apply(removeAgent);
+    assert.equal(engine.list().packs.length, conflict ? 0 : 1);
+  }
 });
 
 // A profile keeps its member, not permission to read a new target behind a link.

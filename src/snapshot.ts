@@ -14,6 +14,7 @@ export interface Target {
   allowsLink?: boolean;
   pack?: string;
   addedRoot?: boolean;
+  releasedRoot?: boolean;
   existingQuarantine?: string[];
   existingSwitches?: string[];
   consent?: boolean;

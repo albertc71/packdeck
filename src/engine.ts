@@ -122,6 +122,7 @@ export function openEngine(options: EngineOptions) {
     catch { records = []; } // A broken plugin list must not prevent Restore or scanning the built-ins.
     return agentRegistry(base, records, images);
   };
+  const reservedRoots = () => registry().reserved;
   const refreshAgents = () => {
     const { homes, all } = registry();
     options.homes = homes;
@@ -287,6 +288,10 @@ export function openEngine(options: EngineOptions) {
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
+      // Settings can register an empty custom folder after a copied pack was removed.
+      for (const packId of restored) {
+        if (!packId.startsWith("installed:")) checkImportSlot(options.home, packId, reservedRoots);
+      }
       for (const packId of removed) {
         if (loadSwitches(options.home).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
         if (loadQuarantine(options.home).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
@@ -336,7 +341,7 @@ export function openEngine(options: EngineOptions) {
       }
       const parsed = parseSource(source);
       assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
-      checkImportSlot(parsed.id, () => registry().all);
+      checkImportSlot(options.home, parsed.id, reservedRoots);
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
@@ -441,7 +446,7 @@ export function openEngine(options: EngineOptions) {
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return confirmBuild(options.home, id, confirmation);
-      return kind === "import" ? confirmImport(options.home, id, () => registry().all) : confirmMix(options.home, options.homes.skillRoots, id);
+      return kind === "import" ? confirmImport(options.home, id, reservedRoots) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
     // cannot reach outside the draft; links are never listed or followed.
@@ -1004,6 +1009,7 @@ export function openEngine(options: EngineOptions) {
       while (options.homes.skillRoots.some((r) => r.id === id) || existing.some((r) => r.id === id)) {
         id = `custom-${slug}-${n++}`;
       }
+      checkPackSlot(options.home, `installed:${id}`, true, resolved);
       const next = [...existing, { id, path: resolved }];
       saveSettings(options.home, { ...current, customSkillRoots: next });
       baseHomes.skillRoots.push({ id, path: resolved, harnesses: ["custom"], configHarnesses: [], custom: true });

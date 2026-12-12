@@ -71,6 +71,7 @@ In Plugins choose **Paste a change set**, paste a proposal like this one and cho
 - The id is new, begins with a lowercase letter and uses up to 48 lowercase letters, digits or hyphens. Built-in ids stay reserved. Removing an Agent does not free its id for reuse in the same set. Folders must be plain directories below your home, outside Packdeck's home. Use `~/` or an absolute path. Links and overlapping roots are refused; an exact existing non-system built-in skills folder may be shared.
 - A manifest is data, never a command. It records hook and agent folders without installing or running their contents. It cannot edit settings or install a profile plugin. Skill switches move folders to quarantine; this affects every reader of a shared folder. The reload hint is text only.
 - Check the list of folders and skills before **Apply**. If the folders or the list change, review the proposal again. Nothing registers on review alone.
+- Packdeck reserves each inventory's library folder even when its Agent is paused or the source folder is missing. If an import and a scan would use the same folder, pick a different name before adding the second one.
 - A proposal can include `"logo": "https://…"` in `manifest`. Review downloads public HTTPS links only. **Choose logo** selects a local file instead, both in the preview and later on the Agent row. Packdeck accepts PNG, WebP and SVG up to 256 KiB. It rebuilds SVG from static shapes without scripts or outside references. Missing or failed images give a letter tile. Apply saves the checked image under `~/.packdeck/agents/<id>/logo`, not the link. To change one by proposal use `{"op":"set","id":"agent:deepseek","key":"logo","value":"https://…"}` in `operations`, or `null` for a letter tile.
 - **Remove** stages removal. Apply returns the Agent's quarantined skills before dropping its scans. It leaves the harness and its original files in place. A blocked destination or a profile that would lose its source stops the set. Undo on the newest set brings back the registration, logo, inventory and previous quarantine. Switching an Agent off instead keeps its registration.
 
@@ -120,6 +121,7 @@ Undo is all or nothing. It is refused, and writes nothing, when:
 - an earlier agent command may still be running;
 - a file it would put back was changed after Packdeck last wrote it, even before the set reached History;
 - a later scan created an inventory for an initially empty folder that Undo would unregister;
+- a later import or custom folder now needs a library folder that Undo would give back to another source;
 - a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes.
 
 ## Commands
