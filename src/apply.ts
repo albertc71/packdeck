@@ -149,30 +149,12 @@ export function apply(
     options.registerWithCli && options.runner
       ? [
           ...registerCodex(home, codexPlace, state, options.runner, profiles, singleSkillSwitch, notices, options.allowRoots, marketplace),
-          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch, {
-            mayChange,
-            // One Packdeck has just installed is recorded as its own, and saved at once, whatever the commands after do.
-            installed: (slug) => {
-              const checked = checkedCopy(options.homes.gemini, gemini, slug);
-              if ("fault" in checked) {
-                const where = path.join(gemini, "plugins", slug);
-                foreignNotices.push(checked.absent ? missingAfterInstall(where) : uncheckedAfterInstall(where, checked.fault));
-                return;
-              }
-              const copy = checked.copy;
-              const left = antigravityCopy(copy);
-              if (left) {
-                state.antigravityCopies = { ...state.antigravityCopies, [copyKey(copy)]: left };
-                saveState(home, state);
-              } else foreignNotices.push(`Antigravity's copy at ${copy} could not be read after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
-            },
-          }),
+          ...registerWithAgents(options.runner, marketplace, profiles, state.takeovers, singleSkillSwitch),
           ...released.flatMap(({ command, id, enabled }) =>
-            command === "agy" && !mayChange(id) ? [] : [runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id])],
+            command === "agy" ? [] : [runAgentCommand(options.runner!, command, ["plugin", enabled ? "enable" : "disable", id])],
           ),
         ]
       : [];
-  // The commands above record each Antigravity copy Packdeck installed, the only kind a later switch or restore installs over.
   if (options.runner && options.registerWithCli) {
     rememberHomes(state, options.homes);
     saveState(home, state);
@@ -192,7 +174,17 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
   const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
-    if (verified === undefined) return items.map(activeLine);
+    if (verified === undefined) {
+      const geminiHomes = [homes.gemini, ...(loadState(home).agentHomes?.gemini ?? [])].map(placeKey);
+      return items.map((item) => {
+        const antigravity = geminiHomes.some((folder) => {
+          const relative = path.relative(folder, item.copy ?? item.where);
+          return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+        });
+        if (!antigravity || item.kept) return activeLine(item);
+        return item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it`;
+      });
+    }
     return [...restoreLines(items, verified, unverified, unfinished), ...unfinishedLines];
   } catch (error) {
     // The generated plugins Restore left are named without the audit, which is what failed.
@@ -260,7 +252,7 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, verified: V
     if (partly === "maybe" && left !== "in") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`;
     if (left === "in") return `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`;
     if (left === "maybe") return `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`;
-    if (whole.some((entry) => inside(item, entry.copy))) return activeLine(item);
+    if (whole.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}; Antigravity may still use it`;
     if (verified.some((entry) => inside(item, entry.copy))) return `${item.id} is still in ${item.where}`;
     return unreadable.has(groupOf(item)) || held.has(groupOf(item)) ? `${item.id} is still in ${item.where}` : bareLine(item);
   });
@@ -596,11 +588,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}, and was not replaced: ${problem}`);
       continue;
     }
-    const target = publication;
-    // Still the clean plugin, still where it was checked, and the copy still the one stamped at the handoff (or after
-    // the install that replaced it): anything else withdraws the advice.
-    // The stamp of the copy with the route before and after it and the folder identity and key it was recorded under: null
-    // unless every one of them held, so advice and the ownership record rest on the same observation.
+    // Compare both route observations with the stamped copy before reporting its contents.
     const closing = (): string | null => {
       const opening = observe();
       if (opening.state !== "plain") return null;
@@ -608,7 +596,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const ending = observe();
       return ending.state === "plain" && stamp !== null && opening.identity === rootOfStamp(stamp) && ending.identity === opening.identity && opening.key === key && ending.key === key ? stamp : null;
     };
-    let seen: string | null = last;
+    const seen: string | null = last;
     const native = options.agyOpensCheckedHome !== false;
     // The route and the folder identity from one look, so a different plain folder at the closing look is refused.
     const sourceStill = (pinned: string): boolean => {
@@ -617,47 +605,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     const entry: Verified = { copy, native, ok: () => seen !== null && sourceProblem() === null && closing() === seen && pinnedSource !== null && sourceStill(pinnedSource) };
     verified.push(entry);
-    if (!options.registerWithCli || !options.runner) {
-      // Said after the audit, when the plugin and the home are checked once more. agy changes the Antigravity home under the
-      // account's home folder; when Packdeck looks at another, it names the copy and gives no command.
-      if (!native) notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; agy would change the Antigravity home under your home folder, not ${gemini}, which Packdeck checked, so Packdeck gives no install command for it`);
-      else entry.advice = `Antigravity's copy at ${copy} still holds hooks or tool servers; run agy plugin install ${target} to replace it`;
-    } else {
-      // Only a copy this install is recorded as Packdeck's, below, is one the advice may name; any other the install
-      // left, a copy that appeared, an install that threw, and every exit before the record, is only reported.
-      seen = null;
-      const result = runAgentCommand(options.runner, "agy", ["plugin", "install", target]);
-      // The copy counts as cleaned only when what it now holds carries no hook, tool server or part file, read on the
-      // route checked before the install, still free of links.
-      const afterInstall = checkedCopy(options.homes.gemini, gemini, slug);
-      // An install that failed is said beside whatever the copy is found to be, never lost behind it.
-      const installFailure = result.code !== 0 ? `Antigravity did not replace its copy at ${copy}: ${(result.stderr || result.stdout).trim() || `exit ${result.code}`}` : null;
-      if ("fault" in afterInstall) {
-        if (installFailure !== null) notices.push(installFailure);
-        notices.push(afterInstall.absent ? missingAfterInstall(copy) : uncheckedAfterInstall(copy, afterInstall.fault));
-        continue;
-      }
-      // What the copy holds, who it is recorded as, and the stamp the advice relies on are taken from one stable look:
-      // stamped before and after them, and a copy that changed between is not counted as Packdeck's.
-      // Nothing is read from a copy whose first closing look already refuses it.
-      const first = closing();
-      const left = first === null ? [] : holding(copy, slug);
-      const now = first === null ? null : antigravityCopy(copy);
-      const second = first === null ? null : closing();
-      if (first === null || first !== second) {
-        if (installFailure !== null) notices.push(installFailure);
-        notices.push(`Antigravity's copy at ${copy} changed or could not be listed whole while it was checked after its install, so Packdeck does not count it as its own; it may still run hooks or tool servers`);
-        continue;
-      }
-      if (installFailure !== null) notices.push(installFailure);
-      else if (left.length > 0) notices.push(`Antigravity did not replace its copy at ${copy}: it still holds ${left.map((item) => item.file).join(", ")}`);
-      // Saved at once: the copy is replaced whatever happens to the settings after, and a retry must know it as Packdeck's.
-      if (result.code === 0 && now) {
-        state.antigravityCopies = { ...state.antigravityCopies, [key]: now };
-        saveState(home, state);
-        seen = second;
-      }
-    }
+    notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; Packdeck did not run agy or replace it`);
   }
   settingsTransaction(home, options, (writeOptions) => {
     const moved: StateFile["files"] = {};
@@ -3853,38 +3801,25 @@ function registerWithAgents(
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
-  antigravity: { mayChange: (slug: string) => boolean; installed: (slug: string) => void },
 ): Array<CommandResult & { command: string }> {
-  // guarded names an Antigravity copy, checked just before the command by the same guard as its setting, so a name a
-  // generated plugin can have is never switched unless Packdeck installed that copy, and any other name is.
-  const calls: Array<{ command: string; args: string[]; guarded?: string }> = [{ command: "claude", args: ["plugin", "marketplace", "add", marketplace, "--scope", "user"] }];
+  const calls: Array<{ command: string; args: string[] }> = [{ command: "claude", args: ["plugin", "marketplace", "add", marketplace, "--scope", "user"] }];
   for (const profile of profiles) {
     const name = pluginSlug(profile.name);
-    const directory = path.join(marketplace, "plugins", name);
     calls.push({ command: "claude", args: ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"] });
-    calls.push({ command: "agy", args: ["plugin", "install", directory], guarded: name });
   }
-  const commands: Array<[string, AgentId]> = [
-    ["claude", "claude"],
-    ["agy", "antigravity"],
-  ];
+  const commands: Array<[string, AgentId]> = [["claude", "claude"]];
   for (const [command, agent] of commands) {
     for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
-      calls.push({ command, args: ["plugin", enabled ? "enable" : "disable", id], ...(agent === "antigravity" ? { guarded: id } : {}) });
+      calls.push({ command, args: ["plugin", enabled ? "enable" : "disable", id] });
     }
   }
   const results: Array<CommandResult & { command: string }> = [];
-  for (const { command, args, guarded } of calls) {
-    if (guarded !== undefined && !antigravity.mayChange(guarded)) continue;
-    const result = runAgentCommand(runner, command, args);
-    if (guarded !== undefined && args[1] === "install" && result.code === 0) antigravity.installed(guarded);
-    results.push(result);
-  }
+  for (const { command, args } of calls) results.push(runAgentCommand(runner, command, args));
   return results;
 }
 
 function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {
-  const result = { command: [agent, ...args].join(" "), ...runner.run(agent, args) };
+  const result = { command: [agent, ...args].join(" "), ...(agent === "agy" ? { code: 1, stdout: "", stderr: "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active" } : runner.run(agent, args)) };
   const [resource, action, id] = args;
   if (agent === "claude" && resource === "plugin" && result.code === 1 && (action === "enable" || action === "disable")) {
     const message = `Plugin ${JSON.stringify(id)} is already ${action}d`;

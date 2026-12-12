@@ -4,17 +4,15 @@
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
-import { antigravityAllows, antigravitySend, type AgyProgram, type SendPurpose } from "./antigravity.ts";
+import type { AgyProgram, SendPurpose } from "./antigravity.ts";
 import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
-// The agents a Send may take a request to, by the built-in prompt it was rendered from and its draft's kind. A revise
-// request has no Send; Antigravity takes only what antigravityAllows names, as its backend refuses the rest.
 export function sendableAgents(purpose: SendPurpose): AgentId[] {
   if (purpose.prompt === "revise") return [];
-  return AGENTS.filter((agent) => agent !== "antigravity" || antigravityAllows(purpose));
+  return AGENTS.filter((agent) => agent !== "antigravity");
 }
 
 // One default per route: each provider's current general model for one-shot text, at medium cost and speed.
@@ -43,8 +41,6 @@ export interface SendSpec {
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
   beforeCall?: () => void;
-  // Which built-in prompt the request was rendered from and for which kind of draft; the Antigravity route
-  // refuses any it is not allowed to take.
   purpose?: SendPurpose;
 }
 
@@ -74,12 +70,10 @@ export interface Backend {
 }
 
 export interface RunnerOptions {
-  // Packdeck's accounts folder, opened only for the Codex, Grok Build and Antigravity routes, so the Claude Code
-  // route never depends on it; null when no folder is set.
+  // The Claude Code route does not depend on Packdeck's accounts folder.
   accounts: () => AccountStore | null;
   endpoints?: Endpoints;
   now?: () => number;
-  // The installed Antigravity program, looked up when asked; null when it is not installed.
   agy?: () => AgyProgram | null;
   // The installed Claude Code to run for a Send; without it the Claude Code route is off.
   claude?: ClaudeProgram | null;
@@ -87,28 +81,11 @@ export interface RunnerOptions {
 
 export function createRunner(options: RunnerOptions) {
   const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
-  // Whether the person is signed in shows only when a Send or packdeck account connect antigravity asks the
-  // program, so a listing never starts it.
-  const antigravityRoute = (): RouteState => {
-    const found = options.agy?.() ?? null;
-    const base = { agent: "antigravity" as const, label: AGENT_LABELS.antigravity, route: "antigravity" as const, model: null, account: null, signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none" };
-    if (!found) return { ...base, state: "off", note: "The Antigravity program (agy) was not found; install Antigravity to Send through it" };
-    try {
-      const store = options.accounts();
-      if (!store) return { ...base, state: "off", note: "No Packdeck accounts folder" };
-      store.checkAntigravity();
-    } catch (error) {
-      if (!(error instanceof PackdeckError)) throw error;
-      return { ...base, state: "off", note: error.message };
-    }
-    return { ...base, state: "ready", note: "packdeck send sends build, fix and mix requests through it; reviews and imported drafts are refused, and Packdeck stops a Send at the first tool the program reports; if it says Antigravity is not signed in, run packdeck account connect antigravity" };
-  };
   return {
     // Asking the installed Claude Code takes a moment, so routes answer later; the signal ends that check.
     async routes(signal?: AbortSignal): Promise<RouteState[]> {
       const claude = await claudeState(options.claude, signal);
-      return AGENTS.map((agent): RouteState => {
-        if (agent === "antigravity") return antigravityRoute();
+      return AGENTS.filter((agent) => agent !== "antigravity").map((agent): RouteState => {
         if (agent === "claude") {
           return { agent, label: AGENT_LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
         }
@@ -141,16 +118,7 @@ export function createRunner(options: RunnerOptions) {
     // when its Send starts, before anything is sent.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
-      if (agent === "antigravity") {
-        const program = options.agy?.() ?? null;
-        if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found");
-        const store = options.accounts();
-        if (!store) throw new PackdeckError("the antigravity route is off: no Packdeck accounts folder");
-        return {
-          route: "antigravity",
-          send: (spec) => callAntigravity(program, store, spec),
-        };
-      }
+      if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       if (agent === "claude") {
         const program = options.claude;
         return {
@@ -179,32 +147,6 @@ export function createRunner(options: RunnerOptions) {
 }
 
 export type Runner = ReturnType<typeof createRunner>;
-
-async function callAntigravity(program: AgyProgram, store: AccountStore, spec: SendSpec): Promise<SendResult> {
-  const controller = new AbortController();
-  const timeoutMs = spec.timeoutMs ?? SEND_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(new PackdeckError(`Send timed out after ${seconds(timeoutMs)}`)), timeoutMs);
-  const forward = () => controller.abort(new PackdeckError("Send cancelled"));
-  spec.signal?.addEventListener("abort", forward, { once: true });
-  if (spec.signal?.aborted) forward();
-  try {
-    const reply = await antigravitySend({
-      program,
-      folder: () => store.antigravityFolder(),
-      purpose: spec.purpose,
-      system: spec.system,
-      request: spec.request,
-      model: spec.model,
-      maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES,
-      signal: controller.signal,
-      beforeCall: spec.beforeCall,
-    });
-    return { route: "antigravity", ...reply };
-  } finally {
-    clearTimeout(timer);
-    spec.signal?.removeEventListener("abort", forward);
-  }
-}
 
 // Runs one Send under its time limit and the caller's cancel; either one aborts the signal the work is given.
 async function withLimits<T>(spec: SendSpec, work: (signal: AbortSignal) => Promise<T>): Promise<T> {

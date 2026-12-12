@@ -14,8 +14,10 @@ const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
-  const engine = engineFromEnv();
   const [command, ...rest] = args;
+  if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
+  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
+  const engine = engineFromEnv();
   if (command === "stage" && rest[0] === "import") {
     const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
     emit(imported);
@@ -48,8 +50,7 @@ async function main(): Promise<void> {
       process.stdout.write(prompt.text + "\n");
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
-      // Antigravity takes no review, so a review's line names only the routes that do.
-      console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok|claude" : "codex|grok|claude|antigravity"} --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
+      console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
@@ -119,14 +120,8 @@ async function main(): Promise<void> {
     emit(await engine.disconnect(required(rest[1], "account disconnect needs an account id: codex or grok")));
     return;
   }
-  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") {
-    const controller = new AbortController();
-    process.once("SIGINT", () => controller.abort());
-    emit(await engine.connectAntigravity(controller.signal));
-    return;
-  }
   if (command === "account" && rest[0] === "connect") {
-    const route = required(rest[1], "account connect needs codex, grok or antigravity");
+    const route = required(rest[1], "account connect needs codex or grok");
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     const lines = readline.createInterface({ input: process.stdin, terminal: false });
@@ -166,7 +161,7 @@ async function main(): Promise<void> {
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok, claude or antigravity"),
+      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude"),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
       ...requestOptions(rest),
