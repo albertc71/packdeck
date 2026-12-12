@@ -7705,6 +7705,126 @@ for (const stoppedAt of ["the whole tree", "a plugin inside it"] as const) test(
   assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
 });
 
+// Intent: the finished recovery of a whole generated tree "preserves unowned or changed files" (docs/plugins.md, Recovery): it
+// takes out only the plugins Packdeck published, so a folder someone else put in the marketplace stays.
+// Interrupts a real Apply so the saved whole generated tree is put back after a Parts deny.
+function interruptedApply(t: test.TestContext, between?: (homes: ReturnType<typeof defaultHomes>) => void) {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, plugin, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  between?.(homes);
+  const generated = path.join(homes.packdeck, "generated");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true, put: false };
+  const live: boolean[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    if (block.put && String(to) === generated && /plugin-history/.test(String(from))) throw new Error("stopped before the saved tree was put back");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }), /could not save History/);
+  return { ...ctx, id, generated, pending, block, live };
+}
+
+test("recovery of a whole generated tree takes out only the plugins Packdeck published", (t) => {
+  const { homes, engine, plugin, id, pending, block, live } = interruptedApply(t, (homes) => {
+    const outside = path.join(homes.packdeck, "generated", "marketplace", "plugins", "somebody-elses");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "plugin.txt"), "not Packdeck's\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "somebody-elses", "plugin.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "Packdeck's own plugin was rebuilt without the withdrawn part");
+  assert.deepEqual(live, [false]);
+});
+
+// Intent: the same rule when the saved tree was edited after the set saved it: recovery does not adopt it, it keeps it and the record.
+test("recovery of a whole generated tree refuses a saved copy that was edited and keeps the edit", (t) => {
+  const { homes, engine, id, pending, block } = interruptedApply(t);
+  engine.denyPart(id);
+  const saved = path.join(homes.packdeck, "plugin-history");
+  const set = fs.readdirSync(saved).find((name) => name.startsWith("set-"))!;
+  const edited = path.join(saved, set, "before", "generated", "marketplace", "edited-by-hand.txt");
+  fs.mkdirSync(path.dirname(edited), { recursive: true });
+  fs.writeFileSync(edited, "mine\n");
+  block.retire = false;
+  block.history = false;
+  assert.throws(() => engine.createProfile("Other"), /recovery copy|changed outside Packdeck|missing or changed/);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(edited, "utf8"), "mine\n");
+  assert.ok(fs.existsSync(pending), "the record is kept");
+});
+
+// Intent: a recovery interrupted after the live tree was taken away, then started by an engine that has made an empty
+// generated folder again, still finishes without ever publishing the withdrawn part ("make startup respect the pending move").
+test("recovery of a whole generated tree resumes after a new engine made an empty folder in its place", (t) => {
+  const { homes, engine, plugin, id, generated, pending, block, live } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  block.put = true;
+  assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+  assert.equal(fs.existsSync(generated), false, "the live tree is off the live path");
+  fs.mkdirSync(generated);
+  block.put = false;
+  live.length = 0;
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.deepEqual(live, [false]);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+  assert.ok(homes.packdeck);
+});
+
+// Intent: "History and Undo": a recovery that rebuilt the generated tree does not leave the newest set unable to be undone.
+test("Undo of the newest set still works after a recovery rebuilt the generated tree", (t) => {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const first = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const generated = path.join(homes.packdeck, "generated");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] }), /could not save History/);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  // Any write that takes the library lock finishes the recovery; this one leaves profiles and generated plugins alone.
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.cpSync(toolkit, other, { recursive: true });
+  fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  engine.add(other);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  t.mock.restoreAll();
+  const entry = JSON.parse(fs.readFileSync(history, "utf8")).sets.at(-1);
+  assert.equal(entry.id, first.id);
+  const rebuilt = entry.targets.find((target: { path: string }) => target.path === generated);
+  assert.ok(rebuilt, "the set recorded the generated tree");
+  assert.equal(engine.plugins.undo(first.id).id, first.id);
+});
+
 // Intent: a rebuild that refuses part way (here Grok Build's copy, after the generated plugin was rebuilt) never puts the
 // plugin it replaced, with its withdrawn part, back on its live path; the rebuild stays owed and the retry finishes it.
 test("a rebuild refused after it replaced a generated plugin keeps that plugin off its live path", (t) => {

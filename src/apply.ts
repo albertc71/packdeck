@@ -1765,6 +1765,12 @@ export function pluginOutput(home: string, options: ApplyOptions, file: string):
   return !("refusal" in grok) && path.dirname(place) === grok.folder;
 }
 
+// Whether a plugin folder in a saved copy of the generated folder is one Packdeck published: the very folder its record in that
+// copy names, with the contents the record lists. Anything else there is not Packdeck's to take out.
+export function savedPluginPublished(home: string, saved: string, slug: string, folder: string): boolean {
+  return publishedAsWritten(home, slug, folder, plainUnder(saved), saved);
+}
+
 // After a rollback finished with yeses withdrawn meanwhile, the plugin outputs it did not put back are made again from the
 // yeses that stand, and the rest are checked, before the recovery record is cleared. It runs inside the recovery's own
 // recorded write. A generated plugin that was not withheld is touched only when its published record names that very folder
@@ -2168,9 +2174,9 @@ function plainUnder(home: string): (place: string) => void {
 }
 
 // Whether the folder is the very one Packdeck's record for the plugin names, holding what that record lists.
-function publishedAsWritten(home: string, slug: string, folder: string, check: (place: string) => void): boolean {
+function publishedAsWritten(home: string, slug: string, folder: string, check: (place: string) => void, generated?: string): boolean {
   try {
-    const record = loadPublished(home, slug, check);
+    const record = loadPublished(home, slug, check, undefined, generated);
     const stat = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
     if (record === null || stat === undefined || !sameInstance(record.instance, stat)) return false;
     checkPublished(folder, record, check, new Map(), []);
@@ -2362,8 +2368,8 @@ function writtenVersion(place: string, created: Made, closing: fs.BigIntStats, w
 // published. The record is read only on a checked route, and only as the very file the check after its open saw there.
 // seen, when given, receives the record's folder and the record file as read, and a record whose folder or file gives no
 // usable file number is not taken, since a later save could not be bound to it.
-function loadPublished(home: string, slug: string, check: (place: string) => unknown, seen?: RecordSeen): Published | null {
-  const place = publishedRecord(home, slug);
+function loadPublished(home: string, slug: string, check: (place: string) => unknown, seen?: RecordSeen, generated?: string): Published | null {
+  const place = generated === undefined ? publishedRecord(home, slug) : path.join(generated, "published", `${slug}.json`);
   let text: string;
   check(place);
   let fd: number;
