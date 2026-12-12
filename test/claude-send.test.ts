@@ -366,20 +366,27 @@ test("a Claude Code Send that claude does not answer in time ends the program an
   const { engine, record } = scratch(t, "hang");
   const mix = mixDraft(engine);
   const shown = engine.draftRequest(mix.id, "Only testing skills");
-  let limit: (() => void) | undefined;
+  let limit: { timer: NodeJS.Timeout; fire: () => void } | undefined;
   const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
   const setTimer = t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms === 8000) limit = () => callback(...args);
-    if (ms === 8000 || ms === CHECK_TIMEOUT_MS) return realSetTimeout(() => {}, ms).unref();
-    return realSetTimeout(callback, ms, ...args);
+    if (ms !== 8000 && ms !== CHECK_TIMEOUT_MS) return realSetTimeout(callback, ms, ...args);
+    const timer = realSetTimeout(() => {}, ms).unref();
+    if (ms === 8000) limit = { timer, fire: () => callback(...args) };
+    return timer;
   }) as typeof setTimeout);
+  const clearTimer = t.mock.method(globalThis, "clearTimeout", (timer: Parameters<typeof clearTimeout>[0]) => {
+    if (timer === limit?.timer) limit = undefined;
+    realClearTimeout(timer);
+  });
   const sending = engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills", timeoutMs: 8000, signal: t.signal });
   const run = await claudeRun<{ pid: number; descendant: number }>(t, record, sending);
   setTimer.mock.restore();
+  clearTimer.mock.restore();
   endAfter(t, run.pid);
   endAfter(t, run.descendant);
-  assert.ok(limit, "the Send set a timer for its 8-second limit by the time claude started");
-  limit();
+  assert.ok(limit, "the Send's timer for its 8-second limit was still set when claude started");
+  limit.fire();
   await assert.rejects(sending, /Send timed out after 8 seconds$/);
   assert.equal(alive(run.pid), false);
   assert.equal(alive(run.descendant), false);

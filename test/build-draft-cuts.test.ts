@@ -1,27 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { engineFromEnv } from "../src/engine.ts";
 import { SKILL, tree, workspace } from "./build-draft-fixture.ts";
-
-// Windows can reassign a process id between two simulated stops.
-let previousPid: number | undefined;
-function endedPid(): number {
-  if (previousPid !== undefined) {
-    try {
-      process.kill(previousPid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return previousPid;
-    }
-  }
-  const ended = spawnSync(process.execPath, ["-e", ""]);
-  assert.equal(ended.status, 0, ended.error?.message);
-  assert.ok(ended.pid > 0);
-  previousPid = ended.pid;
-  return previousPid;
-}
+import { deadHolder } from "./dead-holder.ts";
 
 // The checks take the library lock, recover a stopped writer and save draft.json, so they run on a copy of the draft
 // in a library of its own: the draft itself goes on to the next step exactly as the cut left it. These tests save
@@ -85,7 +68,7 @@ test("a validate stopped or failing at any file-system step keeps the earlier pr
         try { engine.validateDraft(id, reply(2)); } catch (error) { assert.match((error as Error).message, /^(?:invalid reply: )?this computer cannot [^()]+ \(EIO\)$/, label); } finally { stop.restore(); }
         // A stopped process leaves its library lock behind, naming a process that is no longer running.
         const owner = path.join(env.PACKDECK_HOME, ".write-lock", "owner.json");
-        if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
+        if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: deadHolder() }));
         const record = JSON.parse(fs.readFileSync(path.join(folder, "draft.json"), "utf8"));
         const round = record.preview ? record.preview.description : null;
         assert.ok((earlier ? ["Round 1.", "Round 2."] : [null, "Round 2."]).includes(round), `${label}: preview ${round}`);
@@ -206,7 +189,7 @@ test("a validate cut while recovering from an earlier cut validate still keeps a
   const cut = (id: string, round: number, at: number, mode: "fails" | "stops", label: string) => {
     const stop = interrupt(drafts, at, mode);
     try { engine.validateDraft(id, reply(round)); } catch (error) { assert.match((error as Error).message, /^(?:invalid reply: )?this computer cannot [^()]+ \(EIO\)$/, label); } finally { stop.restore(); }
-    if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: endedPid() }));
+    if (mode === "stops" && fs.existsSync(owner)) fs.writeFileSync(owner, JSON.stringify({ pid: deadHolder() }));
     return stop.calls();
   };
   const holds = (id: string, folder: string, allowed: (string | null)[], label: string) => {
