@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { agentList, count, grokOnly, inProfile, installedPackInfo, packName, packSearchHaystack, packSwitchState, packTitle, request, switchedCopies, type Pack, type Skill } from "./model"
+import { agentList, count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
@@ -178,15 +178,21 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const library = !p.id.startsWith("installed:")
                 const offFor = library ? LIBRARY_AGENTS.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath)) : []
                 const kept = library ? enabled.kept(p.id, s.name) : []
+                const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
                 const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
-                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, LIBRARY_AGENTS) : []
+                const isOn = enabled(p.id, s.name, undefined, s.relativePath)
+                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, LIBRARY_AGENTS, !isOn) : []
+                const offWhy = [
+                  ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
+                  grokSettings === "off-external" ? "Grok's own settings, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in Grok's settings, which switching it on here takes out" : "",
+                ].filter(Boolean)
                 return (
                   <TableRow key={`${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
-                      {!enabled(p.id, s.name, undefined, s.relativePath) ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
-                        <Badge variant="secondary" className="ml-1.5" title={elsewhere.length ? `Off by a switch in ${elsewhere.map((where) => `${packName(where.packId)} for ${agentList(where.agents)}`).join("; ")}: switching ${s.name} on here leaves those agents off.` : undefined}>{count(offFor.length, "agent")} off</Badge>
+                      {!isOn ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
+                        <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
                       ) : null}
                       {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: another skill named ${s.name} is in a folder ${agentList(kept)} reads, and ${agentList(kept)} switches by name.`}>{`${agentList(kept)} kept on`}</Badge> : null}
                       <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} />
@@ -204,8 +210,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       <div className="flex items-center justify-end gap-1.5">
-                        <SharedSwitchBadge name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
-                        <PanelSwitch checked={enabled(p.id, s.name, undefined, s.relativePath)} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), s.name, reach)} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                        <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
+                        <PanelSwitch checked={isOn} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
                       </div>
                     </TableCell>
                   </TableRow>

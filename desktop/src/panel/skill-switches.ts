@@ -5,29 +5,53 @@ export const LIBRARY_AGENTS: HarnessId[] = ["claude", "codex", "antigravity", "g
 const folderOf = (skill: Pick<Skill, "name" | "relativePath" | "folderName">) =>
   skill.folderName ?? skill.relativePath?.split(/[\\/]/).filter(Boolean).pop() ?? skill.name
 
-// Another pack a switch reaches, or whose switch holds a skill off, and the agents that applies to.
-export type PackAgents = { packId: string; agents: HarnessId[] }
+// Another skill a library switch also reaches, or whose saved switch holds a skill off, and the agents that applies to.
+export type SkillAgents = { packId: string; name: string; agents: HarnessId[] }
+// A reached skill also names each copy reached, by its path in its pack.
+export type Reached = SkillAgents & { copies: string[] }
 
 export type SwitchIndex = {
   (pack: string, name: string, harness?: HarnessId, relativePath?: string): boolean
-  // Agents a library switch asked to switch this skill off for that the engine kept on.
+  // Agents a library switch asked to switch this skill off for that the engine kept on, and whose settings leave it on.
   kept: (pack: string, name: string) => HarnessId[]
-  // Other packs whose switches hold this copy off, per agent: switching this copy on leaves those agents off.
-  offElsewhere: (pack: string, name: string, relativePath?: string) => PackAgents[]
-  // Skills in other packs that a library switch of this skill also reaches for the given agents.
-  reach: (pack: string, name: string, agents: HarnessId[], relativePath?: string) => PackAgents[]
+  // For a skill whose library Grok switch the engine leaves unwritten, Grok's settings holding the name off: by an entry
+  // Packdeck wrote, which switching the skill on takes out, or by one it did not write, which stays.
+  grokSettingsOff: (pack: string, name: string) => "off-packdeck" | "off-external" | undefined
+  // Other skills whose saved switches hold this copy off, per agent: switching this copy on leaves those agents off.
+  offElsewhere: (pack: string, name: string, relativePath?: string) => SkillAgents[]
+  // Other skills this skill's library switch also reaches for the given agents, switching it on or off.
+  reach: (pack: string, name: string, agents: HarnessId[], enabling: boolean) => Reached[]
 }
 
-type Place = { packId: string; readers?: Set<HarnessId> }
+// A skill a switch can reach: its pack, its name and path there, and for an installed folder the agents that read it.
+type Place = { packId: string; name: string; path: string; readers?: Set<HarnessId> }
+// The skill a saved switch names.
+type Holder = { packId: string; name: string }
 
-function addTo<T>(map: Map<string, Set<T>>, key: string, value: T) {
-  let values = map.get(key)
-  if (!values) map.set(key, (values = new Set()))
-  values.add(value)
+const identity = (packId: string, name: string) => JSON.stringify([packId, name])
+
+function addHolder(map: Map<string, Map<string, Holder>>, key: string, holder: Holder) {
+  let holders = map.get(key)
+  if (!holders) map.set(key, (holders = new Map()))
+  holders.set(identity(holder.packId, holder.name), holder)
 }
 
-function grouped(byPack: Map<string, Set<HarnessId>>): PackAgents[] {
-  return [...byPack].map(([packId, agents]) => ({ packId, agents: LIBRARY_AGENTS.filter((agent) => agents.has(agent)) }))
+// Each skill once, with the agents, and for a reached skill the copies, gathered for it.
+function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; copy?: string }>) {
+  const skills = new Map<string, { skill: T; agents: Set<HarnessId>; copies: Set<string> }>()
+  for (const { skill, agent, copy } of entries) {
+    const key = identity(skill.packId, skill.name)
+    let entry = skills.get(key)
+    if (!entry) skills.set(key, (entry = { skill, agents: new Set(), copies: new Set() }))
+    entry.agents.add(agent)
+    if (copy !== undefined) entry.copies.add(copy)
+  }
+  return [...skills.values()].map(({ skill, agents, copies }) => ({
+    packId: skill.packId,
+    name: skill.name,
+    agents: LIBRARY_AGENTS.filter((agent) => agents.has(agent)),
+    copies: [...copies],
+  }))
 }
 
 // Index once per snapshot. Several installed folders may share a name in a pack.
@@ -37,11 +61,12 @@ function grouped(byPack: Map<string, Set<HarnessId>>): PackAgents[] {
 // - Claude and Grok switch by skill name, so a switch off for them in any pack reaches every skill of that name;
 // - Codex switches one SKILL.md, so a switch saved with a relative path reaches only the copy at that path, and one
 //   saved without a path reaches every copy of that name in its pack;
-// - Antigravity excludes by folder name, so a switch reaches every copy, in any pack, whose folder has the name of a copy
-//   the switch matched in its own pack;
+// - Antigravity excludes by folder name, so a switch reaches every copy, in any pack and under any name, whose folder has
+//   the name of a copy the switch matched in its own pack;
 // - while a folder Grok reads holds a skill Packdeck does not manage under that name or folder name
-//   (unmanagedGrokSkills in src/apply.ts), the engine leaves a library switch off for Grok unwritten, so Grok keeps the
-//   name on, and writes only a switch saved for such an installed folder.
+//   (unmanagedGrokSkills in src/apply.ts), the engine leaves a library switch off for Grok unwritten and writes only a
+//   switch saved for such an installed folder, so Grok's settings decide that name: kept on where they leave it on.
+//   Switching the library skill on takes out an entry Packdeck wrote, never one it did not (grokSettings).
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
 export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
   const installed = new Map<string, Map<string, boolean>>()
@@ -63,34 +88,36 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
   const copies = new Map<string, Skill[]>()
   for (const pack of data?.packs ?? [])
     for (const skill of pack.skills) {
-      const key = JSON.stringify([pack.id, skill.name])
+      const key = identity(pack.id, skill.name)
       copies.set(key, [...(copies.get(key) ?? []), skill])
     }
   // A quarantined folder has moved out of the folders agents read.
   const grokReads = new Set<string>()
   for (const item of data?.installed ?? [])
     if (item.states.some((s) => s.harness === "grok" && s.status !== "quarantined")) grokReads.add(item.name).add(item.folderName)
-  // The packs whose switches hold each skill name, or for Antigravity each folder name, off.
-  const offBy = { claude: new Map<string, Set<string>>(), grok: new Map<string, Set<string>>(), antigravity: new Map<string, Set<string>>() }
-  const keptGrok = new Set<string>()
+  const grokSettings = new Map((data?.grokSkillsOff ?? []).map((entry) => [entry.name, entry.packdeck]))
+  // The skills whose switches hold each skill name, or for Antigravity each folder name, off.
+  const offBy = { claude: new Map<string, Map<string, Holder>>(), grok: new Map<string, Map<string, Holder>>(), antigravity: new Map<string, Map<string, Holder>>() }
+  const heldGrok = new Set<string>()
   const codexOff = new Map<string, Array<string | undefined>>()
   // An installed folder the snapshot no longer lists shows off while a switch for all its agents is saved off.
   const installedOff = new Map<string, Array<string | undefined>>()
   for (const item of data?.switches ?? []) {
     if (item.enabled) continue
     const library = !item.packId.startsWith("installed:")
-    const key = JSON.stringify([item.packId, item.name])
+    const key = identity(item.packId, item.name)
+    const holder = { packId: item.packId, name: item.name }
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
     const targets = item.harness ? [item.harness] : library ? LIBRARY_AGENTS : [...(settingsAgents.get(item.packId) ?? [])]
-    if (targets.includes("claude")) addTo(offBy.claude, item.name, item.packId)
+    if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
     if (targets.includes("grok")) {
-      if (library && grokReads.has(item.name)) keptGrok.add(item.name)
-      else addTo(offBy.grok, item.name, item.packId)
+      if (library && grokReads.has(item.name)) heldGrok.add(item.name)
+      else addHolder(offBy.grok, item.name, holder)
     }
     if (targets.includes("codex") && library) codexOff.set(key, [...(codexOff.get(key) ?? []), item.relativePath])
     if (targets.includes("antigravity"))
       for (const skill of copies.get(key) ?? [])
-        if (!item.relativePath || skill.relativePath === item.relativePath) addTo(offBy.antigravity, folderOf(skill), item.packId)
+        if (!item.relativePath || skill.relativePath === item.relativePath) addHolder(offBy.antigravity, folderOf(skill), holder)
   }
   // Where a library switch can reach by name or folder: library copies, which every agent loads through profiles, and
   // installed folders, which only the agents that read them load.
@@ -100,67 +127,73 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
   for (const pack of data?.packs ?? []) {
     if (pack.id.startsWith("installed:") || pack.libraryOnly) continue
     for (const skill of pack.skills) {
-      place(byName, skill.name, { packId: pack.id })
-      place(byFolder, folderOf(skill), { packId: pack.id })
+      const where = { packId: pack.id, name: skill.name, path: skill.relativePath ?? skill.name }
+      place(byName, skill.name, where)
+      place(byFolder, folderOf(skill), where)
     }
   }
   for (const item of data?.installed ?? []) {
-    const readers = new Set(item.states.filter((s) => s.status !== "quarantined").map((s) => s.harness))
-    place(byName, item.name, { packId: item.packId, readers })
-    place(byFolder, item.folderName, { packId: item.packId, readers })
+    const where = { packId: item.packId, name: item.name, path: item.relativePath, readers: new Set(item.states.filter((s) => s.status !== "quarantined").map((s) => s.harness)) }
+    place(byName, item.name, where)
+    place(byFolder, item.folderName, where)
   }
 
   const copyOf = (pack: string, name: string, relativePath?: string) =>
-    copies.get(JSON.stringify([pack, name]))?.find((skill) => relativePath === undefined || skill.relativePath === relativePath)
-  // The packs holding each agent off for one copy of a library skill.
+    copies.get(identity(pack, name))?.find((skill) => relativePath === undefined || skill.relativePath === relativePath)
+  // The skills holding each agent off for one copy of a library skill.
   const holders = (pack: string, name: string, relativePath?: string) => {
     const copy = copyOf(pack, name, relativePath)
     const path = relativePath ?? copy?.relativePath
-    const codex = (codexOff.get(JSON.stringify([pack, name])) ?? []).some((saved) => !saved || saved === path)
-    return new Map<HarnessId, ReadonlySet<string> | undefined>([
-      ["claude", offBy.claude.get(name)],
-      ["codex", codex ? new Set([pack]) : undefined],
-      ["antigravity", offBy.antigravity.get(folderOf(copy ?? { name, relativePath }))],
-      ["grok", offBy.grok.get(name)],
+    const codex = (codexOff.get(identity(pack, name)) ?? []).some((saved) => !saved || saved === path)
+    return new Map<HarnessId, Holder[]>([
+      ["claude", [...(offBy.claude.get(name)?.values() ?? [])]],
+      ["codex", codex ? [{ packId: pack, name }] : []],
+      ["antigravity", [...(offBy.antigravity.get(folderOf(copy ?? { name, relativePath }))?.values() ?? [])]],
+      ["grok", [...(offBy.grok.get(name)?.values() ?? [])]],
     ])
   }
-  const kept = (pack: string, name: string): HarnessId[] =>
-    !pack.startsWith("installed:") && keptGrok.has(name) && !offBy.grok.has(name) ? ["grok"] : []
+  // A library skill whose name a folder Grok reads holds: the engine writes no library switch for it, so Grok's settings
+  // decide it, unless a switch the engine writes holds the name off.
+  const settingsDecide = (pack: string, name: string) => !pack.startsWith("installed:") && grokReads.has(name) && !offBy.grok.has(name)
+  const held = (pack: string, name: string) => settingsDecide(pack, name) && heldGrok.has(name)
+  const kept = (pack: string, name: string): HarnessId[] => (held(pack, name) && !grokSettings.has(name) ? ["grok"] : [])
+  const grokSettingsOff = (pack: string, name: string) =>
+    !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
     if (pack.startsWith("installed:"))
-      return !(installedOff.get(JSON.stringify([pack, name])) ?? []).some((saved) => !saved || saved === relativePath)
+      return !(installedOff.get(identity(pack, name)) ?? []).some((saved) => !saved || saved === relativePath)
     const off = holders(pack, name, relativePath)
-    if (harness) return !off.get(harness)
+    const grokOff = held(pack, name) || grokSettingsOff(pack, name) !== undefined
+    if (harness) return !off.get(harness)?.length && !(harness === "grok" && grokSettingsOff(pack, name))
     // The main switch shows Packdeck's own switch: on while some agent has the skill on that no switch asked to turn
     // off, so an agent the engine kept on does not hold it on.
-    const keptOn = kept(pack, name)
-    return LIBRARY_AGENTS.some((agent) => !off.get(agent) && !keptOn.includes(agent))
+    return LIBRARY_AGENTS.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
   }
 
-  const offElsewhere = (pack: string, name: string, relativePath?: string) => {
-    const byPack = new Map<string, Set<HarnessId>>()
-    for (const [agent, packs] of holders(pack, name, relativePath))
-      for (const packId of packs ?? []) if (packId !== pack) addTo(byPack, packId, agent)
-    return grouped(byPack)
-  }
+  const offElsewhere = (pack: string, name: string, relativePath?: string) =>
+    bySkill([...holders(pack, name, relativePath)].flatMap(([agent, holding]) =>
+      holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name)).map((skill) => ({ skill, agent }))),
+    ).map(({ packId, name, agents }) => ({ packId, name, agents }))
 
-  const reach = (pack: string, name: string, agents: HarnessId[], relativePath?: string) => {
-    const matched = (copies.get(JSON.stringify([pack, name])) ?? []).filter((skill) => relativePath === undefined || skill.relativePath === relativePath)
-    const folders = new Set(matched.length ? matched.map(folderOf) : [folderOf({ name, relativePath })])
-    const byPack = new Map<string, Set<HarnessId>>()
-    const reached = (places: Place[] | undefined, agent: HarnessId) => {
-      for (const where of places ?? []) if (where.packId !== pack && (!where.readers || where.readers.has(agent))) addTo(byPack, where.packId, agent)
+  const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean) => {
+    const matched = copies.get(identity(pack, name)) ?? []
+    const folders = new Set(matched.length ? matched.map(folderOf) : [name])
+    // A library Grok switch the engine holds writes nothing switched off, and switched on takes out only Packdeck's entry.
+    const grokWrites = !grokReads.has(name) || (enabling && grokSettings.get(name) === true && !offBy.grok.has(name))
+    const reached: Array<{ skill: Place; agent: HarnessId; copy: string }> = []
+    const from = (places: Place[] | undefined, agent: HarnessId) => {
+      for (const where of places ?? [])
+        if (identity(where.packId, where.name) !== identity(pack, name) && (!where.readers || where.readers.has(agent))) reached.push({ skill: where, agent, copy: where.path })
     }
     for (const agent of agents) {
-      if (agent === "claude") reached(byName.get(name), agent)
-      if (agent === "grok" && !grokReads.has(name)) reached(byName.get(name), agent)
-      if (agent === "antigravity") for (const folder of folders) reached(byFolder.get(folder), agent)
+      if (agent === "claude" || (agent === "grok" && grokWrites)) from(byName.get(name), agent)
+      if (agent === "antigravity") for (const folder of folders) from(byFolder.get(folder), agent)
     }
-    return grouped(byPack)
+    return bySkill(reached)
   }
 
-  return Object.assign(lookup, { kept, offElsewhere, reach })
+  return Object.assign(lookup, { kept, grokSettingsOff, offElsewhere, reach })
 }

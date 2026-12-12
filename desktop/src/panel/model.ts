@@ -1,6 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
-import { LIBRARY_AGENTS, type PackAgents, type SwitchIndex } from "./skill-switches"
+import { LIBRARY_AGENTS, type Reached, type SwitchIndex } from "./skill-switches"
 import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
 
 export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
@@ -51,6 +51,8 @@ export type Snapshot = {
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
   customSkillRoots?: CustomSkillRoot[]
+  // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
+  grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
 }
 export type Reload = { agent: string; step: string }
 
@@ -224,10 +226,13 @@ export function packName(packId: string): string {
   return installedPackInfo({ id: packId, author: "", source: "" })?.title ?? packId
 }
 
-export const agentList = (agents: HarnessId[]) => {
-  const labels = agents.map((agent) => HARNESS_LABELS[agent])
-  return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}` : labels.join("")
-}
+const wordList = (words: string[]) =>
+  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
+
+export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
+
+// Another skill as a person reads it: its name and the pack it is in.
+export const skillIn = (where: { packId: string; name: string }) => `${where.name} in ${packName(where.packId)}`
 
 export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
@@ -283,8 +288,8 @@ export type CatalogSkill = {
   tags: string[]
   // How many copies the main switch turns on or off: see switchedCopies.
   copies: number
-  // Skills in other packs the main switch also reaches, by the name or folder some agents switch.
-  reach: PackAgents[]
+  // Other skills the main switch also reaches, by the name or folder some agents switch.
+  reach: Reached[]
   // Agents a switch asked to turn this skill off for that kept it on.
   kept: HarnessId[]
   installed?: InstalledSkill
@@ -368,14 +373,18 @@ export function buildCatalogSkills(
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
       const isOn = !pack.libraryOnly && enabled(pack.id, skill.name, undefined, skill.relativePath)
       const kept = pack.libraryOnly ? [] : enabled.kept(pack.id, skill.name)
+      const grokSettings = pack.libraryOnly ? undefined : enabled.grokSettingsOff(pack.id, skill.name)
       const elsewhere = pack.libraryOnly ? [] : enabled.offElsewhere(pack.id, skill.name, skill.relativePath)
       const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => {
         const on = enabled(pack.id, skill.name, h, skill.relativePath)
-        const holders = elsewhere.filter((where) => where.agents.includes(h)).map((where) => packName(where.packId))
+        const holders = elsewhere.filter((where) => where.agents.includes(h)).map(skillIn)
+        const settings = h === "grok" && !holders.length ? grokSettings : undefined
         return {
           harness: h,
-          status: pack.libraryOnly ? "read-only" : on ? "on" : "off-packdeck",
-          ...(!on && holders.length ? { detail: `Off by a switch in ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+          status: pack.libraryOnly ? "read-only" : on ? "on" : settings ?? "off-packdeck",
+          ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+            : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
+            : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
             : kept.includes(h) ? { detail: `Kept on: another skill named ${skill.name} is in a folder ${HARNESS_LABELS[h]} reads, and ${HARNESS_LABELS[h]} switches by name` }
             : {}),
           canToggle: !pack.libraryOnly && !skill.system,
@@ -400,10 +409,10 @@ export function buildCatalogSkills(
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
-        hasExternalOff: false,
+        hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),
-        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, LIBRARY_AGENTS),
+        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, LIBRARY_AGENTS, !isOn),
         kept,
         pack,
         skill,
