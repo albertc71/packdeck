@@ -488,7 +488,8 @@ test('a library switch names the skills it reaches in other packs, and a switch 
 
 // An installed Claude skill's switch writes Claude's settings by the skill's name, as a library switch does, so it holds
 // matt's tdd off for Claude. A batch that selects both clears the installed folder's switch in the same Enable, so it
-// promises nothing stays off (review finding batch-enable-clears-selected-holders).
+// promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches (review finding
+// batch-enable-clears-selected-holders).
 test('a batch Enable that also selects the installed skill holding a library skill off says nothing stays off', async t => {
   const { dir, doc, button, nav, until, tick } = await setup(t, undefined, dir => {
     const root = path.join(dir, 'claude', 'skills');
@@ -523,6 +524,8 @@ test('a batch Enable that also selects the installed skill holding a library ski
   button('Clear').click();
   const both = select(['installed:claude:tdd', 'matt:skills/tdd']);
   assert.doesNotMatch(both, /stays? off/, `the toolbar promised tdd stays off: ${both}`);
+  // The installed tdd is selected, so of the skills matt's tdd reaches only pstack's tdd is another.
+  assert.match(both, /Also switches 1 other skill for Claude, which switch by skill name or folder\./, both);
   await press('Enable');
   assert.equal(claudeOff(), undefined, "Claude's settings no longer switch tdd off");
   assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Claude off/);
