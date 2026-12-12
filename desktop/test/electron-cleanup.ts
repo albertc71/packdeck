@@ -28,7 +28,26 @@ export function terminate(child: ChildProcess, main: number | undefined): void {
   else signal(main, "SIGTERM");
 }
 
-export async function stopElectron(child: ChildProcess, main: number | undefined, exited: Promise<unknown>, deadline = CLEANUP_QUIT_MS): Promise<Ended> {
+// Register at launch: Quit or a crash can precede teardown by minutes, when the group number may belong to another app.
+export function watchElectron(child: ChildProcess, deadline = CLEANUP_QUIT_MS) {
+  let forced = false;
+  const exited = once(child, "exit").then(() => {
+    if (!forced && process.platform !== "win32") signal(-child.pid!, "SIGTERM");
+  });
+  // Keep an early error for the caller even if the journey is still running.
+  const result = exited.then(() => null, (error) => ({ error }));
+  return async (main: number | undefined): Promise<Ended> => {
+    const end = await stopElectron(child, main, result, deadline, () => {
+      forced = true;
+      signal(-child.pid!, "SIGKILL");
+    });
+    const failure = await result;
+    if (failure) throw failure.error;
+    return end;
+  };
+}
+
+async function stopElectron(child: ChildProcess, main: number | undefined, exited: Promise<unknown>, deadline: number, force: () => void): Promise<Ended> {
   // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or for a
   // packaged app the debugger never named, the cleanup reports only how the launched process exited.
   const judged = main === child.pid;
@@ -52,7 +71,7 @@ export async function stopElectron(child: ChildProcess, main: number | undefined
   terminate(child, main);
   const timer = new AbortController();
   const quitInTime = await Promise.race([exited.then(() => true), delay(deadline, false, { signal: timer.signal })]).finally(() => timer.abort());
-  signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
+  if (!quitInTime) force();
   await exited;
   if (!quitInTime) return { ended: `${who} did not quit within ${deadline} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: !judged };
   return { ended: `${who} exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: !judged || exitedNormally(child) };
@@ -67,7 +86,7 @@ export async function runElectronProof(
   if (process.platform === "win32") throw new Error("Use the desktop suite for Windows proofs");
   const child = spawn(executable, args, { stdio: "inherit", ...options, detached: true });
   await once(child, "spawn");
-  const exited = once(child, "exit");
+  const stop = watchElectron(child, deadline);
   let browser: { close(): Promise<void> } | undefined;
   const failures: unknown[] = [];
   try {
@@ -81,7 +100,7 @@ export async function runElectronProof(
     failures.push(error);
   }
   try {
-    const { normal, ended } = await stopElectron(child, child.pid, exited, deadline);
+    const { normal, ended } = await stop(child.pid);
     if (!normal) failures.push(new Error(ended));
   } catch (error) {
     failures.push(error);

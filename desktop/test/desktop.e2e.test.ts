@@ -1,7 +1,7 @@
 // End-to-end journey for the desktop app the approved Packdeck plan asks for:
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
-import { exitOf, signal, stopElectron, terminate, type Stop } from "./electron-cleanup.ts";
+import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -140,7 +140,7 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string; main: number };
+type App = { page: Page; process: ChildProcess; userData: string; main: number };
 
 // How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
 // removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
@@ -187,13 +187,13 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     stdio: "ignore",
     detached: !windows,
   });
-  const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
+  const stop = watchElectron(child);
   let browser: Browser | undefined;
   // A directly launched Electron is the test's own child; only a packaged app's Electron is read from the debugger.
   let main = packaged ? undefined : child.pid;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    return stopElectron(child, main, exited);
+    return stop(main);
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -211,7 +211,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   await page.waitForSelector("#content button");
-  return { page, process: child, exited, userData, main };
+  return { page, process: child, userData, main };
 }
 
 // The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.

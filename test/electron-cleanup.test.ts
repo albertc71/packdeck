@@ -21,7 +21,7 @@ test("proofs disconnect and quit main first, retaining both UI and exit failures
         events.push(`group ${name}`);
         return kill(target, name);
       });
-      const script = `process.on('SIGTERM', () => { ${onTerm} }); process.send('ready'); setInterval(() => {}, 1000)`;
+      const script = `process.on('SIGTERM', () => { ${onTerm} }); process.send('ready'); setTimeout(() => process.exit(99), 10000)`;
       const proof = runElectronProof(process.execPath, ["-e", script], { stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child, connected) => {
         await once(child, "message");
         connected({ async close() { events.push("disconnect"); } });
@@ -42,4 +42,21 @@ test("proofs disconnect and quit main first, retaining both UI and exit failures
       assert.deepEqual(events, ["disconnect", "main SIGTERM", ...(onTerm ? ["exit", "group SIGTERM"] : ["group SIGKILL", "exit"])]);
     }
   }
+});
+
+// An explicit Quit can finish before the journey returns. Its helper must not live until teardown.
+test("an early main exit sweeps the surviving helper during the journey", { skip: process.platform === "win32" }, async () => {
+  const helper = `
+    process.on('SIGTERM', () => { console.log('swept'); process.exit(0); });
+    setTimeout(() => process.exit(99), 5000);
+    process.send('ready');`;
+  const main = `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    child.once('message', () => process.exit(0));
+    setTimeout(() => process.exit(99), 10000);`;
+  await runElectronProof(process.execPath, ["-e", main], { stdio: ["ignore", "pipe", "inherit"] }, async (child) => {
+    let output = "";
+    for await (const chunk of child.stdout!) output += chunk;
+    assert.equal(output.trim(), "swept");
+  });
 });
