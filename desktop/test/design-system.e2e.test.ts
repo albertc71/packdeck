@@ -2,6 +2,7 @@
 // for adopting shadcn/ui: the sidebar stays in the window at the 760 px minimum and collapses to an icon rail
 // that shows only the logo, Input and Textarea keep 14 px text there, the switch is Packdeck's green, the
 // bundled Geist font loads, and nothing the design system needs is packed into the installer.
+import { offlineArgs } from "../platform/offline.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -28,7 +29,7 @@ before(async () => {
   const electron = createRequire(import.meta.url)("electron") as string;
   // Port 0 lets this Electron pick its own port and print the address, so the test can only ever attach to
   // (and later close) the window it started, never another app listening on a port it guessed.
-  child = spawn(electron, [gallery, `--user-data-dir=${path.join(root, "user-data")}`, "--remote-debugging-port=0"], { stdio: ["ignore", "ignore", "pipe"] });
+  child = spawn(electron, [gallery, ...offlineArgs, `--user-data-dir=${path.join(root, "user-data")}`, "--remote-debugging-port=0"], { stdio: ["ignore", "ignore", "pipe"] });
   const endpoint = await new Promise<string>((resolve, reject) => {
     let printed = "";
     const timer = setTimeout(() => reject(new Error("The gallery did not open its debugging port")), 30_000);
