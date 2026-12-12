@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 const launcher = path.join(import.meta.dirname, "..", "desktop", "scripts", "with-xvfb.sh");
 const helper = path.join(import.meta.dirname, "xvfb-launcher-case.mjs");
 const layouts = ["none", "lock file", "stale socket file", "socket file", "socket whose file was removed", "abstract name", "compositor", "X server"];
+// The layouts whose server a client naming its display number can reach, by its abstract name or its socket file.
+const reachable = new Set(["socket file", "abstract name", "compositor", "X server"]);
 
 // Each case runs in a user, mount and network namespace of its own with an empty /tmp, so its stand-in X servers and
 // the launcher's display never meet this computer's real displays.
@@ -24,9 +26,11 @@ function unavailable(): string | false {
 }
 
 // Intent: a desktop test run must never take a display number a live X server uses, never create, replace or remove a
-// socket name or lock file of another display, and never fail because those names exist. This runs the real launcher
-// with every pair of layouts on displays 0 and 1, from a compositor's Xwayland to a socket file left behind.
-test("the Xvfb launcher leaves every other display's names alone and picks a free number", { skip: unavailable(), timeout: 240_000 }, async () => {
+// socket name or lock file of another display, and never fail because those names exist. A client of another display,
+// such as Steam on a desktop's :1, keeps reaching that display's own server and never the test display, which would
+// refuse it with "Authorization required". This runs the real launcher with every pair of layouts on displays 0 and 1,
+// from a compositor's Xwayland to a socket file left behind.
+test("the Xvfb launcher leaves every other display and its clients alone and picks a free number", { skip: unavailable(), timeout: 240_000 }, async () => {
   const cases = layouts.flatMap((first) => layouts.map((second) => [first, second]));
   const failures: string[] = [];
   const run = async ([first, second]: string[]) => {
@@ -44,6 +48,9 @@ test("the Xvfb launcher leaves every other display's names alone and picks a fre
       assert.deepEqual(result.after, result.before, "nothing shared changed after the launcher exited");
       assert.equal(result.probe.admitted, 1, "a client with the cookie connects");
       assert.equal(result.probe.without, 0, "a client without the cookie is refused");
+      const server = (n: number, layout: string) => (reachable.has(layout) ? `stand-in :${n}` : "nothing");
+      assert.deepEqual(result.probe.reached, { 0: server(0, first), 1: server(1, second), [expected]: "nothing" },
+        "a client naming a display's number reaches that display's own server, and never the launcher's display");
     } catch (error) {
       failures.push(`:0 ${first}, :1 ${second}: ${(error as Error).message}`);
     }
