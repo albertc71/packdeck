@@ -445,7 +445,8 @@ export async function freshAccount(store: AccountStore, route: RouteId, options:
     if (account.expires - now() > REFRESH_EARLY_MS) return account;
     const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
     const signal = options.signal ?? new AbortController().signal;
-    // Only the start of the refresh is the caller's to refuse: once sent, the rotated token is saved whatever happens.
+    // Only the start of the refresh is the caller's to refuse: its approval is not asked again before an answer that
+    // arrives is saved, since the old token may no longer work.
     const dispatch = options.dispatch ?? (<T>(start: () => T) => start());
     const response = await dispatch(() => route === "codex"
       ? postForm(new URL("/oauth/token", endpoints.openaiAuth).toString(), { grant_type: "refresh_token", refresh_token: account.refresh, client_id: CODEX_CLIENT_ID }, signal)

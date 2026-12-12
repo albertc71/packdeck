@@ -49,6 +49,8 @@ export type SendRoute = RouteId | "claude-code" | "antigravity";
 export interface SendResult {
   route: SendRoute;
   model: string;
+  // Every model a provider's stream named, the finished one or not.
+  named?: string[];
   text: string;
   usage: Record<string, number> | null;
 }
@@ -256,17 +258,21 @@ function usageOf(response: Record<string, unknown> | undefined): Record<string, 
   return Object.keys(picked).length > 0 ? picked : null;
 }
 
+type StreamReply = { model: string; named: string[]; text: string; usage: Record<string, number> | null };
+
 // Reads Responses server-sent events to the finished reply. The text deltas are the reply; the completed
 // event's own output stands in when a server sends no deltas. A stream that ends before a completed event,
 // or a reply over the byte cap, is refused rather than handed on cut short.
-export async function readStream(response: Response, maxBytes: number, requestedModel: string): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
+export async function readStream(response: Response, maxBytes: number, requestedModel: string): Promise<StreamReply> {
   if (!response.body) throw new PackdeckError("the reply was empty");
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let text = "";
   let bytes = 0;
-  const handle = (data: string): { model: string; text: string; usage: Record<string, number> | null } | null => {
+  // Every model any event names: the finished one may name none while an earlier one named another.
+  const named = new Set<string>();
+  const handle = (data: string): StreamReply | null => {
     if (data === "[DONE]") return null;
     let event: Record<string, unknown>;
     try {
@@ -275,6 +281,8 @@ export async function readStream(response: Response, maxBytes: number, requested
       throw new PackdeckError("the reply stream held an unreadable event");
     }
     const type = event.type;
+    const name = (event.response as Record<string, unknown> | undefined)?.model;
+    if (typeof name === "string") named.add(name);
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
       bytes += Buffer.byteLength(event.delta, "utf8");
       if (bytes > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
@@ -299,7 +307,7 @@ export async function readStream(response: Response, maxBytes: number, requested
       if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
       const full = text || outputText(finished);
       if (Buffer.byteLength(full, "utf8") > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
-      return { model: typeof finished?.model === "string" ? finished.model : requestedModel, text: full, usage: usageOf(finished) };
+      return { model: typeof finished?.model === "string" ? finished.model : requestedModel, named: [...named], text: full, usage: usageOf(finished) };
     }
     return null;
   };

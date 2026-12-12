@@ -17,6 +17,10 @@ const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
+  // An option is read only as its own argument, so one written --source=code:name would be passed over and the
+  // link fetched without the parser.
+  const attached = rest.map((arg) => /^(--(?:source|destination|route))=/.exec(arg)?.[1]).find(Boolean);
+  if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
   if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
