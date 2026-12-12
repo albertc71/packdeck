@@ -584,10 +584,13 @@ test("Restore and taking back a yes still run while an interrupted plugin write 
   });
   assert.throws(() => engine.plugins.apply({ operations: [{ op: "add", id: "profile:Late" }, { op: "switch", id: "profile:Daily", enabled: true }] }), /plugin recovery is pending/);
   const pending = path.join(home, ".plugin-write.json");
-  const before = fs.readFileSync(pending, "utf8");
+  const before = JSON.parse(fs.readFileSync(pending, "utf8"));
   const notices = engine.restore();
   assert.ok(notices.some((line) => /could not finish an interrupted plugin write.*could not put back profiles\.json/.test(line)), notices.join("\n"));
-  assert.equal(fs.readFileSync(pending, "utf8"), before, "its recovery copies are kept");
+  // Restore keeps every recovery copy and only records that the plugins the write put back are rebuilt from the yeses that stand.
+  const after = JSON.parse(fs.readFileSync(pending, "utf8"));
+  assert.deepEqual(after.steps, before.steps, "its recovery copies are kept");
+  assert.equal(after.refresh, true, "the rebuild is owed even though this write had no ledger step");
   assert.throws(() => engine.createProfile("Must wait"), /could not put back profiles\.json/);
 });
 

@@ -108,7 +108,7 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
-  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file));
+  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"));
   const promptCopies = () => pluginEffects(options.home).prompts;
   const assertOn = (id: string, what: string) => {
     if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
@@ -1156,6 +1156,8 @@ export function openEngine(options: EngineOptions) {
         return undone;
       },
     },
+    // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
+    recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map((note) => `Packdeck finished an interrupted plugin write. ${note}`),
     restore(): string[] {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
@@ -1262,10 +1264,13 @@ function lockedFor(home: string) {
       throw error;
     }
     const lines = peekRecoveryNotes(home).map((note) => `Packdeck finished an interrupted plugin write. ${note}`);
+    // Notices ride only on a result made of lines, never on records such as a scan or an installed list; any other result
+    // leaves them for recoveryNotices, which each command reports itself.
     const carry = (result as { effects?: unknown })?.effects;
-    if (lines.length === 0 || !(Array.isArray(result) || Array.isArray(carry))) return result;
+    const lineList = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string");
+    if (lines.length === 0 || !(lineList(result) || Array.isArray(carry))) return result;
     takeRecoveryNotes(home);
-    return Array.isArray(result) ? ([...result, ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
+    return lineList(result) ? ([...(result as string[]), ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
   };
 }
 

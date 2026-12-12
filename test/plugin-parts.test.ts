@@ -7667,3 +7667,149 @@ test("a settings file reads as missing only when it is not there, however its re
     else assert.throws(() => loadState(failing), { code }, code);
   }
 });
+
+// Intent: "consent must not return without a new yes" in a real Apply: a profile-only set, interrupted while its whole generated
+// tree is put back, takes the yes back with Parts deny; finishing it then rebuilds the plugin without the part, and the saved
+// tree never reaches the live path with the part still in it.
+for (const stoppedAt of ["the whole tree", "a plugin inside it"] as const) test(`an interrupted Apply with no ledger step never puts the saved generated tree back with a withdrawn part, stopped at ${stoppedAt}`, (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const generated = path.join(homes.packdeck, "generated");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  const live: boolean[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === history) throw new Error("could not save History");
+    if (blocked.on && stoppedAt === "the whole tree" && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    if (blocked.on && stoppedAt === "a plugin inside it" && String(to) === plugin && /\.plugin-backup-/.test(String(from))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }), /could not save History/);
+  assert.ok(fs.existsSync(pending), "the interrupted write is still pending");
+  const steps = JSON.parse(fs.readFileSync(pending, "utf8")).steps as { file: string }[];
+  assert.ok(steps.some((step) => step.file === generated), "the whole generated tree is the step left to put back");
+  assert.equal(steps.some((step) => step.file.startsWith(`${generated}${path.sep}`)), stoppedAt === "a plugin inside it", "the plugin steps inside it are left only when the stop was among them");
+  engine.denyPart(id);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is owed although no ledger step existed");
+  blocked.on = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.deepEqual(live, [false], "the saved tree is never reachable with the withdrawn part");
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
+// Intent: a rebuild that refuses part way (here Grok Build's copy, after the generated plugin was rebuilt) never puts the
+// plugin it replaced, with its withdrawn part, back on its live path; the rebuild stays owed and the retry finishes it.
+test("a rebuild refused after it replaced a generated plugin keeps that plugin off its live path", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const blocked = { ledger: true, grok: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.grok && String(to) === folder && path.basename(String(from)).startsWith(".pd-work.packdeck-")) throw new Error("could not rebuild the Grok Build folder");
+    return rename(from, to);
+  });
+  // The interrupted set touched only the ledger, so the generated plugin on disk still holds the part.
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")), "the generated plugin still holds the part before the rebuild");
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the Grok Build folder/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the refused rebuild did not put the part-bearing plugin back");
+  blocked.grok = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the retry rebuilt the plugin");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
+// Intent: Packdeck rebuilds a plugin it withheld only into the empty slot it left; a folder that took the slot meanwhile, even
+// one holding a part, is somebody else's and stays as it is, with the retry saying so.
+test("the rebuild leaves a folder that took a withheld plugin's place alone", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { ledger: true, rebuild: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.rebuild && String(to).startsWith(plugin)) throw new Error("could not rebuild the plugin");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the plugin/);
+  assert.equal(fs.existsSync(plugin), false, "the plugin is withheld");
+  fs.mkdirSync(plugin);
+  fs.writeFileSync(path.join(plugin, ".mcp.json"), '{"mcpServers":{"mine":{}}}\n');
+  blocked.rebuild = false;
+  assert.throws(() => engine.createProfile("Work"), /After finishing an interrupted plugin write: .*left .*pd-work as it is: something else is there now/);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8"), '{"mcpServers":{"mine":{}}}\n', "the folder that took the place is untouched");
+});
+
+// Intent: what an interrupted-write recovery left alone is reported by the command that ran it, never as an entry of the data
+// that command returns (a scan is a list of skills), and a command with no line of its own to carry it still reports it.
+test("a recovery notice is never added to a scan's skills, and the command that ran the recovery can report it", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  const skills = engine.scan();
+  t.mock.restoreAll();
+  assert.ok(skills.every((skill) => typeof skill === "object" && skill !== null), "every entry of a scan is a skill");
+  const said = engine.recoveryNotices();
+  assert.equal(said.length, 1);
+  assert.match(said[0], /interrupted plugin write.*someone-elses.*nothing shows Packdeck wrote it/);
+  assert.deepEqual(engine.recoveryNotices(), [], "said once");
+});

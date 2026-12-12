@@ -246,7 +246,12 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
     step.withdrawn = wanted === "all" || step.withdrawn === "all" ? "all" : [...new Set([...(step.withdrawn ?? []), ...wanted])];
     marked = true;
   }
-  if (marked) save(home, pending);
+  // A set that never touched the ledger still has plugin outputs to rebuild from the yeses that stand, so the obligation is
+  // recorded for every interrupted write, not only one with a ledger step.
+  if ((marked || pending.phase === "writing") && (marked || !pending.refresh)) {
+    pending.refresh = true;
+    save(home, pending);
+  }
   return marked;
 }
 
@@ -345,7 +350,8 @@ function withholdStep(step: Step, record: () => void): void {
   const now = writeDigest(file);
   if (now === ABSENT) return;
   const identity = node(file);
-  const putBackEarlier = old !== ABSENT && now === old;
+  // The earlier folder is accepted as Packdeck's only with the identity it had before the set, not by its bytes alone.
+  const putBackEarlier = old !== ABSENT && now === old && (identity === step.oldNode || (step.oldNode === null && !step.parked));
   if (!putBackEarlier && (now !== next || identity !== step.nextNode)) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
   step.phase = "restoring";
   if (putBackEarlier) {
@@ -380,9 +386,10 @@ function dispose(step: Step, kind: "backup" | "discard", record: () => void): vo
 
 // What the engine that owns a home gives recovery: which paths are plugin outputs an agent may load, and how to rebuild the
 // ones recovery withheld from the yeses that stand, returning what it had to leave alone.
-const refreshers = new Map<string, { refresh: (withheld: string[]) => string[]; managed: (file: string) => boolean }>();
-export function onWithdrawnRecovery(home: string, refresh: (withheld: string[]) => string[], managed: (file: string) => boolean): void {
-  refreshers.set(fs.realpathSync.native(home), { refresh, managed });
+const refreshers = new Map<string, { refresh: (withheld: string[]) => string[]; managed: (file: string) => boolean; plugins: string }>();
+// plugins is the folder of generated plugins; a saved tree that holds one is rebuilt from the yeses that stand, never put back as saved.
+export function onWithdrawnRecovery(home: string, refresh: (withheld: string[]) => string[], managed: (file: string) => boolean, plugins: string): void {
+  refreshers.set(fs.realpathSync.native(home), { refresh, managed, plugins });
 }
 // What a finished recovery left as it was, by home, until the operation that ran it reports it.
 const recoveryNotes = new Map<string, string[]>();
@@ -396,8 +403,51 @@ export function peekRecoveryNotes(home: string): string[] {
   return recoveryNotes.get(fs.realpathSync.native(home)) ?? [];
 }
 
+const inside = (root: string, file: string) => {
+  const rel = path.relative(root, file);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+// A saved folder that holds generated plugins goes back with those plugins left out: they are rebuilt from the yeses that
+// stand, so none is ever reachable as saved. Each name is recorded as withheld before it is taken out.
+function stripSavedPlugins(step: Step, plugins: string, pending: Pending, record: () => void): void {
+  const relative = path.relative(step.file, plugins);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return;
+  const saved = path.join(step.backup, relative);
+  if (!stat(saved)?.isDirectory()) return;
+  checkWriteRoute(saved);
+  const names = fs.readdirSync(saved);
+  if (names.length === 0) return;
+  pending.withheld = [...new Set([...(pending.withheld ?? []), ...names.map((name) => path.join(plugins, name))])];
+  pending.refresh = true;
+  record();
+  for (const name of names) removeTree(path.join(saved, name), true);
+  step.old = writeDigest(step.backup);
+  record();
+}
+
+// Takes the live folder of a step that contains plugin outputs away whole, by the identity Packdeck gave it, since the
+// steps inside it were not undone one by one.
+function withholdWhole(step: Step, record: () => void): void {
+  checkWriteRoute(step.file);
+  const now = writeDigest(step.file);
+  if (now === ABSENT) return;
+  const identity = node(step.file);
+  const earlier = step.old !== ABSENT && now === step.old && identity === step.oldNode;
+  if (!earlier && identity !== step.nextNode) throw new Error(`${step.file} changed outside Packdeck; its recovery copy was kept`);
+  step.phase = "restoring";
+  step.next = now;
+  step.nextNode = identity;
+  record();
+  const retired = `${step.backup}.discard`;
+  checkWriteRoute(retired);
+  if (stat(retired)) throw new Error(`the recovery location for replacement ${step.file} is occupied`);
+  fs.renameSync(step.file, retired);
+}
+
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
-  const managed = hold ? refreshers.get(home)?.managed : undefined;
+  const kept = hold ? refreshers.get(home) : undefined;
+  const managed = kept?.managed;
   let withdrew = false;
   while (pending.steps.length > 0) {
     const step = pending.steps.at(-1)!;
@@ -405,13 +455,29 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
+    const holding = pending.phase === "writing" && kept !== undefined;
+    // Whole-tree: a step on a folder that holds the generated plugins, which an earlier step of the set replaced as one tree.
+    const wholeTree = holding && inside(step.file, kept!.plugins);
+    // Nested: a step inside a folder an earlier step of this set replaced whole; that step takes the folder away as one tree.
+    const nested = holding && pending.steps.slice(0, -1).some((earlier) => inside(earlier.file, step.file) && inside(earlier.file, kept!.plugins));
     if (pending.phase === "writing" && step.withdrawn) {
       restoreLedger(step, record);
       // Durable with the step still listed, so the plugins it put back are rebuilt even if this run stops here.
       pending.refresh = true;
       record();
       withdrew = true;
-    } else if (pending.phase === "writing" && managed && !step.retain && managed(step.file)) {
+    } else if (nested) {
+      pending.refresh = true;
+      record();
+      withdrew = true;
+    } else if (wholeTree) {
+      pending.refresh = true;
+      record();
+      withholdWhole(step, record);
+      if (step.old !== ABSENT) stripSavedPlugins(step, kept!.plugins, pending, record);
+      restore(step, record);
+      withdrew = true;
+    } else if (holding && managed && !step.retain && managed(step.file)) {
       // A plugin output is not put back while a yes has been withdrawn since it was written: it stays off the live path
       // until the rebuild, which the record keeps owed, makes the plugin from the yeses that stand.
       if (!pending.withheld?.includes(step.file) || !pending.refresh) {
@@ -464,7 +530,8 @@ export function recoverPluginWrites(home: string): boolean {
   } catch (error) {
     current = undefined;
     try {
-      finishSteps(home, pending);
+      // The rebuild stays owed: a refused rebuild or commit puts none of the outputs it touched back on a live path.
+      finishSteps(home, pending, refreshers.has(home));
     } catch (recovery) {
       throw new AggregateError([error, recovery], `${String(error)}; plugin recovery is pending: ${String(recovery)}`);
     }
