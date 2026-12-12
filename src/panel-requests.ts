@@ -218,7 +218,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
-      return { packs: engine.list().packs, installed, ...engine.status() };
+      return { packs: engine.list().packs, installed, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
     "packdeck.scan": () => engine.scan(),
