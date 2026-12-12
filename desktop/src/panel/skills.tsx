@@ -38,7 +38,7 @@ import {
 import { useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
-import { LIBRARY_AGENTS } from "./skill-switches"
+import { LIBRARY_AGENTS, type Holder } from "./skill-switches"
 
 function QuickProfileBar() {
   const { state, profiles, clashes, actions } = usePanel()
@@ -264,8 +264,9 @@ function BatchToolbar({
   const selectedItems = catalog.filter((item) => selected.has(item.key))
   const hidden = selected.size - filtered.filter((item) => selected.has(item.key)).length
   const activeHarness = state.installedHarness !== "all" ? (state.installedHarness as HarnessId) : undefined
-  const installedTargets = selectedItems
+  const installedItems = selectedItems
     .filter((item) => item.installed && !item.system && item.states.some((s) => s.canToggle && (!activeHarness || s.harness === activeHarness)))
+  const installedTargets = installedItems
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryItems = selectedItems
@@ -287,6 +288,14 @@ function BatchToolbar({
   const reachedAgents = new Set<HarnessId>()
   const heldAgents = new Set<HarnessId>()
   const heldBy = new Set<"switch" | "settings">()
+  // Enable takes out every saved switch of a library skill it targets, and an installed folder's switches for each agent
+  // it switches that were saved for that folder's path or for none (matchesOp in src/engine.ts), so only a switch it
+  // leaves holds a target off after it.
+  const clears = (holder: Holder, agent: HarnessId) =>
+    targetedNames.has(JSON.stringify([holder.packId, holder.name])) ||
+    installedItems.some((item) => item.packId === holder.packId && item.name === holder.name &&
+      (!holder.path || holder.path === item.installed!.relativePath) &&
+      item.states.some((s) => s.harness === agent && s.canToggle && (!activeHarness || s.harness === activeHarness)))
   let heldOff = 0
   for (const item of activeLibraryItems) {
     for (const where of enabled.reach(item.packId, item.name, batchAgents, true)) {
@@ -294,9 +303,7 @@ function BatchToolbar({
       for (const copy of where.copies) reached.add(JSON.stringify([where.packId, where.name, copy]))
       for (const agent of where.agents) reachedAgents.add(agent)
     }
-    // Enable clears every saved switch of a skill it targets, so only another skill's switch holds a target off after it.
-    const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath)
-      .filter((where) => !targetedNames.has(JSON.stringify([where.packId, where.name])))
+    const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath, clears)
       .flatMap((where) => where.agents).filter((agent) => batchAgents.includes(agent))
     const settings: HarnessId[] = batchAgents.includes("grok") && enabled.grokSettingsOff(item.packId, item.name) === "off-external" ? ["grok"] : []
     if (holding.length) heldBy.add("switch")

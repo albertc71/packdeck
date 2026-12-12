@@ -486,6 +486,48 @@ test('a library switch names the skills it reaches in other packs, and a switch 
   assert.match(card('pstack').textContent!, /Grok off/);
 });
 
+// An installed Claude skill's switch writes Claude's settings by the skill's name, as a library switch does, so it holds
+// matt's tdd off for Claude. A batch that selects both clears the installed folder's switch in the same Enable, so it
+// promises nothing stays off (review finding batch-enable-clears-selected-holders).
+test('a batch Enable that also selects the installed skill holding a library skill off says nothing stays off', async t => {
+  const { dir, doc, button, nav, until, tick } = await setup(t, undefined, dir => {
+    const root = path.join(dir, 'claude', 'skills');
+    fs.mkdirSync(path.join(root, 'tdd'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: A tdd skill of its own, not from Packdeck.\n---\n');
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'claude', path: root, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
+    } };
+  });
+  const claudeOff = () => JSON.parse(fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8')).skillOverrides?.tdd;
+  button('Scan installed agent skills').click();
+  await until('the installed tdd is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:claude:tdd"]'));
+  nav('installed');
+  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
+  const select = (keys: string[]) => {
+    for (const key of keys) card(key).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+    return doc.querySelector('.batch-toolbar')!.textContent!;
+  };
+  const press = async (action: 'Enable' | 'Disable') => {
+    [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
+    button('Clear').click();
+  };
+  chooseFilter(doc, 'Filter by agent', 'claude');
+  select(['installed:claude:tdd']);
+  await press('Disable');
+  assert.equal(claudeOff(), 'off');
+  assert.match(card('matt:skills/tdd').textContent!, /Claude off/);
+  const alone = select(['matt:skills/tdd']);
+  assert.match(alone, /1 selected skill stays off for Claude after Enable: a switch saved for another skill keeps it off\./, alone);
+  button('Clear').click();
+  const both = select(['installed:claude:tdd', 'matt:skills/tdd']);
+  assert.doesNotMatch(both, /stays? off/, `the toolbar promised tdd stays off: ${both}`);
+  await press('Enable');
+  assert.equal(claudeOff(), undefined, "Claude's settings no longer switch tdd off");
+  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Claude off/);
+});
+
 // Antigravity excludes skills by folder name, so a switch for tdd also reaches a skill in another pack named otherwise
 // whose folder is named tdd. Each switch names the skill it reaches by that skill's own name, and a batch counts it,
 // also when it selects that pack's own tdd, which lives in another folder.
