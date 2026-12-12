@@ -80,7 +80,8 @@ ${delimiter}]
   });
 }
 
-// A profile switch has no say over [skills].disabled, so it switches with any list there, even one Packdeck cannot read.
+// With no skill switches saved, a profile switch has no say over [skills].disabled, so it switches with any list there,
+// even one Packdeck cannot read.
 for (const delimiter of ['"""', "'''"]) {
   test(`a ${delimiter} string in [skills].disabled is left untouched while the profile switches on and off`, (t) => {
     const skills = `[skills]\ndisabled = [${delimiter}tdd${delimiter}]\n`;
