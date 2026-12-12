@@ -181,7 +181,7 @@ function redeclares(text: string, block: TableBlock, section: string, key: strin
 }
 
 function spell({ value, literal }: TomlStringAddition): string {
-  return literal ? quoteToml(value) : JSON.stringify(value);
+  return quoteToml(value, literal);
 }
 
 type ArrayItem = { value: string; spelling: string; start: number; end: number };
@@ -497,9 +497,11 @@ function decodeBasicString(body: string): string {
   });
 }
 
-function quoteToml(value: string): string {
-  if (!value.includes("'")) return `'${value}'`;
-  return JSON.stringify(value);
+function quoteToml(value: string, preferLiteral = true): string {
+  if (!value.isWellFormed()) throw new Error("Cannot write invalid Unicode to TOML");
+  // Single-line literals cannot escape apostrophes or control characters. TOML allows a raw tab but, unlike JSON, not DEL.
+  if (preferLiteral && !/['\u0000-\u0008\u000a-\u001f\u007f]/.test(value)) return `'${value}'`;
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
 }
 
 function pathsEqual(left: string, right: string): boolean {
