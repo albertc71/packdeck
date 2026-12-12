@@ -302,6 +302,10 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
               atomicWrite(binding.file, next, unchanged);
             });
             return { set, skill: row.name, agent: binding.name, enabled, reload: binding.reload };
+          }, undefined, undefined, () => {
+            // Only a process with an engine open can finish recovery: without its rebuild, a hook or server whose yes was
+            // taken back would return.
+            if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
           });
         },
       };
