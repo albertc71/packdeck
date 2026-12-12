@@ -165,7 +165,7 @@ Under the same lock, Packdeck records each change in the set before making it, s
 
 The desktop app applies only the checked version. Review it again if a referenced profile, pack, import draft, or quarantine copy or destination changes.
 
-[Ask Packdeck](../README.md#ask-packdeck) makes a change set from a conversation: an answer may carry one set, which shows on a change card under the answer with the same check, and applies only when you press Apply there. Its Undo takes back that set while it is the newest in History.
+[Ask Packdeck](../README.md#ask-packdeck) makes a change set from a conversation: an answer may carry one set, which shows on a change card under the answer with the same check, and applies only when you press Apply there. A logo link in that set is fetched once, when the answer arrives, and the answer keeps the image; checking the set again or Apply never reaches the link. Its Undo takes back that set while it is the newest in History.
 
 ## History and Undo
 

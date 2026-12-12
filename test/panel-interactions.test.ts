@@ -2907,7 +2907,7 @@ test('a refused change set names its reason on the card, offers no Apply, and Di
 });
 
 // The approved plan: before Apply, Packdeck checks an Agent's folders exist and lists the skills it finds. The card shows
-// the check's own steps, which Apply binds, so a logo link in the reply shows as the letter tile it becomes.
+// the check's own steps, which Apply binds, with the letter tile an Agent without a logo gets.
 test('an Agent in a change set shows the check\'s steps on the card: its folder, the skills found and the letter tile', async t => {
   const { requests, doc, dir, button, until, type } = await studioWith(t, undefined, (dir) => {
     fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(dir, '.deepseek/skills/tdd'), { recursive: true });
@@ -2921,7 +2921,7 @@ test('an Agent in a change set shows the check\'s steps on the card: its folder,
   type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Add my DeepSeek harness');
   dock().querySelector<HTMLButtonElement>('[data-focus-key="show-plan"]')!.click();
   await wait('the request shows', () => dock().querySelector('[aria-label=Request] textarea'));
-  const manifest = { id: 'deepseek', name: 'DeepSeek Harness', reload: 'open a fresh session', skills: [{ path: '~/.deepseek/skills', switch: 'quarantine' }], logo: 'https://example.org/icon.png' };
+  const manifest = { id: 'deepseek', name: 'DeepSeek Harness', reload: 'open a fresh session', skills: [{ path: '~/.deepseek/skills', switch: 'quarantine' }] };
   type(dock().querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'I can register DeepSeek Harness.', changeSet: { title: 'Add DeepSeek', operations: [{ op: 'add', id: 'agent:deepseek', manifest }] } }));
   [...dock().querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Keep reply')!.click();
   await wait('the change card is ready', () => card() && [...card()!.querySelectorAll('button')].some(node => node.textContent === 'Apply' && !node.disabled));
