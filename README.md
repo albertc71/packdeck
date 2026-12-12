@@ -8,17 +8,11 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
 
-![A skill switched off for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette, recorded with v0.1.0](docs/media/teaser.gif)
+<p align="center">
+  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub in the desktop app, switching between All Skills, By Harness / Pack, a filter by agent and the compact list" width="760">
+</p>
 
-The teaser shows the v0.1.0 controls; the screenshots below show the current ones.
-
-| Skills hub | Profiles |
-| --- | --- |
-| ![The Skills hub showing four filters, skill cards and per-agent status](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
-| **Inspector drawer** | **Ctrl+K command palette** |
-| ![The Inspector drawer showing a skill file rendered beside the Skills hub](docs/media/screenshot-inspector.png) | ![The command palette searching for review across skills, profiles and actions](docs/media/screenshot-command-palette.png) |
-| **Skills hub, dark theme** | |
-| ![The Skills hub in the dark theme](docs/media/screenshot-skills-hub-dark.png) | |
+Each feature has its own clip under [What it does](#what-it-does).
 
 ## Requirements
 
@@ -63,47 +57,47 @@ Each clip was recorded in the desktop app with sample skills, profiles and packs
 
 - **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By Harness / Pack, as a card grid or a compact list. Profile pills and filters sit above it.
 
-  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="480">
+  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
 
-- **Switch a skill for one agent.** Each agent chip on a skill's card switches it for that agent alone, such as Claude Code. Packdeck then says which agent needs a reload.
+- **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-  <img src="docs/media/clip-switch-agent.webp" alt="A skill's Claude Code chip switched off and back on, with the reload notice above the skill cards" width="480">
+  <img src="docs/media/clip-switch-agent.webp" alt="A skill's Claude Code chip switched off and back on, with the reload notice above the skill cards" width="760">
 
 - **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or single skills, and Packdeck names the skill when two profiles that are on hold it.
 
-  <img src="docs/media/clip-profiles.webp" alt="The Profiles view turning the Daily profile on, then Review, with a notice that test-first is in both profiles" width="480">
+  <img src="docs/media/clip-profiles.webp" alt="The Profiles view turning the Daily profile on, then Review, with a notice that test-first is in both profiles" width="760">
 
-- **Batch switching.** Tick several skills and Enable or Disable them together from the batch toolbar. Shared folders that other agents read are named before they move.
+- **Batch switching.** Tick several skills and Enable or Disable them together from the batch toolbar. A skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
 
-  <img src="docs/media/clip-batch.webp" alt="Three skills ticked, the batch toolbar above the hub, and the batch Disable turning them off" width="480">
+  <img src="docs/media/clip-batch.webp" alt="Three skills ticked, the batch toolbar above the hub, and the batch Disable turning them off" width="760">
 
 - **Inspector drawer.** Open a skill to read its files, rendered, beside the hub.
 
-  <img src="docs/media/clip-inspector.webp" alt="A plan-first skill opened in the inspector drawer, showing its rendered SKILL.md beside the hub" width="480">
+  <img src="docs/media/clip-inspector.webp" alt="A plan-first skill opened in the inspector drawer, showing its rendered SKILL.md beside the hub" width="760">
 
 - **Command palette.** Ctrl+K searches skills, packs, profiles and actions, and runs an action or switches a profile from the results.
 
-  <img src="docs/media/clip-palette.webp" alt="The command palette with review typed in, listing a profile, skills and a pack" width="480">
+  <img src="docs/media/clip-palette.webp" alt="The command palette with review typed in, listing a profile, skills and a pack" width="760">
 
-- **Add a pack from a link or folder.** Add link or folder opens AI Studio's review. It lists the skills and checks before anything is saved, and Save to library is the step that adds them.
+- **Add a pack from a link or folder.** Add link or folder opens AI Studio's review. Check choices runs the checks on the chosen skills, and Save to library then adds them.
 
-  <img src="docs/media/clip-add-folder.webp" alt="A local folder pasted into the review field, with its skills, zero blockers and the Save to library button" width="480">
+  <img src="docs/media/clip-add-folder.webp" alt="A local folder pasted into the review field, with its skills, zero blockers and the Save to library button" width="760">
 
 - **AI Studio.** Writes a request for a new skill or plugin, shows it in full for copying into your own AI app, and checks the reply once you paste it. Send is described in [AI routes and Send](#ai-routes-and-send).
 
-  <img src="docs/media/clip-ai-studio.webp" alt="A build-skill thread with the request typed in, Make request pressed and the full request shown with Copy prompt" width="480">
+  <img src="docs/media/clip-ai-studio.webp" alt="A build-skill thread with the request typed in, Make request pressed and the full request shown with Copy prompt" width="760">
 
-- **Plugins.** Lists what Packdeck is made of, its locked core and local views, with a change card and History.
+- **Plugins.** Lists what Packdeck is made of, its locked core and local views. Switch a view off, press Apply, and History lists the change with Undo.
 
-  <img src="docs/media/clip-plugins.webp" alt="The Plugins view with the locked core, the local views list and the change card" width="480">
+  <img src="docs/media/clip-plugins.webp" alt="The Plugins view with the locked core, the local views list and the change card" width="760">
 
 - **Settings.** Zoom, switches such as Batch switch library skills, extra skill folders and each agent's connection, and Restore settings, which puts Packdeck's settings changes back.
 
-  <img src="docs/media/clip-settings.webp" alt="The Settings view with its display and switch rows and the agent list below" width="480">
+  <img src="docs/media/clip-settings.webp" alt="The Settings view with its display and switch rows and the agent list below" width="760">
 
 ## Keys
 
-In the Skills view, Ctrl+K opens the command palette and Ctrl+F searches the current view. On macOS, use Command in place of Ctrl. Esc closes the command palette.
+Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the current view when Skills is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
 
 ## Reference
 
