@@ -488,8 +488,7 @@ test('a library switch names the skills it reaches in other packs, and a switch 
 
 // An installed Claude skill's switch writes Claude's settings by the skill's name, as a library switch does, so it holds
 // matt's tdd off for Claude. A batch that selects both clears the installed folder's switch in the same Enable, so it
-// promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches (review finding
-// batch-enable-clears-selected-holders).
+// promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches.
 test('a batch Enable that also selects the installed skill holding a library skill off says nothing stays off', async t => {
   const { dir, doc, button, nav, until, tick } = await setup(t, undefined, dir => {
     const root = path.join(dir, 'claude', 'skills');
@@ -529,6 +528,38 @@ test('a batch Enable that also selects the installed skill holding a library ski
   await press('Enable');
   assert.equal(claudeOff(), undefined, "Claude's settings no longer switch tdd off");
   assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Claude off/);
+});
+
+// Claude switches by skill name and Antigravity by folder name, so kit's lint-first reaches both installed folders that
+// hold a lint-first for Claude, and for Antigravity only the one whose folder is named lint-first. With that folder
+// selected too, the batch counts only the other folder's skill, and names only Claude, the one agent that reaches it.
+test('a batch names only the agents that reach the copies it does not select', async t => {
+  const { dir, requests, doc, button, nav, until } = await setup(t, undefined, dir => {
+    const root = path.join(dir, 'shared-skills');
+    for (const folder of ['lint-first', 'other']) {
+      fs.mkdirSync(path.join(root, folder), { recursive: true });
+      fs.writeFileSync(path.join(root, folder, 'SKILL.md'), `---\nname: lint-first\ndescription: A lint-first skill of its own in a folder named ${folder}.\n---\n`);
+    }
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'shared', path: root, harnesses: ['claude' as const, 'antigravity' as const], configHarnesses: ['claude' as const] }],
+    } };
+  });
+  const kit = path.join(dir, 'kit');
+  fs.mkdirSync(path.join(kit, 'lint-first'), { recursive: true });
+  fs.writeFileSync(path.join(kit, 'lint-first', 'SKILL.md'), '---\nname: lint-first\ndescription: Runs the linter before anything else.\n---\n');
+  const added = requests['packdeck.add']({ source: kit, folders: [] });
+  button('Scan installed agent skills').click();
+  await until('both installed folders and the kit skill are listed', () =>
+    doc.querySelector('.skill-card[data-skill-key="installed:shared:other"]') && doc.querySelector(`.skill-card[data-skill-key="${added.id}:lint-first"]`));
+  nav('installed');
+  const select = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const toolbar = () => doc.querySelector('.batch-toolbar')!.textContent!;
+  select(`${added.id}:lint-first`);
+  assert.match(toolbar(), /Also switches 2 other skills for Claude and Antigravity, which switch by skill name or folder\./, toolbar());
+  select('installed:shared:lint-first');
+  assert.match(toolbar(), /Also switches 1 other skill for Claude, which switch by skill name or folder\./, toolbar());
 });
 
 // Antigravity excludes skills by folder name, so a switch for tdd also reaches a skill in another pack named otherwise

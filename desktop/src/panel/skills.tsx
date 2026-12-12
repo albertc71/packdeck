@@ -299,11 +299,10 @@ function BatchToolbar({
   let heldOff = 0
   const selectedFolders = new Set(installedItems.map((item) => JSON.stringify([item.packId, item.installed!.relativePath])))
   for (const item of activeLibraryItems) {
-    for (const where of enabled.reach(item.packId, item.name, batchAgents, true)) {
+    for (const where of enabled.reach(item.packId, item.name, batchAgents, true, (packId, path) => selectedFolders.has(JSON.stringify([packId, path])))) {
       if (targetedNames.has(JSON.stringify([where.packId, where.name]))) continue
-      const others = where.copies.filter((copy) => !selectedFolders.has(JSON.stringify([where.packId, copy])))
-      for (const copy of others) reached.add(JSON.stringify([where.packId, where.name, copy]))
-      if (others.length) for (const agent of where.agents) reachedAgents.add(agent)
+      for (const copy of where.copies) reached.add(JSON.stringify([where.packId, where.name, copy]))
+      for (const agent of where.agents) reachedAgents.add(agent)
     }
     const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath, clears)
       .flatMap((where) => where.agents).filter((agent) => batchAgents.includes(agent))

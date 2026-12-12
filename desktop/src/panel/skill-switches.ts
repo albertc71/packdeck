@@ -20,8 +20,10 @@ export type SwitchIndex = {
   // Other skills whose saved switches hold this copy off, per agent: switching this copy on leaves those agents off.
   // cleared leaves out a saved switch the same action takes out for that agent.
   offElsewhere: (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) => SkillAgents[]
-  // Other skills this skill's library switch also reaches for the given agents, switching it on or off.
-  reach: (pack: string, name: string, agents: HarnessId[], enabling: boolean) => Reached[]
+  // Other skills this skill's library switch also reaches for the given agents, switching it on or off. skip leaves out
+  // a copy, by its pack and path, before each skill's agents are gathered, so an agent that reaches only a skipped copy
+  // is not named for the rest.
+  reach: (pack: string, name: string, agents: HarnessId[], enabling: boolean, skip?: (packId: string, path: string) => boolean) => Reached[]
 }
 
 // A skill a switch can reach: its pack, its name and path there, and for an installed folder the agents that read it.
@@ -179,7 +181,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
       holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name) && !cleared?.(holder, agent)).map((skill) => ({ skill, agent }))),
     ).map(({ packId, name, agents }) => ({ packId, name, agents }))
 
-  const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean) => {
+  const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean, skip?: (packId: string, path: string) => boolean) => {
     const matched = copies.get(identity(pack, name)) ?? []
     const folders = new Set(matched.length ? matched.map(folderOf) : [name])
     // A library Grok switch the engine holds writes nothing switched off, and switched on takes out only Packdeck's entry.
@@ -187,7 +189,8 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     const reached: Array<{ skill: Place; agent: HarnessId; copy: string }> = []
     const from = (places: Place[] | undefined, agent: HarnessId) => {
       for (const where of places ?? [])
-        if (identity(where.packId, where.name) !== identity(pack, name) && (!where.readers || where.readers.has(agent))) reached.push({ skill: where, agent, copy: where.path })
+        if (identity(where.packId, where.name) !== identity(pack, name) && (!where.readers || where.readers.has(agent)) && !skip?.(where.packId, where.path))
+          reached.push({ skill: where, agent, copy: where.path })
     }
     for (const agent of agents) {
       if (agent === "claude" || (agent === "grok" && grokWrites)) from(byName.get(name), agent)
