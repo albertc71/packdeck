@@ -1051,7 +1051,8 @@ function journalView(file: string): { digest: string; reversible: string } | nul
   }
 }
 
-// Why the newest set cannot be taken back now, or null. Nothing is written before this answers null.
+// Keep the write lock during preflight: checking a returning copy's name can briefly create
+// a folder in the library. Undo restores no files and consumes no History until this passes.
 function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | null {
   const copies = path.join(saves(home, entry.id), "before");
   const removed: string[] = [];
@@ -1122,7 +1123,7 @@ function grokNotOwned(host: Host, item: Saved): string | null {
   if (item.after === "-") return null;
   const { custody, recorded } = host.grokCustody(item.path);
   if (recorded && custody && recorded.identity === custody.identity && recorded.hash === custody.hash) return null;
-  return `${item.path} is no longer the Grok Build plugin folder Packdeck published, so Undo leaves it alone and writes nothing`;
+  return `${item.path} is no longer the Grok Build plugin folder Packdeck published, so Undo leaves it alone`;
 }
 
 // A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; a folder that
