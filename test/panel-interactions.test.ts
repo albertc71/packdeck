@@ -21,6 +21,9 @@ const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
 process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
 execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
 const tick = () => new Promise(resolve => setImmediate(resolve));
+// A check that an element is gone compares presence, assert.ok(!element), never the element itself: a failing
+// assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
+// fiber, so the process grows until memory runs out instead of reporting the failure.
 
 async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
@@ -211,7 +214,7 @@ test('removing a pack shows the copies that still hold its parts', async t => {
   fs.mkdirSync(copy, { recursive: true });
   fs.writeFileSync(path.join(copy, '.mcp.json'), JSON.stringify({ mcpServers: { notes: { command: 'node', args: ['notes.js'] } } }));
   nav('library'); row('pstack').click(); button('Remove pack').click(); button('Confirm remove').click(); await tick(); await tick();
-  assert.equal(doc.querySelector('#messages .error'), null);
+  assert.ok(!doc.querySelector('#messages .error'));
   assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `tool server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
 });
 
@@ -672,7 +675,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
 
   // Close Inspector and verify search query is still intact
   button('Close inspector').click();
-  assert.equal(doc.querySelector('.inspector-drawer'), null);
+  assert.ok(!doc.querySelector('.inspector-drawer'));
   assert.equal(doc.querySelector<HTMLInputElement>('#skills-search')!.value, 'blast-radius');
   type(search, '');
 
@@ -697,7 +700,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   await tick();
   assert.ok(doc.querySelector('[data-focus-key="skills-tag:batch-qa"]'));
   button('Clear').click();
-  assert.equal(doc.querySelector('.batch-toolbar'), null);
+  assert.ok(!doc.querySelector('.batch-toolbar'));
 
   // Batch switch library skills, harness-scoped batch disable, add-to-profile dedupe without relativePath, and Settings off path
   requests['packdeck.profile.create']({ name: 'Solo' });
@@ -766,7 +769,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
   type(paletteInput, 'By Harness');
   paletteInput.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  assert.equal(doc.querySelector('.command-palette'), null);
+  assert.ok(!doc.querySelector('.command-palette'));
   assert.ok(doc.querySelector('.list'), 'Command Palette switched to By Harness / Pack');
 });
 
@@ -816,7 +819,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   type(card().querySelector('textarea')!, JSON.stringify({ fix: true, ...RELEASE_NOTES }));
   button('Check reply').click();
   await until('the fixed build may be saved', () => doc.querySelector('[aria-label=Review]') && !button('Save to library').disabled);
-  assert.equal(doc.querySelector('[aria-label=Request]'), null, 'the answered request is put away');
+  assert.ok(!doc.querySelector('[aria-label=Request]'), 'the answered request is put away');
   button('Save to library').click();
   await until('the saved thread offers Add to profile', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as built:release-notes'));
   assert.equal(count(), '0');
@@ -854,7 +857,7 @@ test('AI Studio Save refuses a build whose reply changed after the review was sh
   button('Save to library').click();
   await until('Save shows the refusal', () => doc.querySelector('#messages .error')?.textContent?.includes('the draft changed after it was shown; review it again'));
   assert.equal(requests['packdeck.snapshot']().packs.some((p: { id: string }) => p.id === 'built:release-notes'), false, 'nothing is saved');
-  assert.equal(doc.querySelector('[aria-label=Saved]'), null);
+  assert.ok(!doc.querySelector('[aria-label=Saved]'));
   assert.equal(requests['packdeck.draft.list']()[0].status === 'saved', false, 'the draft stays open for another review');
 });
 
@@ -868,7 +871,7 @@ test('AI Studio shows the request of a build the packdeck command staged, then c
   nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
-  assert.equal(doc.querySelector('[aria-label=Request]'), null);
+  assert.ok(!doc.querySelector('[aria-label=Request]'));
 
   button('Show request').click();
   await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
@@ -933,7 +936,7 @@ test('Mix with AI beside New profile stages a mix, shows the mix request and sav
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ selection: [first] }));
   button('Check reply').click();
   await until('the picked profile may be saved', () => doc.querySelector('#messages .error') || (doc.querySelector('[aria-label=Review]') && !button('Save profile').disabled));
-  assert.equal(doc.querySelector('#messages .error'), null, doc.querySelector('#messages')?.textContent ?? '');
+  assert.ok(!doc.querySelector('#messages .error'), doc.querySelector('#messages')?.textContent ?? '');
   button('Save profile').click();
   await until('the profile is saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved as profile Combined'));
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Combined').members.length, 1);
@@ -952,7 +955,7 @@ test('Settings says the subscription routes are being checked until the routes c
   assert.deepEqual([...section.querySelectorAll('tr b')].map(node => node.textContent), ['Copy and paste']);
   release();
   await until('the routes arrive', () => section.querySelectorAll('tr b').length > 1);
-  assert.equal(section.querySelector('[role=status]'), null, 'the checking row is gone once the routes answer');
+  assert.ok(!section.querySelector('[role=status]'), 'the checking row is gone once the routes answer');
 });
 
 test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists each agent route', async t => {
@@ -1056,9 +1059,9 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
   assert.equal(button('Copy prompt').disabled, true, 'Copy prompt waits while the Send runs');
   release();
   await until('the picked profile may be saved', () => doc.querySelector('#messages .error') || (doc.querySelector('[aria-label=Review]') && !button('Save profile').disabled));
-  assert.equal(doc.querySelector('#messages .error'), null, doc.querySelector('#messages')?.textContent ?? '');
-  assert.equal(doc.querySelector('[aria-label="Send progress"]'), null);
-  assert.equal(doc.querySelector('[aria-label=Request]'), null, 'the answered request is put away, as after a paste');
+  assert.ok(!doc.querySelector('#messages .error'), doc.querySelector('#messages')?.textContent ?? '');
+  assert.ok(!doc.querySelector('[aria-label="Send progress"]'));
+  assert.ok(!doc.querySelector('[aria-label=Request]'), 'the answered request is put away, as after a paste');
   assert.match(doc.querySelector('#messages')!.textContent!, /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
 
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ id: sent[0].id, agent: 'claude', request: createHash('sha256').update(text, 'utf8').digest('hex'), text: 'Reviewing pull requests', send: sent[0].send }]);
@@ -1112,8 +1115,8 @@ test('Cancel stops a running Send at the stage the engine reports without cancel
   await until('the progress shows the request was sent', () => /^Sending to Claude Code · sonnet · \d+ s · Request sent, waiting for the reply$/.test(doc.querySelector('[aria-label="Send progress"]')?.textContent?.replace(/Cancel$/, '') ?? ''));
   button('Cancel').click();
   await until('the Send is cancelled', () => /Send to Claude Code cancelled\. Nothing was applied\./.test(doc.querySelector('#messages')?.textContent ?? ''));
-  assert.equal(doc.querySelector('#messages .error'), null);
-  assert.equal(doc.querySelector('[aria-label="Send progress"]'), null);
+  assert.ok(!doc.querySelector('#messages .error'));
+  assert.ok(!doc.querySelector('[aria-label="Send progress"]'));
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   assert.equal(button('Copy prompt').disabled, false);
   const [draft] = requests['packdeck.draft.list']();
@@ -1210,7 +1213,7 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   assert.equal(row('Grok Build')!.querySelector('button')!.disabled, true, 'one sign-in at a time');
   button('Cancel').click();
   await until('the Codex sign-in is cancelled', () => /Codex sign-in cancelled\. No account was saved\./.test(doc.querySelector('#messages')?.textContent ?? ''));
-  assert.equal(doc.querySelector('[aria-label="Codex sign-in"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Codex sign-in"]'));
   assert.deepEqual(requests['packdeck.account.list'](), [], 'the cancelled sign-in saved no account');
   await until('the routes are read again', () => row('Grok Build'));
 
