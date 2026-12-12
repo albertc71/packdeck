@@ -230,14 +230,26 @@ export function openEngine(options: EngineOptions) {
       return { ...skill, studioKey: `${pack.id}:/${folder}` };
     });
   };
+  const findSkill = (packId: string, name: string, relativePath?: string, studioKey?: string): SkillRecord => {
+    const pack = loadPack(options.home, packId);
+    if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+    const matches = addressed(pack).filter((item) => item.name === name && (!relativePath || item.relativePath === relativePath)
+      && (studioKey === undefined || item.studioKey === studioKey));
+    if (matches.length !== 1) throw new PackdeckError(`no unique skill ${name} in ${packId}`);
+    return matches[0];
+  };
   const catalog = () => {
     const tags = loadTags(options.home);
     const quarantine = new Map(loadQuarantine(options.home).map((item) => [`${item.packId}:${item.relativePath}`, item]));
     const library = path.resolve(libraryRoot(options.home));
-    const localSkills = (pack: PackRecord): OrganizerSkill[] => pack.origin === "installed" || pack.id.startsWith("installed:") ? [] : addressed(pack).map((skill) => {
-      const key = skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`;
-      return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, sourceRoot: packFilesRoot(options.home, pack.id), auditOnly: !!skill.studioKey, tags: tags[key] ?? [] };
-    });
+    const localSkills = (pack: PackRecord): OrganizerSkill[] => {
+      if (pack.origin === "installed" || pack.id.startsWith("installed:")) return [];
+      const sourceRoot = { root: packFilesRoot(options.home, pack.id), standalone: pack.builtWithAi?.kind === "skill", skills: pack.skills.map((s) => s.directory) };
+      return addressed(pack).map((skill) => {
+        const key = skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`;
+        return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, sourceRoot, auditOnly: !!skill.studioKey, tags: tags[key] ?? [] };
+      });
+    };
     const examined = new Map<string, PackRecord | null>();
     const fromPack = (directory: string) => {
       const file = path.join(directory, "pack.json");
@@ -589,11 +601,10 @@ export function openEngine(options: EngineOptions) {
       return stageBuild(options.home, text, chosen, kind, made);
     },
     // Resolve the exact catalog key without running the link-following installed scan.
-    stageImprove(input: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {
+    stageImprove(input: { pack: string; skill: string; studioKey?: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {
       const installed = input.pack.startsWith("installed:");
-      const pack = installed ? undefined : loadPack(options.home, input.pack);
-      const matches = pack && addressed(pack).filter((s) => s.name === input.skill && (!input.relativePath || s.relativePath === input.relativePath));
-      const selected = matches?.length === 1 ? matches[0] : undefined;
+      if (installed && input.studioKey !== undefined) throw new PackdeckError("choose the installed skill again");
+      const selected = installed ? undefined : findSkill(input.pack, input.skill, input.relativePath, input.studioKey);
       const key = selected?.studioKey ?? `${input.pack}:${input.relativePath ?? selected?.relativePath ?? input.skill}`;
       const found = installed || selected ? catalog().resolve(key) : undefined;
       if (!found?.boundary) throw new PackdeckError("a copy must carry every file of the skill; choose a plain skill folder again");
@@ -1421,8 +1432,8 @@ export function openEngine(options: EngineOptions) {
       refreshAgents();
       return engine.scan();
     },
-    read(packId: string, skillName: string, file?: string, relativePath?: string): { files: string[]; text?: string } {
-      const skill = findSkill(options.home, packId, skillName, relativePath);
+    read(packId: string, skillName: string, file?: string, relativePath?: string, studioKey?: string): { files: string[]; text?: string } {
+      const skill = findSkill(packId, skillName, relativePath, studioKey);
       const files = listSkillFiles(skill.directory);
       if (!file) return { files };
       if (packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
@@ -2390,15 +2401,6 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }
   return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
-}
-
-function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
-  const matches = (item: SkillRecord) => item.name === skillName && (!relativePath || item.relativePath === relativePath);
-  const pack = loadPack(home, packId, matches);
-  if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
-  const skill = pack.skills.find(matches);
-  if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);
-  return skill;
 }
 
 function fileHash(skill: SkillRecord): string {

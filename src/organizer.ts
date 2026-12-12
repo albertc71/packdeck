@@ -28,7 +28,7 @@ export interface OrganizerSkill {
   harnesses: string[];
   directory: string;
   boundary?: string;
-  sourceRoot?: string;
+  sourceRoot?: import("./import-draft.ts").StudioSource;
   auditOnly?: boolean;
   tags: string[];
   installed?: { packId: string; relativePath: string; harness: HarnessId };

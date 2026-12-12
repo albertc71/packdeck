@@ -189,7 +189,7 @@ function AllSkills() {
   const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
   const { filtered, active, clear } = useSkillFilters(catalog)
   React.useLayoutEffect(() => {
-    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath })))
+    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
     return () => wantMany([])
   }, [filtered, generation, wantMany])
 
@@ -207,7 +207,7 @@ function AllSkills() {
           ? s.selectedKeys.filter((k) => k !== item.key)
           : [...s.selectedKeys, item.key],
       }))}
-      onInspect={(tab = "rendered") => actions.openReader(item.packId, item.name, item.relativePath, tab, item.key)}
+      onInspect={(tab = "rendered") => actions.openReader(item.packId, item.name, item.relativePath, tab, item.key, item.skill.studioKey)}
       onToggleMaster={(nextEnabled) => {
         if (item.installed) actions.toggleInstalled(item.packId, item.installed.relativePath, nextEnabled)
         else actions.toggleSkill(item.packId, item.name, item.relativePath)
@@ -514,7 +514,7 @@ function SkillTags({ item }: { item: CatalogSkill }) {
 
 function SkillCard(props: SkillProps) {
   const { item, selected, busy, onInspect } = props
-  const description = useDescription(item.packId, item.name, item.relativePath)
+  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
   return (
     <Card
       size="sm"
@@ -553,7 +553,7 @@ function SkillCard(props: SkillProps) {
 
 function SkillCompactRow(props: SkillProps) {
   const { item, selected } = props
-  const description = useDescription(item.packId, item.name, item.relativePath)
+  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
   return (
     <TableRow data-skill-key={item.key} className={selected ? "bg-brand-soft hover:bg-brand-soft" : ""}>
       <TableCell className="w-px px-3"><SkillSelection {...props} /></TableCell>

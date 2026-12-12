@@ -18,7 +18,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { MANIFESTS, ROOT_WORD, gateFrontMatter, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
+import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -1165,9 +1165,12 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   return owner !== undefined && chosen.includes(owner.code);
 }
 
-// Unlike a staged import, an attachment has no trusted inventory. Read only bounded declarations
-// on the selected route and apply the same ownership rules before opening a companion file.
-export function studioOwnership(root: string, boundary: string, source = boundary) {
+export type StudioSource = { root: string; standalone: boolean; skills: string[] };
+
+// Read declaration paths, never the programs they name. The local declaration budget is
+// independent of the selected skill's content budget, including for sibling declarations.
+export function studioOwnership(root: string, boundary: string, pack?: StudioSource) {
+  const source = pack?.root ?? boundary;
   const refused = new PackdeckError("could not verify which files belong to this skill");
   const local = (file: string) => path.relative(source, file).split(path.sep).join("/");
   const folder = local(root);
@@ -1177,6 +1180,7 @@ export function studioOwnership(root: string, boundary: string, source = boundar
   let remaining = 128 * 1024;
   const config = (file: string) => {
     if (seen.has(file)) return;
+    if (seen.size >= 2048) throw refused;
     const stat = routeLeaf(file, boundary);
     seen.set(file, stat);
     if (!stat && missingPlainly(file, boundary)) return;
@@ -1199,27 +1203,65 @@ export function studioOwnership(root: string, boundary: string, source = boundar
     if (at === path.resolve(source)) break;
   }
   const targets = declaredPartTargets(configs);
-  for (const target of targets) if (target.endsWith(".json") && !configs.has(target)) config(path.join(source, target));
-  // A launch can name an entire folder. Where the selected files alone cannot establish
-  // its support set, do not guess which other files are safe to send.
-  let support = [...configs.values()].some((text) => {
-    try { return JSON.stringify(JSON.parse(text)).includes(ROOT_WORD); } catch { return text.includes(ROOT_WORD); }
-  });
+  let entries = 0;
+  const reader = new class extends PackReader {
+    override read(file: string) {
+      config(file);
+      const text = configs.get(local(file));
+      return text === undefined ? null : Buffer.from(text);
+    }
+    override list(dir: string) {
+      const stat = routeLeaf(dir, boundary);
+      if (!stat && missingPlainly(dir, boundary)) return [];
+      if (!stat?.isDirectory() || local(dir).split("/").length > 64) throw refused;
+      seen.set(dir, stat);
+      const listing = fs.opendirSync(dir);
+      const children: fs.Dirent[] = [];
+      try {
+        if (!sameEntry(stat, routeLeaf(dir, boundary))) throw refused;
+        for (let item = listing.readSync(); item; item = listing.readSync()) {
+          if (++entries > 512 || item.isSymbolicLink()) throw refused;
+          children.push(item);
+        }
+      } finally { listing.closeSync(); }
+      return children;
+    }
+  }(source);
+  const named = new Set<string>();
+  const inspect = (base: string, skills: string[], skillsOnly: boolean) => {
+    const files = skills.map((dir) => path.relative(base, path.join(dir, "SKILL.md")).split(path.sep).join("/"));
+    const parts = readPluginParts("studio", base, source, reader, files, skillsOnly, {
+      declarationsOnly: true, declares: () => false, takes: () => true,
+    });
+    for (const file of [...parts.skills, ...parts.commands, ...parts.agents]) {
+      if (!file.written || file.unreadable.length) throw refused;
+    }
+    for (const file of parts.declarations) targets.add(local(path.join(base, file)));
+    for (const part of [...parts.hooks, ...parts.servers]) {
+      for (const file of part.named) named.add(local(path.join(base, file)));
+    }
+  };
+  const plugin = pluginRootOf(source, root, reader);
+  if (plugin) {
+    const siblings = (pack?.skills ?? []).filter((dir) => dir !== root && pluginRootOf(source, dir, reader) === plugin);
+    inspect(plugin, siblings, false);
+  }
   const entryPoint = (text: string) => {
-    const front = gateFrontMatter(Buffer.from(text));
-    if (front && [...front.values.values()].some((value) => JSON.stringify(value)?.includes(ROOT_WORD))) support = true;
+    const file = path.join(root, "SKILL.md");
+    configs.set(local(file), text);
+    seen.set(file, routeLeaf(file, boundary));
+    inspect(plugin ?? root, [root], true);
   };
   const choices = [{ code: "selected", folder }];
   const owns = (file: string, directory: boolean) => {
     const relative = local(file);
-    if (support && file !== path.join(root, "SKILL.md")) throw refused;
     if (partConfigName(path.basename(file))) return false;
     for (let at = relative; ; at = path.posix.dirname(at)) {
-      if (targets.has(at)) return false;
+      if (targets.has(at) || (named.has(at) && file !== path.join(root, "SKILL.md"))) return false;
       if (at === ".") break;
     }
     if (directory && ["SKILL.md", ...MANIFESTS].some((entry) => routeLeaf(path.join(file, entry), boundary))) return false;
-    return skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets);
+    return skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets, pack?.standalone);
   };
   const verify = () => {
     for (const [file, stat] of seen) if (stat ? !sameEntry(stat, routeLeaf(file, boundary)) : !missingPlainly(file, boundary)) throw refused;

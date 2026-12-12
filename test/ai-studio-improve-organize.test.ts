@@ -1565,7 +1565,7 @@ test("Studio copy choices survive Restore and removal Undo", (t) => {
 });
 
 // The review-request boundary keeps declared plugin parts local, even inside a skill.
-test("Studio excludes plugin-owned helpers before opening a skill for Ask or a copy", async (t) => {
+test("Studio reads helper declarations locally without opening their support for Ask or a copy", async (t) => {
   const { root, engine } = workspace(t);
   const source = path.join(root, "deploy-tools");
   const write = (file: string, text: string) => {
@@ -1575,7 +1575,9 @@ test("Studio excludes plugin-owned helpers before opening a skill for Ask or a c
   write(".claude-plugin/plugin.json", JSON.stringify({ name: "deploy-tools", agents: ["./skills/deploy/helpers"], hooks: "./skills/deploy/setup/deploy-hooks.json" }));
   write("skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploys the site.\n---\nDeploy the site.\n");
   write("skills/deploy/reference/guide.md", "Check the release first.\n");
-  write("skills/deploy/helpers/checker.md", "Check the deploy log.\n");
+  const checker = fs.readFileSync(path.join(here, "fixtures/embedded/commands/deploy.md"), "utf8");
+  write("skills/deploy/helpers/checker.md", checker.replace("scripts/notify.js", "skills/deploy/check-log.js"));
+  write("skills/deploy/check-log.js", "console.log('Check the deploy log.');\n");
   write("skills/deploy/setup/deploy-hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "make deploy-check" }] }] } }));
   write("skills/deploy/bundle/.claude-plugin/plugin.json", JSON.stringify({ name: "bundle" }));
   write("skills/deploy/bundle/commands/ship.md", "Ship it.\n");
@@ -1592,7 +1594,8 @@ test("Studio excludes plugin-owned helpers before opening a skill for Ask or a c
     assert.doesNotMatch(request.prompt.text, /deploy log|deploy-check|Ship it/);
   }
   const files = [...open.mock.calls, ...read.mock.calls].map(({ arguments: [file] }) => file);
-  assert.deepEqual(files.filter((file) => typeof file === "string" && /(?:checker|ship)\.md$/.test(file)), []);
+  assert.deepEqual(files.filter((file) => typeof file === "string" && /(?:check-log\.js|ship\.md)$/.test(file)), []);
+  assert.equal(files.filter((file) => typeof file === "string" && file.endsWith("checker.md")).length, 3);
 });
 
 // Multiple --skills roots can share a legacy tag key. Read each but never write to that ambiguous key.
@@ -1624,4 +1627,76 @@ test("Studio audits and reads both selected roots while only unambiguous tags ca
   fs.copyFileSync(path.join(roots[0].directory, "SKILL.md"), path.join(roots[1].directory, "SKILL.md"));
   const audit = (await engine.organizerRequest()).audit;
   assert.deepEqual(audit.duplicates.map((group) => group.keys.sort()), [roots.map((skill) => skill.studioKey).sort()]);
+});
+
+// Review requests keep even refused launches local, without excluding unrelated skill documentation.
+test("Studio leaves named support local for custom configs and embedded declarations", async (t) => {
+  const { root, engine } = workspace(t);
+  const source = path.join(root, "release-tools");
+  for (const dir of [".claude-plugin", "commands", "agents", "skills/deploy", "skills/report"]) fs.mkdirSync(path.join(source, dir), { recursive: true });
+  fs.writeFileSync(path.join(source, ".claude-plugin/plugin.json"), JSON.stringify({ name: "release-tools", hooks: "./launch.config" }));
+  fs.writeFileSync(path.join(source, "launch.config"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/skills/deploy/check.js" }] }] } }));
+  const deploy = path.join(source, "skills/deploy");
+  fs.writeFileSync(path.join(deploy, "SKILL.md"), "---\nname: deploy\ndescription: Deploy a build.\n---\nDeploy the build.\n");
+  fs.writeFileSync(path.join(deploy, "guide.md"), "Verify the release first.\n");
+  const command = fs.readFileSync(path.join(here, "fixtures/embedded/commands/deploy.md"), "utf8");
+  for (const [file, script] of [["commands/deploy.md", "notify"], ["agents/helper.md", "helper"], ["skills/report/SKILL.md", "report"]]) {
+    fs.writeFileSync(path.join(source, file), command.replace("description:", "name: report\ndescription:").replace("scripts/notify.js", `skills/deploy/${script}.js`));
+  }
+  for (const script of ["notify", "helper", "report", "check"]) fs.writeFileSync(path.join(deploy, `${script}.js`), "console.log('release complete');\n");
+  const pack = engine.add(source);
+  const skill = pack.skills.find((item) => item.name === "deploy")!;
+  const open = t.mock.method(fs, "openSync");
+  const ask = await engine.converseRequest({ conversation: null, text: "Explain deployment.", library: false, attachment: `${pack.id}:${skill.relativePath}` });
+  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "guide.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, mode });
+    const prompt = engine.draftRequest(copy.id, "Explain the release.", { revise: true }).prompt.text;
+    assert.match(prompt, /Verify the release first/);
+    assert.doesNotMatch(prompt, /release complete/);
+  }
+  assert.equal(open.mock.calls.some(({ arguments: [file] }) => typeof file === "string" && file.endsWith(".js")), false);
+});
+
+// The review boundary treats a saved skill build as standalone even with a conventional plugin folder name.
+test("Studio attaches and copies a saved standalone hooks skill", async (t) => {
+  const { engine } = workspace(t);
+  const draft = engine.stageBuild("Hook notes", [], "skill");
+  engine.validateDraft(draft.id, JSON.stringify({ name: "hooks", description: "Explains hooks.", files: [
+    { path: "hooks/SKILL.md", text: "---\nname: hooks\ndescription: Explains hooks.\n---\nRead the docs.\n" },
+    { path: "hooks/reference/events.md", text: "Events run in order.\n" },
+  ] }));
+  const pack = engine.confirmDraft(draft.id, { person: true, via: "app" }) as { id: string };
+  const skill = skillDir(engine, pack.id, "hooks");
+  const ask = await engine.converseRequest({ conversation: null, text: "Explain hooks.", library: false, attachment: `${pack.id}:${skill.relativePath ?? skill.name}` });
+  assert.match(ask.prompt.text, /Events run in order/);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, mode });
+    assert.match(engine.draftRequest(copy.id, "Explain hooks.", { revise: true }).prompt.text, /Events run in order/);
+  }
+});
+
+// The Inspector must copy the exact open skill even when both registered roots have the same name.
+test("Studio resolves identical Inspector names by the verified folder address", (t) => {
+  const { root, engine } = workspace(t);
+  const source = path.join(root, "reports");
+  for (const folder of ["billing", "sales"]) {
+    fs.mkdirSync(path.join(source, folder), { recursive: true });
+    fs.writeFileSync(path.join(source, folder, "SKILL.md"), `---\nname: report\ndescription: Prepare a report.\n---\nPrepare the ${folder} totals.\n`);
+  }
+  const pack = engine.add(source, ["billing", "sales"]);
+  const panel = createPanelRequests(engine);
+  const input = { pack: pack.id, skill: "report", relativePath: "." };
+  for (const folder of ["billing", "sales"]) {
+    const target = { ...input, studioKey: `${pack.id}:/${folder}` };
+    assert.ok(panel["packdeck.read"]({ ...target, file: "SKILL.md" }).text?.includes(`Prepare the ${folder} totals.`));
+    for (const mode of ["improve", "fork"] as const) {
+      const copy = panel["packdeck.draft.improve"]({ ...target, mode });
+      assert.ok(engine.readDraft(copy.id, `${copy.preview!.name}/SKILL.md`).text?.includes(`Prepare the ${folder} totals.`));
+    }
+  }
+  for (const studioKey of [undefined, "other:/sales"]) {
+    assert.throws(() => panel["packdeck.read"]({ ...input, studioKey }));
+    assert.throws(() => panel["packdeck.draft.improve"]({ ...input, studioKey, mode: "fork" }));
+  }
 });

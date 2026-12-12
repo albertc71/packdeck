@@ -159,7 +159,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
 // Improve and Fork copy an existing skill into a build draft under a new name, so the original is never written:
 // the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
 // a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
-export function stageImprove(home: string, source: { directory: string; boundary?: string; sourceRoot?: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
+export function stageImprove(home: string, source: { directory: string; boundary?: string; sourceRoot?: import("./import-draft.ts").StudioSource; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
   if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
   const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
   if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
@@ -186,7 +186,7 @@ export function stageImprove(home: string, source: { directory: string; boundary
 }
 
 // A copy replaces the whole skill on revision. Refuse incomplete inventories instead of silently dropping files.
-function copyFiles(root: string, boundary: string, source?: string) {
+function copyFiles(root: string, boundary: string, source?: import("./import-draft.ts").StudioSource) {
   const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed");
   const observed = new Map<string, fs.BigIntStats>();
   const files: string[] = [];
