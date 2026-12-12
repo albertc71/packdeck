@@ -10,7 +10,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, type PackdeckSettings } from "./store.ts";
-import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -938,7 +938,7 @@ const CODEX_SERVERS = "codex-mcp.json";
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: string): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -1203,7 +1203,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
     if (!pluginWriteActive()) removeTree(directory, true);
-    replacePluginPath(directory, staging, replacing === undefined ? {} : { expected: replacing });
+    replacePluginPath(directory, staging, replacing === undefined ? {} : { expected: replacing.digest, expectedNode: replacing.node });
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
     // it was made, and that folder holds exactly the files Packdeck created in it, each with the bytes it wrote, and only
     // the folders those files sit in, so what the record vouches for is Packdeck's whatever the folder itself is. Each
@@ -1789,7 +1789,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
       continue;
     }
     const profile = profiles.find((item) => pluginSlug(item.name) === path.basename(file));
-    if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory, undefined, undefined, undefined, home, "-");
+    if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory, undefined, undefined, undefined, home, { digest: "-", node: null });
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -1843,7 +1843,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     const folder = path.join(plugins, slot.name);
     const profile = profiles.get(slot.name);
     // The bytes this pass checks are the bytes a rebuild replaces: a change in between refuses the replacement.
-    const seen = managedOnly ? writeDigest(folder) : undefined;
+    const seen = managedOnly ? { digest: writeDigest(folder), node: writeNode(folder) } : undefined;
     const expected = new Map<string, Buffer>();
     if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected);
     const source = folderSource(folder);
@@ -1862,21 +1862,23 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       continue;
     }
     // The contents this pass checked or wrote, which a Grok Build copy must still match when it is made.
-    const verify = () => {
+    const verify = (rebuilt: boolean) => {
+      // A folder that changed while its payload was read is not what was verified, so no copy is made from it.
+      if (!rebuilt && seen !== undefined && writeDigest(folder) !== seen.digest) return;
       const hash = wholeCopyHash(folder);
       if (hash !== null) verified?.set(slot.name, hash);
     };
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
-      verify();
+      verify(false);
       continue;
     }
     if (!profile) {
-      replacePluginPath(folder, undefined, seen === undefined ? {} : { expected: seen });
+      replacePluginPath(folder, undefined, seen === undefined ? {} : { expected: seen.digest, expectedNode: seen.node });
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
       effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen));
-      verify();
+      verify(true);
     }
   }
   return effects;
