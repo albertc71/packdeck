@@ -91,7 +91,10 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   const claudeLog = path.join(root, "claude.log");
   fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho called >> '${agyLog}'\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\necho "$*" >> '${claudeLog}'\n`, { mode: 0o755 });
-  const env = { ...process.env, HOME: root, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${originalPath ?? ""}`;
+  t.after(() => { if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath; });
+  const env = { ...process.env, HOME: root };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: commandRunner(env, homes) });
   engine.add(fileURLToPath(new URL("./fixtures/toolkit/", import.meta.url)));
   engine.createProfile("Work");
