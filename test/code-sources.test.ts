@@ -201,6 +201,10 @@ test("the CLI shows the destination without fetching and refuses any other one",
     assert.throws(() => cli("stage", "import", link, option), /takes its value as the next argument/);
   }
   assert.deepEqual(drafts(), []);
+  // PACK-201 keeps the built-ins: a value that only looks like an option stays a value.
+  const example = "--route=west is the example to document";
+  const built = JSON.parse(cli("stage", "build", "--text", example, "--json")) as { id: string };
+  assert.ok((engine.inspectDraft(built.id) as { request: string }).request.includes(example));
 });
 
 // A repository on github.com is fetched by Git over its own connections, which the approval and switch hold too.
@@ -232,7 +236,6 @@ test("a parser's Git source imports at its pin, and a withdrawal after the probe
   const fetch = () => engine.stageImport(link, undefined, undefined, { parser: id, destination: shown.destination });
   const draft = await fetch() as ImportDraft;
   assert.equal(draft.commit, pin);
-  // Every name looked up is the declared host's, and every connection goes to the address that was checked.
   assert.deepEqual([...new Set(names)], ["github.com"]);
   assert.ok(dials.length > 0);
   for (const dial of dials) assert.deepEqual(dial, { address: githubAddress, port: 443, servername: "github.com" });

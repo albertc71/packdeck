@@ -96,8 +96,9 @@ export function isPublicAddress(address: string): boolean {
   return (groups[0] & 0xe000) === 0x2000;
 }
 
-// Stricter than checkLink, for a host a code parser is given or names: a name without a dot, one ending in a dot
-// and the home network's home.arpa are answered by the network this computer is on.
+// Stricter than checkLink, for a host a code parser is given or names. The network this computer is on answers a
+// name without a dot and its home.arpa. A name ending in a dot is refused too, so no second spelling of a private
+// name passes these checks.
 export function privateName(host: string): boolean {
   const name = host.replace(/^\[|\]$/g, "");
   return !net.isIP(name) && (!name.includes(".") || name.endsWith(".") || name === "home.arpa" || name.endsWith(".home.arpa"));

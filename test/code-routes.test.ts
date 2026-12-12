@@ -336,6 +336,12 @@ test("the CLI shows a route's choice from the real worker and sends only to that
   const sendArgs = ["send", draft.id, "--route", id, "--request", request.sha256, "--text", instruction];
   assert.throws(() => cli("request", draft.id, `--route=${id}`, "--text", instruction), /--route takes its value as the next argument/);
   assert.throws(() => cli("send", draft.id, `--route=${id}`, "--agent", "claude", "--request", request.sha256, "--text", instruction), /--route takes its value as the next argument/);
+  // PACK-201 keeps the built-ins: a --text that only looks like an option stays the text.
+  for (const text of ["--route", "--destination"]) {
+    const plain = JSON.parse(cli("request", draft.id, "--text", text, "--json")) as { sha256: string; route?: unknown };
+    assert.equal(plain.route, undefined);
+    assert.throws(() => cli("send", draft.id, "--text", text, "--agent", "codex", "--request", plain.sha256), /no Packdeck sign-in/);
+  }
   assert.throws(() => cli(...sendArgs), /needs --destination/);
   assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("send", draft.id, "--agent", "codex", "--destination", request.route.destination, "--request", request.sha256, "--text", instruction), /goes with --route/);

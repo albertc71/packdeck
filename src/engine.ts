@@ -1061,10 +1061,14 @@ export function openEngine(options: EngineOptions) {
       const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
       let withdrawn = false;
       const unwatch = chosen?.run.watch(() => { withdrawn = true; controller.abort(); });
+      // Every name counts: a stream may open as another model and finish naming none.
+      const checkModel = chosen && ((name: string) => {
+        if (!answersAs(chosen.shown.model, name)) throw new PackdeckError(`${name} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+      });
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => {
+        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, beforeCall: () => {
           // Switched off while the Send waited for a sign-in still stops it before anything is spent.
           routeOn();
           current();
@@ -1080,8 +1084,7 @@ export function openEngine(options: EngineOptions) {
         input.signal?.removeEventListener("abort", forward);
       }
       const reply = result.text;
-      const other = chosen && [result.model, ...(result.named ?? [])].find((name) => !answersAs(chosen.shown.model, name));
-      if (chosen && other !== undefined) throw new PackdeckError(`${other} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+      checkModel?.(result.model);
       // A routed reply is handed on only once it may be applied, so a late one reaches no history.
       if (!chosen) input.onReply?.(reply);
       input.onStage?.("checking");
