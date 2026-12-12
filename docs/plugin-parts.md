@@ -55,3 +55,5 @@ Restore changes a plugin only when it is that very folder and holds exactly what
 ### Restoring Antigravity's copy
 
 `packdeck restore` forgets each yes and removes hooks and tool servers from generated plugins it can verify. It does not run `agy` or replace Antigravity copies; those copies may still hold active parts and are reported. Codex keeps its own trust of each hook, which restore does not change.
+
+If Restore cannot check an Antigravity copy, it leaves that plugin’s setting alone and keeps the original setting for another `packdeck restore`. The next Restore checks again. It can undo the setting if the copy is gone or the folder and contents match the earlier install record. A replacement folder, even with identical contents, keeps its setting.
