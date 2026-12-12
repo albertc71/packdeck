@@ -503,7 +503,8 @@ test('a Copy that finishes after the inspector moved to another skill shows its 
 });
 
 // Only the latest Copy shows a result, so an earlier Copy that finishes later cannot replace it, on its own file or on
-// the file the inspector moved to.
+// the file the inspector moved to; and a Copy belongs to the visit it was made on, so leaving the file and coming back
+// before the write finishes shows nothing from it.
 test('an earlier Copy that finishes after a later one leaves the later result shown', async t => {
   const { dom, doc, button, nav, row, tick } = await setup(t);
   const writes: Array<{ finish: () => void; fail: () => void }> = [];
@@ -533,6 +534,29 @@ test('an earlier Copy that finishes after a later one leaves the later result sh
   writes[2]!.fail(); await settle();
   assert.equal(alert(), false, 'a Copy of another skill that fails later shows nothing here');
   assert.ok(button('Copied'), 'a Copy of another skill that fails later leaves Copied');
+  const files = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button')].find(node => node.textContent?.startsWith('Files'))!;
+  const leaveAndReturn = async () => {
+    files().click(); await tick();
+    button('settings.json').click(); await settle();
+    files().click(); await tick();
+    button('SKILL.md').click(); await settle();
+  };
+  const shown = () => doc.body.textContent!.includes('Copied');
+  button('Dismiss notice').click(); await tick();
+  await leaveAndReturn();
+  assert.equal(shown(), false);
+  button('Copy').click(); await tick();
+  await leaveAndReturn();
+  writes[4]!.finish(); await settle();
+  assert.equal(shown(), false, 'a Copy that finishes after the file was left and shown again shows Copied on neither the button nor the notice');
+  button('Copy').click(); await tick();
+  await leaveAndReturn();
+  writes[5]!.fail(); await settle();
+  assert.equal(alert(), false, 'a Copy that fails after the file was left and shown again shows no failure');
+  button('Copy').click(); await tick();
+  writes[6]!.finish(); await settle();
+  assert.ok(button('Copied'), 'a Copy on the current visit shows Copied');
+  assert.ok(doc.querySelector('#messages')!.textContent!.includes('Copied'), 'and the notice says Copied');
 });
 
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
