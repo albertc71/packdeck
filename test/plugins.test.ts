@@ -428,6 +428,12 @@ test("property: a set plus its Undo leaves every file as before, and a refused s
   engine.addToProfile("Alpha", "matt", "tdd");
   engine.addToProfile("Beta", "ponytail");
   const restoredSkill = quarantine(dir, home, "lauren");
+  // An earlier version installed an Antigravity plugin that stays on disk, so Undo keeps auditing that home; the
+  // journal already records it, as that version's switch did.
+  const left = path.join(dir, "gemini", "plugins", "pd-alpha");
+  fs.mkdirSync(left, { recursive: true });
+  fs.writeFileSync(path.join(left, "plugin.json"), JSON.stringify({ name: "pd-alpha" }) + "\n");
+  for (const enabled of [true, false]) engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Alpha", enabled }] });
   const staged = engine.stageFolder(path.join(fixtures, "pstack")) as unknown as { id: string; choices: { code: string }[] };
   engine.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
   for (let n = 0; n < 20; n++) engine.plugins.apply({ title: `before ${n}`, operations: [{ op: "switch", id: "view:profiles", enabled: n % 2 === 1 }] });

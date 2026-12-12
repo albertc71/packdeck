@@ -926,7 +926,9 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   }
   if (Object.keys(native.antigravityCopies ?? {}).length) state.antigravityCopies = { ...state.antigravityCopies, ...native.antigravityCopies };
   if (native.agentHomes) {
+    // Spread first: the Grok Build homes on record are the saved journal's own, in the order it wrote them.
     state.agentHomes = {
+      ...state.agentHomes,
       codex: [...new Set([...(state.agentHomes?.codex ?? []), ...native.agentHomes.codex])],
       gemini: [...new Set([...(state.agentHomes?.gemini ?? []), ...native.agentHomes.gemini])],
     };
