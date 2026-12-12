@@ -498,6 +498,7 @@ function decodeBasicString(body: string): string {
 }
 
 function quoteToml(value: string, preferLiteral = true): string {
+  if (!value.isWellFormed()) throw new Error("Cannot write invalid Unicode to TOML");
   // Single-line literals cannot escape apostrophes or control characters. TOML allows a raw tab but, unlike JSON, not DEL.
   if (preferLiteral && !/['\u0000-\u0008\u000a-\u001f\u007f]/.test(value)) return `'${value}'`;
   return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
