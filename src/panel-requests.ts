@@ -116,7 +116,7 @@ function replyText(reply: unknown): string {
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
 function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
-  const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
+  const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
     role: "request" as const,
@@ -125,6 +125,7 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     sha256: shown.sha256,
     bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
     text: shown.prompt.text,
+    ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,
@@ -218,8 +219,23 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   return {
     "packdeck.snapshot": () => {
       const installed = engine.installed();
-      return { packs: engine.list().packs, installed, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
+      let pluginsOff: string[] = [];
+      try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
+      return { packs: engine.list().packs, installed, pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
+    // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
+    "packdeck.plugins.list": () => engine.plugins.list(),
+    // What an interrupted plugin write's recovery left alone, said once. The engine process sends it beside the answer of the
+    // request that ran the recovery, so no request's data carries it.
+    "packdeck.recoveryNotes": () => engine.recoveryNotices(),
+    "packdeck.plugins.check": ({ set }: { set: unknown }) => {
+      try { return engine.plugins.check(set); } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
+    },
+    "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),
+    "packdeck.plugins.history": () => engine.plugins.history(),
+    "packdeck.plugins.undo": ({ id }: { id?: string } = {}) => engine.plugins.undo(id),
+    "packdeck.plugins.prompt": ({ id }: { id: string }) => engine.prompts(id),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
     "packdeck.scan": () => engine.scan(),
     "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>
@@ -248,6 +264,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.skillSwitchMany(items),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
+    "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath),

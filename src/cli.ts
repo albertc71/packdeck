@@ -18,6 +18,15 @@ async function main(): Promise<void> {
   if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   const engine = engineFromEnv();
+  try {
+    await run(engine);
+  } finally {
+    for (const line of engine.recoveryNotices()) console.error(visible(line));
+  }
+}
+
+async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
+  const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
     const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
     emit(imported);
@@ -46,8 +55,9 @@ async function main(): Promise<void> {
     const request = engine.draftRequest(id, text, { fix, review });
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
+      if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
       console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
@@ -301,6 +311,12 @@ async function main(): Promise<void> {
     printReport(report);
     return;
   }
+  if (command === "setting" && rest[0] === "withdraw-before-removal") {
+    const value = rest[1];
+    if (value !== "on" && value !== "off") throw new PackdeckError("withdraw-before-removal needs on or off");
+    emit(engine.setWithdrawBeforeRemoval(value === "on"));
+    return;
+  }
   if (command === "fingerprint") {
     emit(engine.fingerprint());
     return;
@@ -354,13 +370,52 @@ async function main(): Promise<void> {
     for (const line of notices) console.error(line);
     return;
   }
+  if (command === "plugins") {
+    const action = rest[0];
+    if (action === undefined || action === "list" || action === "--kind") {
+      const kind = flag(rest, "--kind");
+      emit(engine.plugins.list().filter((item) => kind === undefined || item.kind === kind));
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const applied = engine.plugins.apply({ title: `Switch ${rest[1]} ${action}`, operations: [{ op: "switch", id: required(rest[1], `plugins ${action} needs a plugin id like view:skills`), enabled: action === "on" }] });
+      emit(applied);
+      printReport(applied);
+      return;
+    }
+    if (action === "check" || action === "apply") {
+      const file = required(rest[1], `plugins ${action} needs a change set file`);
+      const set = readChangeSetFile(file);
+      if (action === "apply") {
+        const applied = engine.plugins.apply(set);
+        emit(applied);
+        printReport(applied);
+        return;
+      }
+      const checked = engine.plugins.check(set);
+      emit(checked);
+      if (!checked.ok) process.exitCode = 1;
+      return;
+    }
+    if (action === "history") {
+      emit(engine.plugins.history());
+      return;
+    }
+    if (action === "undo") {
+      const undone = engine.plugins.undo();
+      emit(undone);
+      printReport(undone);
+      return;
+    }
+    throw new PackdeckError("plugins needs list, on <id>, off <id>, check <file>, apply <file>, history or undo");
+  }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
     const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
     emit(report);
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -411,6 +466,24 @@ function signInEvent(event: SignInEvent): void {
   if (event.event === "link") console.error(`Open this link to sign in to ChatGPT:\n${event.url}${event.paste ? "\nIf the browser cannot come back to Packdeck, paste the address it shows here." : ""}`);
   if (event.event === "device-code") console.error(`Open ${event.url} and enter the code ${event.code} to sign in to Grok. The code works for ${Math.round(event.expiresIn / 60)} minutes.`);
   if (event.event === "connected") console.error(`Connected ${event.route}${event.label ? ` as ${event.label}` : ""}.`);
+}
+
+// A change set file is JSON of at most 512 KB, read whole before anything is checked.
+function readChangeSetFile(file: string): unknown {
+  let text: string;
+  try {
+    const size = fs.statSync(file).size;
+    if (size > 512 * 1024) throw new PackdeckError("the change set file is over 512 KB");
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(`cannot read the change set file (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new PackdeckError("the change set file is not valid JSON");
+  }
 }
 
 function brief(skill: { name: string; author: string; packId: string }): { name: string; author: string; packId: string } {

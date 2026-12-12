@@ -11,10 +11,12 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
-import { activeCopies, activeLine, copyDigest, OWNERSHIP_LIMITS, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
+import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
+import { activeCopies, activeLine, copyDigest, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
 import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
-import { loadProfiles, loadState } from "../src/store.ts";
+import { loadProfiles, loadState, saveState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
@@ -2182,7 +2184,8 @@ test("a server's Codex-form headers reach every agent, and a field Packdeck does
 const success = { code: 0, stdout: "", stderr: "" };
 
 function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultHomes>, agent: string, args: string[]) => void) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  // Packdeck keys what it owns by where a path resolves, so the fixtures are spelled that way from the start.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const runner: CommandRunner = { run: (agent, args) => (run(homes, agent, args), success) };
@@ -2429,6 +2432,485 @@ test("restore leaves the setting of an Antigravity copy replaced while it runs",
   const effects = engine.restore();
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], setting);
   assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+});
+
+// Intent: Undo restores the pack and the profile together and keeps withdrawn approval off (the captain's standing decision), so a
+// Grok Build folder that held a tool server whose yes was taken back since comes back rebuilt without it, and still Packdeck's own.
+test("Undo gives Grok Build its plugin back without a tool server whose yes was taken back, still owned", (t) => {
+  const { homes, engine, notes, pack } = withRunner(t, () => {});
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(notes().id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  assert.ok(fs.existsSync(path.join(folder, ".mcp.json")), "Grok Build holds the server while it has a yes");
+  engine.setWithdrawBeforeRemoval(false);
+  const set = engine.plugins.apply({ operations: [{ op: "remove-member", profile: "profile:Work", pack: `pack:${pack.id}` }, { op: "remove", id: `pack:${pack.id}` }] });
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false);
+  engine.plugins.undo(set.id);
+  assert.ok(fs.existsSync(path.join(folder, "plugin.json")), "the folder came back with the pack");
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false, "without the tool server");
+  assert.equal(engine.parts().length > 0 && (engine.parts() as Part[]).some((part) => part.label === "tool server notes" && part.status === "needs-yes"), true, "the yes stayed taken back");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the restored folder was still Packdeck's to remove");
+});
+
+// Intent: a withdrawn part stays off in the plugins an interrupted write's rollback puts back, not only in the ledger.
+test("finishing an interrupted write rebuilds the plugin it put back without a part whose yes was taken back meanwhile", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    fs.writeFileSync(path.join(next, "later.txt"), "written by the interrupted set\n");
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  // The plugin is back with the part; the ledger is not, because its step could not finish.
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const taken = engine.denyPart(id) as { effects: string[] };
+  assert.match(taken.effects.join(" "), /will not give it back/);
+  blocked.on = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the part is out of the plugin as well as the ledger");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false);
+});
+
+// Intent: the Grok Build folder Undo installs comes only from the generated plugin the transaction verified, so an outside edit to
+// that plugin after it was rebuilt is refused rather than published.
+test("Undo refuses a Grok Build plugin whose generated source was edited after Undo rebuilt it", (t) => {
+  const { homes, engine, notes, pack } = withRunner(t, () => {});
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(notes().id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  engine.setWithdrawBeforeRemoval(false);
+  const set = engine.plugins.apply({ operations: [{ op: "remove-member", profile: "profile:Work", pack: `pack:${pack.id}` }, { op: "remove", id: `pack:${pack.id}` }] });
+  const generated = path.join(homes.packdeck, "generated");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (String(to) === generated) fs.writeFileSync(path.join(generated, "marketplace", "plugins", "pd-work", "edited-outside.txt"), "not approved\n");
+  });
+  assert.throws(() => engine.plugins.undo(set.id), /changed while Undo copied it|changed after Undo checked it|could not be verified/);
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(folder, "edited-outside.txt")), false, "the edited plugin never reached Grok Build");
+});
+
+// Intent: the copy made for Grok Build is bound to the folder the payload check passed, so a change made while the payload was
+// read is never taken as a new baseline for the hash it is published with.
+for (const [name, edit, hashed] of [
+  ["left as it was", false, true],
+  ["changed while its payload was read", true, false],
+] as const) {
+  test(`a managed generated plugin ${name} ${hashed ? "is handed a hash for Grok Build" : "is handed none"}`, (t) => {
+    const { homes, plugin } = withRunner(t, () => {});
+    let changed = false;
+    // The folder is digested once to compare it with what the payload check saw and again before the copy is taken; an edit
+    // between those two reads is the one a second baseline would accept.
+    let payloadRead = false;
+    let passes = 0;
+    let first = "";
+    const read = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+      const stack = new Error().stack!;
+      if (String(args[0]).startsWith(plugin)) {
+        if (stack.includes("readPayload")) payloadRead = true;
+        else if (payloadRead && stack.includes("writeDigest")) {
+          if (first === "") first = String(args[0]);
+          if (String(args[0]) === first) passes += 1;
+          if (edit && !changed && passes === 2) {
+            changed = true;
+            fs.appendFileSync(first, "\n");
+          }
+        }
+      }
+      return read(...args);
+    });
+    const verified = new Map<string, string>();
+    refreshUndoPlugins(homes.packdeck, homes.packdeck, true, verified);
+    t.mock.restoreAll();
+    assert.equal(changed, edit);
+    assert.equal(verified.has("pd-work"), hashed);
+  });
+}
+
+// Intent: the rebuild after a withdrawal is kept pending until it is done, so a refusal or stop part way through is retried by
+// the next write, and a generated folder Packdeck cannot show it wrote is never rewritten or removed by it.
+test("a rebuild that fails after recovery stays pending until it finishes, and leaves a folder Packdeck did not write alone", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, "plugin.json"), '{"name":"someone-elses"}\n');
+  // A copy of a former Packdeck plugin: its parts list is Packdeck's own, but nothing published it as Packdeck's.
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { ledger: true, rebuild: true, commit: false };
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.rebuild && String(to).startsWith(plugin)) throw new Error("could not rebuild the plugin");
+    if (blocked.commit && String(to) === pending && fs.readFileSync(String(from), "utf8").includes('"phase":"committed"')) throw new Error("could not save the commit");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    fs.writeFileSync(path.join(next, "later.txt"), "written by the interrupted set\n");
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), (error: Error) => /could not rebuild the plugin/.test(error.message) && !/After finishing/.test(error.message));
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false, "the withdrawn yes stays off the ledger meanwhile");
+  assert.equal(fs.existsSync(plugin), false, "the plugin the rollback would have put back stays off its live path until it is rebuilt");
+  blocked.rebuild = false;
+  blocked.commit = true;
+  assert.throws(() => engine.createProfile("Other"), /could not save the commit/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "a commit that could not be saved leaves the rebuild owed");
+  blocked.commit = false;
+  // The write that finishes recovery refuses (that profile exists), and still says what recovery left alone, once.
+  assert.throws(() => engine.createProfile("Work"), /After finishing an interrupted plugin write: Packdeck left .*someone-elses.* nothing shows Packdeck wrote it/);
+  const done = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  t.mock.restoreAll();
+  assert.doesNotMatch(done.effects.join("\n"), /interrupted plugin write/, "said once");
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the part is out of the plugin once the rebuild finishes");
+  assert.equal(fs.readFileSync(path.join(stranger, "plugin.json"), "utf8"), '{"name":"someone-elses"}\n', "a folder Packdeck did not write is left alone");
+  assert.ok(fs.existsSync(path.join(stranger, ".mcp.json")), "its tool server is still there too");
+});
+
+// Intent: the owned Grok Build folder an interrupted write put back is rebuilt without a withdrawn part too, and the ledger,
+// the generated plugin and that folder are each observed after a refusal and after the retry.
+test("an interrupted write's owned Grok Build folder is rebuilt without a withdrawn part once the retry finishes", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  assert.ok(fs.existsSync(path.join(folder, ".mcp.json")), "Grok Build holds the server while it has a yes");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const blocked = { ledger: true, grok: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.grok && String(to) === folder && path.basename(String(from)).startsWith(".pd-work.packdeck-")) throw new Error("could not rebuild the Grok Build folder");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.grok, "plugins", ".next-copy");
+    fs.cpSync(folder, next, { recursive: true });
+    fs.writeFileSync(path.join(next, "later.txt"), "written by the interrupted set\n");
+    replacePluginPath(folder, next, { expected: writeDigest(folder) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the Grok Build folder/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed after the refusal");
+  assert.equal(fs.readFileSync(ledger, "utf8").includes(id), false, "the ledger stays without the yes");
+  // After the refusal the owned Grok Build folder the rollback would have put back is off its live path until it is
+  // rebuilt, with no half-made copy left.
+  assert.equal(fs.existsSync(folder), false, "the owned Grok Build folder is withheld");
+  assert.deepEqual(fs.readdirSync(path.dirname(folder)).filter((name) => name.includes(".packdeck-")), [], "no half-made copy is left");
+  blocked.grok = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "after the retry the generated plugin is out of the part");
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false, "the owned Grok Build folder is out of the part too");
+  assert.equal(fs.existsSync(path.join(folder, "later.txt")), false);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(fs.existsSync(folder), false, "the rebuilt folder is still Packdeck's to remove");
+});
+
+// Intent: a Grok Build folder is never copied from a generated plugin the rebuild could not show Packdeck published.
+test("the rebuild after a withdrawal does not copy a generated plugin it left alone into Grok Build", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  fs.rmSync(path.join(homes.packdeck, "generated", "published", "pd-work.json"));
+  fs.writeFileSync(path.join(plugin, "foreign.txt"), "put here by someone else\n");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.ok(fs.existsSync(path.join(plugin, "foreign.txt")), "the generated plugin nothing shows Packdeck wrote is left as it is");
+  assert.equal(fs.existsSync(path.join(folder, "foreign.txt")), false, "and never copied into Grok Build");
+});
+
+// Intent: Undo of an ordinary Grok Build switch-off installs the folder only from a generated plugin it positively verified, and
+// refuses one that changed or vanished.
+test("Undo of a Grok Build switch-off refuses a generated plugin that changed or vanished", (t) => {
+  for (const damage of ["changed", "vanished"] as const) {
+    const { homes, engine, plugin } = withRunner(t, () => {});
+    const folder = path.join(homes.grok, "plugins", "pd-work");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+    assert.ok(fs.existsSync(folder));
+    const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+    assert.equal(fs.existsSync(folder), false);
+    if (damage === "changed") fs.writeFileSync(path.join(plugin, "edited-outside.txt"), "not approved\n");
+    else fs.rmSync(plugin, { recursive: true, force: true });
+    assert.throws(() => engine.plugins.undo(set.id), /could not be verified|changed|no longer/, damage);
+    assert.equal(fs.existsSync(folder), false, `${damage}: nothing reached Grok Build`);
+  }
+});
+
+// Intent: the guard just before Undo copies a generated plugin into Grok Build: a plugin that changes or vanishes after Undo
+// verified it, and before it is copied, is refused with nothing published. The damage is made at that boundary, so no earlier check can refuse it.
+test("Undo of a Grok Build switch-off refuses a generated plugin that changes or vanishes between its check and its copy", (t) => {
+  for (const damage of ["changed", "vanished"] as const) {
+    const { homes, engine } = withRunner(t, () => {});
+    const folder = path.join(homes.grok, "plugins", "pd-work");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+    const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+    const copy = fs.cpSync;
+    let injected = false;
+    t.mock.method(fs, "cpSync", (from: fs.PathLike, to: fs.PathLike, options?: fs.CopySyncOptions) => {
+      // Undo of an unchanged plugin copies the saved folder it just compared with the generated one.
+      if (!injected && String(from).startsWith(path.join(homes.packdeck, "plugin-history")) && fs.statSync(from).isDirectory()) {
+        injected = true;
+        if (damage === "changed") fs.writeFileSync(path.join(String(from), "edited-outside.txt"), "not approved\n");
+        else fs.rmSync(from, { recursive: true, force: true });
+      }
+      return copy(from, to, options);
+    });
+    assert.throws(() => engine.plugins.undo(set.id), damage === "changed" ? /or while it was copied/ : /ENOENT|or while it was copied/, damage);
+    t.mock.restoreAll();
+    assert.ok(injected, `${damage}: the change was made at the copy`);
+    assert.equal(fs.existsSync(folder), false, `${damage}: nothing reached Grok Build`);
+  }
+});
+
+// Antigravity launches are disabled, so a copy an earlier version installed is written here as that version left it: the
+// generated plugin's folder and the ownership record taken from it.
+function earlierCopy(home: string, agentHome: string): string {
+  const copy = path.join(agentHome, "plugins", "pd-work");
+  fs.cpSync(path.join(home, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  const state = loadState(home);
+  const { key, custody } = grokCustodyOf(home, copy);
+  assert.ok(custody, "the seeded copy can be identified");
+  state.antigravityCopies = { ...state.antigravityCopies, [key]: custody };
+  saveState(home, state);
+  return copy;
+}
+
+// The stopped setting belongs to the replacement now, even when the replacement has no executable parts.
+test("Undo leaves the setting of a same-name Antigravity replacement unchanged", (t) => {
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = () => JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"].enabled;
+  assert.equal(enabled(), true);
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(enabled(), false);
+  fs.renameSync(copy, path.join(homes.gemini, "previous-work"));
+  fs.mkdirSync(copy);
+  fs.copyFileSync(path.join(homes.gemini, "previous-work", "plugin.json"), path.join(copy, "plugin.json"));
+  const original = fs.readFileSync(path.join(copy, "plugin.json"));
+  const undone = engine.plugins.undo(set.id);
+  assert.equal(enabled(), false);
+  assert.equal(engine.status().profiles[0].on, true);
+  assert.match(undone.effects.join("\n"), /not the one Packdeck installed/);
+  assert.deepEqual(undone.commands, []);
+  assert.deepEqual(fs.readFileSync(path.join(copy, "plugin.json")), original);
+  assert.ok(!launched.includes("agy"));
+});
+
+// A same-name replacement that arrives after Undo prepared the settings must still keep its setting.
+test("Undo refuses an Antigravity replacement that arrives at the settings write", (t) => {
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
+  const settings = path.join(homes.gemini, "config.json");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const active = fs.readFileSync(settings);
+  const rename = fs.renameSync;
+  let replaced = false;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (replaced || to !== path.join(homes.packdeck, ".plugin-write.json")) return;
+    const latest = (JSON.parse(fs.readFileSync(to, "utf8")) as { steps: { file: string; phase: string }[] }).steps.at(-1);
+    if (latest?.file !== settings || latest.phase !== "prepared") return;
+    replaced = true;
+    const aside = path.join(homes.gemini, "previous-work");
+    rename(copy, aside);
+    fs.mkdirSync(copy);
+    fs.copyFileSync(path.join(aside, "plugin.json"), path.join(copy, "plugin.json"));
+  });
+  assert.throws(() => engine.plugins.undo(set.id), /not the one Packdeck installed/);
+  assert.equal(replaced, true);
+  assert.deepEqual(fs.readFileSync(settings), active);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+  assert.ok(!launched.includes("agy"));
+});
+
+// Restore must be able to verify the same recorded copy after a transient read failure during Undo.
+test("Undo retains verified Antigravity ownership when a copy cannot be read", (t) => {
+  const launched: string[] = [];
+  const { homes, engine } = withRunner(t, (_homes, agent) => launched.push(agent));
+  engine.off("Work");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  // The install came with the set, so the record is newer than what History saved before it.
+  const copy = earlierCopy(homes.packdeck, homes.gemini);
+  const prior = loadState(homes.packdeck).antigravityCopies;
+  assert.equal(Object.keys(prior ?? {}).length, 1);
+  const manifest = path.join(copy, "plugin.json");
+  const read = fs.readFileSync;
+  const inaccessible = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === manifest) throw Object.assign(new Error("copy is temporarily unreadable"), { code: "EACCES" });
+    return read(...args);
+  });
+  const undo = engine.plugins.undo(set.id);
+  assert.deepEqual(loadState(homes.packdeck).antigravityCopies, prior);
+  assert.match(undo.effects.join("\n"), /could not be read to confirm/);
+  assert.deepEqual(undo.commands, []);
+  inaccessible.mock.restore();
+  const settings = path.join(homes.gemini, "config.json");
+  const enabled = () => JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"]?.enabled;
+  assert.equal(enabled(), true);
+  const notices = engine.restore();
+  assert.ok(!notices.some((line) => line.includes("is not the one Packdeck installed")), notices.join("\n"));
+  assert.equal(fs.existsSync(settings) ? enabled() : undefined, undefined);
+  assert.ok(!launched.includes("agy"));
+});
+
+// Undo must preserve deferred Restore work and keep previous agent homes in the Parts audit (docs/plugin-parts.md).
+test("Undo keeps a deferred Antigravity setting, backup and audit across an older set in another home", (t) => {
+  const launched: string[] = [];
+  const { homes } = withRunner(t, (_homes, agent) => launched.push(agent));
+  const root = path.dirname(homes.packdeck);
+  const first = { ...homes, gemini: path.join(root, "first-gemini") };
+  const earlier = openEngine({ home: homes.packdeck, homes: first, allowRoots: [root], registerWithCli: false });
+  const previousSettings = path.join(first.gemini, "config.json");
+  fs.mkdirSync(first.gemini);
+  const firstText = '{"theme":"light"}\n';
+  fs.writeFileSync(previousSettings, firstText);
+  const older = earlier.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.notEqual(fs.readFileSync(previousSettings, "utf8"), firstText);
+  const other = { ...homes, gemini: path.join(root, "other-gemini") };
+  const file = path.join(other.gemini, "config.json");
+  const original = '{\n  "theme": "dark"\n}\n';
+  fs.mkdirSync(other.gemini);
+  fs.writeFileSync(file, original);
+  const runner: CommandRunner = { run: (agent) => (launched.push(agent), success) };
+  const later = openEngine({ home: homes.packdeck, homes: other, allowRoots: [root], registerWithCli: true, runner });
+  const newest = later.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const copy = earlierCopy(homes.packdeck, other.gemini);
+  const state = () => loadState(homes.packdeck);
+  const book = () => Object.values(state().files).find((item) => item.path === file);
+  const prior = book();
+  const priorOwnership = state().antigravityCopies;
+  assert.ok(prior?.backup);
+  assert.equal(Object.keys(priorOwnership ?? {}).length, 1);
+  const applied = fs.readFileSync(file);
+  const read = fs.readFileSync;
+  const inaccessible = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === path.join(copy, "plugin.json")) throw Object.assign(new Error("copy is temporarily unreadable"), { code: "EACCES" });
+    return read(...args);
+  });
+  later.plugins.undo(newest.id);
+  const held = book();
+  assert.ok(held?.entries.some(({ pointer, wrote }) => pointer === "json:plugins/pd-work" && wrote === '{"enabled":true}'));
+  const undone = earlier.plugins.undo(older.id);
+  const manifest = path.join(copy, "plugin.json");
+  const unreadable = "a plugin manifest Packdeck cannot read";
+  const namesUnreadable = (effect: string) => effect.includes(unreadable) && effect.includes(manifest);
+  assert.ok(undone.effects.some(namesUnreadable), undone.effects.join("\n"));
+  assert.ok((earlier.parts() as Part[]).some((part) => part.id === unreadable && part.status === "still-active" && part.activeIn?.includes(manifest)));
+  assert.equal(fs.readFileSync(previousSettings, "utf8"), firstText);
+  assert.deepEqual(book(), held);
+  assert.deepEqual(state().antigravityCopies, priorOwnership);
+  assert.equal(fs.readFileSync(prior.backup, "utf8"), original);
+  assert.deepEqual(fs.readFileSync(file), applied);
+  inaccessible.mock.restore();
+  later.restore();
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.ok(!launched.includes("agy"));
+});
+
+// docs/plugin-parts.md requires naming a redirected historical home without inspecting its new destination.
+test("Undo reports a redirected historical agent home without inspecting its cache", (t) => {
+  const { homes, engine, plugin } = withRunner(t, () => {});
+  const root = path.dirname(homes.packdeck);
+  const parent = path.join(root, "old-agent-location");
+  const other = { ...homes, gemini: path.join(parent, "gemini") };
+  const otherEngine = openEngine({ home: homes.packdeck, homes: other, allowRoots: [root], registerWithCli: false });
+  const older = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const copy = path.join(other.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const newer = otherEngine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  otherEngine.plugins.undo(newer.id);
+  const moved = path.join(root, "saved-agent-location");
+  const redirected = path.join(root, "redirected-location");
+  fs.renameSync(parent, moved);
+  fs.mkdirSync(path.join(redirected, "gemini"), { recursive: true });
+  fs.symlinkSync(redirected, parent, "junction");
+  const pathsRead: string[] = [];
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    const place = String(args[0]);
+    if (place.startsWith(path.join(other.gemini, "plugins")) || place.startsWith(path.join(redirected, "gemini", "plugins"))) pathsRead.push(place);
+    return lstat(...args);
+  });
+  const undone = engine.plugins.undo(older.id);
+  const unchecked = "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read";
+  assert.ok(undone.effects.some((effect) => effect.includes(unchecked) && effect.includes(other.gemini)), undone.effects.join("\n"));
+  assert.ok((engine.parts() as Part[]).some((part) => part.id === unchecked && part.activeIn?.includes(other.gemini)));
+  assert.deepEqual(pathsRead, []);
 });
 
 // The library may be opened later with another Antigravity home; restoring a setting in the home Packdeck wrote to
@@ -7254,4 +7736,1598 @@ test("a settings file reads as missing only when it is not there, however its re
     if (code === "ENOENT" || code === "ENOTDIR") assert.deepEqual(loadState(failing), missing, code);
     else assert.throws(() => loadState(failing), { code }, code);
   }
+});
+
+// Intent: "consent must not return without a new yes" in a real Apply: a profile-only set, interrupted while its whole generated
+// tree is put back, takes the yes back with Parts deny; finishing it then rebuilds the plugin without the part, and the saved
+// tree never reaches the live path with the part still in it.
+for (const stoppedAt of ["the whole tree", "a plugin inside it"] as const) test(`an interrupted Apply with no ledger step never puts the saved generated tree back with a withdrawn part, stopped at ${stoppedAt}`, (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
+  const generated = path.join(homes.packdeck, "generated");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  const live: boolean[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === history) throw new Error("could not save History");
+    if (blocked.on && stoppedAt === "the whole tree" && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    if (blocked.on && stoppedAt === "a plugin inside it" && String(to) === plugin && /\.plugin-backup-/.test(String(from))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }), /could not save History/);
+  assert.ok(fs.existsSync(pending), "the interrupted write is still pending");
+  const steps = JSON.parse(fs.readFileSync(pending, "utf8")).steps as { file: string }[];
+  assert.ok(steps.some((step) => step.file === generated), "the whole generated tree is the step left to put back");
+  assert.equal(steps.some((step) => step.file.startsWith(`${generated}${path.sep}`)), stoppedAt === "a plugin inside it", "the plugin steps inside it are left only when the stop was among them");
+  engine.denyPart(id);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is owed although no ledger step existed");
+  blocked.on = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.deepEqual(live, [false], "the saved tree is never reachable with the withdrawn part");
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
+// Intent: the finished recovery of a whole generated tree "preserves unowned or changed files" (docs/plugins.md, Recovery): it
+// takes out only the plugins Packdeck published, so a folder someone else put in the marketplace stays.
+// Interrupts a real Apply so the saved whole generated tree is put back after a Parts deny.
+function interruptedApply(t: test.TestContext, between?: (homes: ReturnType<typeof defaultHomes>, engine: ReturnType<typeof openEngine>) => void) {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, plugin, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  between?.(homes, engine);
+  const generated = path.join(homes.packdeck, "generated");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true, put: false };
+  const live: boolean[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    if (block.put && String(to) === generated && /plugin-history/.test(String(from))) throw new Error("stopped before the saved tree was put back");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }), /could not save History/);
+  return { ...ctx, id, generated, pending, block, live };
+}
+
+test("recovery of a whole generated tree takes out only the plugins Packdeck published", (t) => {
+  const { homes, engine, plugin, id, pending, block, live } = interruptedApply(t, (homes) => {
+    const outside = path.join(homes.packdeck, "generated", "marketplace", "plugins", "somebody-elses");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, "plugin.txt"), "not Packdeck's\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "somebody-elses", "plugin.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "Packdeck's own plugin was rebuilt without the withdrawn part");
+  assert.deepEqual(live, [false]);
+});
+
+// Intent: the same rule when the saved tree was edited after the set saved it: recovery does not adopt it, it keeps it and the record.
+test("recovery of a whole generated tree refuses a saved copy that was edited and keeps the edit", (t) => {
+  const { homes, engine, id, pending, block } = interruptedApply(t);
+  engine.denyPart(id);
+  const saved = path.join(homes.packdeck, "plugin-history");
+  const set = fs.readdirSync(saved).find((name) => name.startsWith("set-"))!;
+  const edited = path.join(saved, set, "before", "generated", "marketplace", "edited-by-hand.txt");
+  fs.mkdirSync(path.dirname(edited), { recursive: true });
+  fs.writeFileSync(edited, "mine\n");
+  block.retire = false;
+  block.history = false;
+  assert.throws(() => engine.createProfile("Other"), /recovery copy|changed outside Packdeck|missing or changed/);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(edited, "utf8"), "mine\n");
+  assert.ok(fs.existsSync(pending), "the record is kept");
+});
+
+// Intent: "recovery discards no data Packdeck did not write": a live tree that holds a file nobody in the set wrote is moved
+// beside the folder and kept, not deleted with the set's own leftovers.
+test("recovery of a whole generated tree keeps a live tree that holds something the set never wrote", (t) => {
+  const { homes, engine, id, generated, pending, block } = interruptedApply(t);
+  engine.denyPart(id);
+  const mine = path.join(generated, "marketplace", "mine.txt");
+  fs.writeFileSync(mine, "not Packdeck's\n");
+  block.retire = false;
+  block.history = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1, "the tree is kept beside the folder");
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, kept[0]!, "marketplace", "mine.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(generated, "marketplace", "mine.txt")), false, "it is off the live path");
+});
+
+// Intent: a recovery interrupted after the live tree was taken away, then started by an engine that has made an empty
+// generated folder again, still finishes without ever publishing the withdrawn part ("make startup respect the pending move").
+test("recovery of a whole generated tree resumes after a new engine made an empty folder in its place", (t) => {
+  const { homes, engine, plugin, id, generated, pending, block, live } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  block.put = true;
+  assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+  assert.equal(fs.existsSync(generated), false, "the live tree is off the live path");
+  fs.mkdirSync(generated);
+  block.put = false;
+  live.length = 0;
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.deepEqual(live, [false]);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+  assert.ok(homes.packdeck);
+});
+
+// Intent: the recovery can be stopped and started again at any point (approved retry behavior). Each stop below is followed by a
+// fresh engine on the same home, and the saved tree never reaches the live path with the withdrawn part in it.
+function stopRecovery(t: test.TestContext, when: (from: string, to: string, armed: { on: boolean }) => "before" | "after" | undefined) {
+  const ctx = interruptedApply(t);
+  const { homes, engine, id, block, pending, plugin, live, generated } = ctx;
+  engine.denyPart(id);
+  live.length = 0;
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const armed = { on: false };
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const at = stop.on ? when(String(from), String(to), armed) : undefined;
+    if (at === "before") throw new Error("stopped by the test");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+    if (at === "after") throw new Error("stopped by the test");
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  const root = path.dirname(homes.packdeck);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(live.length > 0 && live.every((reachable) => !reachable), "the saved tree is never reachable with the withdrawn part");
+  assert.deepEqual(fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-")), [], "Packdeck's own rebuild is not kept aside");
+  const history = path.join(homes.packdeck, "plugin-history");
+  const strips = fs.readdirSync(history, { recursive: true }).filter((name) => String(name).endsWith(".strip"));
+  assert.deepEqual(strips, [], "the stripped plugins are removed once the recovery finishes");
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+}
+
+test("recovery of a whole generated tree finishes through a fresh engine after it stopped right after the saved tree was put back", (t) => {
+  stopRecovery(t, (from, to) => (/plugin-history/.test(from) && /[\\/]generated$/.test(to) ? "after" : undefined));
+});
+
+test("recovery of a whole generated tree finishes through a fresh engine after it stopped inside the strip of the saved copy", (t) => {
+  stopRecovery(t, (_from, to) => (/\.strip[\\/]/.test(to) ? "after" : undefined));
+});
+
+// Intent: "preserve outside files": a saved plugin folder replaced by another with the same bytes after it was recorded is kept.
+test("recovery of a whole generated tree keeps a saved plugin folder that was swapped for a copy with the same bytes", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  let swapped = false;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    // The moment the strip is recorded, someone replaces a recorded saved plugin with a folder of the same bytes.
+    if (!swapped && String(to) === pending && fs.readFileSync(String(from), "utf8").includes('"slots"')) {
+      swapped = true;
+      const history = path.join(homes.packdeck, "plugin-history");
+      const set = fs.readdirSync(history).find((name) => name.startsWith("set-"))!;
+      const saved = path.join(history, set, "before", "generated", "marketplace", "plugins", "pd-work");
+      fs.cpSync(saved, `${saved}.copy`, { recursive: true });
+      fs.rmSync(saved, { recursive: true });
+      rename(`${saved}.copy`, saved);
+    }
+    rename(from, to);
+  });
+  assert.throws(() => engine.createProfile("Other"), /is not the folder that was recorded/);
+  t.mock.restoreAll();
+  assert.ok(swapped);
+  assert.ok(fs.existsSync(pending), "the record is kept");
+});
+
+// Intent: "preserve outside files": when the recovery is stopped inside its strip and the moved-aside plugin is replaced by a
+// copy with the same bytes, the cleanup that follows does not delete that copy.
+test("recovery cleanup keeps a moved-aside saved plugin that was replaced by a copy with the same bytes", (t) => {
+  const { homes, engine, id, block } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const stop = { on: true };
+  let aside = "";
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (stop.on && /\.strip[\\/]/.test(String(to))) {
+      aside = String(to);
+      throw new Error("stopped by the test");
+    }
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  assert.ok(aside, "the strip moved a plugin aside");
+  fs.cpSync(aside, `${aside}.copy`, { recursive: true });
+  fs.rmSync(aside, { recursive: true });
+  rename(`${aside}.copy`, aside);
+  const root = path.dirname(homes.packdeck);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+  try { again.createProfile("Another"); } catch { /* a refusal is fine: the copy must still be there */ }
+  t.mock.restoreAll();
+  const history = path.join(homes.packdeck, "plugin-history");
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  const found = kept.map((name) => path.join(homes.packdeck, name)).flatMap((dir) => fs.readdirSync(dir, { recursive: true }).map((name) => path.join(dir, String(name)))).filter((place) => /pd-work$/.test(place));
+  assert.ok(found.length > 0, "the replaced copy was kept beside the live folder, not deleted");
+  assert.ok(found.every((place) => !place.startsWith(history)), "and it is outside the History copy that pruning and Undo remove whole");
+  assert.deepEqual(fs.readdirSync(history, { recursive: true }).filter((name) => /\.strip/.test(String(name))), [], "nothing is left under History for them to delete");
+});
+
+// Intent: "History and Undo": a recovery that rebuilt the generated tree does not leave the newest set unable to be undone.
+test("Undo of the newest set still works after a recovery rebuilt the generated tree", (t) => {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const first = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const generated = path.join(homes.packdeck, "generated");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] }), /could not save History/);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  // Any write that takes the library lock finishes the recovery; this one leaves profiles and generated plugins alone.
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.cpSync(toolkit, other, { recursive: true });
+  fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  engine.add(other);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  t.mock.restoreAll();
+  const entry = JSON.parse(fs.readFileSync(history, "utf8")).sets.at(-1);
+  assert.equal(entry.id, first.id);
+  const rebuilt = entry.targets.find((target: { path: string }) => target.path === generated);
+  assert.ok(rebuilt, "the set recorded the generated tree");
+  assert.equal(engine.plugins.undo(first.id).id, first.id);
+});
+
+// Spec (docs/plugins.md, Recovery, and the captain's choice "Rebuild before making plugins available"): once a yes has been taken
+// back, no step of recovery makes the part reachable again. Checked over every schedule of three choices (where the
+// interrupted Apply's recovery stops, whether a new engine made an empty generated folder before it resumed, whether Grok
+// Build holds a copy), 6 in all (a restart is only possible once the live tree was taken away), by replaying each through the real engine and observing the generated plugin and the Grok Build
+// folder after every rename. Reachability may fall once and never rise; the ledger, the generated plugin and the Grok Build folder end without the part.
+for (const stop of ["retire", "put"] as const) for (const restart of [false, true]) for (const grok of [false, true]) {
+  if (restart && stop === "retire") continue;
+  test(`withdrawn approval never makes a part reachable again: recovery stopped at ${stop}${restart ? ", resumed by a new engine" : ""}${grok ? ", Grok Build holds a copy" : ""}`, (t) => {
+    const ctx = interruptedApply(t, (homes, engine) => {
+      if (!grok) return;
+      fs.mkdirSync(homes.grok, { recursive: true });
+      engine.off("Work");
+      engine.on("Work");
+    });
+    const { homes, engine, plugin, id, generated, pending, block } = ctx;
+    const folder = path.join(homes.grok, "plugins", "pd-work");
+    const reachable = () => fs.existsSync(path.join(plugin, ".mcp.json")) || fs.existsSync(path.join(folder, ".mcp.json"));
+    const seen: boolean[] = [];
+    engine.denyPart(id);
+    seen.push(reachable());
+    const watch = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      (watch as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+      seen.push(reachable());
+    });
+    block.retire = false;
+    block.history = false;
+    if (stop === "put") {
+      block.put = true;
+      assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+      if (restart) fs.mkdirSync(generated);
+      block.put = false;
+    }
+    engine.createProfile("Another");
+    t.mock.restoreAll();
+    // A set already holding the part may stay reachable until recovery takes it away; after that it only stays gone.
+    assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `reachability only falls: ${seen.join(",")}`);
+    assert.equal(seen.at(-1), false);
+    assert.equal(fs.existsSync(pending), false);
+    assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(id), false, "the yes stays taken back");
+    assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+    if (grok) assert.ok(fs.existsSync(folder), "Grok Build holds the rebuilt plugin");
+  });
+}
+
+// Intent: a rebuild that refuses part way (here Grok Build's copy, after the generated plugin was rebuilt) never puts the
+// plugin it replaced, with its withdrawn part, back on its live path; the rebuild stays owed and the retry finishes it.
+test("a rebuild refused after it replaced a generated plugin keeps that plugin off its live path", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  engine.off("Work");
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.allowPart(id, notes().hash);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const blocked = { ledger: true, grok: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.grok && String(to) === folder && path.basename(String(from)).startsWith(".pd-work.packdeck-")) throw new Error("could not rebuild the Grok Build folder");
+    return rename(from, to);
+  });
+  // The interrupted set touched only the ledger, so the generated plugin on disk still holds the part.
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")), "the generated plugin still holds the part before the rebuild");
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the Grok Build folder/);
+  assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).refresh, true, "the rebuild is still owed");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the refused rebuild did not put the part-bearing plugin back");
+  blocked.grok = false;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the retry rebuilt the plugin");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
+// Intent: "leave outside folders alone" (docs/plugins.md, Recovery): the folder recovery checked as Packdeck's is the one it
+// rebuilds. A folder with the same bytes put in its place after the check is somebody else's, so it is kept and the rebuild is refused.
+test("a rebuild after a recovery leaves a same-bytes folder that took the checked plugin's place", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  block.ledger = false;
+  const mkdtemp = fs.mkdtempSync;
+  let swapped = false;
+  t.mock.method(fs, "mkdtempSync", (prefix: string, ...rest: unknown[]) => {
+    const made = (mkdtemp as (...all: unknown[]) => string)(prefix, ...rest);
+    if (!swapped && path.basename(prefix) === ".publish-" && fs.existsSync(plugin)) {
+      swapped = true;
+      const same = `${plugin}.copy`;
+      fs.cpSync(plugin, same, { recursive: true });
+      fs.rmSync(plugin, { recursive: true });
+      rename(same, plugin);
+    }
+    return made;
+  });
+  assert.throws(() => engine.createProfile("Other"), /no longer the folder that was checked|changed|could not/);
+  t.mock.restoreAll();
+  assert.ok(swapped, "the folder was swapped after it was checked");
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")), "the same-bytes folder was not replaced");
+  assert.ok(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), "the rebuild stays owed");
+});
+
+// Intent: Packdeck rebuilds a plugin it withheld only into the empty slot it left; a folder that took the slot meanwhile, even
+// one holding a part, is somebody else's and stays as it is, with the retry saying so.
+test("the rebuild leaves a folder that took a withheld plugin's place alone", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { ledger: true, rebuild: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    if (!blocked.ledger && blocked.rebuild && String(to).startsWith(plugin)) throw new Error("could not rebuild the plugin");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /could not rebuild the plugin/);
+  assert.equal(fs.existsSync(plugin), false, "the plugin is withheld");
+  fs.mkdirSync(plugin);
+  fs.writeFileSync(path.join(plugin, ".mcp.json"), '{"mcpServers":{"mine":{}}}\n');
+  blocked.rebuild = false;
+  assert.throws(() => engine.createProfile("Work"), /After finishing an interrupted plugin write: .*left .*pd-work as it is: something else is there now/);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8"), '{"mcpServers":{"mine":{}}}\n', "the folder that took the place is untouched");
+});
+
+// Intent: what an interrupted-write recovery left alone is reported by the command that ran it, never as an entry of the data
+// that command returns (a scan is a list of skills), and a command with no line of its own to carry it still reports it.
+test("a recovery notice is never added to a scan's skills, and the command that ran the recovery can report it", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const blocked = { on: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  const skills = engine.scan();
+  t.mock.restoreAll();
+  assert.ok(skills.every((skill) => typeof skill === "object" && skill !== null), "every entry of a scan is a skill");
+  const said = engine.recoveryNotices();
+  assert.equal(said.length, 1);
+  assert.match(said[0], /interrupted plugin write.*someone-elses.*nothing shows Packdeck wrote it/);
+  assert.deepEqual(engine.recoveryNotices(), [], "said once");
+});
+
+// Intent: "carry the notice beside the triggering response without changing its data": what recovery left alone, said after a
+// desktop snapshot that ran the recovery, is not part of the snapshot and is given once by the notes request the engine process
+// asks for beside each answer.
+test("a desktop request that ran a recovery leaves its notice to the notes request and keeps its own data", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const blocked = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
+  const scanned = handlers["packdeck.scan"]() as unknown[];
+  t.mock.restoreAll();
+  assert.ok(scanned.every((skill) => typeof skill === "object" && skill !== null));
+  const said = handlers["packdeck.recoveryNotes"]() as string[];
+  assert.equal(said.length, 1);
+  assert.match(said[0], /interrupted plugin write.*someone-elses/);
+  assert.deepEqual(handlers["packdeck.recoveryNotes"](), []);
+});
+
+function savedTree(homes: ReturnType<typeof defaultHomes>) {
+  const history = path.join(homes.packdeck, "plugin-history");
+  const set = fs.readdirSync(history).find((name) => name.startsWith("set-"))!;
+  return path.join(history, set, "before", "generated");
+}
+
+// Intent: "preserve outside files": a folder already sitting where the strip would keep what it takes out is not reused or
+// deleted by the recovery.
+test("recovery of a whole generated tree leaves a folder that occupies the strip's storage alone", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const aside = `${savedTree(homes)}.strip`;
+  fs.mkdirSync(aside);
+  fs.writeFileSync(path.join(aside, "mine.txt"), "not Packdeck's\n");
+  assert.throws(() => engine.createProfile("Other"), /./);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(path.join(aside, "mine.txt"), "utf8"), "not Packdeck's\n");
+  assert.ok(fs.existsSync(pending), "the record is kept");
+});
+
+// Intent: the same rule when the same outside edit is in both the live and the saved tree: the live copy is not discarded
+// before the saved one is verified, and a retry after the saved copy is repaired still keeps the edit.
+test("recovery of a whole generated tree keeps the live tree when the saved copy fails its check, and again on retry", (t) => {
+  const { homes, engine, id, generated, block, pending } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const live = path.join(generated, "marketplace", "mine.txt");
+  const saved = path.join(savedTree(homes), "marketplace", "mine.txt");
+  fs.writeFileSync(live, "mine\n");
+  fs.writeFileSync(saved, "mine\n");
+  assert.throws(() => engine.createProfile("Other"), /./);
+  const kept = () => fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(fs.readdirSync(homes.packdeck).filter((name) => name.endsWith(".discard")).length, 0, "nothing is moved to be deleted");
+  assert.equal(kept().length, 1, "the live copy is kept beside the folder");
+  fs.rmSync(saved);
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(kept().length, 1);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, kept()[0]!, "marketplace", "mine.txt"), "utf8"), "mine\n");
+});
+
+// Intent: the kept location is said even when the recovery then refuses ("report the kept location").
+test("a recovery that kept a live tree and then refused still says where it kept it", (t) => {
+  const { homes, engine, id, generated, block } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  fs.writeFileSync(path.join(generated, "marketplace", "mine.txt"), "mine\n");
+  const edited = path.join(savedTree(homes), "marketplace", "edited-by-hand.txt");
+  fs.writeFileSync(edited, "mine too\n");
+  let said = "";
+  assert.throws(() => engine.createProfile("Other"), (error: Error) => ((said = error.message), true));
+  t.mock.restoreAll();
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1);
+  assert.ok(said.includes(kept[0]!), said);
+  assert.match(said, /Packdeck kept .*\.plugin-kept-/);
+  assert.doesNotMatch(said, /finish(ed|ing) an interrupted plugin write: Packdeck kept/, "a kept location is not worded as a finished recovery");
+});
+
+// Intent: "check a failing snapshot ... at the reply boundary": a snapshot that ran a recovery in installed() and then failed
+// in status() still leaves the notice for the notes request the engine process asks for beside that refused reply.
+test("a desktop snapshot that ran a recovery and then failed still leaves the recovery's notice", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const blocked = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  const failing = Object.assign(Object.create(engine), { status: () => { throw new Error("status failed"); }, installed: engine.installed.bind(engine) });
+  const handlers = createPanelRequests(failing) as unknown as Record<string, (input?: unknown) => unknown>;
+  assert.throws(() => handlers["packdeck.snapshot"](), /status failed/);
+  t.mock.restoreAll();
+  const said = handlers["packdeck.recoveryNotes"]() as string[];
+  assert.equal(said.length, 1);
+  assert.match(said[0], /someone-elses/);
+});
+
+function ledgerStop(t: test.TestContext, setup?: (ctx: ReturnType<typeof withRunner>) => void) {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  setup?.(ctx);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  block.ledger = false;
+  return { ...ctx, id };
+}
+
+// Intent: "leave unreadable unrelated folders alone with a notice": a folder in the marketplace that Packdeck did not publish and
+// cannot read does not stop the recovery, and is neither read through nor replaced.
+test("a recovery leaves an unreadable folder Packdeck did not publish alone and still finishes", { skip: process.platform === "win32" }, (t) => {
+  const { homes, engine, plugin } = ledgerStop(t);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger);
+  fs.writeFileSync(path.join(stranger, "plugin.txt"), "not Packdeck's\n");
+  fs.chmodSync(stranger, 0o000);
+  try {
+    engine.createProfile("Other");
+  } finally {
+    fs.chmodSync(stranger, 0o755);
+    t.mock.restoreAll();
+  }
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  assert.equal(fs.readFileSync(path.join(stranger, "plugin.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the withdrawn part is gone");
+});
+
+// Intent: "carry verified source bytes": a generated plugin that changes after it was verified, before recovery copies it for
+// Grok Build, is not published there as the approved plugin.
+test("a recovery does not copy a generated plugin to Grok Build once it changed after it was verified", (t) => {
+  const { homes, engine, plugin } = ledgerStop(t, ({ homes, engine }) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  const state = path.join(homes.packdeck, "state.json");
+  const read = fs.readFileSync;
+  let changed = false;
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (!changed && String(file) === state && fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")) && !fs.existsSync(path.join(plugin, ".mcp.json"))) {
+      changed = true;
+      fs.writeFileSync(path.join(plugin, "added-after-verification.txt"), "changed\n");
+    }
+    return (read as (...all: unknown[]) => unknown)(file, ...rest);
+  });
+  try {
+    engine.createProfile("Other");
+  } catch { /* the refused copy is owed to the retry */ }
+  t.mock.restoreAll();
+  assert.ok(changed, "the plugin changed between its verification and the copy");
+  assert.equal(fs.existsSync(path.join(folder, "added-after-verification.txt")), false, "the changed plugin was not published");
+});
+
+// Intent: "keep unverifiable saved copies off live paths" (the captain's repair of the recovery findings): a saved Packdeck plugin
+// with an edit of someone's, which lists a part whose yes was taken back, is not put back on its live path; the edit is kept.
+test("recovery of a whole generated tree keeps an edited saved plugin that lists a withdrawn part off its live path", (t) => {
+  const { homes, engine, plugin, id, block, pending, live } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  const watch = observer(homes, plugin, [id], { [id]: "notes" });
+  watch.sample();
+  // Sampling starts before the deny so every rename inside it, the durable withdrawal included, is judged.
+  const renameWatched = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (renameWatched as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  engine.denyPart(id);
+  watch.sample();
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assertEachFalls(watch);
+  assert.ok(live.every((reachable) => !reachable), "the saved plugin never reaches its live path with the withdrawn part");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1, "the edited copy is kept beside the live folder, outside the History copy Packdeck later removes");
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, kept[0]!, "pd-work", "my-note.txt"), "utf8"), "mine\n");
+});
+
+// Intent: "record the withdrawal so it survives restart": the edit is kept off the live path when the withdrawal is in the
+// recovery record but the approvals list still shows the old yes.
+test("recovery keeps an edited saved plugin off its live path when the withdrawal is recorded but the approvals list still has the yes", (t) => {
+  const { homes, engine, plugin, id, block, live } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  const watch = observer(homes, plugin, [id], { [id]: "notes" });
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const before = fs.readFileSync(ledger);
+  watch.sample();
+  const renameWatched = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (renameWatched as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  engine.denyPart(id);
+  fs.writeFileSync(ledger, before);
+  watch.sample();
+  const grokBefore = writeDigest(watch.folder);
+  block.retire = false;
+  block.history = false;
+  live.length = 0;
+  try { engine.createProfile("Other"); } catch { /* the approvals list is not the one the record expects; the edit must still be kept */ }
+  watch.sample();
+  t.mock.restoreAll();
+  // The ledger is put back to the old yes by hand, so the part returns in no output: none rises from here, and the owned Grok
+  // Build copy was not rewritten by a recovery that could not trust that ledger.
+  assertNeverRises(watch.each[id]!, ["generated", "grok"]);
+  assert.equal(writeDigest(watch.folder), grokBefore, "the Grok Build copy is as it was");
+  assert.ok(live.every((reachable) => !reachable), "the saved plugin never reaches its live path with the withdrawn part");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1, "the edited copy is kept");
+});
+
+// Intent: a recovery that cannot read a live folder leaves no half-started write behind, so the same process retries it and
+// records a withdrawal ("record the withdrawal so it survives restart").
+test("a recovery that cannot read the live generated folder leaves nothing active, and a retry in the same process finishes", (t) => {
+  const { homes, engine, plugin, id, block, pending, generated } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const readdir = fs.readdirSync;
+  const fail = { on: true };
+  let unread = 0;
+  t.mock.method(fs, "readdirSync", (dir: fs.PathLike, ...rest: unknown[]) => {
+    if (fail.on && String(dir).startsWith(generated) && fs.existsSync(pending) && fs.readFileSync(pending, "utf8").includes('"base"')) {
+      unread += 1;
+      throw new Error("EIO: the folder cannot be read");
+    }
+    return (readdir as (...all: unknown[]) => unknown)(dir, ...rest);
+  });
+  try { engine.createProfile("Other"); } catch { /* the recovery may refuse; it must not stay half started */ }
+  assert.ok(unread > 0, "the folder read was refused once");
+  assert.equal(pluginWriteActive(), false, "no write is left active");
+  fail.on = false;
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(homes.packdeck);
+});
+
+// Intent: "rebuild before making plugins available" across a retry: a saved plugin that was safe when the recovery first ran is
+// judged again against a withdrawal recorded between the stop and the retry, and is not put back if it lists that part.
+test("a retried recovery keeps off the live path a saved plugin that lists a part withdrawn after the first run", (t) => {
+  let second!: Part & { id: string; hash: string };
+  const { homes, engine, id, block, plugin, live } = interruptedApply(t, (homes, engine) => {
+    second = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "tool server docs")!;
+    engine.allowPart(second.id, second.hash);
+    const other = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other");
+    fs.mkdirSync(other, { recursive: true });
+    fs.writeFileSync(path.join(other, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: second.id, hash: second.hash }] }));
+    fs.writeFileSync(path.join(other, "note.txt"), "mine\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  block.put = true;
+  live.length = 0;
+  assert.throws(() => engine.createProfile("Other"), /./);
+  // The withdrawal of the second part is recorded in the journal between the stop and the retry, in the shape Parts deny leaves.
+  const journal = path.join(homes.packdeck, ".plugin-write.json");
+  const held = JSON.parse(fs.readFileSync(journal, "utf8"));
+  held.revoked = { file: path.join(homes.packdeck, "approvals.json"), ids: [...new Set([...(held.revoked?.ids ?? []), second.id])] };
+  fs.writeFileSync(journal, JSON.stringify(held));
+  block.put = false;
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  const reached = (name: string) => fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", name));
+  assert.equal(reached("pd-other"), false, "the saved plugin that lists the withdrawn part never came back");
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.ok(kept.some((name) => fs.existsSync(path.join(homes.packdeck, name, "pd-other", "note.txt"))), "it is kept beside the live folder");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
+// Intent: "outside plugins are preserved" and "rebuild before making plugins available": a saved plugin whose parts all
+// keep their yes stays on the live path when it holds only a manifest, and is kept off it when it holds a hook.
+for (const [name, extra, stays] of [
+  ["a manifest alone", null, true],
+  ["a manifest with a hook", ["hooks/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] } })], false],
+] as const) {
+  test(`a recovery ${stays ? "keeps in place" : "moves aside"} a saved plugin with ${name} when every part it lists keeps its yes`, (t) => {
+    const { homes, engine, id, block, live } = interruptedApply(t, (homes, engine) => {
+      const other = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "tool server docs")!;
+      engine.allowPart(other.id, other.hash);
+      const dir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other");
+      fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
+      fs.writeFileSync(path.join(dir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-other", version: "1.0.0" }));
+      fs.writeFileSync(path.join(dir, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: other.id, hash: other.hash }] }));
+      if (extra) {
+        fs.mkdirSync(path.join(dir, "hooks"), { recursive: true });
+        fs.writeFileSync(path.join(dir, extra[0]), extra[1]);
+      }
+    });
+    engine.denyPart(id);
+    block.retire = false;
+    block.history = false;
+    block.put = true;
+    live.length = 0;
+    assert.throws(() => engine.createProfile("Other"), /./);
+    block.put = false;
+    engine.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other", ".claude-plugin", "plugin.json")), stays);
+  });
+}
+
+// Intent: "report the kept location" through a restart: a recovery that stopped right after it moved an edited saved plugin aside
+// says where the files are when a fresh engine finishes it, even though the first run's notice was already read.
+test("a recovery stopped after it moved an edited saved plugin aside still names that place when a fresh engine finishes it", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t, (homes) => {
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (stop.on && /\.plugin-kept-[^\\/]+[\\/]pd-work$/.test(String(to))) throw new Error("stopped by the test");
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
+  handlers["packdeck.recoveryNotes"]();
+  const root = path.dirname(homes.packdeck);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  const said = (createPanelRequests(again) as unknown as Record<string, (input?: unknown) => unknown>)["packdeck.recoveryNotes"]() as string[];
+  assert.ok(said.some((line) => /Packdeck kept .*\.plugin-kept-/.test(line)), said.join("\n"));
+});
+
+// Intent: looking at a kept place only to name it never blocks the retry ("notices without sacrificing retry"): when the listing of
+// the folder an edited saved plugin was kept in is refused after the move, a fresh engine still finishes the recovery.
+test("a recovery stopped after it moved an edited saved plugin aside finishes when the kept folder cannot be listed", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t, (homes) => {
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (stop.on && /\.plugin-kept-[^\\/]+[\\/]pd-work$/.test(String(to))) throw new Error("stopped by the test");
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  const kept = JSON.parse(fs.readFileSync(pending, "utf8")).keptAside as string[];
+  assert.ok(kept.length > 0 && fs.existsSync(path.join(kept[0]!, "pd-work", "my-note.txt")));
+  const list = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", ((dir: fs.PathLike, ...rest: unknown[]) => {
+    if (kept.includes(String(dir))) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return (list as (...args: unknown[]) => unknown)(dir, ...rest);
+  }) as typeof fs.readdirSync);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assert.equal(fs.readFileSync(path.join(kept[0]!, "pd-work", "my-note.txt"), "utf8"), "mine\n");
+});
+
+// Intent: "report the kept location" through a restart, whichever step the first run stopped after: the files an edited saved
+// plugin left in storage, or an edited saved plugin kept beside the live folder once the saved tree is back, are named by the
+// fresh engine that finishes the recovery.
+const strayAside = (aside: string) => fs.writeFileSync(path.join(aside, "stray.txt"), "left by someone\n");
+const afterStripCleanup = (from: string, to: string) => /\.strip$/.test(from) && /\.plugin-kept-[^\\/]+$/.test(to);
+for (const [name, editedPlugin, edit, stopAt, journalEdit] of [
+  ["strip cleanup moved what was left aside", false, strayAside, afterStripCleanup, undefined],
+  ["strip cleanup moved what was left aside and the last step was saved as done", false, strayAside, afterStripCleanup, "no steps"],
+  ["strip cleanup moved what was left aside and another recorded place cannot be read", false, strayAside, afterStripCleanup, "unreadable place"],
+  ["the saved tree was put back with an edited plugin kept", true, null, (from: string, to: string, generated: string) => to === generated && /plugin-history/.test(from), undefined],
+] as const) {
+  test(`a recovery stopped after ${name} still names the kept place when a fresh engine finishes it`, (t) => {
+    const { homes, engine, id, block, pending, generated } = interruptedApply(t, (homes) => {
+      if (editedPlugin) fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+    });
+    engine.denyPart(id);
+    block.retire = false;
+    block.history = false;
+    const rename = fs.renameSync;
+    const stop = { on: true };
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      rename(from, to);
+      if (edit && /\.strip[\\/]pd-work$/.test(String(to))) edit(path.dirname(String(to)));
+      if (stop.on && stopAt(String(from), String(to), generated)) throw new Error("stopped by the test");
+    });
+    assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+    stop.on = false;
+    const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
+    handlers["packdeck.recoveryNotes"]();
+    const refused = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-refused-"));
+    t.after(() => fs.rmSync(refused, { recursive: true, force: true }));
+    if (journalEdit !== undefined) {
+      const held = JSON.parse(fs.readFileSync(pending, "utf8"));
+      // The last save left nothing to redo and no rebuild owed: the record only waits to be removed.
+      if (journalEdit === "no steps") { held.steps = []; delete held.refresh; delete held.withheld; delete held.revoked; delete held.rebound; }
+      else {
+        // A recorded place that holds a file but whose listing the filesystem refuses; a mode bit would not refuse on Windows or as root.
+        const unreadable = path.join(refused, ".plugin-kept-0");
+        fs.mkdirSync(unreadable);
+        fs.writeFileSync(path.join(unreadable, "mine.txt"), "mine\n");
+        held.keptAside = [unreadable, ...(held.keptAside ?? [])];
+        const list = fs.readdirSync;
+        t.mock.method(fs, "readdirSync", ((dir: fs.PathLike, ...rest: unknown[]) => {
+          if (String(dir) === unreadable) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          return (list as (...args: unknown[]) => unknown)(dir, ...rest);
+        }) as typeof fs.readdirSync);
+      }
+      fs.writeFileSync(pending, JSON.stringify(held));
+    }
+    // Nothing the first engine said may be left to be read: the fresh engine's own recovery must say it.
+    handlers["packdeck.recoveryNotes"]();
+    const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+    again.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(pending), false);
+    const said = (createPanelRequests(again) as unknown as Record<string, (input?: unknown) => unknown>)["packdeck.recoveryNotes"]() as string[];
+    const kept = said.map((line) => /Packdeck kept (.*\.plugin-kept-[0-9a-f-]+),/.exec(line)?.[1]).filter((place): place is string => place !== undefined);
+    assert.ok(kept.length > 0, `${said.join("\n")} | ${fs.readdirSync(homes.packdeck).join(",")}`);
+    assert.ok(kept.every((place) => fs.existsSync(place)), `each place named exists: ${said.join("\n")} | ${fs.readdirSync(homes.packdeck).join(",")}`);
+  });
+}
+
+// Intent: History follows only a generated tree whose rebuild Packdeck checked ("derive rebound values from checked writes, not
+// a rescan"): a file someone adds between the saved tree being put back and the rebuild is not adopted as what Undo expects, so
+// Undo of that set refuses and leaves the file.
+test("Undo refuses after a recovery when a file was added to the put-back tree before its rebuild", (t) => {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const first = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const generated = path.join(homes.packdeck, "generated");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true, edit: false };
+  const outside = path.join(generated, "marketplace", "outside.txt");
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+    if (block.edit && String(to) === generated && /plugin-history/.test(String(from))) fs.writeFileSync(outside, "mine\n");
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] }), /could not save History/);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  block.edit = true;
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.cpSync(toolkit, other, { recursive: true });
+  fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  engine.add(other);
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  assert.equal(fs.readFileSync(outside, "utf8"), "mine\n");
+  assert.throws(() => engine.plugins.undo(first.id), /changed|outside|no longer/);
+  assert.equal(fs.readFileSync(outside, "utf8"), "mine\n", "the file is still there");
+});
+
+// ---- Withdrawal order: one small per-output model, and replays through the real engine ----
+//
+// Spec (docs/plugins.md, Recovery; the captain's choices "Rebuild before making plugins available" and "Record the withdrawal so
+// it survives restart"): once a yes has been taken back, no step of a recovery makes a part reachable again, in any of the
+// four places it can live, each judged on its own: the approval ledger (L), the saved tree (S), the generated plugin (G) and the
+// Grok Build copy (K); and a recovery that is allowed to finish ends with the part gone from L, G and K.
+//
+// Model. Each place is in one of two states, with the part (P) or without it (N). Seven events, each at most twice, in any order:
+// record (the withdrawal is written to the recovery journal, a boundary of its own), ledger (the approval list is rewritten
+// without the yes, a second boundary that can stop or be refused after the record), strip (S loses the plugins Packdeck
+// published, judged against the consent that stands, so only once the withdrawal is recorded), restore (S replaces G), rebuild
+// (G is made from the consent that stands: without the part once the withdrawal is recorded, with it before), copy (K is made
+// from G) and restart (a stop or refusal after which recovery runs again from its journal; the bytes of the ledger are never changed by a restart,
+// and a withdrawal that was not durable is lost from the journal only, so a later rebuild reads the surviving ledger, which still
+// holds the yes).
+// The protocol under check gates ledger on the record, restore on a strip that saw the record and copy on a rebuild. Rebuild is
+// not gated: it uses whatever consent the journal record or the ledger then shows. Checked: every
+// order of up to six events over the seven, each at most twice, which holds the shortest finishing order (record, ledger,
+// strip, rebuild, copy: five) and one finishing order through a restart (six), never raises a place that was N, and a finishing
+// order exists for each. Orders longer than six are not explored.
+type Slot = "P" | "N";
+// recorded is what the journal holds; withdrawn is what the person did, which no recovery can read except through the journal or
+// the ledger. The consent a rebuild uses is the journal's record or an already-cleared ledger, never the withdrawal itself.
+type Model = { L: Slot; S: Slot; G: Slot; K: Slot; recorded: boolean; withdrawn: boolean; stripped: boolean; rebuilt: boolean };
+const START: Model = { L: "P", S: "P", G: "N", K: "P", recorded: false, withdrawn: false, stripped: false, rebuilt: false };
+const consent = (m: Model): Slot => (m.recorded || m.L === "N" ? "N" : "P");
+const STEPS = ["record", "ledger", "strip", "restore", "rebuild", "copy", "restart"] as const;
+type ModelStep = (typeof STEPS)[number];
+type Protocol = { gated: boolean; durable: boolean };
+
+function modelStep(m: Model, step: ModelStep, p: Protocol): Model | null {
+  switch (step) {
+    case "record": return { ...m, recorded: true, withdrawn: true };
+    case "ledger": return p.gated && !m.recorded ? null : { ...m, L: "N" };
+    case "strip": return m.recorded ? { ...m, S: "N", stripped: true } : p.gated ? { ...m, stripped: false } : { ...m, stripped: true };
+    case "restore": return p.gated && !m.stripped ? null : { ...m, G: m.S };
+    case "rebuild": return { ...m, G: consent(m), rebuilt: true };
+    case "copy": return p.gated && !m.rebuilt ? null : { ...m, K: m.G };
+    // A restart keeps what the journal and the folders hold and forgets what only the run knew: whether the saved tree was stripped
+    // is read again from the tree, and the rebuild is owed again until a run does it.
+    // A withdrawal the journal did not keep is forgotten by the restart while the disk keeps whatever was written to it.
+    case "restart": return { ...m, stripped: m.S === "N", rebuilt: false, ...(p.durable ? {} : { recorded: false }) };
+  }
+}
+
+// A place coming back matters once a yes was taken back; before that the consent stands and a rebuild is legitimate.
+const rises = (m: Model, next: Model) => next.withdrawn && (["L", "G", "K"] as const).some((place) => next[place] === "P" && m[place] === "N");
+const finished = (m: Model) => m.L === "N" && m.G === "N" && m.K === "N" && m.S === "N";
+
+// Walks every order of events up to a length, each event at most twice. Returns the first order after which a place rises and
+// every order that finishes.
+function explore(p: Protocol, bound: number): { rise: ModelStep[] | null; finishes: ModelStep[][] } {
+  const out = { rise: null as ModelStep[] | null, finishes: [] as ModelStep[][] };
+  const walk = (m: Model, order: ModelStep[]) => {
+    if (out.rise || order.length === bound) return;
+    for (const step of STEPS) {
+      if (order.filter((item) => item === step).length >= 2) continue;
+      const next = modelStep(m, step, p);
+      if (next === null) continue;
+      if (rises(m, next)) { out.rise ??= [...order, step]; return; }
+      if (finished(next)) { out.finishes.push([...order, step]); continue; }
+      walk(next, [...order, step]);
+    }
+  };
+  walk(START, []);
+  return out;
+}
+
+// Replayed through the real engine below: record, restart, ledger, strip, rebuild, copy is the "recorded, ledger write owed, a fresh
+// engine finishes it" replay, whose journal read at the restart is where the lost-record counterexample differs. Also: record then
+// ledger refused (the two-denial and unverifiable-ledger replays), a stop and a fresh engine (the real Undo refused late, and
+// Restore replays), then strip, rebuild and copy to the owned Grok folder.
+test("the withdrawal order model: at six events over seven, the gated durable protocol never raises a place and finishes, also through a restart", () => {
+  const found = explore({ gated: true, durable: true }, 6);
+  assert.equal(found.rise, null);
+  assert.equal(Math.min(...found.finishes.map((order) => order.length)), 5);
+  assert.ok(found.finishes.every((order) => order.at(-1) !== "restart"), "a restart is never what finishes a recovery");
+  // The restart that matters stands between the record and its ledger write: the withdrawal is owed and only the journal holds it.
+  assert.ok(found.finishes.some((order) => order.indexOf("record") < order.indexOf("restart") && order.indexOf("restart") < order.indexOf("ledger")), "a finishing order restarts while the withdrawal is recorded and its ledger write is owed");
+  assert.ok(found.finishes.every((order) => order.includes("record")), "no recovery finishes without the withdrawal being recorded");
+});
+
+// The breaks, each a different bug: restore without the gate brings the saved part back into G; a withdrawal that did not
+// survive a restart leaves the yes in the ledger, so the next rebuild makes the generated plugin with the part.
+test("the withdrawal order model: each missing guard lets a place rise", () => {
+  assert.equal(explore({ gated: false, durable: true }, 6).rise?.at(-1), "restore");
+  // The restart leaves the ledger bytes as they are but the journal forgets the record, so the next rebuild reads the yes that is
+  // still in the ledger and makes the generated plugin with the part: record, restart, rebuild is the shortest such order. The
+  // "recorded, ledger write owed" replay walks the same order with the record kept, and its rebuild is made without the part.
+  const lost = explore({ gated: true, durable: false }, 6).rise;
+  assert.equal(lost?.at(-1), "rebuild");
+  assert.ok(lost.includes("restart") && lost.indexOf("record") < lost.indexOf("restart"), lost.join(","));
+});
+
+// The Grok Build copy a profile that stays enabled ends with: Packdeck's own rebuilt plugin, byte for byte, never an empty or
+// older folder.
+function assertRebuiltGrokCopy(watch: ReturnType<typeof observer>, plugin: string) {
+  assert.ok(fs.existsSync(path.join(watch.folder, ".claude-plugin", "plugin.json")), "Grok Build holds a plugin");
+  assert.equal(fs.existsSync(path.join(watch.folder, ".mcp.json")), false, "without the withdrawn part");
+  assert.equal(writeDigest(watch.folder), writeDigest(plugin), "it is the rebuilt generated plugin");
+}
+
+// Intent: a part that comes back for one sample, even inside a call that later returns with everything gone, fails the check from
+// the durable withdrawal on; a rise before the withdrawal is the refused set's own move and does not.
+test("the output check fails on a transient republication after the withdrawal and ignores one before it", () => {
+  const series = { ledger: [true, false, false, false], generated: [true, false, true, false], grok: [true, true, false, false] };
+  assert.throws(() => assertOnlyFalls(series, ["generated"], 1), /generated only falls/);
+  assert.doesNotThrow(() => assertOnlyFalls(series, ["generated"], 2));
+  assert.doesNotThrow(() => assertOnlyFalls(series, ["ledger", "grok"], 1));
+});
+
+// Intent: the replays' per-yes assertion catches one yes returning while another stays reachable, which the summed series cannot see.
+test("assertEachFalls fails on one yes returning behind another that stays, which the summed series passes", () => {
+  const fell = { ledger: [true, false, false, false], generated: [true, true, true, false], grok: [true, false, false, false] };
+  const returns = { ledger: [true, false, false, false], generated: [true, false, true, false], grok: [true, false, false, false] };
+  const sum = { ledger: fell.ledger, generated: [true, true, true, false], grok: fell.grok };
+  assert.doesNotThrow(() => assertOnlyFalls(sum, ["ledger", "generated", "grok"]), "the summed series only falls");
+  assert.doesNotThrow(() => assertEachFalls({ each: { a: fell } } as unknown as ReturnType<typeof observer>));
+  assert.throws(() => assertEachFalls({ series: sum, each: { a: fell, b: returns } } as unknown as ReturnType<typeof observer>), /yes b: generated only falls/);
+});
+
+// Intent: an output that cannot be read fails the replay instead of reading as "the part is gone"; only a missing file is absence.
+test("the observer throws when an output cannot be read and reads a missing one as absent", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pd-observer-"));
+  try {
+    const homes = { packdeck: path.join(root, "pd"), grok: path.join(root, "grok") } as unknown as ReturnType<typeof defaultHomes>;
+    const plugin = path.join(root, "plugin");
+    fs.mkdirSync(homes.packdeck);
+    fs.mkdirSync(plugin);
+    const watch = observer(homes, plugin, ["a"]);
+    watch.sample();
+    assert.deepEqual({ ...watch.series, errors: undefined }, { ledger: [false], generated: [false], grok: [false], errors: undefined });
+    fs.mkdirSync(path.join(plugin, ".mcp.json"));
+    assert.throws(() => watch.sample(), /EISDIR/);
+    // A replay that catches the product's refusal around the call that sampled must still fail on the missed observation.
+    fs.rmSync(path.join(plugin, ".mcp.json"), { recursive: true });
+    fs.mkdirSync(homes.grok, { recursive: true });
+    const fell = observer(homes, plugin, ["a"]);
+    fs.writeFileSync(path.join(plugin, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    fell.sample();
+    fs.writeFileSync(path.join(plugin, ".mcp.json"), "{");
+    try { fell.sample(); } catch { /* the product's refusal would be swallowed here */ }
+    fs.rmSync(path.join(plugin, ".mcp.json"));
+    fell.sample();
+    assert.throws(() => assertNeverRises(fell.series, ["generated"]), /every sample could be taken/);
+    assert.throws(() => assertEachFalls(fell), /every sample could be taken/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// servers names the server each yes covers in a plugin's .mcp.json, so a yes is observed in every output by itself and one yes
+// staying reachable cannot hide another coming back. Without it every yes is read as the file existing.
+function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: string[], servers: Record<string, string> = {}) {
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  // A failed observation is kept on every series as well as thrown: the replays call the sampler from rename hooks inside calls
+  // whose product refusals they catch, and a catch must not turn a missed observation into a pass. The assertions below read it.
+  const errors: unknown[] = [];
+  const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[], errors } as { ledger: boolean[]; generated: boolean[]; grok: boolean[]; errors?: unknown[] };
+  const each: Record<string, typeof series> = Object.fromEntries(ids.map((id) => [id, { ledger: [], generated: [], grok: [], errors }]));
+  // Only ENOENT is absence; an unreadable or unparsable file throws, so a failed observation never reads as "the part is gone".
+  const read = (file: string): string | null => {
+    try { return fs.readFileSync(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  };
+  const serversIn = (dir: string): string[] => {
+    const text = read(path.join(dir, ".mcp.json"));
+    return text === null ? [] : Object.keys(JSON.parse(text).mcpServers ?? {});
+  };
+  const sample = () => {
+    try { observe(); } catch (error) { errors.push(error); throw error; }
+  };
+  const observe = () => {
+    const text = read(ledger) ?? "";
+    const has = (dir: string) => read(path.join(dir, ".mcp.json")) !== null;
+    series.ledger.push(ids.some((id) => text.includes(id)));
+    series.generated.push(has(plugin));
+    series.grok.push(has(folder));
+    const generated = serversIn(plugin);
+    const grok = serversIn(folder);
+    for (const id of ids) {
+      each[id]!.ledger.push(text.includes(id));
+      each[id]!.generated.push(servers[id] === undefined ? has(plugin) : generated.includes(servers[id]!));
+      each[id]!.grok.push(servers[id] === undefined ? has(folder) : grok.includes(servers[id]!));
+    }
+  };
+  return { series, each, sample, folder };
+}
+
+// Every yes, in each of the three outputs on its own, only falls and ends gone.
+function assertEachFalls(watch: ReturnType<typeof observer>, from = 0) {
+  for (const [id, series] of Object.entries(watch.each)) {
+    try { assertOnlyFalls(series, ["ledger", "generated", "grok"], from); } catch (error) { throw new Error(`yes ${id}: ${(error as Error).message}`); }
+  }
+}
+
+// A refusal leaves the three outputs as they were: no output ever rises, and none changes its bytes.
+function assertNeverRises(series: ReturnType<typeof observer>["series"], outputs: ("ledger" | "generated" | "grok")[], from = 0) {
+  assert.deepEqual(series.errors ?? [], [], "every sample could be taken");
+  for (const output of outputs) {
+    const seen = series[output].slice(from);
+    assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `${output} never rises: ${seen.join(",")}`);
+  }
+}
+
+// Each output falls at most once and ends without the part, judged separately so one cannot hide another rising. Each starts
+// with the part, so an output that never held it cannot pass by staying empty.
+// from is the first sample after the withdrawal, for a replay whose earlier samples include the refused set's own moves.
+function assertOnlyFalls(series: ReturnType<typeof observer>["series"], outputs: ("ledger" | "generated" | "grok")[], from = 0) {
+  assert.deepEqual(series.errors ?? [], [], "every sample could be taken");
+  for (const output of outputs) {
+    assert.ok(series[output].length > 0, `${output} was observed`);
+    assert.equal(series[output][0], true, `${output} held the part before the withdrawal`);
+    const seen = series[output].slice(from);
+    assert.deepEqual(seen, [...seen].sort((a, b) => Number(b) - Number(a)), `${output} only falls: ${seen.join(",")}`);
+    assert.equal(seen.at(-1), false, `${output} ends without the part`);
+  }
+}
+
+// Intent: the same schedules the model explores, replayed through the real Apply, Parts deny, a stop, a fresh engine and a retry,
+// with the three outputs observed separately after every rename.
+for (const stop of ["retire", "put"] as const) for (const restart of [false, true]) {
+  if (restart && stop === "retire") continue;
+  test(`each output separately never rises after a withdrawal: Apply recovery stopped at ${stop}${restart ? ", resumed by a fresh engine" : ""}`, (t) => {
+    const ctx = interruptedApply(t, (homes, engine) => {
+      fs.mkdirSync(homes.grok, { recursive: true });
+      engine.off("Work");
+      engine.on("Work");
+    });
+    const { homes, engine, plugin, id, pending, block } = ctx;
+    const watch = observer(homes, plugin, [id]);
+    watch.sample();
+    engine.denyPart(id);
+    watch.sample();
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+      watch.sample();
+    });
+    block.retire = false;
+    block.history = false;
+    let again = engine;
+    if (stop === "put") {
+      block.put = true;
+      assert.throws(() => engine.createProfile("Other"), /stopped before the saved tree was put back/);
+      block.put = false;
+      if (restart) {
+        fs.mkdirSync(path.join(homes.packdeck, "generated"), { recursive: true });
+        again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+      }
+    }
+    again.createProfile("Another");
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(pending), false);
+    assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+    assertRebuiltGrokCopy(watch, plugin);
+  });
+}
+
+// Intent: the finishing order the model walks through a restart: the withdrawal is recorded, its ledger write is refused, a fresh
+// engine starts, and its recovery writes the ledger, rebuilds and copies. The journal at the restart is what keeps the withdrawal,
+// the one place the lost-record counterexample (a restart that forgets it) differs.
+test("each output separately never rises after a withdrawal: recorded, ledger write owed, a fresh engine finishes it", (t) => {
+  const { homes, engine, plugin, id, pending, block } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const watch = observer(homes, plugin, [id]);
+  watch.sample();
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const refuse = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (refuse.ledger && String(to) === ledger) throw new Error("could not write approvals.json");
+    (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  try { engine.denyPart(id); } catch { /* the ledger write is refused; the withdrawal is recorded first */ }
+  watch.sample();
+  const held = JSON.parse(fs.readFileSync(pending, "utf8"));
+  const owed = [held.revoked?.ids, ...held.steps.map((step: { withdrawn?: string[] }) => step.withdrawn)].flat().filter(Boolean);
+  assert.ok(owed.includes(id), "the journal holds the withdrawal");
+  assert.ok(fs.readFileSync(ledger, "utf8").includes(id), "the ledger write is still owed");
+  refuse.ledger = false;
+  block.retire = false;
+  block.history = false;
+  // A first fresh engine stops before the saved tree is put back, so the withdrawal must survive a second restart as well.
+  block.put = true;
+  const first = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  assert.throws(() => first.createProfile("Other"), /stopped before the saved tree was put back/);
+  watch.sample();
+  block.put = false;
+  fs.mkdirSync(path.join(homes.packdeck, "generated"), { recursive: true });
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  watch.sample();
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+  assertRebuiltGrokCopy(watch, plugin);
+});
+
+// Intent: the same rule through a real Undo whose History write refuses late, then a Parts deny, a fresh engine and a retry.
+test("each output separately never rises after a withdrawal: a real Undo refused late, then recovered by a fresh engine", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  fs.mkdirSync(homes.grok, { recursive: true });
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  engine.off("Work");
+  engine.on("Work");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const second = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const watch = observer(homes, plugin, [id]);
+  watch.sample();
+  const rename = fs.renameSync;
+  const generated = path.join(homes.packdeck, "generated");
+  const block = { history: true, retire: true };
+  let withdrawnAt: number | undefined;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /plugin-history|\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    // The withdrawal counts from the journal save that makes it durable, inside the deny, not from where the call returns.
+    if (withdrawnAt === undefined && String(to) === pending) {
+      const held = JSON.parse(fs.readFileSync(pending, "utf8")) as { steps: { withdrawn?: unknown }[]; revoked?: unknown };
+      if (held.revoked !== undefined || held.steps.some((step) => step.withdrawn !== undefined)) withdrawnAt = watch.series.ledger.length;
+    }
+    watch.sample();
+  });
+  assert.throws(() => engine.plugins.undo(second.id), /could not save History|recovery/);
+  watch.sample();
+  assert.ok(fs.existsSync(pending), "the refused Undo left its recovery pending");
+  try { engine.denyPart(id); } catch { /* recovery stops at the blocked move; the withdrawal is recorded */ }
+  watch.sample();
+  assert.notEqual(withdrawnAt, undefined, "the journal held the withdrawal");
+  assert.throws(() => engine.createProfile("Probe"), /could not put back the generated tree|recovery/);
+  watch.sample();
+  block.history = false;
+  block.retire = false;
+  watch.sample();
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  // A write that leaves profiles alone finishes the recovery, so the refused set is still the newest.
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.cpSync(toolkit, other, { recursive: true });
+  fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  again.add(other);
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"], withdrawnAt!);
+  // The set the refused Undo was reverting left the profile enabled, so Grok Build ends with the rebuilt plugin.
+  assertRebuiltGrokCopy(watch, plugin);
+  // The History entry the refused Undo left is still usable: the retry reverts that same set with its owned Grok copy.
+  assert.equal(again.plugins.undo(second.id).id, second.id);
+});
+
+// Intent: History follows the saved copy a refused Undo returned only while it is the tree and folder checked before the move
+// ("derive rebound values from checked writes, not a rescan"): a stop after the return rename, then a file added to the returned
+// copy, leaves History without that copy, so Undo of the set refuses and the added file stays.
+for (const edit of [false, true]) {
+  test(`a returned Undo copy ${edit ? "that gained a file after the stop is not adopted by History" : "left as it was is adopted by History"}`, (t) => {
+    const { homes, engine, plugin, notes } = withRunner(t, () => {});
+    fs.mkdirSync(homes.grok, { recursive: true });
+    const id = notes().id;
+    engine.allowPart(id, notes().hash);
+    engine.off("Work");
+    engine.on("Work");
+    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+    const second = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+    const history = path.join(homes.packdeck, "plugin-history.json");
+    const pending = path.join(homes.packdeck, ".plugin-write.json");
+    const generated = path.join(homes.packdeck, "generated");
+    const rename = fs.renameSync;
+    const block = { history: true, retire: true, stop: false };
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (block.history && String(to) === history) throw new Error("could not save History");
+      if (block.retire && String(from) === generated && /plugin-history|\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+      (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+      watch.sample();
+      if (block.stop && String(from) === generated && /plugin-history/.test(String(to))) throw new Error("stopped after the saved copy was returned");
+    });
+    const watch = observer(homes, plugin, [id], { [id]: "notes" });
+    watch.sample();
+    assert.throws(() => engine.plugins.undo(second.id), /could not save History|recovery/);
+    // The refused Undo's own moves come before the withdrawal; every sample from the deny on is judged.
+    const withdrawnAt = watch.series.ledger.length;
+    try { engine.denyPart(id); } catch { /* recovery stops at the blocked move; the withdrawal is recorded */ }
+    watch.sample();
+    // The first recovery run is refused before it moves the copy; the next moves it back and stops right after the rename.
+    assert.throws(() => engine.createProfile("Probe"), /could not put back the generated tree|recovery/);
+    block.retire = false;
+    block.stop = true;
+    assert.throws(() => engine.createProfile("Again"), /stopped after the saved copy was returned/);
+    block.stop = false;
+    const journal = JSON.parse(fs.readFileSync(pending, "utf8"));
+    const returned = journal.returned?.[0]?.returnTo as string | undefined;
+    assert.ok(returned && fs.existsSync(returned), "the saved copy is back in History's folder");
+    const added = path.join(returned, "marketplace", "added-after-stop.txt");
+    if (edit) fs.writeFileSync(added, "mine\n");
+    block.history = false;
+    const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+    t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+    fs.cpSync(toolkit, other, { recursive: true });
+    fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+    const manifest = path.join(other, ".claude-plugin", "plugin.json");
+    fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+    again.add(other);
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(pending), false, "the recovery finished");
+    watch.sample();
+    // Whether or not the returned copy is adopted, no output has the withdrawn part again once the deny made it durable.
+    assertOnlyFalls(watch.each[id]!, ["ledger", "generated", "grok"], withdrawnAt);
+    if (edit) {
+      assert.throws(() => again.plugins.undo(second.id), /changed|outside|no longer|could not|refus/);
+      assert.equal(fs.readFileSync(added, "utf8"), "mine\n", "the added file is still there");
+    } else assert.equal(again.plugins.undo(second.id).id, second.id);
+  });
+}
+
+// Intent: Restore takes back every yes while a recovery is pending, and the recovery that follows never makes a part reachable.
+test("each output separately never rises after a withdrawal: Restore with a recovery pending, then a retry", (t) => {
+  const { homes, engine, plugin, id, pending, block } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const watch = observer(homes, plugin, [id]);
+  watch.sample();
+  const renameDuring = fs.renameSync;
+  const during = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (renameDuring as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  engine.restore();
+  watch.sample();
+  during.mock.restore();
+  // The Restore boundary: it takes every yes back, so the ledger no longer holds the part before the recovery that follows runs.
+  assert.equal(watch.series.ledger.at(-1), false, "Restore took the yes back");
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+});
+
+// Intent: two denials of yeses found only in the interrupted set's saved ledger are both kept, and a retry restores neither.
+test("two Parts denials of yeses held only by an interrupted set are both honoured on retry", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const parts = engine.parts() as (Part & { id: string; hash: string })[];
+  const second = parts.find((part) => part.label === "tool server docs")!;
+  engine.allowPart(second.id, second.hash);
+  const first = notes();
+  engine.allowPart(first.id, first.hash);
+  // Both yeses reach the generated plugin and the owned Grok Build copy before the interrupted set, so each starts in all three.
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.off("Work");
+  engine.on("Work");
+  const watch = observer(homes, plugin, [first.id, second.id], { [first.id]: "notes", [second.id]: "docs" });
+  watch.sample();
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true, any: false };
+  // Every journal save is read as it is made, so the ids owed together are seen before any recovery step that follows.
+  const saves: string[][] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === path.join(homes.packdeck, ".plugin-write.json")) {
+      const saved = JSON.parse(fs.readFileSync(String(from), "utf8"));
+      saves.push([saved.revoked?.ids, ...saved.steps.map((step: { withdrawn?: string[] }) => step.withdrawn)].flat().filter(Boolean));
+    }
+    if (block.any && String(to) === ledger) throw new Error("could not write approvals.json");
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    const result = rename(from, to);
+    watch.sample();
+    return result;
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(first.id);
+  const held = JSON.parse(fs.readFileSync(path.join(homes.packdeck, ".plugin-write.json"), "utf8"));
+  assert.deepEqual([held.revoked?.ids, ...held.steps.map((step: { withdrawn?: string[] }) => step.withdrawn)].flat().filter(Boolean), [first.id], "the first withdrawal is owed while the record is held");
+  // The ledger can no longer be written, so recovery stays pending while the second withdrawal is recorded beside the first.
+  block.any = true;
+  try { engine.denyPart(second.id); } catch { /* the approvals list could not be written; the withdrawal is still recorded */ }
+  block.any = false;
+  assert.ok(saves.some((owed) => owed.includes(first.id) && owed.includes(second.id)), `one journal save owes both withdrawals: ${JSON.stringify(saves)}`);
+  block.ledger = false;
+  watch.sample();
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Other");
+  watch.sample();
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false);
+  // Each yes falls in the ledger, the generated plugin and the owned Grok Build copy separately, and the retry rebuilt the copy.
+  assertEachFalls(watch);
+  assertRebuiltGrokCopy(watch, plugin);
+});
+
+// Intent: a ledger Packdeck cannot verify is never rewritten by recovery; its exact bytes and the owed withdrawal stay, and the
+// refusal publishes nothing: the generated plugin and the owned Grok Build copy keep their bytes and never gain the part.
+test("a recovery leaves an unverifiable approval list byte for byte and keeps the withdrawal owed", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  engine.off("Work");
+  engine.on("Work");
+  const watch = observer(homes, plugin, [id], { [id]: "notes" });
+  watch.sample();
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    const result = rename(from, to);
+    watch.sample();
+    return result;
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  const damaged = '{"version":1,"approvals":[{"id":7}]}\n';
+  fs.writeFileSync(ledger, damaged);
+  const outputs = () => [writeDigest(plugin), writeDigest(watch.folder)];
+  const before = outputs();
+  watch.sample();
+  block.ledger = false;
+  try { engine.denyPart(id); } catch { /* the damaged list refuses to be changed; the withdrawal is still recorded */ }
+  watch.sample();
+  assert.throws(() => engine.createProfile("Other"), /cannot be read as a list of yeses/, "recovery reached the ledger check and refused there");
+  watch.sample();
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(ledger, "utf8"), damaged, "the unverifiable list is untouched");
+  assert.deepEqual(outputs(), before, "the generated plugin and the Grok Build copy are as they were");
+  // Judged over every sample taken since the part was approved, so the refusal's own boundary cannot be dropped from the tail.
+  assertNeverRises(watch.each[id]!, ["ledger", "generated", "grok"]);
+  const record = JSON.parse(fs.readFileSync(path.join(homes.packdeck, ".plugin-write.json"), "utf8"));
+  const owed = [record.revoked?.ids, ...record.steps.map((step: { withdrawn?: string[] }) => step.withdrawn)].flat().filter(Boolean);
+  assert.deepEqual([...new Set(owed)], [id], "the withdrawal of exactly this yes stays owed");
+});
+
+// Intent: a denial of an id no ledger holds withdraws nothing ("leave an unknown ID untouched"): through the real engine the
+// journal, the ledger, the generated plugin and the owned Grok Build copy keep their bytes, and the interrupted Apply the record
+// belongs to still rolls back on retry, which is what tells that no-op apart from a completed withdrawal.
+test("denying an unknown id through the engine changes none of the ledger, the generated plugin, the Grok Build copy or the journal", (t) => {
+  const { homes, engine, plugin, id, pending, block } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const watch = observer(homes, plugin, [id], { [id]: "notes" });
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const result = rename(from, to);
+    watch.sample();
+    return result;
+  });
+  watch.sample();
+  const state = () => [fs.readFileSync(pending, "utf8"), fs.readFileSync(ledger, "utf8"), writeDigest(plugin), writeDigest(watch.folder)];
+  const before = state();
+  assert.throws(() => engine.denyPart("notes-that-no-ledger-holds"), /not|unknown|no yes|nothing/i);
+  assert.deepEqual(state(), before, "journal, ledger, generated plugin and Grok copy are untouched");
+  block.retire = false;
+  block.history = false;
+  engine.createProfile("Other");
+  watch.sample();
+  t.mock.restoreAll();
+  // A completed retry rolls the refused set back with the yes still on record, so the part is reachable again in every output.
+  assert.equal(fs.existsSync(pending), false, "the retry cleared the record");
+  assert.equal(watch.each[id]!.ledger.at(-1), true, "the yes is still in the ledger");
+  assert.equal(watch.each[id]!.generated.at(-1), true, "and in the generated plugin");
+  assert.equal(watch.each[id]!.grok.at(-1), true, "and in the Grok Build copy");
 });

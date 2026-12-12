@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { count, installedPackInfo, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
-import { useKeepShown, usePanel } from "./panel-state"
+import { useKeepShown, usePanel, viewOn } from "./panel-state"
 import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows } from "./parts"
 
 function ProfileForm() {
@@ -226,13 +226,13 @@ export function Profiles() {
               <EmptyMedia variant="icon" className="size-10 bg-brand-soft text-brand-foreground"><LibraryIcon className="size-5" /></EmptyMedia>
               <EmptyTitle className="text-base font-semibold">No packs or skills in this profile yet.</EmptyTitle>
               <EmptyDescription>
-                {packs.length ? "Choose a whole pack or pick individual skills from your library." : "Scan your agents’ skill folders or add a pack from a link or folder."}
+                {packs.length ? "Choose a whole pack or pick individual skills from your library." : viewOn(state.data, "studio") ? "Scan your agents’ skill folders or add a pack from a link or folder." : "Scan your agents’ skill folders, or switch AI Studio on in Plugins to add a pack."}
               </EmptyDescription>
             </EmptyHeader>
             {packs.length ? addSkills : (
               <EmptyContent className="flex-row flex-wrap justify-center">
                 <Button variant="brand" disabled={busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
-                <Button variant="outline" disabled={busy} onClick={actions.startAdd}><LinkIcon />Add pack</Button>
+                {viewOn(state.data, "studio") ? <Button variant="outline" disabled={busy} onClick={actions.startAdd}><LinkIcon />Add pack</Button> : null}
               </EmptyContent>
             )}
           </Empty>

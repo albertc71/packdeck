@@ -50,9 +50,12 @@ export type Snapshot = {
   singleSkillSwitch?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
+  withdrawBeforeRemoval?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
   grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
+  // Ids of the plugins switched off in the plugin list, so the panel hides a view or an agent that is off.
+  pluginsOff?: string[]
 }
 export type Reload = { agent: string; step: string }
 
@@ -98,6 +101,8 @@ export const HARNESS_LABELS: Record<HarnessId, string> = {
 declare global {
   interface Window {
     packdeckRequest: (name: string, input?: unknown) => Promise<any>
+    packdeckNotes?: () => string[]
+    packdeckRequestWithNotes?: (name: string, input?: unknown) => Promise<{ ok: boolean; value?: any; message?: string; notes: string[] }>
     packdeckZoom?: {
       get: () => Promise<number>
       set: (action: "in" | "out" | "reset") => Promise<number>

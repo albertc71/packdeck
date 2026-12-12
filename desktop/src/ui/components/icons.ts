@@ -16,6 +16,7 @@ export {
   ListIcon,
   LockIcon,
   PlusIcon,
+  PuzzleIcon,
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
@@ -27,5 +28,6 @@ export {
   TagIcon,
   Trash2Icon,
   TriangleAlertIcon,
+  Undo2Icon,
   XIcon,
 } from "lucide-react"
