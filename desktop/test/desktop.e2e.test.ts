@@ -19,7 +19,6 @@ import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
-import { EFFECTS, GROK_EFFECT } from "../../src/apply.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
@@ -687,7 +686,12 @@ test("with a short inherited PATH the app finds git and agent commands through t
   // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
   const chips = await page.locator("#messages .notice.info .chip").evaluateAll((items) =>
     items.map((chip) => `${chip.firstChild?.textContent}: ${chip.getAttribute("title")}`));
-  assert.deepEqual(chips, [...EFFECTS, GROK_EFFECT]);
+  assert.deepEqual(chips, [
+    "Claude Code: run /reload-plugins",
+    "Codex: start a new session",
+    "Antigravity: start a new conversation",
+    "Grok Build: start a new session",
+  ]);
   assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
@@ -1551,9 +1555,11 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
 // Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
 // app never starts the person's own. Each answers as test/claude-stand-in.ts and test/agy-stand-in.mjs describe; the
 // Claude Code stand-in reads CLAUDE_STAND_IN from tools/claude.env on every run, so a test changes how it answers
-// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder. On Windows Packdeck
-// starts only claude.exe and agy.exe, so stand-in-program.cs is built with the .NET Framework compiler and copied
-// under both names, and LOCALAPPDATA moves so Antigravity's own install folder is not searched first.
+// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder, and HOME moves to the
+// scratch folder with agy also in its .local/bin, since Packdeck looks for agy there, then in /opt/homebrew/bin and
+// /usr/local/bin, before PATH. On Windows Packdeck starts only claude.exe and agy.exe, so stand-in-program.cs is built
+// with the .NET Framework compiler and copied under both names, and LOCALAPPDATA moves so Antigravity's own install
+// folder is not searched first.
 function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools, { recursive: true });
@@ -1583,6 +1589,10 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
       fs.writeFileSync(path.join(tools, name), `#!/bin/sh\nset -a\n. ${quote(path.join(tools, `${name}.env`))}\nset +a\nexec ${command.map(quote).join(" ")} "$@"\n`, { mode: 0o755 });
     }
     fs.writeFileSync(path.join(tools, "agy.env"), "");
+    const bin = path.join(root, ".local", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.symlinkSync(path.join(tools, "agy"), path.join(bin, "agy"));
+    env.HOME = root;
   }
   return {
     record,
