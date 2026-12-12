@@ -17,10 +17,6 @@ const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
-  // An option is read only as its own argument, so one written --source=code:name would be passed over and the
-  // link fetched without the parser.
-  const attached = rest.map((arg) => /^(--(?:source|destination|route))=/.exec(arg)?.[1]).find(Boolean);
-  if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
   if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
@@ -43,13 +39,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "stage" && rest[0] === "import") {
     const link = required(rest[1], "import needs a public https link or owner/repo");
     const running = (id: string) => console.error(`draft ${id} is running`);
-    if (!rest.includes("--source")) {
-      if (rest.includes("--destination")) throw new PackdeckError("--destination goes with --source");
+    const given = options(rest);
+    if (!given.has("--source")) {
+      if (given.has("--destination")) throw new PackdeckError("--destination goes with --source");
       emit(await engine.stageImport(link, running, flag(rest, "--entry")));
       return;
     }
-    const parser = required(flag(rest, "--source"), "--source needs a code:name");
-    const destination = flag(rest, "--destination");
+    const parser = required(given.get("--source"), "--source needs a code:name");
+    const destination = given.get("--destination");
     if (destination === undefined) {
       // Shown first; nothing is fetched until the same link is given again with this destination.
       const choice = await engine.sourceChoice(link, parser);
@@ -81,9 +78,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "request") {
     const id = required(rest[0], "request needs a draft id");
+    const given = options(rest);
     const { text, fix, review } = requestOptions(rest);
     const request = engine.draftRequest(id, text, { fix, review });
-    const route = rest.includes("--route") ? required(flag(rest, "--route"), "--route needs a code:name") : undefined;
+    const route = given.has("--route") ? required(given.get("--route"), "--route needs a code:name") : undefined;
     const chosen = route === undefined ? undefined : await engine.routeChoice(id, { route, text, fix, review });
     if (chosen && chosen.request !== (request as { sha256?: string }).sha256) throw new PackdeckError("the request changed while the route chose; run packdeck request again");
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
@@ -203,12 +201,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "send") {
     const id = required(rest[0], "send needs a draft id");
+    const given = options(rest);
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      ...(rest.includes("--route")
-        ? { route: required(flag(rest, "--route"), "--route needs a code:name"), destination: required(flag(rest, "--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: flag(rest, "--agent") }
-        : { agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: flag(rest, "--destination") }),
+      ...(given.has("--route")
+        ? { route: required(given.get("--route"), "--route needs a code:name"), destination: required(given.get("--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: flag(rest, "--agent") }
+        : { agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: given.get("--destination") }),
       sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
       ...requestOptions(rest),
@@ -595,6 +594,24 @@ function requestOptions(argv: string[]): { text?: string; fix: boolean; review?:
   const review = flag(argv, "--review");
   if (argv.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
   return { text: flag(argv, "--text"), fix: argv.includes("--fix"), review: review as "security" | "compatibility" | undefined };
+}
+
+// The options of stage import, request and send that take the argument after them.
+const VALUED = new Set(["--agent", "--destination", "--entry", "--model", "--request", "--review", "--route", "--source", "--text"]);
+
+// Read by position, so a value that looks like an option, such as a --text of --route, stays a value. A code
+// plugin's option written --source=code:name would be passed over, and the link fetched without the parser, so
+// that spelling is refused.
+function options(argv: string[]): Map<string, string | undefined> {
+  const given = new Map<string, string | undefined>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const attached = /^(--(?:source|destination|route))=/.exec(argv[index])?.[1];
+    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    if (!VALUED.has(argv[index])) continue;
+    given.set(argv[index], argv[index + 1]);
+    index += 1;
+  }
+  return given;
 }
 
 function flags(argv: string[], name: string): string[] {
