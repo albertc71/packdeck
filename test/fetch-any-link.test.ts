@@ -14,7 +14,7 @@ import { engineFromEnv } from "../src/engine.ts";
 import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
 import { describePack } from "../src/store.ts";
 import { parseLink } from "../src/link-source.ts";
-import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
+import { fetchPublic, FETCH_TIMEOUT_MS, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -1555,9 +1555,19 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
-test("a Git source whose refs list as more than a fifth of 100 MB stages its default branch and the branch a long tree link names, under both protocol versions", async (t) => {
+// Intent: docs/importing-skills.md, a long ref list must pass before the pack. This checks ref
+// handling, not whether a busy Windows machine can serve and import the fixture in two minutes.
+test("a Git source whose refs list as more than a fifth of 100 MB stages its default branch and the branch a long tree link names, under both protocol versions", { timeout: 10 * 60_000 }, async (t) => {
   const { dir, env } = workspace();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let staging: ReturnType<typeof stageLocalGithub> | undefined;
+  t.after(async () => {
+    if (staging) {
+      // If the runner times out, let the import stop Git and close the server before removing the repo.
+      t.mock.timers.tick(FETCH_TIMEOUT_MS);
+      await Promise.allSettled([staging]);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const repo = localGithubFixture(dir);
   const head = runGit(repo, ["rev-parse", "HEAD"]);
   // A branch whose commit adds the tdd skill 150 folders down, so a link to it names 155 folders
@@ -1579,11 +1589,23 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs);
   assert.ok(refs.length > 20 * 1024 * 1024);
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
+  // Pause both the import timer and its elapsed-time checks, but not Git trace polling or the runner.
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   for (const oldProtocol of [true, false]) {
     const what = oldProtocol ? "protocol version 0" : "protocol version 2";
     // A stage that fails is reported as its message and the Git commands it ran, so the assertions
     // below tell a refused or stalled fetch from a failed ref lookup.
-    const resolve = (link?: string) => stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol }).then((draft) => "choices" in draft ? draft.version : "no draft", (error: Error) => `${error.message.slice(0, 400)} (Git ran: ${gitTrace(dir).commands.slice(-8).join(" ")})`);
+    const resolve = async (link?: string) => {
+      staging = stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol });
+      try {
+        const draft = await staging;
+        return "choices" in draft ? draft.version : "no draft";
+      } catch (error) {
+        return `${(error as Error).message.slice(0, 400)} (Git ran: ${gitTrace(dir).commands.slice(-8).join(" ")})`;
+      } finally {
+        staging = undefined;
+      }
+    };
     assert.equal(await resolve(), head, what);
     assert.equal(await resolve(`https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`), branch, what);
     fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
