@@ -390,12 +390,13 @@ export function openEngine(options: EngineOptions) {
   const pluginLibrary = (): Library => {
     const quarantine = loadQuarantine(options.home);
     const switches = loadSwitches(options.home);
+    const packs = loadPacks(options.home);
+    const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
-      homes: baseHomes, held: quarantine,
-      packs: loadPacks(options.home),
+      packs,
       profiles: loadProfiles(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
-      switched: new Set(switches.map((item) => item.packId)),
+      switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
@@ -420,6 +421,7 @@ export function openEngine(options: EngineOptions) {
         if (op.op === "add") add(path.join(options.home, "drafts", op.draft!));
         else {
           add(path.join(options.home, "approvals.json"), { undo: false });
+          if (loadSwitches(options.home).some((item) => item.packId === packId)) add(path.join(options.home, "switches.json"));
           for (const entry of quarantine.filter((item) => item.packId === packId)) {
             add(path.join(options.home, "disabled", "manifest.json"));
             add(entry.originalPath, { allowsLink: entry.isSymlink });
@@ -572,12 +574,12 @@ export function openEngine(options: EngineOptions) {
       if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
       return stageBuild(options.home, text, chosen, kind, made);
     },
-    // Improve and Fork: a build draft that is a copy of an existing skill, found among the installed skills first and
-    // then the library's packs. The original is only read.
+    // Resolve the exact catalog key without running the link-following installed scan.
     stageImprove(input: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {
-      const installed = engine.installed().find((item) => item.packId === input.pack && (input.relativePath ? item.relativePath === input.relativePath : item.name === input.skill));
-      const found = installed ?? findSkill(options.home, input.pack, input.skill, input.relativePath);
-      return stageImprove(options.home, { directory: found.directory, name: found.name, pack: input.pack }, input.mode, input.name);
+      const relative = input.relativePath ?? (input.pack.startsWith("installed:") ? undefined : findSkill(options.home, input.pack, input.skill).relativePath);
+      const found = catalog().resolve(`${input.pack}:${relative ?? input.skill}`);
+      if (!found?.boundary) throw new PackdeckError("a copy must carry every file of the skill; choose a plain skill folder again");
+      return stageImprove(options.home, { directory: found.directory, boundary: found.boundary, name: input.skill, pack: input.pack }, input.mode, input.name);
     },
     improveDiff(id: string, hash?: string) {
       return improveDiff(options.home, id, hash);
@@ -719,7 +721,7 @@ export function openEngine(options: EngineOptions) {
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
       for (const pick of picks) {
-        if (!pick || typeof pick.key !== "string" || !reviewed.has(pick.key)) throw new PackdeckError("a picked skill is not in the request that was reviewed");
+        if (!pick || typeof pick.key !== "string" || pick.key.trim() !== pick.key || !reviewed.has(pick.key)) throw new PackdeckError("a picked skill is not in the request that was reviewed");
         if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens");
         merged.set(pick.key, [...(merged.get(pick.key) ?? []), ...pick.add]);
       }
@@ -1446,7 +1448,7 @@ export function openEngine(options: EngineOptions) {
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
-      if (!k) throw new PackdeckError("invalid skill key");
+      if (!k || k !== key) throw new PackdeckError("invalid skill key");
       if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
       const current = loadTags(options.home);
       const normalized = normalizeTags(tags);
@@ -1458,7 +1460,8 @@ export function openEngine(options: EngineOptions) {
     },
     batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
       if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
-      const uniqueKeys = [...new Set(keys.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean))];
+      if (keys.some((key) => typeof key !== "string" || !key || key.trim() !== key)) throw new PackdeckError("invalid skill key");
+      const uniqueKeys = [...new Set(keys)];
       if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
       const current = loadTags(options.home);
       if (ops.set !== undefined) {

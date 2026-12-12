@@ -3,7 +3,8 @@ import type { State } from "./panel-state"
 export type OrganizerGroup = { keys: string[]; why: string }
 export type OrganizerReply = { tags: Array<{ key: string; add: string[] }>; duplicates: OrganizerGroup[]; drift: OrganizerGroup[] }
 export type OrganizerRequest = { sha256: string; snapshot: string; bytes: number; skills: number; omitted: number; unaudited: number; incompleteRoots: string[]; total: number; page: number; pages: number; reply: OrganizerReply | null; replyWarning?: string; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; audit: { duplicates: OrganizerGroup[]; drift: OrganizerGroup[] } }
-export type OrganizerSelections = Record<string, { reply: string; picked: string[] }>
+export type TagPick = { key: string; tag: string }
+export type OrganizerSelections = Record<string, { reply: string; picked: TagPick[] }>
 
 type Batch = Pick<OrganizerRequest, "sha256" | "snapshot" | "page">
 export const organizerBatch = ({ sha256, snapshot, page }: Batch) => `${page}:${snapshot}:${sha256}`
@@ -12,7 +13,7 @@ export function receivedOrganizerReply(selections: OrganizerSelections, shown: O
   const { [organizerBatch(shown)]: remembered, ...remaining } = selections
   const current = { ...shown, reply, replyWarning: undefined }
   if (remembered?.reply === JSON.stringify(reply)) return { organizer: { shown: current, reply, picked: remembered.picked }, organizerSelections: selections }
-  const picked = reply.tags.flatMap((t) => t.add.map((tag) => `${t.key}\n${tag}`))
+  const picked = reply.tags.flatMap((t) => t.add.map((tag) => ({ key: t.key, tag })))
   return { organizer: { shown: current, reply, picked }, organizerSelections: remaining }
 }
 

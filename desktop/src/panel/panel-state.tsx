@@ -7,7 +7,7 @@ import { flushSync } from "react-dom"
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
-import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections } from "./organizer-review"
+import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
@@ -76,7 +76,7 @@ export type State = {
   copyFailed: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork" } | null
   // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
   // finishes meanwhile still lands.
-  organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: string[] } | null
+  organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: TagPick[] } | null
   organizerSelections: OrganizerSelections
   ask: AskState
   routeHistory: RouteUse[] | null
@@ -86,7 +86,7 @@ export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?:
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type RouteUse = { at: number; route: string }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
-export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+export type AskRequest = { sha256: string; bytes: number; history: number; dropped: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }

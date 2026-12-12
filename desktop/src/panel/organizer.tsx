@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { organizerBatch, receivedOrganizerReply, type OrganizerReply, type OrganizerRequest } from "./organizer-review"
+import { organizerBatch, receivedOrganizerReply, type TagPick, type OrganizerReply, type OrganizerRequest } from "./organizer-review"
 import { usePanel } from "./panel-state"
 import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
@@ -27,7 +27,7 @@ export function Organizer() {
   const shown = state.organizer?.shown ?? null
   const reply = state.organizer?.reply ?? null
   const picked = state.organizer?.picked ?? []
-  const setPicked = (next: string[]) => set((s) => {
+  const setPicked = (next: TagPick[]) => set((s) => {
     if (!s.organizer?.reply) return {}
     return { organizer: { ...s.organizer, picked: next }, organizerSelections: { ...s.organizerSelections, [organizerBatch(s.organizer.shown)]: { reply: JSON.stringify(s.organizer.reply), picked: next } } }
   })
@@ -61,7 +61,7 @@ export function Organizer() {
   })
   const apply = () => void run(async () => {
     const byKey = new Map<string, string[]>()
-    for (const item of picked) { const [key, tag] = item.split("\n"); byKey.set(key, [...(byKey.get(key) ?? []), tag]) }
+    for (const { key, tag } of picked) byKey.set(key, [...(byKey.get(key) ?? []), tag])
     const result = await request("packdeck.organize.apply", { picks: [...byKey].map(([key, add]) => ({ key, add })), request: shown!.sha256, snapshot: shown!.snapshot, page: shown!.page }).catch(stale)
     // The tags changed the library's request, so it is read again before another review.
     set({ organizer: null })
@@ -132,10 +132,10 @@ export function Organizer() {
                   <div key={t.key} className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-mono text-[11px]">{t.key}</span>
                     {t.add.map((tag) => {
-                      const id = `${t.key}\n${tag}`
+                      const choice = picked.find((p) => p.key === t.key && p.tag === tag)
                       return (
                         <label key={tag} className="flex items-center gap-1.5">
-                          <Checkbox aria-label={`Add ${tag} to ${t.key}`} checked={picked.includes(id)} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => setPicked(on ? [...picked, id] : picked.filter((p) => p !== id))} />{tag}
+                          <Checkbox aria-label={`Add ${tag} to ${t.key}`} checked={Boolean(choice)} disabled={state.busy || Boolean(sending)} onCheckedChange={(on) => setPicked(on ? [...picked, { key: t.key, tag }] : picked.filter((p) => p !== choice))} />{tag}
                         </label>
                       )
                     })}

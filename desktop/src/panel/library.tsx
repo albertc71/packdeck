@@ -110,7 +110,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   }, [p.id, p.libraryOnly, skills, generation, wantMany])
   const memberNames = new Set(target ? memberSkills(target).map((s) => s.name) : [])
   const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
-  const switched = state.data?.switches.some((s) => s.packId === p.id)
+  const switched = state.data?.switches.some((s) => s.packId === p.id && !p.disabledOnSave?.includes(s.name))
   let add: React.ReactNode
   if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>

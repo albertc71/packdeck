@@ -5,7 +5,7 @@ import path from "node:path";
 import type { CheckReport } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { pluginEffects } from "./plugins.ts";
-import { readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
+import { readPlain, readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt, type PromptId } from "./prompts.ts";
 import { FILES_REPLY_LIMITS } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
@@ -476,9 +476,16 @@ export function assertNoCredential(text: string, what: string): void {
   if (credentialIn(text)) throw new PackdeckError(`${what} looks like it holds a credential, such as a token or private key; remove it first`);
 }
 
+// The BOM belongs to the saved bytes but not to the first settings key.
+function unsafeText(text: string, relative: string): string | undefined {
+  const screened = text.replace(/^\uFEFF/, "");
+  if (credentialIn(screened, relative)) return "looks like it holds a credential";
+  if (ambiguousPathIn(screened)) return `it ${AMBIGUOUS_PATH}`;
+}
+
 // Reads the chosen files under root for sharing. Only regular UTF-8 text files within the caps are shared, never
 // through a link; everything else is listed as left out with the reason.
-export function shareFiles(root: string, relatives: string[]): { shared: SharedFile[]; omitted: Omitted[] } {
+export function shareFiles(root: string, relatives: string[], verified?: { boundary: string; observed: Map<string, fs.BigIntStats> }): { shared: SharedFile[]; omitted: Omitted[] } {
   const shared: SharedFile[] = [];
   const omitted: Omitted[] = [];
   let total = 0;
@@ -490,17 +497,30 @@ export function shareFiles(root: string, relatives: string[]): { shared: SharedF
     if (credentialName(relative)) { leave("a file that holds credentials by name"); continue; }
     if (credentialIn(relative)) { leave("its path looks like it holds a credential"); continue; }
     const file = path.join(root, ...relative.split("/"));
-    let stat: fs.Stats;
-    try { stat = fs.lstatSync(file); } catch { leave("missing"); continue; }
+    const seen = verified?.observed.get(file);
+    let stat: fs.Stats | fs.BigIntStats;
+    try { stat = seen ?? fs.lstatSync(file); } catch { leave("missing"); continue; }
     if (!stat.isFile()) { leave("not a regular file"); continue; }
     if (stat.size > SHARE_LIMITS.fileBytes) { leave(`over ${SHARE_LIMITS.fileBytes} bytes`); continue; }
+    if (verified && (!seen || total + Number(seen.size) > SHARE_LIMITS.totalBytes)) { leave("over the copy size limit or not inventoried"); break; }
     let text: string;
-    try { text = decoder.decode(fs.readFileSync(file)); } catch { leave("not UTF-8 text"); continue; }
+    try {
+      const bytes = verified && seen ? readPlain(file, verified.boundary, seen, (fd) => {
+        const bytes = Buffer.alloc(Number(seen.size) + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const n = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+          if (!n) break;
+          offset += n;
+        }
+        if (offset !== Number(seen.size)) throw new Error("file size changed");
+        return bytes.subarray(0, offset);
+      }) : fs.readFileSync(file);
+      text = decoder.decode(bytes);
+    } catch { leave(verified ? "unreadable or not UTF-8 text" : "not UTF-8 text"); continue; }
     if (text.includes("\0")) { leave("not text"); continue; }
-    // The screens read the text as an editor shows it: a mark before a first-line key must not hide the key.
-    const screened = text.replace(/^\uFEFF/, "");
-    if (credentialIn(screened, relative)) { leave("looks like it holds a credential"); continue; }
-    if (ambiguousPathIn(screened)) { leave(`it ${AMBIGUOUS_PATH}`); continue; }
+    const reason = unsafeText(text, relative);
+    if (reason) { leave(reason); continue; }
     if (shared.length >= SHARE_LIMITS.files) { leave(`more than ${SHARE_LIMITS.files} files`); continue; }
     const size = Buffer.byteLength(text, "utf8");
     if (total + size > SHARE_LIMITS.totalBytes) { leave(`over ${SHARE_LIMITS.totalBytes} bytes in total`); continue; }
@@ -534,6 +554,10 @@ export async function shareSkillFiles(root: string, boundary: string, pause: () 
         if (++entries > ATTACHMENT_ENTRIES) throw new PackdeckError(`the attached skill has more than ${ATTACHMENT_ENTRIES} entries`);
         if (entry.name !== ".git") children.push(entry);
       }
+      if (parents.length && children.some((entry) => entry.name === "SKILL.md")) {
+        omitted.push({ path: maskedPath(parents.join("/")), reason: "belongs to another skill" });
+        return;
+      }
       // Give the entry point the first use of the shared byte budget, then use a stable file order on every preview.
       children.sort((a, b) => Number(b.name === "SKILL.md") - Number(a.name === "SKILL.md") || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       for (const entry of children) {
@@ -565,8 +589,8 @@ export async function shareSkillFiles(root: string, boundary: string, pause: () 
         let text: string;
         try { text = decoder.decode(buffer.subarray(0, count)); } catch { leave("not UTF-8 text"); continue; }
         if (text.includes("\0")) { leave("not text"); continue; }
-        if (credentialIn(text, relative)) { leave("looks like it holds a credential"); continue; }
-        if (ambiguousPathIn(text)) { leave(AMBIGUOUS_PATH); continue; }
+        const reason = unsafeText(text, relative);
+        if (reason) { leave(reason); continue; }
         shared.push({ path: relative, text });
       }
     } finally { dir.closeSync(); }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
+import { ambiguousPathIn, assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { readPlain, readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
@@ -146,6 +146,7 @@ export async function discoverOrganizerSkills(boundary: string, pause: () => Pro
 // A field leaves with local paths replaced first, on the whole decoded text, and only then shortened, so a path cut
 // by the limit cannot slip past the screening.
 function shown(text: string, home: string, chars: number): string {
+  if (ambiguousPathIn(text)) return "";
   return [...withoutLocalPaths(text.replace(/\s+/g, " ").trim(), home)].slice(0, chars).join("");
 }
 
@@ -271,7 +272,7 @@ const BATCH_ENTRIES = ORGANIZER_LIMITS.inventoryEntries + 1;
 type OrganizerEntry = { line: OrganizerLine; key: string; directory: string; name: string; tags: string[]; revision: string; entries: number };
 
 function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<ReturnType<typeof inventory>>): OrganizerEntry | null {
-  if (!checked?.metadata) return null;
+  if (!checked?.metadata || !skill.key || skill.key.trim() !== skill.key) return null;
   const { name, description: whole } = checked.metadata;
   try { assertNoCredential(`${name}\n${skill.tags.join("\n")}`, "the request"); } catch { return null; }
   let description = shown(whole, home, ORGANIZER_LIMITS.descriptionChars);
