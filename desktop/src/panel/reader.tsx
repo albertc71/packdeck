@@ -17,11 +17,12 @@ import {
   installedPackInfo,
   packTitle,
   skillTagKey,
+  switchedCopies,
   tagBadgeClass,
   type HarnessId,
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch } from "./parts"
+import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
@@ -107,9 +108,10 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
-  // A copy result belongs to the inspector and file it copied: a write that finishes after the file or inspector
-  // changed is not shown on the new one.
+  // A copy result belongs to the inspector and file it copied, and only the latest Copy shows one: a write that
+  // finishes after the file or inspector changed, or after a later Copy started, is not shown.
   const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; reader: typeof r; file: string } | null>(null)
+  const latestCopy = React.useRef(0)
   const copyStatus = copyResult && copyResult.reader === r && copyResult.file === state.file ? copyResult.status : "idle"
   React.useEffect(() => {
     if (copyStatus !== "copied") return
@@ -136,14 +138,17 @@ export function Reader() {
 
   const copy = async () => {
     const attempt = { reader: r, file: state.file }
-    const notice = (text: string) => set((s) => (s.reader === attempt.reader && s.file === attempt.file ? { notice: text } : {}))
+    const id = ++latestCopy.current
+    const finish = (status: "copied" | "failed") => {
+      if (id !== latestCopy.current) return
+      set((s) => (s.reader === attempt.reader && s.file === attempt.file ? { notice: status === "copied" ? "Copied" : "" } : {}))
+      setCopyResult({ ...attempt, status })
+    }
     try {
       await navigator.clipboard.writeText(state.text ?? "")
-      notice("Copied")
-      setCopyResult({ ...attempt, status: "copied" })
+      finish("copied")
     } catch {
-      notice("")
-      setCopyResult({ ...attempt, status: "failed" })
+      finish("failed")
     }
   }
 
@@ -191,9 +196,10 @@ export function Reader() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {r.draft ? null : <SharedSwitchBadge name={r.skill} copies={switchedCopies(p, r.skill)} />}
             {r.draft ? null : <PanelSwitch
               checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
-              label={`Switch ${r.skill}`}
+              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill))}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}

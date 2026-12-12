@@ -201,6 +201,20 @@ export function packSwitchState(
   }
 }
 
+const copyCounts = new WeakMap<Pack, Map<string, number>>()
+// A library skill's switch is saved by skill name in its pack, so it turns every copy of that name in the pack on or
+// off together. An installed folder switches on its own, and a library-only pack has no switch.
+export function switchedCopies(pack: Pack | undefined, name: string): number {
+  if (!pack || pack.libraryOnly || pack.id.startsWith("installed:")) return 1
+  let counts = copyCounts.get(pack)
+  if (!counts) {
+    counts = new Map()
+    for (const skill of pack.skills) counts.set(skill.name, (counts.get(skill.name) ?? 0) + 1)
+    copyCounts.set(pack, counts)
+  }
+  return counts.get(name) ?? 1
+}
+
 export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string {
   return installedPackInfo(pack)?.title ?? pack.id
 }
@@ -257,6 +271,8 @@ export type CatalogSkill = {
   isOn: boolean
   hasExternalOff: boolean
   tags: string[]
+  // How many copies the main switch turns on or off: see switchedCopies.
+  copies: number
   installed?: InstalledSkill
   pack: Pack
   skill: Skill
@@ -322,6 +338,7 @@ export function buildCatalogSkills(
       isOn,
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],
+      copies: 1,
       installed: item,
       pack,
       skill: { name: item.name, packId: item.packId, relativePath: item.relativePath, folderName: item.folderName, system: item.system, isSymlink: item.isSymlink },
@@ -360,6 +377,7 @@ export function buildCatalogSkills(
         isOn,
         hasExternalOff: false,
         tags: tagsMap[key] ?? [],
+        copies: switchedCopies(pack, skill.name),
         pack,
         skill,
       })

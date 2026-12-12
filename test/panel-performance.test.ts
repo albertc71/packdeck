@@ -68,7 +68,8 @@ test("switch lookups preserve installed overrides, duplicate names and global sw
     };
   }
   const enabled = indexSkillSwitches({
-    packs: [], profiles: [], clashes: [],
+    packs: [{ id: "other", author: "fixture", source: "other", skills: [{ name: "one", packId: "other", relativePath: "one", folderName: "one" }, { name: "two", packId: "other", relativePath: "two", folderName: "two" }] }],
+    profiles: [], clashes: [],
     installed: [installed("one", "off-packdeck"), installed("one", "on", "copy"), installed("two", "off-external"), installed("three", "quarantined")],
     switches: [
       { packId, name: "two", enabled: false },
@@ -169,44 +170,89 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
   assert.equal(cases, 2 * ownFolder.length ** 2 * renamedCopy.length ** 2);
 });
 
-// Rule: a library skill switched off for some agents shows off for each of those agents and on for every other agent,
-// unless the whole skill is switched off, and its main switch stays on while any agent still has it on. A switch saved
-// for one folder path reaches only the copy at that path; one saved without a path reaches every copy.
-test("every combination of per-agent and whole-skill switches, for the whole pack or one copy: a library skill shows off only where it was switched off", () => {
-  const packId = "example-team/everyday-skills", name = "plan-first";
+// Rule: a library skill shows off for an agent exactly when a saved switch that is off reaches it the way the engine
+// writes that agent's setting, whatever switches are on: Claude and Grok by skill name, from any pack or installed
+// folder; Codex by pack, name and copy path, where a switch without a path reaches every copy; Antigravity by the folder
+// name of any copy the switch matched. Its main switch stays on while any agent still has it on.
+test("every combination of per-agent, whole-skill, other-pack and installed switches, for every copy: a library skill shows off exactly where the engine switches it off", () => {
+  const packId = "example-team/everyday-skills", otherPack = "example-labs/review-kit", name = "plan-first";
   const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
-  const first = "skills/plan-first", second = "extra/plan-first";
+  const first = "skills/plan-first", second = "extra/plan-first", renamed = "alt/planning";
+  const packs = [
+    { id: packId, author: "example-team", source: "everyday-skills", skills: [
+      { name, packId, relativePath: first, folderName: "plan-first" },
+      { name, packId, relativePath: second, folderName: "plan-first" },
+      { name, packId, relativePath: renamed, folderName: "planning" },
+      { name: "tidy-up", packId, relativePath: "skills/tidy-up", folderName: "tidy-up" },
+    ] },
+    { id: otherPack, author: "example-labs", source: "review-kit", skills: [{ name, packId: otherPack, relativePath: "plan-first", folderName: "plan-first" }] },
+    { id: "installed:claude", author: "already on this computer", source: "claude", skills: [{ name, packId: "installed:claude", relativePath: "plan-first", folderName: "plan-first" }] },
+  ];
+  const installed: InstalledSkill = {
+    name, packId: "installed:claude", relativePath: "plan-first", key: "installed:claude:plan-first", rootId: "claude", folderName: "plan-first",
+    directory: "plan-first", author: "already on this computer", quarantined: false, harnesses: ["claude", "grok", "kimi"],
+    states: [{ harness: "claude", status: "on", canToggle: true, mode: "config" }, { harness: "grok", status: "on", canToggle: true, mode: "config" }, { harness: "kimi", status: "on", canToggle: true, mode: "quarantine" }],
+  };
   type Scope = "none" | "off" | "off-first-copy" | "on";
   const scopes: Scope[] = ["none", "off", "off-first-copy", "on"];
+  type Elsewhere = "none" | "other-pack-claude-off" | "other-pack-off" | "installed-off";
+  const elsewhere: Elsewhere[] = ["none", "other-pack-claude-off", "other-pack-off", "installed-off"];
   const record = (scope: Scope, harness?: HarnessId) => scope === "none" ? [] : [{
     packId, name, enabled: scope === "on", ...(scope === "off-first-copy" ? { relativePath: first } : {}), ...(harness ? { harness } : {}),
   }];
-  const reaches = (scope: Scope, copy: string | undefined) => scope === "off" || (scope === "off-first-copy" && copy === first);
+  const elsewhereSwitches = (other: Elsewhere) =>
+    other === "other-pack-claude-off" ? [{ packId: otherPack, name, enabled: false, harness: "claude" as const }]
+    : other === "other-pack-off" ? [{ packId: otherPack, name, enabled: false }]
+    : other === "installed-off" ? [{ packId: "installed:claude", name, enabled: false }]
+    : [];
+  const isOff = (scope: Scope) => scope === "off" || scope === "off-first-copy";
+  // Each copy checked, and the folder Antigravity knows it by. A lookup without a path stands for the pack's first copy.
+  const copies = [
+    { pack: packId, path: first, folder: "plan-first", same: first },
+    { pack: packId, path: second, folder: "plan-first", same: second },
+    { pack: packId, path: renamed, folder: "planning", same: renamed },
+    { pack: packId, path: undefined, folder: "plan-first", same: first },
+    { pack: otherPack, path: "plan-first", folder: "plan-first", same: "plan-first" },
+  ];
   let cases = 0;
   for (let combination = 0; combination < scopes.length ** agents.length; combination++)
     for (const whole of scopes)
-      for (const wholeFirst of [true, false]) {
-        cases++;
-        const states = agents.map((_, index) => scopes[Math.floor(combination / scopes.length ** index) % scopes.length]!);
-        const agentSwitches = agents.flatMap((harness, index) => record(states[index]!, harness));
-        const enabled = indexSkillSwitches({
-          packs: [], profiles: [], clashes: [], installed: [],
-          switches: [
-            { packId: "example-labs/review-kit", name, enabled: false, harness: "claude" },
-            { packId, name: "tidy-up", enabled: false },
-            ...(wholeFirst ? [...record(whole), ...agentSwitches] : [...agentSwitches, ...record(whole)]),
-          ],
-        });
-        for (const copy of [first, second, undefined]) {
-          const wholeOff = reaches(whole, copy);
-          const offFor = agents.filter((_, index) => reaches(states[index]!, copy));
-          const message = `whole ${whole}, agents ${agents.map((agent, index) => `${agent} ${states[index]}`).join(", ")}, whole switch ${wholeFirst ? "first" : "last"}, copy ${copy ?? "without a path"}`;
-          for (const harness of agents)
-            assert.equal(enabled(packId, name, harness, copy), !wholeOff && !offFor.includes(harness), `${message}: ${harness}`);
-          assert.equal(enabled(packId, name, undefined, copy), !wholeOff && offFor.length < agents.length, `${message}: main switch`);
-          assert.equal(enabled("example-labs/review-kit", name, "codex", copy), true, `${message}: another pack's switch`);
-          assert.equal(enabled(packId, "tidy-up", undefined, copy), false, `${message}: another skill's switch`);
+      for (const other of elsewhere)
+        for (const wholeFirst of [true, false]) {
+          cases++;
+          const states = agents.map((_, index) => scopes[Math.floor(combination / scopes.length ** index) % scopes.length]!);
+          const scopeOf = (agent: HarnessId) => states[agents.indexOf(agent)]!;
+          const agentSwitches = agents.flatMap((harness, index) => record(states[index]!, harness));
+          const enabled = indexSkillSwitches({
+            packs, profiles: [], clashes: [], installed: [installed],
+            switches: [
+              { packId, name: "tidy-up", enabled: false },
+              ...elsewhereSwitches(other),
+              ...(wholeFirst ? [...record(whole), ...agentSwitches] : [...agentSwitches, ...record(whole)]),
+            ],
+          });
+          // The folders Antigravity excludes: each off switch's matched copies in its own pack.
+          const excluded = new Set<string>();
+          for (const scope of [whole, scopeOf("antigravity")]) {
+            if (scope === "off") excluded.add("plan-first").add("planning");
+            if (scope === "off-first-copy") excluded.add("plan-first");
+          }
+          if (other === "other-pack-off") excluded.add("plan-first");
+          for (const copy of copies) {
+            const inPack = copy.pack === packId;
+            const codexReaches = (scope: Scope) => inPack && (scope === "off" || (scope === "off-first-copy" && copy.same === first));
+            const off: Record<string, boolean> = {
+              claude: isOff(whole) || isOff(scopeOf("claude")) || other !== "none",
+              grok: isOff(whole) || isOff(scopeOf("grok")) || other === "other-pack-off" || other === "installed-off",
+              codex: inPack ? codexReaches(whole) || codexReaches(scopeOf("codex")) : other === "other-pack-off",
+              antigravity: excluded.has(copy.folder),
+            };
+            const message = `whole ${whole}, agents ${agents.map((agent, index) => `${agent} ${states[index]}`).join(", ")}, elsewhere ${other}, whole switch ${wholeFirst ? "first" : "last"}, ${copy.pack} copy ${copy.path ?? "without a path"}`;
+            for (const harness of agents)
+              assert.equal(enabled(copy.pack, name, harness, copy.path), !off[harness], `${message}: ${harness}`);
+            assert.equal(enabled(copy.pack, name, undefined, copy.path), agents.some((agent) => !off[agent]), `${message}: main switch`);
+          }
+          assert.equal(enabled(packId, "tidy-up", undefined, "skills/tidy-up"), false, "another skill's switch");
         }
-      }
-  assert.equal(cases, scopes.length ** agents.length * scopes.length * 2);
+  assert.equal(cases, scopes.length ** agents.length * scopes.length * elsewhere.length * 2);
 });

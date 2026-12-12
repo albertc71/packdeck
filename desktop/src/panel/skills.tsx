@@ -35,7 +35,7 @@ import {
   type HarnessSkillState,
 } from "./model"
 import { useDescription, usePanel } from "./panel-state"
-import { PanelSwitch } from "./parts"
+import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 
 function QuickProfileBar() {
@@ -270,6 +270,12 @@ function BatchToolbar({
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
     .map((item) => ({ name: item.name, packId: item.packId, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const activeLibraryTargets = batchLibraryOn ? libraryTargets : []
+  // A library target names a skill, not a folder, so it also switches the copies of that name in its pack that are not
+  // selected, or not shown.
+  const targetedNames = new Set(activeLibraryTargets.map((item) => JSON.stringify([item.packId, item.name])))
+  const otherCopies = targetedNames.size
+    ? catalog.filter((item) => !item.installed && !selected.has(item.key) && targetedNames.has(JSON.stringify([item.packId, item.name]))).length
+    : 0
   const sharedFolders = activeHarness
     ? selectedItems.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === activeHarness && s.canToggle && switchesSharedFolder(s))).length
     : 0
@@ -316,6 +322,12 @@ function BatchToolbar({
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
           {`${count(sharedFolders, "selected skill")} ${sharedFolders === 1 ? "is" : "are"} in a shared folder: switching moves the folder for every agent that reads it.`}
+        </span>
+      ) : null}
+      {otherCopies ? (
+        <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
+          <TriangleAlertIcon className="size-3 shrink-0" />
+          {`Also switches ${otherCopies === 1 ? "1 copy" : `${otherCopies} copies`} not selected: library skills switch every copy with their name in their pack.`}
         </span>
       ) : null}
       {skippedLibraryCount > 0 ? (
@@ -412,12 +424,13 @@ function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
   const partial = on > 0 && on < toggleable.length
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} /> : null}
       <span className={`text-xs font-medium ${item.isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
         {!item.canToggle ? "Locked" : partial ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"}
       </span>
       <PanelSwitch
         checked={item.isOn}
-        label={`Toggle ${item.name}`}
+        label={switchLabel(`Toggle ${item.name}`, item.canToggle ? item.copies : 1)}
         disabled={busy || !item.canToggle}
         onChange={() => onToggleMaster(!item.isOn)}
       />
