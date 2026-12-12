@@ -1619,7 +1619,7 @@ test('Settings says the subscription routes are being checked until the routes c
 
 test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists each agent route', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
-  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
+  for (const [title, pressed] of [['Ask AI about your library', 'Ask'], ['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
     doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
     type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
     const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
@@ -2419,7 +2419,16 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
 });
 
 test('the Library Organizer shows the request and audit, sends it and tags only what the person leaves ticked', async t => {
-  const { requests, doc, dir, button, nav, until, sendButtons } = await studioWith(t, undefined, withReplyFile);
+  const { requests, doc, dir, button, nav, until, sendButtons } = await studioWith(t, undefined, (dir) => {
+    const claude = path.join(dir, 'claude');
+    const root = path.join(claude, 'skills');
+    // A newline in the chosen folder must not redirect its tag to the shorter sibling.
+    if (process.platform !== 'win32') for (const folder of ['tests', 'tests\nworkflow']) {
+      fs.cpSync(path.join(fixtures, 'matt', 'skills', 'tdd'), path.join(root, folder), { recursive: true });
+    }
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
+    return { ...withReplyFile(dir), homes };
+  });
   nav('studio');
   button('Organize library').click();
   button('Show request').click();
@@ -2429,13 +2438,13 @@ test('the Library Organizer shows the request and audit, sends it and tags only 
   await until('Send is offered', () => sendButtons().length);
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   const { keys, ids } = await requests['packdeck.organize.request']();
-  const key = keys[0] as string;
+  const key = process.platform === 'win32' ? keys[0] : 'installed:claude:tests\nworkflow';
   const id = Object.keys(ids).find(item => ids[item] === key)!;
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ tags: [{ id, add: ['testing', 'workflow'] }], duplicates: [], drift: [] }));
   button('Send to Claude Code').click();
   await until('the suggested tags show', () => doc.querySelector('[aria-label="Suggested tags"]'));
   assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {}, 'nothing is tagged before Apply');
-  doc.querySelector<HTMLElement>(`[aria-label="Add workflow to ${key}"]`)!.click();
+  [...doc.querySelectorAll<HTMLElement>('[aria-label]')].find((el) => el.getAttribute('aria-label') === `Add workflow to ${key}`)!.click();
   await until('Apply counts one tag', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Apply 1 tag'));
   button('Read the library again').click();
   await until('the unchanged batch keeps its checked reply and one picked tag', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Apply 1 tag' && !node.disabled));

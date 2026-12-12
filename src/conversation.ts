@@ -4,7 +4,7 @@
 // library. The library may be shared, so transcripts use this account's verified private files instead.
 import { createHash, randomUUID } from "node:crypto";
 import type { PrivateFiles } from "./accounts.ts";
-import { assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
+import { AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
@@ -45,6 +45,7 @@ export interface ConverseRequest {
   conversation: string | null;
   // How many earlier messages the request carries, and how many skills are listed.
   history: number;
+  dropped: number;
   library: number;
   shared: { path: string; bytes: number }[];
   omitted: { path: string; reason: string }[];
@@ -147,8 +148,12 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   if (id === null) await files.read([], signal);
   const kept = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !kept) throw new AskRequestChanged("no such conversation; open another conversation or start a new one");
-  const earlier = kept ? kept.messages.slice(kept.leftOut ?? 0).slice(-CONVERSATION_LIMITS.keptMessages) : [];
-  const clean = (value: string) => withoutLocalPaths(value, home);
+  const available = kept ? kept.messages.slice(kept.leftOut ?? 0) : [];
+  const earlier = available.slice(-CONVERSATION_LIMITS.keptMessages);
+  const clean = (value: string) => {
+    if (ambiguousPathIn(value)) throw new PackdeckError(`the question or its history ${AMBIGUOUS_PATH}`);
+    return withoutLocalPaths(value, home);
+  };
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
   const rows = (libraryNames ?? []).slice(0, CONVERSATION_LIMITS.libraryNames);
   const names = [...new Set(rows.map(({ line, target }) => `${clean(line)}${target ? ` [can switch off: ${target.id}]` : ""}`))].sort();
@@ -178,6 +183,7 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
     bytes: Buffer.byteLength(body, "utf8"),
     conversation: id,
     history: earlier.length,
+    dropped: available.length - earlier.length,
     library: names.length,
     shared: shared.map((file) => ({ path: label(file.path), bytes: Buffer.byteLength(file.text) })),
     omitted: omitted.map((item) => ({ ...item, path: label(item.path) })),

@@ -458,7 +458,7 @@ test("Organizer completion only reaches its current panel selection and clears n
       } else if (reply) {
         assert.equal(after.organizer?.shown.sha256, sent.sha256);
         assert.equal(after.organizer?.reply, answer);
-        assert.deepEqual(after.organizer?.picked, [`${sent.keys[0]}\ntesting`]);
+        assert.deepEqual(after.organizer?.picked, [{ key: sent.keys[0], tag: "testing" }]);
         assert.equal(after.notice, done.notice);
       } else {
         assert.equal(after.organizer, stale ? null : selection);
@@ -713,12 +713,19 @@ test("Ask previews only the attached skill and refuses a reply after its files c
   const notes = "# Running the tests\n\nRun the smallest regression test first.\n";
   fs.writeFileSync(path.join(skill.directory, "notes.md"), notes);
   fs.writeFileSync(path.join(skill.directory, ".env"), "APP_MODE=development\n");
+  fs.writeFileSync(path.join(skill.directory, "marked.properties"), "\uFEFFdb.password   marked-hunter2\n");
+  const child = path.join(skill.directory, "release");
+  fs.mkdirSync(child);
+  fs.writeFileSync(path.join(child, "SKILL.md"), "---\nname: release\ndescription: Prepare deployment.\n---\nChild deployment checklist.\n");
+  fs.writeFileSync(path.join(child, "notes.md"), "Private deployment notes.");
   const question = { conversation: null, text: "How should I follow these test notes?", library: false };
   const unattached = await engine.converseRequest(question);
   assert.doesNotMatch(unattached.prompt.text, /smallest regression test first/);
   const input = { ...question, attachment: `${pack}:${skill.relativePath ?? skill.name}` };
   const attached = await engine.converseRequest(input);
   assert.deepEqual(attached.shared.map((file) => file.path).sort(), ["SKILL.md", "notes.md"]);
+  assert.doesNotMatch(attached.prompt.text, /marked-hunter2|deployment/i);
+  assert.ok(attached.omitted.some((item) => item.path === "release"));
   assert.match(attached.prompt.text, /smallest regression test first/);
   assert.doesNotMatch(attached.prompt.text, /grill-with-docs|APP_MODE=development/);
   assert.equal(attached.sha256, sha(attached.prompt.text));
@@ -1455,4 +1462,99 @@ test("the offline audit is returned when every skill is left out of the request"
   const sendable = await organizerRequest(root, [{ ...request_row("a"), tags: [] }], 0);
   assert.equal(sendable.skills, 1);
   assert.ok(sendable.sha256 !== request.sha256 && sendable.snapshot !== request.snapshot);
+});
+
+// The Inspector copies only a plain, registered skill, never the target of a replaced ancestor.
+test("Studio copies refuse linked roots and ancestors before opening skill files", (t) => {
+  const { root, engine, installed, addPack } = workspace(t, "claude");
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const original = skillDir(engine, pack, "tdd");
+  const other = path.join(root, "other");
+  fs.renameSync(original.directory, other);
+  fs.symlinkSync(other, original.directory, "junction");
+  fs.mkdirSync(installed, { recursive: true });
+  fs.symlinkSync(path.join(here, "fixtures", "matt", "skills"), path.join(installed, "redirect"), "junction");
+  for (const mode of ["improve", "fork"] as const) {
+    for (const target of [{ pack, relativePath: original.relativePath }, { pack: "installed:claude", relativePath: "redirect/tdd" }]) {
+      assert.throws(() => engine.stageImprove({ ...target, skill: "tdd", mode }), /a copy must carry every file/);
+    }
+  }
+});
+
+// Ask, Inspector and Organizer must all use the specific selected physical folder.
+test("Studio keeps literal POSIX backslashes separate and refuses trimmed tagging aliases", { skip: process.platform === "win32" }, async (t) => {
+  const { root, installed, engine } = workspace(t, "claude");
+  const folders = ["testing/tdd", "testing\\tdd", "testing/tdd "];
+  for (const [i, folder] of folders.entries()) {
+    const directory = path.join(installed, folder);
+    fs.cpSync(path.join(here, "fixtures", "matt", "skills", "tdd"), directory, { recursive: true });
+    fs.appendFileSync(path.join(directory, "SKILL.md"), `\nTest workflow ${i}.\n`);
+  }
+  assert.deepEqual(engine.installed().map((s) => s.relativePath).sort(), [...folders].sort());
+  const key = (index: number) => `installed:claude:${folders[index]}`;
+  for (const i of [0, 1]) {
+    const request = await engine.converseRequest({ conversation: null, library: false, attachment: key(i), text: "Describe the testing workflow." });
+    assert.ok(request.prompt.text.includes(`Test workflow ${i}.`));
+    const copy = engine.stageImprove({ pack: "installed:claude", relativePath: folders[i], skill: "tdd", mode: "fork" });
+    assert.ok(engine.readDraft(copy.id, "tdd-fork/SKILL.md").text.includes(`Test workflow ${i}.`));
+  }
+  engine.setTags(key(0), ["original"]);
+  const shown = await engine.organizerRequest();
+  assert.deepEqual(shown.keys.sort(), [key(0), key(1)].sort());
+  assert.throws(() => engine.setTags(key(2), ["wrong"]), /invalid skill key/);
+  assert.throws(() => engine.batchTags([key(1), key(2)], { add: ["wrong"] }), /invalid skill key/);
+  await assert.rejects(engine.organizerApply([{ key: key(2), add: ["extra"] }], shown.sha256, 0, shown.snapshot), /not in the request/);
+  await engine.organizerApply([{ key: key(1), add: ["testing"] }], shown.sha256, 0, shown.snapshot);
+  assert.deepEqual(loadTags(path.join(root, "library")), { [key(0)]: ["original"], [key(1)]: ["testing"] });
+});
+
+// Ask and Organizer screen whole values before shortening or replacing paths.
+test("Studio withholds ambiguous private path suffixes from questions, history and both skill lists", async (t) => {
+  const { engine, installed } = workspace(t, "claude");
+  const location = "/home/user/Project Confidential Review";
+  fs.mkdirSync(installed, { recursive: true });
+  fs.writeFileSync(path.join(installed, "SKILL.md"), `---\nname: plan\ndescription: Review ${location}\n---\nReview the plan.\n`);
+  const question = { conversation: null, library: true, text: "What should I review?" };
+  const shown = await engine.converseRequest(question);
+  assert.doesNotMatch(shown.prompt.text, /Confidential/);
+  assert.doesNotMatch((await engine.organizerRequest()).prompt.text, /Confidential/);
+  await assert.rejects(engine.converseRequest({ ...question, text: `Review ${location}` }), /local path/);
+  const kept = await engine.converseReply({ ...question, sha256: shown.sha256, reply: { answer: `Review ${location}` } });
+  await assert.rejects(engine.converseRequest({ ...question, conversation: kept.id }), /local path/);
+});
+
+// The approved preview distinguishes the cap from the person's Forget choice.
+test("Studio counts only messages dropped by the Ask history cap", async (t) => {
+  const { engine } = workspace(t);
+  let conversation: string | null = null;
+  for (let i = 0; i < 11; i++) {
+    const input = { conversation, library: false, text: `Explain checklist step ${i + 1}.` };
+    const shown = await engine.converseRequest(input);
+    conversation = (await engine.converseReply({ ...input, sha256: shown.sha256, reply: { answer: "Run the checks." } })).id;
+  }
+  const preview = () => engine.converseRequest({ conversation, library: false, text: "What next?" });
+  assert.equal((await preview()).dropped, 2);
+  await engine.conversations.forget(conversation!);
+  assert.equal((await preview()).dropped, 0);
+});
+
+// Saved-copy enablement is local: Restore preserves it and Undo restores it with the removed pack.
+test("Studio copy choices survive Restore and removal Undo", (t) => {
+  const { root, engine, addPack } = workspace(t, "claude");
+  const pack = addPack(path.join(here, "fixtures", "matt"));
+  const draft = engine.stageImprove({ pack, skill: "tdd", mode: "fork" });
+  engine.confirmDraft(draft.id, { person: true, via: "app" });
+  const id = "built:tdd-fork";
+  engine.packSwitch(id, true);
+  const choices = () => JSON.parse(fs.readFileSync(path.join(root, "library", "switches.json"), "utf8"));
+  const before = choices();
+  assert.ok(before.some((item: { packId: string }) => item.packId === id));
+  engine.restore();
+  assert.deepEqual(choices(), before);
+  const set = { operations: [{ op: "remove", id: `pack:${id}` }] };
+  assert.equal(engine.plugins.check(set).ok, true);
+  engine.plugins.apply(set);
+  assert.deepEqual(choices(), []);
+  engine.plugins.undo();
+  assert.deepEqual(choices(), before);
 });

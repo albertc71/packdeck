@@ -112,7 +112,7 @@ export function Ask() {
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
             <Badge variant="secondary" className="font-mono text-[10.5px]">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
-            <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages · ${asked.library} skills listed`}</span>
+            <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages${asked.dropped ? ` · ${asked.dropped} older messages left out by the history limit` : ""} · ${asked.library} skills listed`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <SendControls message={{ ask: {}, sendable: asked.sendable }} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
                 sending={Boolean(sending)} disabled={state.busy || Boolean(refused)} onSend={(route) => void actions.sendAsk(route)} onCopy={() => void copy()} />

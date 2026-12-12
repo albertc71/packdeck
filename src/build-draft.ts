@@ -7,12 +7,12 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecyc
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
 import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
-import { packDir } from "./paths.ts";
+import { packDir, routeLeaf, sameEntry } from "./paths.ts";
 import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
-import { frontmatter, frontmatterBlock, listSkillFiles } from "./skills.ts";
+import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
@@ -159,16 +159,12 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
 // Improve and Fork copy an existing skill into a build draft under a new name, so the original is never written:
 // the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
 // a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
-export function stageImprove(home: string, source: { directory: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
+export function stageImprove(home: string, source: { directory: string; boundary?: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
   if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
   const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
   if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
   if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
-  const relatives = listSkillFiles(source.directory);
-  const everything = strictInventory(source.directory);
-  const missing = everything.find((file) => !relatives.includes(file));
-  if (missing !== undefined) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, path.join(source.directory, missing))} is a link or cannot be read`);
-  const { shared, omitted } = shareFiles(source.directory, relatives);
+  const { shared, omitted } = copyFiles(source.directory, source.boundary ?? source.directory);
   if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
   const skillMd = shared.find((file) => file.path === "SKILL.md");
   if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top");
@@ -189,22 +185,39 @@ export function stageImprove(home: string, source: { directory: string; name: st
   }
 }
 
-// Every entry of a skill folder by relative path, links and unreadable entries included, so a copy can tell that the
-// shared list left something out. A .git folder is skipped as everywhere else.
-function strictInventory(root: string): string[] {
-  const found: string[] = [];
-  const visit = (folder: string) => {
-    let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { found.push(path.relative(root, folder).replaceAll("\\", "/") || "."); return; }
-    for (const entry of entries) {
-      if (entry.name === ".git") continue;
-      const file = path.join(folder, entry.name);
-      if (entry.isDirectory()) visit(file);
-      else found.push(path.relative(root, file).replaceAll("\\", "/"));
-    }
+// A copy replaces the whole skill on revision. Refuse incomplete inventories instead of silently dropping files.
+function copyFiles(root: string, boundary: string) {
+  const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed");
+  const observed = new Map<string, fs.BigIntStats>();
+  const files: string[] = [];
+  let bytes = 0;
+  const visit = (folder: string, depth: number) => {
+    const before = routeLeaf(folder, boundary);
+    if (!before?.isDirectory() || depth > 32) throw rejected;
+    observed.set(folder, before);
+    const dir = fs.opendirSync(folder);
+    try {
+      if (!sameEntry(before, routeLeaf(folder, boundary))) throw rejected;
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (entry.name === ".git") continue;
+        if (observed.size >= 512 || entry.name.includes("\\")) throw rejected;
+        const full = path.join(folder, entry.name);
+        if (entry.isDirectory()) { visit(full, depth + 1); continue; }
+        const seen = routeLeaf(full, boundary);
+        if (!seen?.isFile() || seen.nlink !== 1n || seen.size > FILES_REPLY_LIMITS.fileBytes || files.length >= FILES_REPLY_LIMITS.files) throw rejected;
+        bytes += Number(seen.size);
+        if (bytes > FILES_REPLY_LIMITS.totalBytes) throw rejected;
+        observed.set(full, seen);
+        files.push(path.relative(root, full).split(path.sep).join("/"));
+      }
+    } finally { dir.closeSync(); }
   };
-  visit(root);
-  return found.sort();
+  try {
+    visit(root, 0);
+    const result = shareFiles(root, files, { boundary, observed });
+    for (const [file, seen] of observed) if (!sameEntry(seen, routeLeaf(file, boundary))) throw rejected;
+    return result;
+  } catch { throw rejected; }
 }
 
 export type ImproveDiff = {

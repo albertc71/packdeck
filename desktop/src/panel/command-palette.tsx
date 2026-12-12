@@ -85,6 +85,15 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       run: () => { close(); actions.startCreate() },
     },
     {
+      id: "action:ai-ask",
+      kind: "action",
+      title: "Ask AI about your library",
+      subtitle: "Preview a question with your skill list or an attached skill",
+      badge: "AI Studio",
+      icon: <SparklesIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); actions.studio("ask") },
+    },
+    {
       id: "action:ai-build-skill",
       kind: "action",
       title: "Ask AI: build a skill",
