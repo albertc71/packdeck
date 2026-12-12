@@ -978,9 +978,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const verified = verifiedFor(item);
       const source = verified === item.before ? copy : generatedFor(item);
       const checked = source === copy ? item.before : verified;
-      if (digest(source) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it`);
       fs.cpSync(source, staged, { recursive: true, verbatimSymlinks: true });
-      if (digest(staged) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed while Undo copied it`);
+      // The staged bytes are what is checked: a source that changed after Undo verified it, before or during the copy, differs here.
+      if (digest(staged) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it, or while it was copied`);
       installed.set(item.path, { digest: checked, custody: host.grokCustody(staged).custody });
       return staged;
     }, (item, replacement) => {

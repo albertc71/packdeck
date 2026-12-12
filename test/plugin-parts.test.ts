@@ -2687,7 +2687,7 @@ test("Undo of a Grok Build switch-off refuses a generated plugin that changes or
       }
       return copy(from, to, options);
     });
-    assert.throws(() => engine.plugins.undo(set.id), damage === "changed" ? /changed while Undo copied it/ : /ENOENT|changed while Undo copied it/, damage);
+    assert.throws(() => engine.plugins.undo(set.id), damage === "changed" ? /or while it was copied/ : /ENOENT|or while it was copied/, damage);
     t.mock.restoreAll();
     assert.ok(injected, `${damage}: the change was made at the copy`);
     assert.equal(fs.existsSync(folder), false, `${damage}: nothing reached Grok Build`);
