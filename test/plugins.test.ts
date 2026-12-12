@@ -1770,3 +1770,54 @@ for (const [name, ledgerText, mode] of [["a restricted ledger keeps its access",
     assert.equal(fs.statSync(ledger).mode & 0o777, mode);
   });
 }
+
+// Intent: recovery never rewrites a yes record it cannot fully verify: an entry needs the id and the hash that bind a yes to a
+// part, and a change made after staging (to its bytes or, on POSIX, its access) stops the replacement with the file as it
+// was changed and the withdrawal still owed.
+const ledgerCases: [string, (ledger: string) => void, string | null][] = [
+  ["an entry without a hash", (ledger) => fs.writeFileSync(ledger, '{"version":1,"approvals":[{"id":"a","hash":"h"},{"id":"b"}]}\n'), "cannot be read as a list of yeses"],
+  ["an entry with a number for an id", (ledger) => fs.writeFileSync(ledger, '{"version":1,"approvals":[{"id":"a","hash":"h"},{"id":5,"hash":"h"}]}\n'), "cannot be read as a list of yeses"],
+  ["bytes that change after staging", (ledger) => fs.appendFileSync(ledger, " \n"), "changed while Packdeck"],
+  ["access that changes after staging", (ledger) => fs.chmodSync(ledger, 0o640), "changed while Packdeck"],
+];
+for (const [name, damage, expected] of ledgerCases) {
+  test(`applying a recorded withdrawal stops for ${name}`, (t) => {
+    if (name.startsWith("access") && process.platform === "win32") return t.skip("POSIX access bits");
+    const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    saveApprovals(home, [yes("a"), yes("b")]);
+    const ledger = path.join(home, "approvals.json");
+    const target = path.join(home, "other.txt");
+    fs.writeFileSync(target, "old\n");
+    const rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === target && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back other.txt");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.txt");
+      fs.writeFileSync(staged, "new\n");
+      replacePluginPath(target, staged, { expected: writeDigest(target) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    releasePluginRecovery(home, ledger, ["a"]);
+    mock.mock.restore();
+    onWithdrawnRecovery(home, () => [], () => false, path.join(home, "plugins"));
+    fs.chmodSync(ledger, 0o600);
+    if (expected?.startsWith("cannot")) {
+      damage(ledger);
+    } else {
+      // The change lands after the replacement is staged, which is when its access is set.
+      const chmod = fs.chmodSync;
+      t.mock.method(fs, "chmodSync", (file: fs.PathLike, mode: fs.Mode) => {
+        chmod(file, mode);
+        if (String(file).includes(".merge")) damage(ledger);
+      });
+    }
+    assert.throws(() => recoverPluginWrites(home), (error: Error) => error.message.includes(expected!));
+    assert.ok(fs.readFileSync(ledger, "utf8").includes('"a"'));
+    assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")));
+    assert.deepEqual(fs.readdirSync(home).filter((name) => name.endsWith(".merge")), []);
+  });
+}
