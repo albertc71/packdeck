@@ -5,11 +5,13 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { insideSource, packDir, skillLinkName } from "./paths.ts";
 import { describePack, loadPacks, PackdeckError } from "./store.ts";
+import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
 import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
+import { pluginEffects } from "./plugins.ts";
 import { promptVersions } from "./prompts.ts";
 import { shareFiles } from "./draft-requests.ts";
 import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions } from "./net-guard.ts";
@@ -362,7 +364,7 @@ export function describeTree(home: string, id: string, source: string, publicSou
   if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
-  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"]), checks: null };
+  return { kind: "import", id, source, publicSource, originalHash, packId, author, commit, branch, defaultBranch, subpath, expires: Date.now() + DRAFT_LIFETIME_MS, license, licenseExcerpt, ignored: [...ignored], manifests, links: [], hash, choices: skills.map((skill, index) => ({ code: `S${index + 1}`, name: skill.name, folder: path.relative(files, skill.directory).replaceAll("\\", "/"), author: skill.author })), selection: null, prompts: promptVersions(["security-review", "compatibility-review"], pluginEffects(home).prompts), checks: null };
 }
 
 export interface StageOptions {
@@ -1042,11 +1044,11 @@ export function validateImport(home: string, id: string, value: unknown) {
 
 // Validates the draft and returns with it the plugin part files Save keeps for that selection, so confirm saves the
 // files the checks looked at.
-function validated(home: string, id: string, value: unknown): { draft: ImportDraft; retained: string[] } {
+function validated(home: string, id: string, value: unknown, write = true): { draft: ImportDraft; retained: string[] } {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (runningAlive(dir)) throw new PackdeckError("import is still running");
-    removeTree(dir, true);
+    if (write) removeTree(dir, true);
     throw new PackdeckError("import was interrupted; stage again");
   }
   const draft = read(home, id);
@@ -1078,8 +1080,25 @@ function validated(home: string, id: string, value: unknown): { draft: ImportDra
   draft.selection = selection;
   const retained = withRetention(home, draft);
   draft.checks = runChecks(home, draft, retained);
-  save(home, draft);
+  if (write) save(home, draft);
   return { draft, retained: retained.files };
+}
+
+// Whether confirm would save this draft now, and what it would add, with nothing written or removed. A string says why
+// it would not.
+export function previewImport(home: string, id: string): { pack: ReturnType<typeof importRecord>; stamp: string } | string {
+  try {
+    const dir = directory(home, id);
+    // Asked before the draft is read, since a draft still being staged has no draft.json yet.
+    if (fs.existsSync(path.join(dir, "running"))) return runningAlive(dir) ? "import is still running" : "import was interrupted; stage again";
+    const { selection } = read(home, id);
+    if (!selection) return "choose its skills first";
+    const { draft } = validated(home, id, { selection }, false);
+    if (draft.checks!.blocked) return `fix or drop the blockers first: ${describeBlockers(draft.checks!)}`;
+    return { pack: importRecord(draft, dir, packDir(home, draft.packId)), stamp: `${draft.hash} ${selection.join(",")}` };
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
@@ -1093,7 +1112,7 @@ export function checkImport(home: string, id: string, review?: { kind: "security
   if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
   if (treeHash(path.join(dir, "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
   let checks = runChecks(home, draft, withRetention(home, draft));
-  if (review) checks = attachReview(checks, review.kind, review.reply);
+  if (review) checks = attachReview(checks, review.kind, review.reply, pluginEffects(home).prompts);
   draft.checks = checks;
   save(home, { ...draft, ...withSend(draft, send) });
   return { id, kind: "import" as const, selection: draft.selection, ...checks };
@@ -1145,6 +1164,17 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   return owner !== undefined && chosen.includes(owner.code);
 }
 
+function importRecord(draft: ImportDraft, dir: string, target: string) {
+  const sourceFiles = path.join(dir, "files");
+  const files = path.join(target, "files");
+  const selected = draft.choices.filter((choice) => draft.selection!.includes(choice.code));
+  const selectedRoot = path.resolve(sourceFiles, draft.subpath);
+  const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
+  const described = describePack(sourceFiles, draft.packId, draft.source, draft.publicSource ? draft.packId.split("/")[0] : draft.packId, draft.commit, draft.branch, draft.defaultBranch, folders, draft.subpath || null);
+  // Only a plugin that brings parts may join a profile whole without a skill.
+  return { ...described, ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
+}
+
 export function confirmImport(home: string, id: string) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
@@ -1155,13 +1185,8 @@ export function confirmImport(home: string, id: string) {
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
-  const files = path.join(target, "files");
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
-  const selectedRoot = path.resolve(sourceFiles, valid.subpath);
-  const folders = selected.map((choice) => path.relative(selectedRoot, path.resolve(sourceFiles, choice.folder)));
-  const described = describePack(sourceFiles, valid.packId, valid.source, valid.publicSource ? valid.packId.split("/")[0] : valid.packId, valid.commit, valid.branch, valid.defaultBranch, folders, valid.subpath || null);
-  // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
-  const pack = { ...described, ...(valid.version && valid.version !== valid.commit ? { version: valid.version } : {}), ...(valid.provenance ? { provenance: valid.provenance } : {}), skills: selected.map((choice) => ({ packId: valid.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: valid.choices.length === 0 && (valid.pluginParts?.kept.length ?? 0) === 0 };
+  const pack = importRecord(valid, dir, target);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -1191,14 +1216,15 @@ export function confirmImport(home: string, id: string) {
     if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
     if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
-    fs.renameSync(temporary, target);
+    replacePluginPath(target, temporary);
   } finally {
     removeTree(temporary, true);
   }
   try {
-    removeTree(dir, true);
+    replacePluginPath(dir);
     return pack;
   } catch {
+    if (pluginWriteActive()) throw new PackdeckError(`the draft ${id} could not be consumed`);
     return { ...pack, cleanupWarning: `Saved; cancel draft ${id} to remove its scratch` };
   }
 }

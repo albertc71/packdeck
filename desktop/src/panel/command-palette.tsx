@@ -8,6 +8,7 @@ import {
   LibraryIcon,
   LinkIcon,
   PlusIcon,
+  PuzzleIcon,
   RefreshCwIcon,
   ScanLineIcon,
   SearchIcon,
@@ -20,7 +21,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
 import { agentList, buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
-import { usePanel } from "./panel-state"
+import { usePanel, viewOn } from "./panel-state"
 
 type PaletteItem = {
   id: string
@@ -34,8 +35,10 @@ type PaletteItem = {
 
 export function CommandPalette() {
   const { state, set } = usePanel()
+  const on = viewOn(state.data, "command-palette")
 
   React.useEffect(() => {
+    if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
       if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
@@ -53,14 +56,14 @@ export function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen])
+  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
 
-  if (!state.paletteOpen) return null
+  if (!state.paletteOpen || !on) return null
   return <CommandPaletteDialog />
 }
 
 function CommandPaletteDialog() {
-  const { set, profiles, packs, installed, tags, enabled, actions } = usePanel()
+  const { state, set, profiles, packs, installed, tags, enabled, actions } = usePanel()
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
 
@@ -176,6 +179,15 @@ function CommandPaletteDialog() {
       run: () => { close(); set({ view: "settings", reader: null, confirmRestore: true }) },
     },
     {
+      id: "action:plugins",
+      kind: "action",
+      title: "Go to Plugins",
+      subtitle: "Switch parts of Packdeck on or off and undo the change",
+      badge: "View",
+      icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); actions.go("plugins") },
+    },
+    {
       id: "action:view-all",
       kind: "action",
       title: "Switch to All Skills",
@@ -237,10 +249,20 @@ function CommandPaletteDialog() {
     })
   }
 
+  // An entry that would only lead into something switched off is not offered. Restore stays whatever is off.
+  const needs = (id: string): string[] =>
+    id === "action:ai-mix" ? ["studio", "mix-with-ai"]
+    : id.startsWith("action:ai-") || id === "action:add-from-link" ? ["studio"]
+    : id === "action:new-profile" ? ["profiles"]
+    : id.startsWith("action:view-") || id.startsWith("pack:") ? ["skills"]
+    : id.startsWith("skill:") ? ["inspector"]
+    : []
+  const offered = allItems.filter((item) => needs(item.id).every((view) => viewOn(state.data, view)))
+
   const q = query.trim()
   const results = !q
-    ? allItems.slice(0, 20)
-    : allItems
+    ? offered.slice(0, 20)
+    : offered
       .map((item) => ({
         item,
         score: Math.max(fuzzyScore(q, item.title) * 2, fuzzyScore(q, `${item.title} ${item.subtitle}`)),

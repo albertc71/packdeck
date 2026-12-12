@@ -8,6 +8,7 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecyc
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
 import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
+import { pluginEffects } from "./plugins.ts";
 import { promptVersions } from "./prompts.ts";
 
 interface MixDraft {
@@ -185,7 +186,7 @@ export function stageMix(home: string, roots: Roots, name: string, sources: stri
     }
   }
   if (choices.length > 500) throw new PackdeckError("too many mix choices");
-  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"]), checks: null };
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"], pluginEffects(home).prompts), checks: null };
   draft.checks = runChecks(home, roots, draft);
   save(home, draft);
   return draft;
@@ -239,7 +240,7 @@ export function checkMix(home: string, roots: Roots, id: string, review?: { kind
   const draft = read(home, id);
   assertCurrent(home, roots, draft);
   let checks = runChecks(home, roots, draft);
-  if (review) checks = attachReview(checks, review.kind, review.reply);
+  if (review) checks = attachReview(checks, review.kind, review.reply, pluginEffects(home).prompts);
   draft.checks = checks;
   save(home, draft);
   return { id, kind: "mix" as const, selection: draft.selection, ...checks };

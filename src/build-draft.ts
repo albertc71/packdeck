@@ -7,6 +7,7 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecyc
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
 import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { packDir } from "./paths.ts";
+import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -122,7 +123,7 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
     agents: known.filter((agent) => chosen.includes(agent)),
     buildKind: kind,
     expires: Date.now() + DRAFT_LIFETIME_MS,
-    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"]),
+    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"], pluginEffects(home).prompts),
     rounds: 0,
     preview: null,
     ...(made.agent === true ? { agentMade: true } : {}),
@@ -304,12 +305,21 @@ function removeLeftovers(dir: string, keep: string | null): boolean {
 // Each reply is written into a new revision folder and checked there. Saving draft.json is the one step that makes
 // it the preview, so until then the earlier preview, its files and findings stay as they were: a refused reply,
 // a failed save or a stopped validate leaves the draft as it stood.
+function sentPrompt(send: unknown): { id: string; version: number } | null {
+  const prompt = (send as { request?: { prompt?: { id?: unknown; version?: unknown } } } | undefined)?.request?.prompt;
+  return typeof prompt?.id === "string" && typeof prompt.version === "number" ? { id: prompt.id, version: prompt.version } : null;
+}
+
 export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
   checkReply(reply, draft.buildKind);
   const packId = builtPackId(reply.name);
   if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name");
+  // A Send names the prompt version its request was rendered with, which may be newer than the one recorded at
+  // staging; the saved pack records the version a verified reply was asked with, and a pasted reply keeps the staged one.
+  const asked = sentPrompt(send);
+  const prompts = asked ? { ...draft.prompts, [asked.id]: asked.version } : draft.prompts;
   const dir = directory(home, id);
   const { written, kept } = reply.fix ? fixReplyFiles(home, draft, reply) : { written: reply.files, kept: [] };
   const merged = [...written, ...kept];
@@ -340,7 +350,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
     preview.filesFolder = folder;
     preview.keepsAll = true;
     preview.selection = preview.choices.map((choice) => choice.code);
-    preview.prompts = draft.prompts;
+    preview.prompts = prompts;
     preview.checks = runChecks(home, preview);
     // A skill file the reply adds must not become a plugin part, such as a hooks file the kept manifest names.
     if (reply.fix) {
@@ -350,7 +360,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
     const listed = written.map((name) => ({ path: name, bytes: fs.statSync(path.join(files, ...name.split("/"))).size }));
-    result = { ...draft, preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
+    result = { ...draft, prompts, preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {
@@ -408,7 +418,7 @@ export function checkBuild(home: string, id: string, review?: { kind: "security"
   const draft = readCurrent(home, id);
   const preview = currentPreview(home, draft);
   let checks = runChecks(home, preview);
-  if (review) checks = attachReview(checks, review.kind, review.reply);
+  if (review) checks = attachReview(checks, review.kind, review.reply, pluginEffects(home).prompts);
   preview.checks = checks;
   save(home, { ...draft, ...withSend(draft, send) });
   return { id, kind: "build" as const, selection: preview.selection, ...checks };
@@ -437,7 +447,7 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const dir = directory(home, id);
   const sourceFiles = filesOf(home, preview);
   const target = packDir(home, preview.packId);
-  const prompt = getPrompt(promptFor(draft.buildKind));
+  const prompt = getPrompt(promptFor(draft.buildKind), pluginEffects(home).prompts);
   const builtWithAi: BuiltWithAi = {
     kind: draft.buildKind,
     agents: draft.agents,

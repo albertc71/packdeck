@@ -22,8 +22,16 @@ process.parentPort.on("message", async ({ data }: { data: Message }) => {
   try {
     if (refused) throw refused;
     if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
-    process.parentPort.postMessage({ id, ok: true, value: await handlers[name](input) });
+    const value = await handlers[name](input);
+    // Recovery's notes ride beside the answer of the request that ran it; they are never part of its data.
+    const notes = name === "packdeck.recoveryNotes" ? [] : ((await handlers["packdeck.recoveryNotes"]?.(undefined)) as string[] | undefined) ?? [];
+    process.parentPort.postMessage({ id, ok: true, value, ...(notes.length > 0 ? { notes } : {}) });
   } catch (error) {
-    process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
+    // A refusal the recovery made while this request ran is still told, beside the error that ended it.
+    let notes: string[] = [];
+    try {
+      notes = name === "packdeck.recoveryNotes" ? [] : ((await handlers["packdeck.recoveryNotes"]?.(undefined)) as string[] | undefined) ?? [];
+    } catch { /* the error below is what the panel needs */ }
+    process.parentPort.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error), ...(notes.length > 0 ? { notes } : {}) });
   }
 });

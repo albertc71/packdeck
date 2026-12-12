@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -18,29 +18,34 @@ import {
 } from "@/components/ui/sidebar"
 
 import { count, OPEN_DRAFT, RELOAD_AGENTS, shortStep } from "./model"
-import { usePanel, type View } from "./panel-state"
+import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 
+const AGENT_IDS: Record<string, string> = { "Claude Code": "agent:claude", Codex: "agent:codex", Antigravity: "agent:antigravity", "Grok Build": "agent:grok" }
+
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions } = usePanel()
-  const view = state.reader ? state.reader.from : state.view
+  const view = state.reader ? state.reader.from : shownView(state)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
-  const sections: Array<[View, string, React.ComponentType, number | ""]> = [
+  // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
+  const off = new Set(state.data?.pluginsOff ?? [])
+  const sections = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
     ["skills", "Skills", LibraryIcon, totalSkills],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
+    ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
-  ]
+  ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
   const agentIcon = (name: string): HarnessIconKey =>
     name === "Claude Code" ? "claude" : name === "Codex" ? "codex" : name === "Antigravity" ? "gemini" : "grok"
   return (
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">
         <PackdeckBrand className="group-data-[collapsible=icon]:px-1 [&>svg]:size-6 [&>b]:text-base" active={profiles.filter((p) => p.on).length} />
-        <Button
+        {viewOn(state.data, "command-palette") ? <Button
           variant="outline"
           aria-label="Open command palette"
           title={`Search skills, profiles and commands (${searchShortcut})`}
@@ -51,7 +56,7 @@ export function PanelSidebar() {
           <SearchIcon />
           <span className="group-data-[collapsible=icon]:hidden">Search</span>
           <kbd className="ml-auto rounded border bg-surface px-1 font-mono text-[11px] group-data-[collapsible=icon]:hidden">{searchShortcut}</kbd>
-        </Button>
+        </Button> : null}
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
@@ -81,7 +86,7 @@ export function PanelSidebar() {
       </SidebarContent>
       <SidebarFooter className="gap-2 border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {RELOAD_AGENTS.map((name) => {
+        {RELOAD_AGENTS.filter((name) => !off.has(AGENT_IDS[name])).map((name) => {
           const hint = state.reload.find((r) => r.agent === name)
           return (
             <div key={name} title={hint ? name + " · " + hint.step : name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
@@ -98,19 +103,22 @@ export function PanelSidebar() {
 
 export function TopBar() {
   const { state, packs, profiles, actions } = usePanel()
-  const { view, busy } = state
+  const { busy } = state
+  const view = shownView(state)
   const profileView = view === "profiles"
   const heading = {
     profiles: "Profiles",
     skills: "Skills",
     studio: "AI Studio",
     settings: "Settings",
+    plugins: "Plugins",
   }[view]
   const subtitle = {
     profiles: "Turn on multiple profiles to combine their skills.",
     skills: `${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`,
     studio: "Build skills, review packs or mix profiles.",
     settings: "Manage agents, connections and preferences.",
+    plugins: "Everything in Packdeck, on or off, changed in sets you can undo.",
   }[view]
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3 max-[700px]:px-3 max-[700px]:py-2">
@@ -123,7 +131,7 @@ export function TopBar() {
           <ScanLineIcon /><span className="max-[1120px]:hidden">Scan skills</span>
         </Button>
         <IconButton label="Refresh" variant="ghost" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
-        {view !== "studio" ? (
+        {view !== "studio" && viewOn(state.data, "studio") ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />
             <Button id="open-add" aria-label="Add link or folder" title="Review a link or local folder" variant={view === "skills" ? "brand" : "outline"} disabled={busy} onClick={actions.startAdd}>
@@ -133,9 +141,9 @@ export function TopBar() {
         ) : null}
         {profileView && profiles.length > 0 ? (
           <>
-            <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
+            {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
               <ShuffleIcon data-icon="inline-start" /><span className="max-[680px]:hidden">Mix with AI</span>
-            </Button>
+            </Button> : null}
             <Button variant="brand" aria-expanded={state.create} data-focus-key="new-profile" disabled={busy} onClick={state.create ? actions.cancelCreate : actions.startCreate}>
               <PlusIcon data-icon="inline-start" />New profile
             </Button>
