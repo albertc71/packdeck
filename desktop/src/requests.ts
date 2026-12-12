@@ -1,6 +1,6 @@
 import { startsProgram } from "../../src/ai-programs.ts";
 
-export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string };
+export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
 // What the engine process sends: an answer to a request, or, whenever it changes, whether a program its AI work
 // started may still run.
