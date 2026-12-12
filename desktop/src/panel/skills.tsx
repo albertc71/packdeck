@@ -25,6 +25,7 @@ import { Toggle } from "@/components/ui/toggle"
 
 import { Library } from "./library"
 import {
+  agentList,
   buildCatalogSkills,
   count,
   HARNESS_LABELS,
@@ -37,6 +38,7 @@ import {
 import { useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
+import { LIBRARY_AGENTS } from "./skill-switches"
 
 function QuickProfileBar() {
   const { state, profiles, clashes, actions } = usePanel()
@@ -255,7 +257,7 @@ function BatchToolbar({
   catalog: CatalogSkill[]
   filtered: CatalogSkill[]
 }) {
-  const { state, set, profiles, target, actions } = usePanel()
+  const { state, set, profiles, target, actions, enabled } = usePanel()
   const [batchTag, setBatchTag] = React.useState("")
   const [profileName, setProfileName] = React.useState(target?.name ?? profiles[0]?.name ?? "")
   const busy = state.busy
@@ -266,9 +268,10 @@ function BatchToolbar({
     .filter((item) => item.installed && !item.system && item.states.some((s) => s.canToggle && (!activeHarness || s.harness === activeHarness)))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
-  const libraryTargets = selectedItems
+  const libraryItems = selectedItems
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
-    .map((item) => ({ name: item.name, packId: item.packId, ...(activeHarness ? { harness: activeHarness } : {}) }))
+  const libraryTargets = libraryItems.map((item) => ({ name: item.name, packId: item.packId, ...(activeHarness ? { harness: activeHarness } : {}) }))
+  const activeLibraryItems = batchLibraryOn ? libraryItems : []
   const activeLibraryTargets = batchLibraryOn ? libraryTargets : []
   // A library target names a skill, not a folder, so it also switches the copies of that name in its pack that are not
   // selected, or not shown.
@@ -276,6 +279,24 @@ function BatchToolbar({
   const otherCopies = targetedNames.size
     ? catalog.filter((item) => !item.installed && !selected.has(item.key) && targetedNames.has(JSON.stringify([item.packId, item.name]))).length
     : 0
+  // Claude and Grok switch by skill name and Antigravity by folder name, so a target also reaches skills in other packs,
+  // and a switch saved in another pack keeps a target off for them after Enable.
+  const batchAgents = activeHarness ? [activeHarness] : LIBRARY_AGENTS
+  const reached = new Set<string>()
+  const reachedAgents = new Set<HarnessId>()
+  const heldAgents = new Set<HarnessId>()
+  let heldOff = 0
+  for (const item of activeLibraryItems) {
+    for (const where of enabled.reach(item.packId, item.name, batchAgents)) {
+      const other = JSON.stringify([where.packId, item.name])
+      if (targetedNames.has(other)) continue
+      reached.add(other)
+      for (const agent of where.agents) reachedAgents.add(agent)
+    }
+    const holding = enabled.offElsewhere(item.packId, item.name, item.relativePath).flatMap((where) => where.agents).filter((agent) => batchAgents.includes(agent))
+    if (holding.length) heldOff++
+    for (const agent of holding) heldAgents.add(agent)
+  }
   const sharedFolders = activeHarness
     ? selectedItems.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === activeHarness && s.canToggle && switchesSharedFolder(s))).length
     : 0
@@ -328,6 +349,18 @@ function BatchToolbar({
         <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />
           {`Also switches ${otherCopies === 1 ? "1 copy" : `${otherCopies} copies`} not selected: library skills switch every copy with their name in their pack.`}
+        </span>
+      ) : null}
+      {reached.size ? (
+        <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
+          <TriangleAlertIcon className="size-3 shrink-0" />
+          {`Also switches ${count(reached.size, "skill")} with the same name in other packs for ${agentList(LIBRARY_AGENTS.filter((agent) => reachedAgents.has(agent)))}, which switch by skill name or folder.`}
+        </span>
+      ) : null}
+      {heldOff ? (
+        <span className="flex items-center gap-1 text-[11px] text-warning-foreground">
+          <TriangleAlertIcon className="size-3 shrink-0" />
+          {`${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${agentList(LIBRARY_AGENTS.filter((agent) => heldAgents.has(agent)))} after Enable: a switch saved in another pack keeps ${heldOff === 1 ? "it" : "them"} off.`}
         </span>
       ) : null}
       {skippedLibraryCount > 0 ? (
@@ -429,7 +462,7 @@ function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
       </span>
       <PanelSwitch
         checked={item.isOn}
-        label={switchLabel(`Toggle ${item.name}`, item.canToggle ? item.copies : 1)}
+        label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.name, item.reach) : `Toggle ${item.name}`}
         disabled={busy || !item.canToggle}
         onChange={() => onToggleMaster(!item.isOn)}
       />
@@ -445,7 +478,7 @@ function SkillSource({ item }: { item: CatalogSkill }) {
         <span className="truncate">{item.sourceLabel}</span>
       </span>
       {item.system ? <Badge variant="secondary">System</Badge> : null}
-      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} /> : null}
+      {item.canToggle ? <SharedSwitchBadge name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
       {item.pack.builtWithAi ? <Badge variant="brand">Built with AI</Badge> : null}
@@ -546,11 +579,12 @@ function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
           : state.status
         const text = `${name} ${status}`
         if (!item.installed || !state.canToggle) {
+          const kept = item.kept.includes(state.harness)
           return (
             <Badge key={state.harness} variant="secondary" title={state.detail ?? text} className="gap-1 px-1 text-[11px] font-normal text-muted-foreground">
               <HarnessIcon harness={state.harness} className="size-3" />
               {!state.canToggle ? <LockIcon className="size-3" /> : null}
-              {name}<span className={state.status === "on" ? "sr-only" : ""}> {status}</span>
+              {name}<span className={state.status === "on" && !kept ? "sr-only" : ""}> {kept ? "kept on" : status}</span>
             </Badge>
           )
         }

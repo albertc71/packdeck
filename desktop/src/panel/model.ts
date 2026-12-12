@@ -1,6 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
-import { LIBRARY_AGENTS } from "./skill-switches"
+import { LIBRARY_AGENTS, type PackAgents, type SwitchIndex } from "./skill-switches"
 import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
 
 export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
@@ -219,6 +219,16 @@ export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string 
   return installedPackInfo(pack)?.title ?? pack.id
 }
 
+// How the panel names a pack in a sentence: an installed folder by its agent's title.
+export function packName(packId: string): string {
+  return installedPackInfo({ id: packId, author: "", source: "" })?.title ?? packId
+}
+
+export const agentList = (agents: HarnessId[]) => {
+  const labels = agents.map((agent) => HARNESS_LABELS[agent])
+  return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}` : labels.join("")
+}
+
 export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
   return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
@@ -273,6 +283,10 @@ export type CatalogSkill = {
   tags: string[]
   // How many copies the main switch turns on or off: see switchedCopies.
   copies: number
+  // Skills in other packs the main switch also reaches, by the name or folder some agents switch.
+  reach: PackAgents[]
+  // Agents a switch asked to turn this skill off for that kept it on.
+  kept: HarnessId[]
   installed?: InstalledSkill
   pack: Pack
   skill: Skill
@@ -300,7 +314,7 @@ export function tagBadgeClass(tag: string): string {
 export function buildCatalogSkills(
   packs: Pack[],
   installed: InstalledSkill[],
-  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
+  enabled: SwitchIndex,
   tagsMap: Record<string, string[]>,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
@@ -339,6 +353,8 @@ export function buildCatalogSkills(
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],
       copies: 1,
+      reach: [],
+      kept: [],
       installed: item,
       pack,
       skill: { name: item.name, packId: item.packId, relativePath: item.relativePath, folderName: item.folderName, system: item.system, isSymlink: item.isSymlink },
@@ -351,12 +367,21 @@ export function buildCatalogSkills(
     for (const skill of pack.skills) {
       const key = skillTagKey(pack.id, skill.name, skill.relativePath)
       const isOn = !pack.libraryOnly && enabled(pack.id, skill.name, undefined, skill.relativePath)
-      const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => ({
-        harness: h,
-        status: pack.libraryOnly ? "read-only" : enabled(pack.id, skill.name, h, skill.relativePath) ? "on" : "off-packdeck",
-        canToggle: !pack.libraryOnly && !skill.system,
-        mode: "config",
-      }))
+      const kept = pack.libraryOnly ? [] : enabled.kept(pack.id, skill.name)
+      const elsewhere = pack.libraryOnly ? [] : enabled.offElsewhere(pack.id, skill.name, skill.relativePath)
+      const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => {
+        const on = enabled(pack.id, skill.name, h, skill.relativePath)
+        const holders = elsewhere.filter((where) => where.agents.includes(h)).map((where) => packName(where.packId))
+        return {
+          harness: h,
+          status: pack.libraryOnly ? "read-only" : on ? "on" : "off-packdeck",
+          ...(!on && holders.length ? { detail: `Off by a switch in ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+            : kept.includes(h) ? { detail: `Kept on: another skill named ${skill.name} is in a folder ${HARNESS_LABELS[h]} reads, and ${HARNESS_LABELS[h]} switches by name` }
+            : {}),
+          canToggle: !pack.libraryOnly && !skill.system,
+          mode: "config",
+        }
+      })
       out.push({
         key,
         name: skill.name,
@@ -378,6 +403,8 @@ export function buildCatalogSkills(
         hasExternalOff: false,
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),
+        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, LIBRARY_AGENTS),
+        kept,
         pack,
         skill,
       })

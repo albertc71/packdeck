@@ -19,7 +19,7 @@ import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
-import { buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
+import { agentList, buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
 import { usePanel } from "./panel-state"
 
 type PaletteItem = {
@@ -228,7 +228,8 @@ function CommandPaletteDialog() {
       kind: "skill",
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
-      badge: skill.isOn ? "On" : "Off",
+      // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
+      badge: skill.isOn ? "On" : skill.kept.length ? `${agentList(skill.kept)} kept on` : "Off",
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
