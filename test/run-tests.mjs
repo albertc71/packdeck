@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -23,9 +24,15 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
     .map((entry) => join(import.meta.dirname, entry.name))
     .sort();
-  const result = spawnSync(process.execPath, [
-    "--experimental-strip-types", "--test", `--test-concurrency=${concurrency}`, ...process.argv.slice(2), ...files,
-  ], { stdio: "inherit" });
-  if (result.error) console.error(result.error.message);
-  process.exitCode = result.status ?? 1;
+  const cache = process.env.NODE_COMPILE_CACHE === undefined ? mkdtempSync(join(tmpdir(), "packdeck-compile-")) : undefined;
+  try {
+    const env = cache ? { ...process.env, NODE_COMPILE_CACHE: cache } : process.env;
+    const result = spawnSync(process.execPath, [
+      "--experimental-strip-types", "--test", `--test-concurrency=${concurrency}`, ...process.argv.slice(2), ...files,
+    ], { stdio: "inherit", env });
+    if (result.error) console.error(result.error.message);
+    process.exitCode = result.status ?? 1;
+  } finally {
+    if (cache) rmSync(cache, { recursive: true, force: true });
+  }
 }

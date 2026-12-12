@@ -34,12 +34,17 @@ export function runGit(repo: string, args: string[], input?: string): string {
 // A copy of the matt fixture as a Git repository holding two repository links, one of them
 // inside the tdd skill.
 // links are stored in the commit as links, name to target, as a repository holding them would store them.
-export function localGithubFixture(dir: string, prepare?: (repo: string) => void, source = fixture, links: [string, string][] = [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]]) {
+export function localGithubFixture(dir: string, prepare?: (repo: string) => void, source = fixture, links: [string, string][] = [["CLAUDE.md", "AGENTS.md"], ["skills/tdd/reference.md", "SKILL.md"]], { keepCompression = false } = {}) {
   const repo = path.join(dir, "repository");
   fs.cpSync(source, repo, { recursive: true });
   prepare?.(repo);
   for (const [name] of links) fs.rmSync(path.join(repo, name), { force: true });
   runGit(repo, ["init", "--quiet"]);
+  // Compressing 55 to 150 MB of random bytes costs time without shrinking the fixture.
+  if (!keepCompression) {
+    runGit(repo, ["config", "core.compression", "0"]);
+    runGit(repo, ["config", "pack.compression", "0"]);
+  }
   runGit(repo, ["add", "."]);
   for (const [name, target] of links) {
     const blob = runGit(repo, ["hash-object", "-w", "--stdin"], target);
