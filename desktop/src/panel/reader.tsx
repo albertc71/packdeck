@@ -25,7 +25,6 @@ import {
 } from "./model"
 import { usePanel, viewOn, type InspectorTab } from "./panel-state"
 import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
-import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {

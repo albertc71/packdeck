@@ -4,7 +4,7 @@ import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
-import { replacePluginPath } from "./plugin-writes.ts";
+import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";

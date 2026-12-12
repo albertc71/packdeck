@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
@@ -579,7 +579,7 @@ function usePanelState() {
 
   return {
     state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
-    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

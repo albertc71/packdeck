@@ -1,5 +1,6 @@
 import { savedCopyEnabled } from "../../../src/copy-switches.ts"
-import type { HarnessId, Skill, Snapshot } from "./model"
+import type { HarnessId, Pack, Skill, Snapshot } from "./model"
+import { HARNESSES } from "../../../src/harness-registry.ts"
 
 export const LIBRARY_AGENTS = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => agent.id)
 
@@ -73,7 +74,8 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 //   switch saved for such an installed folder, so Grok's settings decide that name: kept on where they leave it on.
 //   Switching the library skill on takes out an entry Packdeck wrote, never one it did not (grokSettings).
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
-export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
+export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<string, Pack>): SwitchIndex {
+  const active = LIBRARY_AGENTS.filter((id) => !data?.pluginsOff?.includes(`agent:${id}`))
   const copiesOff = new Set(data?.packs?.flatMap((p) => (p.disabledOnSave ?? []).map((name) => identity(p.id, name))))
   const installed = new Map<string, Map<string, boolean>>()
   for (const item of data?.installed ?? []) {
@@ -168,7 +170,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
-    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : LIBRARY_AGENTS).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
+    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : active).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
     if (pack.startsWith("installed:"))
