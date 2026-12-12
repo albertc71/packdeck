@@ -474,7 +474,9 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
     const listed = written.map((name) => ({ path: name, bytes: fs.statSync(path.join(files, ...name.split("/"))).size }));
-    result = { ...draft, prompts, preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
+    const improvedFrom = copyAttribution(draft, preview.hash, reply, made, send);
+    if (improvedFrom && !improvedFrom.contentReply) Object.assign(preview, { source: COPY_SOURCE, author: COPY_AUTHOR });
+    result = { ...draft, prompts, ...(improvedFrom ? { improvedFrom } : {}), preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {
@@ -591,6 +593,8 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const sourceFiles = filesOf(home, preview);
   const target = packDir(home, preview.packId);
   const prompt = getPrompt(promptFor(draft.buildKind), pluginEffects(home).prompts);
+  const provenance = replyProvenance(draft);
+  const reply = draft.improvedFrom?.contentReply;
   const builtWithAi: BuiltWithAi = {
     kind: draft.buildKind,
     agents: draft.agents,

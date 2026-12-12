@@ -5,6 +5,7 @@ import path from "node:path";
 import type { CheckReport } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { pluginEffects } from "./plugins.ts";
+import { readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt, type PromptId } from "./prompts.ts";
 import { FILES_REPLY_LIMITS } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
@@ -640,6 +641,7 @@ export function filesText(files: SharedFile[]): string {
 }
 
 export interface DraftRequest {
+  revision?: string;
   id: string;
   kind: "build" | "fix" | "revise" | "security" | "compatibility";
   prompt: { id: PromptId; version: number; text: string };

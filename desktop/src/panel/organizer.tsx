@@ -107,6 +107,7 @@ export function Organizer() {
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
           {sendable ? (
             <>
+              {shown.sendSystem ? <details open><summary>{`Send also includes your system prompt v${shown.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{shown.sendSystem.text}</pre></details> : null}
               <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
               <label className="flex flex-col gap-1.5 text-xs font-medium">
                 Paste the reply

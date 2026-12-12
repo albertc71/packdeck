@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PrivateFiles } from "./accounts.ts";
 import { assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
-import { renderPrompt } from "./prompts.ts";
+import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
 import type { HarnessId } from "./types.ts";
@@ -140,7 +140,7 @@ function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSi
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
-export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, pause: () => Promise<void>, signal?: AbortSignal): Promise<ConverseRequest> {
+export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, pause: () => Promise<void>, signal?: AbortSignal, copies: PromptCopies = {}): Promise<ConverseRequest> {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
   if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
@@ -168,7 +168,7 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
     message: clean(text.trim()),
     library: libraryNames === null ? "" : `Skills the person shared, one per line as name [tags]: description\n${names.join("\n") || "(none)"}`,
     attachment: shared.length ? `Files from the skill the person attached (JSON):\n${attachments}` : "",
-  });
+  }, copies);
   const body = visible(rendered.text);
   assertNoCredential(body, "the request");
   return {

@@ -195,7 +195,7 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the route used last, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise requests are copied only. Antigravity is not a Send route.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise can use Claude Code, Codex or Grok Build. Antigravity is disabled.
 
 Settings lists each agent's route under AI connections:
 

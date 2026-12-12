@@ -36,7 +36,7 @@ import {
   type HarnessSkillState,
 } from "./model"
 import { useDescription, usePanel, viewOn } from "./panel-state"
-import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
 
@@ -499,7 +499,7 @@ function SkillSource({ item }: { item: CatalogSkill }) {
       {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
-      {item.pack.builtWithAi ? <Badge variant="brand">Built with AI</Badge> : null}
+      {item.pack.builtWithAi ? <Badge variant="brand" title={builtTitle(item.pack.builtWithAi)}>{builtLabel(item.pack.builtWithAi)}</Badge> : null}
     </>
   )
 }

@@ -135,7 +135,7 @@ function replyText(reply: unknown): string {
 
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
-function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
+function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined, copied = false, revision?: string) {
   const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
@@ -404,7 +404,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // names the Send for packdeck.send.cancel and packdeck.send.status. The reply is kept on the thread as a pasted
     // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
     // which the draft list reads as the route used last.
-    "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
+    "packdeck.send": async ({ id, agent, request, revision, text, fix, revise, review, model, send }: { id: string; agent: string; request: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       engine.threads.ensure(id);
       const label = AGENT_LABELS[agent as AgentId] ?? agent;

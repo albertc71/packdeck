@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { assertNoCredential, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { readPlain, readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
-import { renderPrompt } from "./prompts.ts";
+import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
@@ -51,6 +51,7 @@ export interface AuditGroup {
 
 export interface OrganizerRequest {
   kind: "organize";
+  sendSystem?: { version: number; text: string };
   prompt: { id: "organize"; version: number; text: string };
   sha256: string;
   // What the ids stand for here: each target's key, folder, name, tags, fingerprint and exact revision. The row ids
@@ -288,7 +289,7 @@ function taggingEntry(home: string, skill: OrganizerSkill, checked: Awaited<Retu
   return { line, key: skill.key, directory: skill.directory, name, tags: skill.tags, revision: checked.revision, entries: checked.entries };
 }
 
-async function organizerLines(home: string, skills: OrganizerSkill[], page: number, pause: () => Promise<void>) {
+async function organizerLines(home: string, skills: OrganizerSkill[], page: number, pause: () => Promise<void>, copies: PromptCopies) {
   const sorted = [...skills].sort((a, b) => a.key.localeCompare(b.key));
   const audited: AuditEntry[] = [];
   let omitted = 0;
@@ -301,7 +302,7 @@ async function organizerLines(home: string, skills: OrganizerSkill[], page: numb
     if (entry) eligible.push(entry);
     else omitted++;
   }
-  const envelope = Buffer.byteLength(renderPrompt("organize", { skills: "" }).text, "utf8");
+  const envelope = Buffer.byteLength(visible(renderPrompt("organize", { skills: "" }, copies).text), "utf8");
   // Each row is measured with the id it will carry, and the prompt around the rows is counted once per batch, so a row
   // that would overflow starts the next batch instead of being dropped.
   const batches: OrganizerEntry[][] = [[]];
@@ -348,10 +349,10 @@ export function localAudit(all: AuditEntry[]): OrganizerRequest["audit"] {
   return { duplicates, drift };
 }
 
-function renderBatch(entries: OrganizerEntry[], page: number) {
+function renderBatch(entries: OrganizerEntry[], page: number, copies: PromptCopies) {
   const snapshot = createHash("sha256").update(JSON.stringify(entries.map(({ key, directory, revision, name, tags, line }) => [key, directory, revision, name, tags, line]))).digest("hex");
   const lines = entries.map((entry, index) => ({ ...entry.line, id: `b${page + 1}-${snapshot.slice(0, ID_SCOPE)}s${index + 1}` }));
-  const rendered = renderPrompt("organize", { skills: lines.map((line) => JSON.stringify(line)).join("\n") });
+  const rendered = renderPrompt("organize", { skills: lines.map((line) => JSON.stringify(line)).join("\n") }, copies);
   const text = lines.length === 0 ? "" : visible(rendered.text);
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the Organizer byte limit");
@@ -367,16 +368,16 @@ function renderBatch(entries: OrganizerEntry[], page: number) {
   };
 }
 
-export async function organizerRequest(home: string, skills: OrganizerSkill[], page = 0, incompleteRoots: string[] = [], pause = inventoryPause()): Promise<OrganizerRequest> {
-  const { entries, omitted, audited, total, pages } = await organizerLines(home, skills, page, pause);
+export async function organizerRequest(home: string, skills: OrganizerSkill[], page = 0, incompleteRoots: string[] = [], pause = inventoryPause(), copies: PromptCopies = {}): Promise<OrganizerRequest> {
+  const { entries, omitted, audited, total, pages } = await organizerLines(home, skills, page, pause, copies);
   return {
-    kind: "organize", ...renderBatch(entries, page), omitted, total, page, pages, incompleteRoots,
+    kind: "organize", ...renderBatch(entries, page, copies), omitted, total, page, pages, incompleteRoots,
     unaudited: audited.filter((entry) => entry.fingerprint === "").length,
     audit: localAudit(audited),
   };
 }
 
-export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill[], page: number, signal?: AbortSignal) {
+export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill[], page: number, signal?: AbortSignal, copies: PromptCopies = {}) {
   const pause = inventoryPause(signal);
   const entries: OrganizerEntry[] = [];
   const inventories: Array<NonNullable<Awaited<ReturnType<typeof inventory>>>> = [];
@@ -398,7 +399,7 @@ export async function recheckOrganizerBatch(home: string, skills: OrganizerSkill
     try { return inventories.every((checked) => checked.checkNow()); }
     catch { return false; }
   };
-  return { ...renderBatch(entries, page), currentYielding, current };
+  return { ...renderBatch(entries, page, copies), currentYielding, current };
 }
 
 export interface OrganizerReply {

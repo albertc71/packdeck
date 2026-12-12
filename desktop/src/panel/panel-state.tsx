@@ -4,8 +4,6 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { isSavedCopy, savedCopyEnabled, savedCopyHarnesses } from "../../../src/copy-switches.ts"
-
 import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
@@ -13,7 +11,7 @@ import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type O
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
-export type Compose = "build-skill" | "build-plugin" | "review" | "mix"
+export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask"
 
 // Whether a part of the app is switched on in Plugins.
 export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name: string) => !data?.pluginsOff?.includes(`view:${name}`)
@@ -88,7 +86,7 @@ export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?:
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type RouteUse = { at: number; route: string }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number }
-export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+export type AskRequest = { sha256: string; bytes: number; history: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
@@ -248,7 +246,7 @@ function usePanelState() {
     // Settings asks again from its opening effect, where set and its flushSync may not run, so the clear uses keep.
     if (again) keep({ routes: null, routesError: "" })
     return check
-  }, [set, keep])
+  }, [set, keep, refreshSendHistory])
   // A route switched on or off changes what the cached check says, so it is asked again.
   const routesOff = (state.data?.pluginsOff ?? []).filter((id) => id.startsWith("route:")).join(" ")
   const routesFor = React.useRef(routesOff)
@@ -581,7 +579,7 @@ function usePanelState() {
 
   return {
     state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
-    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
+    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

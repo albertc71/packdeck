@@ -360,7 +360,7 @@ function normalizedHeader(line: string): string | null {
 }
 
 const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
-const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]]/;
+const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]{}]/;
 type MultilineQuote = keyof typeof multilineEnd | null;
 
 // A line is part of a value, not a table header or a key, while a multiline string or an array is still open.
@@ -380,9 +380,9 @@ function lexAfter(line: string, lex: Lex): Lex {
       if (!token[0].startsWith("\\")) quote = null;
     } else if (token[0] === '"""' || token[0] === "'''") {
       quote = token[0];
-    } else if (token[0] === "[") {
+    } else if (token[0] === "[" || token[0] === "{") {
       depth += 1;
-    } else if (token[0] === "]") {
+    } else if (token[0] === "]" || token[0] === "}") {
       depth = Math.max(0, depth - 1);
     }
   }
@@ -472,28 +472,14 @@ function parseStringArray(raw: string): { value: string; spelling: string }[] {
 export class CodexSkillConfigError extends Error {}
 
 const assignmentLine = new RegExp(String.raw`^\uFEFF?(${headerPath})=[ \t]*`);
-const lineStructure = new RegExp(`${lineQuoteToken.source}|[\\[\\]{}]`);
 
-// A line inside a string or array can look like a header or assignment without defining either.
 function* statementLines(text: string) {
-  let quote: MultilineQuote = null;
-  let depth = 0;
+  let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
   for (const line of text.split("\n")) {
     const end = Math.min(start + line.length + 1, text.length);
-    if (quote === null && depth === 0) yield { line, start, end };
-    let rest = line;
-    while (rest.length > 0) {
-      const token = (quote ? multilineEnd[quote] : lineStructure).exec(rest);
-      if (!token || token[0] === "#") break;
-      const item = token[0];
-      rest = rest.slice(token.index + item.length);
-      if (quote) {
-        if (!item.startsWith("\\")) quote = null;
-      } else if (item === '"""' || item === "'''") quote = item;
-      else if (item === "[" || item === "{") depth++;
-      else if (item === "]" || item === "}") depth--;
-    }
+    if (!inValue(lex)) yield { line, start, end };
+    lex = lexAfter(line, lex);
     start = end;
   }
 }

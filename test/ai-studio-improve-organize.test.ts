@@ -129,10 +129,10 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   assert.ok(request.prompt.text.includes(words));
   assert.deepEqual(sendableAgents({ prompt: "revise", draft: "build" }).sort(), ["claude", "codex", "grok"]);
   // A copy's files came from a skill someone may have written, so no request of it goes to Antigravity, fixes included.
-  assert.ok(sendableAgents({ prompt: "fix-findings", draft: "build" }).includes("antigravity"));
+  assert.ok(!sendableAgents({ prompt: "fix-findings", draft: "build" }).includes("antigravity"));
   assert.deepEqual(sendableAgents({ prompt: "fix-findings", draft: "build", copied: true }).sort(), ["claude", "codex", "grok"]);
   assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build" }), true);
-  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build", copied: true }), false, "the backend refuses a copy's request too");
+  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build", copied: true }), false, "the offline policy excludes copies even independently of the disabled route");
 
   const revised = { fix: true, name: "tdd-improved", description: "Test-driven development.", files: [{ path: "tdd-improved/SKILL.md", text: originalText.replace("name: tdd", "name: tdd-improved") + "\nRun the tests last.\n" }] };
   // A revise reply must carry the fix mark, or it would take the whole-build path and could replace the name.
@@ -328,10 +328,10 @@ test("Ask, Organizer and a copied skill's Fix refuse Antigravity before starting
   const draft = engine.stageImprove({ pack, skill: "tdd", mode: "improve" });
   const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as { sha256: string; prompt: { text: string } };
   assert.match(fix.prompt.text, /"rule": "hidden-character"/);
-  const refusal = (prompt: string) => (error: Error) => error.message.includes(`a ${prompt} request`) && error.message.includes("is refused");
-  await assert.rejects(() => engine.converseSend({ ...ask, agent: "antigravity", sha256: question.sha256 }), refusal("converse"));
-  await assert.rejects(() => engine.organizerSend({ agent: "antigravity", sha256: organize.sha256, snapshot: organize.snapshot }), refusal("organize"));
-  await assert.rejects(() => engine.send(draft.id, { agent: "antigravity", sha256: fix.sha256, fix: true }), refusal("fix-findings"));
+  const refusal = /Antigravity route is disabled/;
+  await assert.rejects(() => engine.converseSend({ ...ask, agent: "antigravity", sha256: question.sha256 }), refusal);
+  await assert.rejects(() => engine.organizerSend({ agent: "antigravity", sha256: organize.sha256, snapshot: organize.snapshot }), refusal);
+  await assert.rejects(() => engine.send(draft.id, { agent: "antigravity", sha256: fix.sha256, fix: true }), refusal);
   assert.equal(fs.existsSync(log), false);
 });
 
@@ -971,9 +971,26 @@ test("Ask keeps conversations outside the library and refuses to read, write or 
   const next = await engine.converseRequest(ask("And remove one?", kept.id));
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Untick it." }));
 
+  // The private-history boundary includes filenames. Block attempts so a regression cannot enumerate the shared directory.
+  let sharedDirectory = false;
+  let prematureScans = 0;
+  const list = fs.readdirSync;
+  const open = fs.promises.opendir;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof list>) => {
+    if (sharedDirectory && args[0] === folder) { prematureScans++; return []; }
+    return list(...args);
+  });
+  t.mock.method(fs.promises, "opendir", (...args: Parameters<typeof open>) => {
+    if (sharedDirectory && args[0] === folder) { prematureScans++; throw new Error("premature history scan"); }
+    return open(...args);
+  });
   for (const [target, refusal] of [[file, /the file .* can be opened by other/], [folder, /the conversations folder .* can be opened by other/], [path.join(root, "accounts"), /the accounts folder .* can be opened by other/]] as const) {
     openToEveryone(target);
+    sharedDirectory = target !== file;
     await assert.rejects(() => engine.conversations.list(), refusal);
+    await assert.rejects(() => engine.conversations.routeUses(), refusal);
+    sharedDirectory = false;
+    assert.equal(prematureScans, 0);
     await assert.rejects(() => engine.conversations.get(kept.id), refusal);
     await assert.rejects(() => engine.conversations.forget(kept.id), refusal);
     await assert.rejects(() => engine.conversations.remove(kept.id), refusal);
@@ -1241,10 +1258,16 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
   const linked = path.join(root, "linked");
   fs.mkdirSync(path.join(linked, "skills", "sneaky"), { recursive: true });
   fs.writeFileSync(path.join(linked, "skills", "sneaky", "SKILL.md"), "---\nname: sneaky\ndescription: Has a link.\n---\n\nBody.\n");
-  try { fs.symlinkSync(path.join(linked, "skills", "sneaky", "SKILL.md"), path.join(linked, "skills", "sneaky", "alias.md")); } catch { t.skip("this computer cannot make links"); return; }
   const second = addPack(linked);
   const skill = skillDir(engine, second, "sneaky");
-  assert.throws(() => engine.stageImprove({ pack: second, skill: "sneaky", relativePath: skill.relativePath, mode: "improve" }), /a copy must carry every file of the skill/);
+  // Import itself rejects links. Exercise a skill changed after it entered the library.
+  try { fs.symlinkSync(path.join(skill.directory, "SKILL.md"), path.join(skill.directory, "alias.md")); } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.skip("this computer cannot make links"); return;
+  }
+  for (const mode of ["improve", "fork"] as const) {
+    assert.throws(() => engine.stageImprove({ pack: second, skill: "sneaky", relativePath: skill.relativePath, mode }), /a copy must carry every file of the skill/);
+  }
   assert.ok(pack);
 });
 

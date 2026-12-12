@@ -19,15 +19,16 @@ type Props = {
 
 export function SendControls({ message, routes, routesError, recentRoutes, sending, disabled, onSend, onCopy }: Props) {
   const offered = sendRoutes(message, routes, recentRoutes)
+  const choose = recentRoutes[0] === "antigravity"
   const menu = sendMenu(message, routes, recentRoutes)
   return (
     <>
       {message.ask && message.sendable?.length && routes === null && !routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
       {offered.length > 0 && !sending ? (
         <ButtonGroup aria-label="Send">
-          <Button size="sm" data-focus-key="send" disabled={disabled} onClick={() => onSend(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
+          {!choose ? <Button size="sm" data-focus-key="send" disabled={disabled} onClick={() => onSend(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button> : null}
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="sm" aria-label="Other ways to send" className="px-1.5" disabled={disabled} />}><ChevronDownIcon /></DropdownMenuTrigger>
+            <DropdownMenuTrigger render={<Button size="sm" aria-label={choose ? "Choose a Send route" : "Other ways to send"} className="px-1.5" disabled={disabled} />}>{choose ? "Choose a Send route" : <ChevronDownIcon />}</DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-64">
               {menu.map((route) => (
                 <DropdownMenuItem key={route.agent} disabled={route.status !== "ready" || disabled} onClick={() => onSend(route)} className="flex-col items-start gap-0">

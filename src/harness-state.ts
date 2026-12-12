@@ -3,7 +3,7 @@ import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
 import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
-import { skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
+import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
