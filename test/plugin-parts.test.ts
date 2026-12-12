@@ -7864,6 +7864,9 @@ function stopRecovery(t: test.TestContext, when: (from: string, to: string, arme
   assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
   assert.ok(live.length > 0 && live.every((reachable) => !reachable), "the saved tree is never reachable with the withdrawn part");
   assert.deepEqual(fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-")), [], "Packdeck's own rebuild is not kept aside");
+  const history = path.join(homes.packdeck, "plugin-history");
+  const strips = fs.readdirSync(history, { recursive: true }).filter((name) => String(name).endsWith(".strip"));
+  assert.deepEqual(strips, [], "the stripped plugins are removed once the recovery finishes");
   assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
 }
 
