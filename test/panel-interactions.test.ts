@@ -365,8 +365,6 @@ test('different installed folders with the same skill name keep their own descri
   assert.deepEqual(reads, ['first', 'second'], 'switching views reuses each file’s description');
 });
 
-// `packdeck skill off --path` saves a switch for one copy of a skill, and the engine applies it to that copy only, so
-// each view shows the other copy of the same name as it is.
 // The engine writes Codex's switch for one SKILL.md file and Claude's for the skill name, so a switch saved for one copy
 // of a library skill shows off on that copy for Codex and on every copy for Claude. The main switch saves its switch by
 // name for the pack, so each copy says that it switches every copy, and so does a batch that leaves one unselected.
@@ -437,6 +435,101 @@ test('a library skill copy shows each agent switch at the scope the agent applie
     assert.ok(node.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'each pack row switch names both copies');
   }
   chooseFilter(doc, 'Filter packs', 'all');
+});
+
+// Claude and Grok switch skills by name and Antigravity by folder name, so matt's tdd and pstack's tdd switch together
+// for them: each switch says so before it is used, and a switch saved in one pack keeps the other pack's copy off after
+// Enable, as the agents' own settings show.
+test('a library switch names the skills it reaches in other packs, and a switch saved in another pack keeps a copy off after Enable', async t => {
+  const { dir, doc, button, nav, tick } = await setup(t);
+  const claudeOff = () => JSON.parse(fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8')).skillOverrides?.tdd;
+  const grokDisabled = () => /^disabled = \[[^\]]*"tdd"/m.test(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'));
+  nav('installed');
+  const card = (pack: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${pack}:skills/tdd"]`)!;
+  const toolbar = () => doc.querySelector('.batch-toolbar')?.textContent ?? '';
+  const batch = async (pack: string, action: 'Enable' | 'Disable') => {
+    card(pack).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+    const note = toolbar();
+    [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
+    button('Clear').click();
+    return note;
+  };
+  for (const [pack, other] of [['matt', 'pstack'], ['pstack', 'matt']]) {
+    assert.match(card(pack).textContent!, /Also in 1 other pack/);
+    assert.ok(card(pack).querySelector(`[aria-label="Toggle tdd, also tdd in ${other} for Claude, Antigravity and Grok"]`), `the ${pack} switch names tdd in ${other}`);
+  }
+  assert.doesNotMatch(doc.querySelector('.skill-card[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /other pack/);
+
+  chooseFilter(doc, 'Filter by agent', 'claude');
+  assert.match(await batch('pstack', 'Disable'), /Also switches 1 skill with the same name in other packs for Claude, which switch by skill name or folder\./);
+  assert.equal(claudeOff(), 'off');
+  assert.match(card('matt').textContent!, /Claude off/);
+  assert.equal(card('matt').querySelector('[title^="Off by a switch in pstack"]')?.getAttribute('title'), 'Off by a switch in pstack: switching tdd on here leaves it off for Claude');
+  [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
+  button('Agents & Security').click();
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Claude stays off while pstack switches tdd off: switching it on here leaves it off.');
+  button('Close inspector').click(); await tick();
+  assert.match(await batch('matt', 'Enable'), /1 selected skill stays off for Claude after Enable: a switch saved in another pack keeps it off\./);
+  assert.equal(claudeOff(), 'off', "pstack's switch keeps tdd off in Claude's settings");
+  assert.match(card('matt').textContent!, /Claude off/);
+  await batch('pstack', 'Enable');
+  assert.equal(claudeOff(), undefined);
+  assert.doesNotMatch(card('matt').textContent!, /Claude off/);
+
+  chooseFilter(doc, 'Filter by agent', 'grok');
+  await batch('matt', 'Disable');
+  assert.equal(grokDisabled(), true, "Grok's settings switch tdd off by name");
+  assert.match(card('pstack').textContent!, /Grok off/);
+});
+
+// Grok switches skills by name, so while a folder Grok reads holds a skill of its own named tdd, the engine leaves a
+// library switch off for Grok unwritten and Grok keeps tdd on: the panel shows it kept on, as Grok's settings say.
+test('a library Grok switch the engine keeps from a name another Grok folder holds shows kept on, as Grok settings say', async t => {
+  const { dir, doc, button, nav, tick, type, until } = await setup(t, undefined, dir => {
+    const root = path.join(dir, 'grok', 'skills');
+    fs.mkdirSync(path.join(root, 'tdd'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: A tdd skill of its own, not from Packdeck.\n---\n');
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'grok', path: root, harnesses: ['grok'], configHarnesses: ['grok'] }],
+    } };
+  });
+  const grokConfig = () => fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8');
+  button('Scan installed agent skills').click();
+  await until('the Grok skill is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:grok:tdd"]'));
+  nav('installed');
+  const card = (pack: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${pack}:skills/tdd"]`)!;
+  assert.ok(card('matt').querySelector('[aria-label="Toggle tdd, also tdd in pstack for Claude and Antigravity"]'), 'Grok is not named: its switch would be kept');
+  chooseFilter(doc, 'Filter by agent', 'grok');
+  card('matt').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click(); await tick();
+  button('Clear').click();
+  chooseFilter(doc, 'Filter by agent', 'all');
+  assert.doesNotMatch(grokConfig(), /"tdd"/, "Grok's settings leave tdd on");
+  for (const pack of ['matt', 'pstack']) {
+    assert.match(card(pack).textContent!, /Grok kept on/);
+    assert.doesNotMatch(card(pack).textContent!, /Grok off|\d\/4 on/);
+  }
+  assert.match(card('matt').querySelector('[title^="Kept on"]')!.getAttribute('title')!, /^Kept on: another skill named tdd is in a folder Grok reads/);
+  chooseFilter(doc, 'Filter by status', 'off');
+  assert.ok(!card('matt') && !card('pstack'), 'Status Off lists neither copy, as Grok runs both');
+  chooseFilter(doc, 'Filter by status', 'all');
+  [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
+  button('Agents & Security').click();
+  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, "Packdeck's switch is not applied: profiles decide");
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Kept on for Grok: another skill named tdd is in a folder Grok reads, so Packdeck did not switch it off there.');
+  button('Close inspector').click(); await tick();
+  // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
+  // Packdeck's own request, off.
+  card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
+  assert.doesNotMatch(grokConfig(), /"tdd"/);
+  assert.match(card('matt').textContent!, /1\/4 on/);
+  assert.equal(card('matt').querySelector('button[role="switch"]')!.getAttribute('aria-checked'), 'false');
+  button('Open command palette').click();
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'tdd');
+  const found = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes('matt'));
+  assert.match(found!.textContent!, /Grok kept on/, 'the palette says Grok still runs it');
 });
 
 // A folder several agents read moves away for all of them when one agent's switch quarantines it, so with one agent
@@ -607,7 +700,7 @@ test('reader labels the skill switch as Packdeck override', async t => {
   button('Agents & Security').click();
   const label = () => doc.querySelector('.inspector-override-status')?.textContent;
   assert.equal(label(), 'No Packdeck switch: profiles decide');
-  button('Switch tdd').click(); await tick(); await tick();
+  button('Switch tdd, also tdd in pstack for Claude, Antigravity and Grok').click(); await tick(); await tick();
   assert.equal(label(), 'Packdeck switched it off');
 });
 
@@ -1041,8 +1134,9 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'harness-scoped batch Disable writes only Claude override');
   assert.match(tddClaudeCard.textContent!, /3\/4 on/);
   assert.match(tddClaudeCard.textContent!, /Claude off/);
+  // Claude switches skills off by name, so pstack's tdd goes off for Claude with matt's.
   chooseFilter(doc, 'Filter by status', 'off');
-  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  assert.deepEqual([...doc.querySelectorAll('.skill-card')].map(node => node.getAttribute('data-skill-key')), ['matt:skills/tdd', 'pstack:skills/tdd']);
   chooseFilter(doc, 'Filter by status', 'on');
   assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /including 1 hidden/);
   chooseFilter(doc, 'Filter by status', 'all');

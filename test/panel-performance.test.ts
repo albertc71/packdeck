@@ -173,25 +173,25 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
 // Rule: a library skill shows off for an agent exactly when a saved switch that is off reaches it the way the engine
 // writes that agent's setting, whatever switches are on: Claude and Grok by skill name, from any pack or installed
 // folder; Codex by pack, name and copy path, where a switch without a path reaches every copy; Antigravity by the folder
-// name of any copy the switch matched. Its main switch stays on while any agent still has it on.
-test("every combination of per-agent, whole-skill, other-pack and installed switches, for every copy: a library skill shows off exactly where the engine switches it off", () => {
+// name of any copy the switch matched. While a folder Grok reads holds an installed skill of that name, the engine leaves
+// a library switch off for Grok unwritten and the skill shows kept on for Grok in every pack, unless a switch saved for
+// that installed folder writes it off. Its main switch stays on while any agent has it on that no switch asked to turn off.
+test("every combination of per-agent, whole-skill, other-pack and installed switches, with and without a Grok-read copy, for every copy: a library skill shows off exactly where the engine switches it off", () => {
   const packId = "example-team/everyday-skills", otherPack = "example-labs/review-kit", name = "plan-first";
   const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
   const first = "skills/plan-first", second = "extra/plan-first", renamed = "alt/planning";
-  const packs = [
-    { id: packId, author: "example-team", source: "everyday-skills", skills: [
-      { name, packId, relativePath: first, folderName: "plan-first" },
-      { name, packId, relativePath: second, folderName: "plan-first" },
-      { name, packId, relativePath: renamed, folderName: "planning" },
-      { name: "tidy-up", packId, relativePath: "skills/tidy-up", folderName: "tidy-up" },
-    ] },
-    { id: otherPack, author: "example-labs", source: "review-kit", skills: [{ name, packId: otherPack, relativePath: "plan-first", folderName: "plan-first" }] },
-    { id: "installed:claude", author: "already on this computer", source: "claude", skills: [{ name, packId: "installed:claude", relativePath: "plan-first", folderName: "plan-first" }] },
-  ];
-  const installed: InstalledSkill = {
-    name, packId: "installed:claude", relativePath: "plan-first", key: "installed:claude:plan-first", rootId: "claude", folderName: "plan-first",
-    directory: "plan-first", author: "already on this computer", quarantined: false, harnesses: ["claude", "grok", "kimi"],
-    states: [{ harness: "claude", status: "on", canToggle: true, mode: "config" }, { harness: "grok", status: "on", canToggle: true, mode: "config" }, { harness: "kimi", status: "on", canToggle: true, mode: "quarantine" }],
+  // The installed copy sits in Claude's folder, which Claude and Grok read and switch in their settings, or in Codex's,
+  // which Grok does not read and only Codex switches.
+  const installedCopy = (grokReads: boolean) => {
+    const root = grokReads ? "claude" : "codex";
+    const installedPack = `installed:${root}`;
+    const settings: HarnessId[] = grokReads ? ["claude", "grok"] : ["codex"];
+    const installed: InstalledSkill = {
+      name, packId: installedPack, relativePath: "plan-first", key: `${installedPack}:plan-first`, rootId: root, folderName: "plan-first",
+      directory: "plan-first", author: "already on this computer", quarantined: false, harnesses: [...settings, "kimi"],
+      states: [...settings.map((harness) => ({ harness, status: "on" as const, canToggle: true, mode: "config" as const })), { harness: "kimi", status: "on", canToggle: true, mode: "quarantine" }],
+    };
+    return { installedPack, installed };
   };
   type Scope = "none" | "off" | "off-first-copy" | "on";
   const scopes: Scope[] = ["none", "off", "off-first-copy", "on"];
@@ -200,10 +200,10 @@ test("every combination of per-agent, whole-skill, other-pack and installed swit
   const record = (scope: Scope, harness?: HarnessId) => scope === "none" ? [] : [{
     packId, name, enabled: scope === "on", ...(scope === "off-first-copy" ? { relativePath: first } : {}), ...(harness ? { harness } : {}),
   }];
-  const elsewhereSwitches = (other: Elsewhere) =>
+  const elsewhereSwitches = (other: Elsewhere, installedPack: string) =>
     other === "other-pack-claude-off" ? [{ packId: otherPack, name, enabled: false, harness: "claude" as const }]
     : other === "other-pack-off" ? [{ packId: otherPack, name, enabled: false }]
-    : other === "installed-off" ? [{ packId: "installed:claude", name, enabled: false }]
+    : other === "installed-off" ? [{ packId: installedPack, name, enabled: false }]
     : [];
   const isOff = (scope: Scope) => scope === "off" || scope === "off-first-copy";
   // Each copy checked, and the folder Antigravity knows it by. A lookup without a path stands for the pack's first copy.
@@ -218,41 +218,60 @@ test("every combination of per-agent, whole-skill, other-pack and installed swit
   for (let combination = 0; combination < scopes.length ** agents.length; combination++)
     for (const whole of scopes)
       for (const other of elsewhere)
-        for (const wholeFirst of [true, false]) {
-          cases++;
-          const states = agents.map((_, index) => scopes[Math.floor(combination / scopes.length ** index) % scopes.length]!);
-          const scopeOf = (agent: HarnessId) => states[agents.indexOf(agent)]!;
-          const agentSwitches = agents.flatMap((harness, index) => record(states[index]!, harness));
-          const enabled = indexSkillSwitches({
-            packs, profiles: [], clashes: [], installed: [installed],
-            switches: [
-              { packId, name: "tidy-up", enabled: false },
-              ...elsewhereSwitches(other),
-              ...(wholeFirst ? [...record(whole), ...agentSwitches] : [...agentSwitches, ...record(whole)]),
-            ],
-          });
-          // The folders Antigravity excludes: each off switch's matched copies in its own pack.
-          const excluded = new Set<string>();
-          for (const scope of [whole, scopeOf("antigravity")]) {
-            if (scope === "off") excluded.add("plan-first").add("planning");
-            if (scope === "off-first-copy") excluded.add("plan-first");
+        for (const grokReads of [true, false])
+          for (const wholeFirst of [true, false]) {
+            cases++;
+            const states = agents.map((_, index) => scopes[Math.floor(combination / scopes.length ** index) % scopes.length]!);
+            const scopeOf = (agent: HarnessId) => states[agents.indexOf(agent)]!;
+            const agentSwitches = agents.flatMap((harness, index) => record(states[index]!, harness));
+            const { installedPack, installed } = installedCopy(grokReads);
+            const packs = [
+              { id: packId, author: "example-team", source: "everyday-skills", skills: [
+                { name, packId, relativePath: first, folderName: "plan-first" },
+                { name, packId, relativePath: second, folderName: "plan-first" },
+                { name, packId, relativePath: renamed, folderName: "planning" },
+                { name: "tidy-up", packId, relativePath: "skills/tidy-up", folderName: "tidy-up" },
+              ] },
+              { id: otherPack, author: "example-labs", source: "review-kit", skills: [{ name, packId: otherPack, relativePath: "plan-first", folderName: "plan-first" }] },
+              { id: installedPack, author: "already on this computer", source: installed.rootId!, skills: [{ name, packId: installedPack, relativePath: "plan-first", folderName: "plan-first" }] },
+            ];
+            const enabled = indexSkillSwitches({
+              packs, profiles: [], clashes: [], installed: [installed],
+              switches: [
+                { packId, name: "tidy-up", enabled: false },
+                ...elsewhereSwitches(other, installedPack),
+                ...(wholeFirst ? [...record(whole), ...agentSwitches] : [...agentSwitches, ...record(whole)]),
+              ],
+            });
+            // The folders Antigravity excludes: each off switch's matched copies in its own pack.
+            const excluded = new Set<string>();
+            for (const scope of [whole, scopeOf("antigravity")]) {
+              if (scope === "off") excluded.add("plan-first").add("planning");
+              if (scope === "off-first-copy") excluded.add("plan-first");
+            }
+            if (other === "other-pack-off") excluded.add("plan-first");
+            const installedOff = other === "installed-off";
+            // Grok: a library switch off is written only while no folder Grok reads holds the name; the installed folder's
+            // switch is always written, and reaches Claude and Grok only from Claude's folder.
+            const grokAsked = isOff(whole) || isOff(scopeOf("grok")) || other === "other-pack-off";
+            const grokOff = grokReads ? installedOff : grokAsked;
+            const grokKept = grokReads && grokAsked && !grokOff;
+            for (const copy of copies) {
+              const inPack = copy.pack === packId;
+              const codexReaches = (scope: Scope) => inPack && (scope === "off" || (scope === "off-first-copy" && copy.same === first));
+              const off: Record<string, boolean> = {
+                claude: isOff(whole) || isOff(scopeOf("claude")) || other === "other-pack-claude-off" || other === "other-pack-off" || (installedOff && grokReads),
+                grok: grokOff,
+                codex: inPack ? codexReaches(whole) || codexReaches(scopeOf("codex")) : other === "other-pack-off",
+                antigravity: excluded.has(copy.folder),
+              };
+              const message = `whole ${whole}, agents ${agents.map((agent, index) => `${agent} ${states[index]}`).join(", ")}, elsewhere ${other}, installed copy ${grokReads ? "Grok reads" : "Grok does not read"}, whole switch ${wholeFirst ? "first" : "last"}, ${copy.pack} copy ${copy.path ?? "without a path"}`;
+              for (const harness of agents)
+                assert.equal(enabled(copy.pack, name, harness, copy.path), !off[harness], `${message}: ${harness}`);
+              assert.deepEqual(enabled.kept(copy.pack, name), grokKept ? ["grok"] : [], `${message}: kept on`);
+              assert.equal(enabled(copy.pack, name, undefined, copy.path), agents.some((agent) => !off[agent] && !(agent === "grok" && grokKept)), `${message}: main switch`);
+            }
+            assert.equal(enabled(packId, "tidy-up", undefined, "skills/tidy-up"), false, "another skill's switch");
           }
-          if (other === "other-pack-off") excluded.add("plan-first");
-          for (const copy of copies) {
-            const inPack = copy.pack === packId;
-            const codexReaches = (scope: Scope) => inPack && (scope === "off" || (scope === "off-first-copy" && copy.same === first));
-            const off: Record<string, boolean> = {
-              claude: isOff(whole) || isOff(scopeOf("claude")) || other !== "none",
-              grok: isOff(whole) || isOff(scopeOf("grok")) || other === "other-pack-off" || other === "installed-off",
-              codex: inPack ? codexReaches(whole) || codexReaches(scopeOf("codex")) : other === "other-pack-off",
-              antigravity: excluded.has(copy.folder),
-            };
-            const message = `whole ${whole}, agents ${agents.map((agent, index) => `${agent} ${states[index]}`).join(", ")}, elsewhere ${other}, whole switch ${wholeFirst ? "first" : "last"}, ${copy.pack} copy ${copy.path ?? "without a path"}`;
-            for (const harness of agents)
-              assert.equal(enabled(copy.pack, name, harness, copy.path), !off[harness], `${message}: ${harness}`);
-            assert.equal(enabled(copy.pack, name, undefined, copy.path), agents.some((agent) => !off[agent]), `${message}: main switch`);
-          }
-          assert.equal(enabled(packId, "tidy-up", undefined, "skills/tidy-up"), false, "another skill's switch");
-        }
-  assert.equal(cases, scopes.length ** agents.length * scopes.length * elsewhere.length * 2);
+  assert.equal(cases, scopes.length ** agents.length * scopes.length * elsewhere.length * 2 * 2);
 });

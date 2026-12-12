@@ -9,7 +9,8 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { type Pack } from "./model"
+import { agentList, count, packName, type HarnessId, type Pack } from "./model"
+import type { PackAgents } from "./skill-switches"
 import { usePanel } from "./panel-state"
 
 // A section's small upper-case heading, such as "Whole packs".
@@ -41,14 +42,27 @@ export function Note({ children, brand = false }: { children: React.ReactNode; b
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
 
-// Shown beside a library skill's main switch when other copies in its pack share its name, since the switch reaches
-// them too, whether or not they are selected or shown.
-export function SharedSwitchBadge({ name, copies }: { name: string; copies: number }) {
-  if (copies < 2) return null
-  return <Badge variant="warning" className="shrink-0" title={`This switch turns all ${copies} copies of ${name} in this pack on or off together.`}>{`All ${copies} copies`}</Badge>
+const agentsIn = (reach: PackAgents[]) => [...new Set(reach.flatMap((where) => where.agents))] as HarnessId[]
+
+// Shown beside a library skill's main switch when the switch reaches more than this copy, whether or not the rest is
+// selected or shown: the other copies of its name in its pack, and skills in other packs that agents switching by name
+// or folder switch with it.
+export function SharedSwitchBadge({ name, copies, reach = [] }: { name: string; copies: number; reach?: PackAgents[] }) {
+  if (copies < 2 && reach.length === 0) return null
+  const text = [copies > 1 ? `All ${copies} copies` : "", reach.length ? `${copies > 1 ? "" : "Also in "}${count(reach.length, "other pack")}` : ""]
+  const title = [
+    copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
+    reach.length ? `It also switches ${name} in ${reach.map((where) => `${packName(where.packId)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
+  ]
+  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text.filter(Boolean).join(" + ")}</Badge>
 }
 
-export const switchLabel = (label: string, copies: number) => copies > 1 ? `${label}, all ${copies} copies in this pack` : label
+export const switchLabel = (label: string, copies: number, name = "", reach: PackAgents[] = []) =>
+  [
+    label,
+    copies > 1 ? `all ${copies} copies in this pack` : "",
+    reach.length ? `also ${name} in ${reach.length === 1 ? packName(reach[0]!.packId) : count(reach.length, "other pack")} for ${agentList(agentsIn(reach))}` : "",
+  ].filter(Boolean).join(", ")
 
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
 export function PanelSwitch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void }) {

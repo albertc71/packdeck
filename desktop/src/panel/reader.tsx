@@ -13,9 +13,11 @@ import { Input } from "@/components/ui/input"
 import {
   frontMatter,
   grokOnly,
+  agentList,
   HARNESS_LABELS,
   inProfile,
   installedPackInfo,
+  packName,
   packTitle,
   skillTagKey,
   switchedCopies,
@@ -141,6 +143,10 @@ export function Reader() {
   const skillTags = tags[key] ?? []
   const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
+  const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS) : []
+  const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
+  const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
 
   const copy = async () => {
     const attempt = { id: ++latestCopy.current, visit: visit.id }
@@ -202,10 +208,10 @@ export function Reader() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {r.draft ? null : <SharedSwitchBadge name={r.skill} copies={switchedCopies(p, r.skill)} />}
+            {r.draft ? null : <SharedSwitchBadge name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
             {r.draft ? null : <PanelSwitch
               checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
-              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill))}
+              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.skill, reach)}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
@@ -330,8 +336,17 @@ export function Reader() {
                         : offFor.length === LIBRARY_AGENTS.length ? "Packdeck switched it off"
                         : offFor.length ? `Off for ${offFor.map((id) => HARNESS_LABELS[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
+                        : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
                         : "No Packdeck switch: profiles decide"}
                     </div>
+                    {kept.length || elsewhere.length ? (
+                      <div className="inspector-switch-notes mt-1 text-foreground">
+                        {[
+                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${r.skill} off: switching it on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
+                          ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
+                        ].join(" ")}
+                      </div>
+                    ) : null}
                     <div className="mt-1">
                       {p?.libraryOnly
                         ? "Library-only manifest pack: cannot be switched on in agents."
