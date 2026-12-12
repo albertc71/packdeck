@@ -121,6 +121,8 @@ test("a source outside the declared host, or anything but a supported source and
 
 test("only a checked public link reaches a parser", supported, async (t) => {
   const { engine, install, stand } = setup(t);
+  // Nor may a parser declare such a name as the host it sends links to.
+  for (const name of ["home.arpa", "nas.home.arpa"]) assert.throws(() => install({ source: archive }, name), /names one public host/, name);
   install({ source: archive });
   const token = `ghp_${"a1B2".repeat(9)}`;
   const refused: [string, RegExp][] = [
@@ -130,6 +132,7 @@ test("only a checked public link reaches a parser", supported, async (t) => {
     ["https://localhost./a", /private and loopback/],
     ["https://intranet/a", /private and loopback/],
     ["https://nas.home.arpa/a", /private and loopback/],
+    ["https://home.arpa/a", /private and loopback/],
     [`${link}?token=abc`, /no query/],
     [`${link}#part`, /no query/],
     ["https://user:secret@links.example.net/a", /credentials/],
@@ -193,6 +196,10 @@ test("the CLI shows the destination without fetching and refuses any other one",
   assert.deepEqual(JSON.parse(cli("stage", "import", link, "--source", id, "--json")), await engine.sourceChoice(link, id));
   assert.throws(() => cli("stage", "import", link, "--source", id, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("stage", "import", link, "--destination", "0".repeat(64)), /goes with --source/);
+  // Written as one argument, the parser would be passed over and the link fetched as it is.
+  for (const option of [`--source=${id}`, `--destination=${"0".repeat(64)}`]) {
+    assert.throws(() => cli("stage", "import", link, option), /takes its value as the next argument/);
+  }
   assert.deepEqual(drafts(), []);
 });
 
@@ -202,38 +209,46 @@ test("a parser's Git source imports at its pin, and a withdrawal after the probe
   const repo = plainRepository(fs.mkdtempSync(path.join(dir, "git-")));
   const served = await serveRepository(repo, { sent: 0 });
   t.after(() => served.close());
-  let dials = 0;
+  // The pin is a commit behind the default branch's tip, so only the pin can put it in the draft.
+  const pin = runGit(repo, ["rev-parse", "HEAD"]);
+  runGit(repo, ["commit", "--quiet", "--allow-empty", "-m", "Later"]);
+  let dials: unknown[] = [];
+  let names: string[] = [];
   let probe: () => void = () => {};
   let looked: () => void = () => {};
   const engine = openEngine({
     home, homes: homesFromEnv({ PACKDECK_HOME: home }, dir), allowRoots: [dir], registerWithCli: false,
     worker: standInWorker().worker,
     network: {
-      lookup: async () => { await new Promise((resolve) => setImmediate(resolve)); looked(); return [githubAddress]; },
-      connect: (_address, _port, servername) => { dials++; return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }); },
+      lookup: async (name) => { names.push(name); await new Promise((resolve) => setImmediate(resolve)); looked(); return [githubAddress]; },
+      connect: (address, port, servername) => { dials.push({ address, port, servername }); return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }); },
       transport: async (url) => { if (url.href !== refList) return answer(404); await new Promise((resolve) => setImmediate(resolve)); probe(); return answer(200); },
     },
   });
   const plugins = codeViews(home);
-  plugins.add(codePackage(dir, id, "source", "github.com", guest(JSON.stringify({ source: "https://github.com/example/skills", pin: runGit(repo, ["rev-parse", "HEAD"]) }))));
+  plugins.add(codePackage(dir, id, "source", "github.com", guest(JSON.stringify({ source: "https://github.com/example/skills", pin }))));
   plugins.review(id).apply();
   const shown = await engine.sourceChoice(link, id);
   const fetch = () => engine.stageImport(link, undefined, undefined, { parser: id, destination: shown.destination });
   const draft = await fetch() as ImportDraft;
-  assert.ok(dials > 0);
+  assert.equal(draft.commit, pin);
+  // Every name looked up is the declared host's, and every connection goes to the address that was checked.
+  assert.deepEqual([...new Set(names)], ["github.com"]);
+  assert.ok(dials.length > 0);
+  for (const dial of dials) assert.deepEqual(dial, { address: githubAddress, port: 443, servername: "github.com" });
   assert.deepEqual(drafts(), [draft.id]);
   engine.cancelDraft(draft.id);
-  dials = 0;
+  dials = [];
   probe = () => plugins.deny(id);
   await assert.rejects(fetch(), /approval changed|Review this installation/);
-  assert.deepEqual([dials, drafts()], [0, []]);
+  assert.deepEqual([dials, drafts()], [[], []]);
   // Nothing watches the kind's switch: only the check as each connection starts holds it.
   plugins.review(id).apply();
   const again = await engine.sourceChoice(link, id);
   // The switch goes during the lookup Git's connection follows, so only the check at the connection is left to refuse it.
   probe = () => { looked = () => engine.plugins.apply({ operations: [{ op: "switch", id: "link-source:github", enabled: false }] }); };
   await assert.rejects(engine.stageImport(link, undefined, undefined, { parser: id, destination: again.destination }), /switched off|Links from this kind/);
-  assert.deepEqual([dials, drafts()], [0, []]);
+  assert.deepEqual([dials, drafts()], [[], []]);
 });
 
 test("another process's withdrawal during a download keeps nothing", supported, async (t) => {

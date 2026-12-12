@@ -229,7 +229,7 @@ test("one route chooses by purpose for build, fix, review and mix, and each Send
   const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
   reply = notes("Read the git log since the last tag and group changes by type.\n");
   await sendShown("build", build.id);
-  // An invisible character is something the checks block on, so there is something to fix; claude answers a fix.
+  // An invisible character is something the checks block on, so there is something to fix.
   engine.validateDraft(build.id, notes(`Read the log${String.fromCodePoint(0x200b)} and write notes.\n`));
   reply = JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes from the git log.", files: [skill("Read the log and write notes.\n")] });
   await sendShown("fix", build.id, { fix: true });
@@ -239,9 +239,15 @@ test("one route chooses by purpose for build, fix, review and mix, and each Send
 });
 
 test("an answering model other than the chosen one applies nothing and reaches no history", supported, async (t) => {
-  // The stand-ins answer as gpt-6.1-terra and claude-sonnet-5-5 whatever was asked.
-  for (const chosen of [chosenModels.build, chosenModels.mix]) {
-    const { engine, mix, applied } = await setup(t, guest(JSON.stringify(chosen)), { choices: [chosen] });
+  // The stand-ins answer as gpt-6.1-terra and claude-sonnet-5-5 whatever was asked. The last stream names another
+  // model only as it opens and none when it finishes.
+  const opensAsAnother: Answer = (_seen, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(codexEvents(mixReply).replace(/("status":"completed"),"model":"gpt-6.1-terra"/, "$1"));
+  };
+  for (const [chosen, answer] of [[chosenModels.build], [chosenModels.mix], [chosenModels.build, opensAsAnother]] as const) {
+    const { engine, mix, applied, setAnswer } = await setup(t, guest(JSON.stringify(chosen)), { choices: [chosen] });
+    if (answer) setAnswer(answer);
     const draft = mix();
     const shown = await choose(engine, draft);
     const replies: string[] = [];
@@ -328,6 +334,8 @@ test("the CLI shows a route's choice from the real worker and sends only to that
   const request = JSON.parse(cli("request", draft.id, "--route", id, "--text", instruction, "--json")) as { sha256: string; route: Awaited<ReturnType<typeof choose>> };
   assert.deepEqual(request.route, await choose(engine, draft));
   const sendArgs = ["send", draft.id, "--route", id, "--request", request.sha256, "--text", instruction];
+  assert.throws(() => cli("request", draft.id, `--route=${id}`, "--text", instruction), /--route takes its value as the next argument/);
+  assert.throws(() => cli("send", draft.id, `--route=${id}`, "--agent", "claude", "--request", request.sha256, "--text", instruction), /--route takes its value as the next argument/);
   assert.throws(() => cli(...sendArgs), /needs --destination/);
   assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("send", draft.id, "--agent", "codex", "--destination", request.route.destination, "--request", request.sha256, "--text", instruction), /goes with --route/);

@@ -1,13 +1,12 @@
 // What a code route and a link source parser are given and may answer. Neither guest performs anything: each answer
 // is checked here, then Packdeck makes the one call itself under the same approval.
-import net from "node:net";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { CodeRun, codeViews, Invoke } from "./code-views.ts";
 import { assertNoCredential } from "./draft-requests.ts";
 import { parseLink, type LinkSource } from "./link-source.ts";
-import { checkLink } from "./net-guard.ts";
+import { checkLink, privateName } from "./net-guard.ts";
 import { PackdeckError } from "./store.ts";
 import type { Choice } from "./view-package.ts";
 
@@ -64,8 +63,7 @@ export function chooseRoute(plugins: CodePlugins, id: string, purpose: Purpose, 
 // the destination. checkLink knows only some names a network answers for itself, and an encoded credential passes a
 // scan of the encoded text.
 function assertDisclosable(url: URL, what: string): void {
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (!net.isIP(host) && (!host.includes(".") || host.endsWith(".") || host.endsWith(".home.arpa"))) throw new PackdeckError("private and loopback addresses are refused");
+  if (privateName(url.hostname)) throw new PackdeckError("private and loopback addresses are refused");
   let text = url.href;
   for (;;) {
     assertNoCredential(text, what);

@@ -1080,7 +1080,8 @@ export function openEngine(options: EngineOptions) {
         input.signal?.removeEventListener("abort", forward);
       }
       const reply = result.text;
-      if (chosen && !answersAs(chosen.shown.model, result.model)) throw new PackdeckError(`${result.model} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+      const other = chosen && [result.model, ...(result.named ?? [])].find((name) => !answersAs(chosen.shown.model, name));
+      if (chosen && other !== undefined) throw new PackdeckError(`${other} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
       // A routed reply is handed on only once it may be applied, so a late one reaches no history.
       if (!chosen) input.onReply?.(reply);
       input.onStage?.("checking");

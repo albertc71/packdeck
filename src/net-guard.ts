@@ -96,6 +96,13 @@ export function isPublicAddress(address: string): boolean {
   return (groups[0] & 0xe000) === 0x2000;
 }
 
+// Stricter than checkLink, for a host a code parser is given or names: a name without a dot, one ending in a dot
+// and the home network's home.arpa are answered by the network this computer is on.
+export function privateName(host: string): boolean {
+  const name = host.replace(/^\[|\]$/g, "");
+  return !net.isIP(name) && (!name.includes(".") || name.endsWith(".") || name === "home.arpa" || name.endsWith(".home.arpa"));
+}
+
 export function checkLink(value: string | URL): URL {
   let url: URL;
   try {
