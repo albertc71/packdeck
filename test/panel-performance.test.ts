@@ -359,7 +359,7 @@ async function largePanel(t: TestContext, audits = 58) {
   const results = () => doc.querySelector<HTMLElement>(".skill-results")!;
   const rows = () => [...results().querySelectorAll<HTMLElement>("[data-skill-key]")];
   const table = () => results().querySelector<HTMLElement>('[role="table"], table');
-  const idle = () => waitForDom(doc, () => doc.querySelector('#app[aria-busy="false"]'));
+  const idle = () => waitForDom(doc, "the panel to finish its request", () => doc.querySelector('#app[aria-busy="false"]'));
   const search = async (query: string) => {
     const input = doc.querySelector<HTMLInputElement>("#skills-search")!;
     input.focus();
@@ -367,14 +367,14 @@ async function largePanel(t: TestContext, audits = 58) {
     await waitForResults(doc);
     assert.equal(input.value, query);
   };
-  const scroll = async (row: number) => {
+  const scroll = async (row: number, offset = 0) => {
     const node = results();
     const grid = node.querySelector<HTMLElement>('[role="row"]');
     const stride = grid ? parseFloat(grid.style.height) + 12 : parseFloat(table()!.style.getPropertyValue("--skill-height"));
     assert.ok(stride > 0);
-    node.scrollTop = (row - 1) * stride + 14;
+    node.scrollTop = (row - 1) * stride + 14 + offset;
     node.dispatchEvent(new dom.window.Event("scroll"));
-    await waitForDom(doc, () => node.querySelector(`[aria-rowindex="${row}"]`));
+    await waitForDom(doc, `visual row ${row}`, () => node.querySelector(`[aria-rowindex="${row}"]`));
   };
   const resize = (value: number) => {
     width = value;
@@ -428,6 +428,7 @@ function verifyRows(panel: LargePanel, expected: ExpectedSkill[], grid: boolean,
   }
 }
 
+// The request names one displayed identity. Its advertised scope can include same-name copies or a shared folder.
 async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) {
   const skill = panel.skills.find((s) => s.key === row.dataset.skillKey)!;
   const enabled = !skill.on;
@@ -442,8 +443,8 @@ async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) 
   skill.on = enabled;
 }
 
-// approved plan: faster lists. Reusing a recycled position must never redirect a settings write.
-test("seeded scroll, query, filter, layout and switch sequences preserve each copy's identity", async (t) => {
+// approved plan: faster lists. Reordering and recycling must preserve the identity and scope advertised by each label.
+test("seeded browsing and sorting send each switch request for the displayed skill at its labelled scope and no other target", async (t) => {
   const panel = await largePanel(t);
   const { nav, doc, button, skills, rows, requests, idle, search, scroll } = panel;
   const random = randomIndex(0x5464af);
@@ -478,6 +479,29 @@ test("seeded scroll, query, filter, layout and switch sequences preserve each co
     assert.equal(doc.querySelector<HTMLInputElement>("#skills-search")!.value, "");
   }
   verify("initial");
+  await scroll(14);
+  const retained = () => rows().map((row) => row.dataset.skillKey).filter((key) => key?.match(/:audit-02[678]$/));
+  assert.deepEqual(retained(), ["installed:codex:audit-026", "installed:codex:audit-027", "installed:codex:audit-028"]);
+  // One renamed folder passes two neighbours. The other now ties with a neighbour, so its path decides the order.
+  for (const [folder, name] of [["audit-028", "audit-026"], ["audit-026", "audit-027"]] as const) {
+    writeSkill(path.join(panel.dir, "codex", "skills", folder), name);
+    const copy = skills.find((s) => s.folder === folder)!;
+    copy.name = name;
+    copy.label = `Toggle ${name}`;
+  }
+  const installed = skills.filter((s) => s.installed);
+  installed.sort((a, b) => a.name.localeCompare(b.name) || a.folder.localeCompare(b.folder));
+  skills.splice(0, installed.length, ...installed);
+  button("Refresh").click();
+  await idle();
+  assert.deepEqual(retained(), ["installed:codex:audit-028", "installed:codex:audit-026", "installed:codex:audit-027"]);
+  verify("refreshed names and order");
+  for (const [folder, perAgent] of [["audit-026", false], ["audit-027", true]] as const) {
+    await clickSwitch(panel, rows().find((row) => row.dataset.skillKey === `installed:codex:${folder}`)!, perAgent);
+    verify(`reordered ${folder}`);
+    assert.deepEqual(panel.snapshot().installed.filter((s) => s.states[0].status !== "on").map((s) => s.relativePath),
+      installed.filter((s) => !s.on).map((s) => s.folder));
+  }
   await search(query = "tdd");
   verify("same name in four places");
   for (const [key, perAgent] of [["installed:codex:second-copy", true], ["matt:skills/tdd", false],
@@ -540,10 +564,10 @@ test("both layouts mount a window, expose visual row numbers and reach every ski
   firstMount.disconnect();
   assert.ok(mounted.size > 0 && mounted.size <= 8, "no initial full mount");
   resize(960);
-  await waitForDom(doc, () => table()?.getAttribute("aria-rowcount") === "22");
+  await waitForDom(doc, "three columns", () => table()?.getAttribute("aria-rowcount") === "22");
   assert.equal(rows()[2].closest('[role="row"]')?.getAttribute("aria-rowindex"), "1");
   resize(650);
-  await waitForDom(doc, () => table()?.getAttribute("aria-rowcount") === "32");
+  await waitForDom(doc, "two columns", () => table()?.getAttribute("aria-rowcount") === "32");
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
     const count = grid ? 32 : 64;
@@ -577,10 +601,87 @@ test("both layouts mount a window, expose visual row numbers and reach every ski
   }
 });
 
+// approved plan: faster lists. A taller card outside the viewport must leave a partially visible row in place.
+test("refreshing the first tag preserves the first visible skill and its partial row offset", async (t) => {
+  const { nav, scroll, results, requests, button, idle } = await largePanel(t);
+  nav("skills");
+  await scroll(21, 37);
+  function firstVisible() {
+    const top = results().scrollTop - 14;
+    const row = [...results().querySelectorAll<HTMLElement>('[role="row"]')]
+      .find((row) => parseFloat(row.style.top) + parseFloat(row.style.height) > top)!;
+    return {
+      key: row.querySelector<HTMLElement>("[data-skill-key]")!.dataset.skillKey,
+      offset: top - parseFloat(row.style.top),
+    };
+  }
+  assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
+  const before = results().scrollTop;
+  requests["packdeck.tags.set"]({ key: "matt:skills/grill-with-docs", tags: ["review"] });
+  button("Refresh").click();
+  await idle();
+  assert.equal(results().scrollTop - before, 20 * (20 + 6));
+  assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
+});
+
+// approved plan: faster lists. The two cards in this row split across different rows at three columns.
+test("grid reflow keeps the exact focused control and anchors the focused or inspected card", async (t) => {
+  const { doc, nav, scroll, results, resize, table, button, type, idle } = await largePanel(t);
+  nav("skills");
+  await scroll(17, 23);
+  const key = "skill-agent:codex:installed:codex:audit-033";
+  const agent = () => results().querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!;
+  assert.equal(agent().closest("[aria-rowindex]")?.getAttribute("aria-rowindex"), "17");
+  agent().focus();
+  // A shrinking scroll range can change the DOM position before ResizeObserver reports the new width.
+  results().scrollTop = 0;
+  resize(960);
+  await waitForDom(doc, "three columns after reflow", () => table()?.getAttribute("aria-rowcount") === "22");
+  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
+  assert.equal(row.getAttribute("aria-rowindex"), "12");
+  assert.ok(doc.activeElement === agent(), "the exact Codex button regains focus");
+  assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
+
+  // Opening from the palette leaves no list control focused. On returning to two columns, 034 splits from 033.
+  const opener = button("Open command palette");
+  opener.focus();
+  opener.click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "audit-034");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-034");
+  resize(650);
+  await waitForDom(doc, "two columns behind the inspector", () => table()?.getAttribute("aria-rowcount") === "32");
+  const inspected = results().querySelector('[data-skill-key="installed:codex:audit-034"]')!.closest<HTMLElement>("[aria-rowindex]")!;
+  assert.equal(inspected.getAttribute("aria-rowindex"), "18");
+  assert.equal(results().scrollTop - 14 - parseFloat(inspected.style.top), 23);
+});
+
+// approved plan: faster lists. At these widths each badge takes a separate 20px line with a 4px gap.
+test("narrow cards and compact cells wrap all tags and reserve their full height", async (t) => {
+  const { nav, rows, requests, button, idle, table } = await largePanel(t);
+  const tags = ["documentation-review", "cross-platform-tests", "backward-compatibility", "deployment-readiness"];
+  requests["packdeck.tags.set"]({ key: "installed:codex:audit-000", tags });
+  button("Refresh").click();
+  await idle();
+  nav("skills");
+  const wrapped = 4 * 20 + 3 * 4;
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const badges = [...rows()[0].querySelectorAll('[data-slot="badge"]')];
+    assert.deepEqual(badges.map((badge) => badge.textContent), tags);
+    assert.ok(badges[0].parentElement!.classList.contains("flex-wrap"));
+    const height = grid ? rows()[0].closest<HTMLElement>('[role="row"]')!.style.height
+      : table()!.style.getPropertyValue("--skill-height");
+    assert.equal(parseFloat(height), grid ? 159 + 6 + wrapped : 18 + 20 + 6 + wrapped + 18);
+  }
+});
+
 // approved plan: faster lists. A disabled switch can lose focus to body while the replacement snapshot is pending.
 test("focus, adjacent tab stops and the inspector trigger survive distant scrolling in both layouts", async (t) => {
   const panel = await largePanel(t);
-  const { doc, nav, button, results, scroll, holdSnapshot, idle, calls } = panel;
+  const { doc, nav, button, results, scroll, holdSnapshot, idle } = panel;
   nav("skills");
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
@@ -608,15 +709,13 @@ test("focus, adjacent tab stops and the inspector trigger survive distant scroll
 
     const title = second.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!;
     title.focus();
-    const start = calls.length;
     title.click();
     await idle();
     assert.ok(doc.querySelector(".inspector-drawer"));
-    assert.ok(!calls.slice(start).some(({ name }) => name === "packdeck.snapshot"), "opening a file needs no new snapshot");
     await scroll(25);
     assert.ok(title.isConnected);
     button("Close inspector").click();
-    await waitForDom(doc, () => !doc.querySelector(".inspector-drawer"));
+    await waitForDom(doc, "the inspector to close", () => !doc.querySelector(".inspector-drawer"));
     assert.ok(title.isConnected);
     assert.ok(doc.activeElement === title, "closing returns focus to the original row");
   }
@@ -636,15 +735,68 @@ test("focus, adjacent tab stops and the inspector trigger survive distant scroll
   assert.ok(inspected());
 });
 
-// approved plan: faster lists. Ignore the temporary busy state, but count content and switch mutations even if undone.
-test("an independent switch changes only its own mounted row", async (t) => {
+// approved plan: faster lists. A switch changed outside the panel must be fresh before the reader accepts a write.
+test("the inspector shows the file during refresh and reverses an outside switch on the next press", async (t) => {
+  const { doc, nav, requests, calls, rows, search, holdSnapshot, idle } = await largePanel(t);
+  nav("skills");
+  await search("grill-with-docs");
+  assert.equal(rows()[0].querySelector('[role="switch"]')?.getAttribute("aria-checked"), "true");
+  requests["packdeck.skill.switch"]({ pack: "matt", name: "grill-with-docs", enabled: false });
+  const release = holdSnapshot();
+  const start = calls.length;
+  const toggle = () => doc.querySelector<HTMLButtonElement>('.inspector-drawer [role="switch"]')!;
+  try {
+    rows()[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await waitForDom(doc, "file text before the snapshot answers", () =>
+      doc.querySelector(".inspector-drawer")?.textContent?.includes("Read the docs, then ask what is still unclear."));
+    assert.ok(toggle().disabled, "the pending snapshot locks the inspector switch");
+  } finally { release(); }
+  await idle();
+  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => name !== "packdeck.read"),
+    ["packdeck.snapshot", "packdeck.draft.list"]);
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  toggle().click();
+  await idle();
+  assert.deepEqual(calls.slice(start).filter(({ name }) => name === "packdeck.skill.switch"), [
+    { name: "packdeck.skill.switch", input: { pack: "matt", name: "grill-with-docs", enabled: true } },
+  ]);
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+});
+
+// approved plan: faster lists. A late refresh failure must not replace a successful file read with an error.
+test("the inspector retains its text if the snapshot after reading fails", async (t) => {
+  let fail = false;
+  const { doc, nav } = await setup(t, (name, result) => {
+    if (fail && name === "packdeck.snapshot") throw new Error("Snapshot unavailable");
+    return result;
+  });
+  nav("skills");
+  fail = true;
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-inspect:matt:skills/grill-with-docs"]')!.click();
+  await waitForDom(doc, "the failed refresh to settle", () => doc.querySelector('#app[aria-busy="false"]'));
+  assert.match(doc.querySelector("#messages")!.textContent!, /Snapshot unavailable/);
+  assert.match(doc.querySelector(".inspector-drawer")!.textContent!, /Read the docs, then ask what is still unclear\./);
+});
+
+// React replaces the root props object on a render even if all attributes keep their previous values.
+function rowProps(row: HTMLElement) {
+  const key = Object.keys(row).find((name) => name.startsWith("__reactProps$"));
+  assert.ok(key, "React attached props to the skill root");
+  return Reflect.get(row, key);
+}
+
+// approved plan: faster lists. The lock belongs to controls, so unrelated rows should not render even transiently.
+test("an independent switch renders one row and inspecting it leaves other rows untouched in both layouts", async (t) => {
   const panel = await largePanel(t);
   const { nav, rows, doc, dom, results, button } = panel;
   nav("skills");
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
     const before = rows();
-    await waitForDom(doc, () => before.every((row) => row.querySelector('[title^="Review changes in "]')));
+    await waitForDom(doc, "the mounted descriptions", () => before.every((row) => row.querySelector('[title^="Review changes in "]')));
+    const controls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-focus-key]")]);
+    const props = before.map(rowProps);
+    const rendered = () => rows().filter((row, i) => rowProps(row) !== props[i]).map((row) => row.dataset.skillKey);
     const changed = new Set<string>();
     const observer = new dom.window.MutationObserver((records) => {
       for (const { target } of records) {
@@ -653,12 +805,24 @@ test("an independent switch changes only its own mounted row", async (t) => {
       }
     });
     observer.observe(results(), { subtree: true, characterData: true, childList: true, attributeFilter: ["aria-checked", "aria-pressed", "aria-label"] });
-    await clickSwitch(panel, before[0], false);
+    const switched = clickSwitch(panel, before[0], false);
+    assert.ok(controls.every((control) => control.matches(':disabled, [aria-disabled="true"], [data-disabled]')),
+      "the pending switch disables controls on every row");
+    await switched;
     await Promise.resolve();
     observer.disconnect();
     assert.deepEqual([...changed], ["installed:codex:audit-000"]);
+    assert.deepEqual(rendered(), ["installed:codex:audit-000"]);
     assert.ok(before.every((row, index) => row === rows()[index]), "unchanged controls stay mounted");
+    assert.ok(controls.every((control) => control.isConnected && !control.matches(':disabled, [aria-disabled="true"], [data-disabled]')));
     verifyRows(panel, panel.skills, grid, "after switch");
+    before[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await panel.idle();
+    assert.deepEqual(rendered().filter((key) => key !== "installed:codex:audit-000"), []);
+    button("Close inspector").click();
+    await waitForDom(doc, "the inspector to close", () => !doc.querySelector(".inspector-drawer"));
+    assert.deepEqual(rendered().filter((key) => key !== "installed:codex:audit-000"), []);
+    assert.ok(controls.every((control) => control.isConnected));
   }
 });
 
@@ -685,22 +849,92 @@ test("palette caps broad matches and immediate Enter opens the newly typed skill
   ]);
 });
 
-// approved plan: faster lists. Report end-to-end panel events without making machine speed a pass condition.
-test("report Skills, query and palette times with 400 skills", async (t) => {
-  const { nav, rows, search, button, doc, table } = await largePanel(t, 394);
-  const start = performance.now();
-  nav("skills");
-  const opened = performance.now();
-  assert.equal(table()?.getAttribute("aria-rowcount"), "200");
-  const typed = performance.now();
-  await search("audit-319");
-  const filtered = performance.now();
-  assert.deepEqual(rows().map((row) => row.dataset.skillKey), ["installed:codex:audit-319"]);
-  const shortcut = performance.now();
+// approved plan: faster lists. An empty previous ranking would swallow the first arrow if it supplied the count.
+test("typing, ArrowDown and Enter in one turn opens the second current palette match", async (t) => {
+  const { doc, button, type, idle } = await largePanel(t);
   button("Open command palette").click();
-  const palette = performance.now();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "no-such-command");
+  await waitForResults(doc);
+  assert.equal(doc.querySelectorAll('.command-palette [role="option"]').length, 0);
+  type(input, "audit-04");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-041");
+});
+
+// approved plan: faster lists. The pointer can still be over the previous results when the input changes.
+test("a stale palette option cannot change the new highlight or activate its old command", async (t) => {
+  const { doc, button, type } = await largePanel(t);
+  button("Open command palette").click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "audit");
+  await waitForResults(doc);
+  const stale = doc.querySelectorAll<HTMLButtonElement>('.command-palette [role="option"] button')[3];
+  type(input, "audit-04");
+  stale.dispatchEvent(new doc.defaultView!.MouseEvent("mousemove", { bubbles: true }));
+  stale.click();
+  await waitForResults(doc);
+  assert.equal(doc.querySelector('.command-palette [aria-selected="true"] .font-semibold')?.textContent, "audit-040");
+  assert.ok(!doc.querySelector(".inspector-drawer"));
+});
+
+// approved plan: faster lists. Report individual edits so a slow deletion cannot hide in an average.
+test("report Skills, query and palette times with 400 skills", async (t) => {
+  const { nav, rows, search, button, doc, table, requests, idle, type } = await largePanel(t, 394);
+  const times: string[] = [];
+  const record = (what: string, start: number) => times.push(`${what} ${(performance.now() - start).toFixed(1)}`);
+  let start = performance.now();
+  nav("skills");
+  record("Skills", start);
+  assert.equal(table()?.getAttribute("aria-rowcount"), "200");
+  for (const layout of ["Compact List", "Card Grid"]) {
+    const control = button(layout);
+    start = performance.now();
+    control.click();
+    record(layout, start);
+    assert.equal(control.getAttribute("aria-pressed"), "true");
+  }
+  const query = "audit-319";
+  for (let i = 1; i <= query.length; i++) {
+    start = performance.now();
+    await search(query.slice(0, i));
+    record(`search +${query[i - 1]}`, start);
+  }
+  assert.deepEqual(rows().map((row) => row.dataset.skillKey), ["installed:codex:audit-319"]);
+  const open = rows()[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!;
+  start = performance.now();
+  open.click();
+  await waitForDom(doc, "audit-319 file text", () =>
+    doc.querySelector(".inspector-drawer")?.textContent?.includes("Review changes in audit-319."));
+  record("inspector text", start);
+  await idle();
+  record("inspector ready", start);
+  button("Close inspector").click();
+  for (let i = query.length - 1; i >= 0; i--) {
+    start = performance.now();
+    await search(query.slice(0, i));
+    record(`search delete ${query[i]}`, start);
+  }
+  assert.equal(table()?.getAttribute("aria-rowcount"), "200");
+  start = performance.now();
+  requests["packdeck.snapshot"]();
+  record("snapshot request", start);
+  const shortcut = button("Open command palette");
+  start = performance.now();
+  shortcut.click();
+  record("palette", start);
   assert.equal(doc.querySelectorAll('.command-palette [role="option"]').length, 20);
-  t.diagnostic(`400 skills in jsdom: Skills ${(opened - start).toFixed(1)} ms, query through results ${(filtered - typed).toFixed(1)} ms, palette ${(palette - shortcut).toFixed(1)} ms`);
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  for (let i = 1; i <= query.length; i++) {
+    start = performance.now();
+    type(input, query.slice(0, i));
+    await waitForResults(doc);
+    record(`palette +${query[i - 1]}`, start);
+  }
+  assert.equal(doc.querySelector('.command-palette [aria-selected="true"] .font-semibold')?.textContent, query);
+  t.diagnostic(`400 skills, jsdom times in ms, not input-to-paint. ${times.join(", ")}`);
 });
 
 // approved plan: faster lists. A skill folder is marked as holding other skills exactly when it is
@@ -805,7 +1039,8 @@ test("a seven-agent folder reserves space for every switch and the shared warnin
     clientWidth: { value: 520 }, clientHeight: { value: 260 }, scrollTop: { value: 0, writable: true },
   });
   results.dispatchEvent(new doc.defaultView!.Event("scroll"));
-  await waitForDom(doc, () => results.querySelector('[aria-rowcount="5"]') && results.querySelectorAll("[data-skill-key]").length < 5);
+  await waitForDom(doc, "the measured five-row window", () =>
+    results.querySelector('[aria-rowcount="5"]') && results.querySelectorAll("[data-skill-key]").length < 5);
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
     const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api"]')!;

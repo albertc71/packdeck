@@ -223,24 +223,26 @@ function usePanelState() {
     set({ ...reading, busy: true, error: "", notice: "" })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false }
+    let published = false
     try {
       const value = await action()
-      // Reading a file cannot change the catalog. Refreshing it here also rebuilds the list behind the dialog.
       if (reading) {
-        done.text = typeof value === "string" ? value : ""
+        // Show the file immediately, but keep switches locked until we pick up changes made outside the panel.
+        set({ text: typeof value === "string" ? value : "" })
+        published = true
       } else {
         const result = report(value, state.data?.agents)
         done.notice = result.notice
         if (result.reload.length) done.reload = result.reload
-        done.data = await request("packdeck.snapshot")
-        const selected = ({ id }: { id: string }) => id === state.installedHarness
-        const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
-        if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
-        done.drafts = await request("packdeck.draft.list")
       }
+      done.data = await request("packdeck.snapshot")
+      const selected = ({ id }: { id: string }) => id === state.installedHarness
+      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
+      done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
-      if (reading) {
+      if (reading && !published) {
         done.readerError = done.error
         done.text = ""
       }
@@ -354,7 +356,6 @@ function usePanelState() {
   }, [packs, installed, enabled, tags, labels])
   const clashes = state.data?.clashes ?? []
 
-  // Commit the opening and final text with the two busy changes, so neither needs its own panel flush.
   const read = (start: Partial<State>, load: () => Promise<string | undefined>) =>
     void run(load, { ...start, text: null, readerError: "" })
 

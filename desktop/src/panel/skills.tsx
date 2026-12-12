@@ -210,23 +210,27 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
         </div>
       </div>
       {selected.size > 0 ? <BatchToolbar selected={selected} catalog={catalog} filtered={filtered} /> : null}
-      <SkillResults
-        catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
-        readerKey={state.reader?.key}
-        // The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes.
-        busy={state.busy && !state.reader}
-        set={set} latestActions={latestActions} labels={labels} wantMany={wantMany} generation={generation}
-      >
-        {!filtered.length ? (
-          <div className="flex flex-col items-center justify-center gap-2 py-6">
-            <span className="font-medium">{active ? "No skills match your search or filters." : "No skills in these packs."}</span>
-            {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.scan} disabled={state.busy}>Re-scan</Button>}
-          </div>
-        ) : null}
-      </SkillResults>
+      {/* The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes. */}
+      <SkillBusy.Provider value={state.busy && !state.reader}>
+        <SkillResults
+          catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
+          readerKey={state.reader?.key}
+          set={set} latestActions={latestActions} labels={labels} wantMany={wantMany} generation={generation}
+        >
+          {!filtered.length ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-6">
+              <span className="font-medium">{active ? "No skills match your search or filters." : "No skills in these packs."}</span>
+              {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.scan} disabled={state.busy}>Re-scan</Button>}
+            </div>
+          ) : null}
+        </SkillResults>
+      </SkillBusy.Provider>
     </>
   )
 })
+
+// Only the controls subscribe so a request can lock every visible skill without redrawing its row.
+const SkillBusy = React.createContext(false)
 
 type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" | "generation"> & {
   catalog: CatalogSkill[]
@@ -235,12 +239,11 @@ type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" 
   selected: Set<string>
   grid: boolean
   readerKey?: string
-  busy: boolean
   children: React.ReactNode
 }
 
 const SkillResults = React.memo(function SkillResults({
-  catalog, items, filters, selected, grid, readerKey, busy, set, latestActions, labels, wantMany, generation, children,
+  catalog, items, filters, selected, grid, readerKey, set, latestActions, labels, wantMany, generation, children,
 }: ResultsProps) {
   const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
   React.useLayoutEffect(() => {
@@ -251,7 +254,7 @@ const SkillResults = React.memo(function SkillResults({
 
   const skill = (item: CatalogSkill, rowIndex?: number) => (
     <SkillRow key={item.skill.studioKey ?? item.key} item={item} labels={labels} rowIndex={rowIndex} selected={selected.has(item.key)}
-      busy={busy} set={set} latestActions={latestActions} />
+      set={set} latestActions={latestActions} />
   )
   const body: React.ReactNode[] = []
   if (!grid) {
@@ -486,7 +489,6 @@ function BatchToolbar({
 type SkillProps = Pick<Panel, "set" | "latestActions" | "labels"> & {
   item: CatalogSkill
   selected: boolean
-  busy: boolean
   rowIndex?: number
 }
 
@@ -495,9 +497,10 @@ const SkillRow = React.memo(function SkillRow(props: SkillProps) {
     ? <div role="cell" className="min-h-0 min-w-0"><SkillCard {...props} /></div>
     : <SkillCompactRow {...props} />
 }, (a, b) => a.item.signature === b.item.signature && a.rowIndex === b.rowIndex && a.selected === b.selected &&
-  a.busy === b.busy && a.latestActions === b.latestActions && a.set === b.set && a.labels === b.labels)
+  a.latestActions === b.latestActions && a.set === b.set && a.labels === b.labels)
 
-function SkillSelection({ item, selected, busy, set }: SkillProps) {
+function SkillSelection({ item, selected, set }: SkillProps) {
+  const busy = React.useContext(SkillBusy)
   return (
     <Checkbox
       checked={selected}
@@ -515,7 +518,8 @@ function SkillSelection({ item, selected, busy, set }: SkillProps) {
   )
 }
 
-function SkillTitle({ item, busy, latestActions }: SkillProps) {
+function SkillTitle({ item, latestActions }: SkillProps) {
+  const busy = React.useContext(SkillBusy)
   return (
     <button
       type="button"
@@ -530,7 +534,8 @@ function SkillTitle({ item, busy, latestActions }: SkillProps) {
   )
 }
 
-function SkillSwitch({ item, busy, latestActions }: SkillProps) {
+function SkillSwitch({ item, latestActions }: SkillProps) {
+  const busy = React.useContext(SkillBusy)
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
       <span className={`text-xs font-medium ${item.isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
@@ -569,10 +574,10 @@ function SkillSource({ item }: { item: CatalogSkill }) {
 function SkillTags({ item }: { item: CatalogSkill }) {
   if (!item.tags.length) return null
   return (
-    <div title={item.tags.join(", ")} className="flex max-w-full gap-1 overflow-hidden">
+    <div className="flex max-w-full flex-wrap gap-1">
       {item.tags.map((tag) => (
-        <Badge key={tag} variant="outline" className={`max-w-full px-1.5 text-[11px] ${tagBadgeClass(tag)}`}>
-          <span className="truncate">{tag}</span>
+        <Badge key={tag} variant="outline" className={`px-1.5 text-[11px] ${tagBadgeClass(tag)}`}>
+          {tag}
         </Badge>
       ))}
     </div>
@@ -589,8 +594,26 @@ function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boo
   )
 }
 
+function SkillTagButton({ item, latestActions }: SkillProps) {
+  const busy = React.useContext(SkillBusy)
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="xs"
+      aria-label={`Tag ${item.name}`}
+      disabled={busy}
+      data-focus-key={`skill-tags:${item.key}`}
+      onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
+      className="ml-auto px-1 text-muted-foreground"
+    >
+      <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
+    </Button>
+  )
+}
+
 function SkillCard(props: SkillProps) {
-  const { item, selected, busy, latestActions } = props
+  const { item, selected } = props
   return (
     <Card
       size="sm"
@@ -604,18 +627,7 @@ function SkillCard(props: SkillProps) {
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <SkillSource item={item} />
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          aria-label={`Tag ${item.name}`}
-          disabled={busy}
-          data-focus-key={`skill-tags:${item.key}`}
-          onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
-          className="ml-auto px-1 text-muted-foreground"
-        >
-          <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
-        </Button>
+        <SkillTagButton {...props} />
       </div>
       <SkillDescription item={item} />
       <SkillTags item={item} />
@@ -654,7 +666,8 @@ function switchesSharedFolder(state: HarnessSkillState) {
   return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 }
 
-function AgentBadges({ item, busy, latestActions, labels }: SkillProps) {
+function AgentBadges({ item, latestActions, labels }: SkillProps) {
+  const busy = React.useContext(SkillBusy)
   return (
     <div className="flex flex-wrap items-center gap-1">
       {item.states.map((state) => {

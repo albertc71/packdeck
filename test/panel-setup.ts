@@ -152,14 +152,27 @@ export function chooseFilter(doc: Document, label: string, value: string) {
   return select;
 }
 
-export function waitForDom(doc: Document, ready: () => unknown): Promise<void> {
-  if (ready()) return Promise.resolve();
-  return new Promise(resolve => {
+export async function waitForDom(doc: Document, what: string, ready: () => unknown): Promise<void> {
+  if (ready()) return;
+  return new Promise<void>((resolve, reject) => {
     const observer = new doc.defaultView!.MutationObserver(() => {
-      if (!ready()) return;
-      observer.disconnect();
-      resolve();
+      try {
+        if (!ready()) return;
+        cleanup();
+        resolve();
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Timed out waiting for ${what}`));
+    }, 10_000);
+    function cleanup() {
+      observer.disconnect();
+      clearTimeout(timer);
+    }
     observer.observe(doc, { subtree: true, childList: true, attributes: true, characterData: true });
   });
 }
@@ -167,5 +180,6 @@ export function waitForDom(doc: Document, ready: () => unknown): Promise<void> {
 export async function waitForResults(doc: Document) {
   // Let the input's own update commit before checking for outstanding deferred work.
   await Promise.resolve();
-  await waitForDom(doc, () => !doc.querySelector('#skills-search[aria-busy=true], .command-palette [role=listbox][aria-busy=true]'));
+  await waitForDom(doc, 'Skills and palette results to catch up', () =>
+    !doc.querySelector('#skills-search[aria-busy=true], .command-palette [role=listbox][aria-busy=true]'));
 }
