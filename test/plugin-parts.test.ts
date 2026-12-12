@@ -199,6 +199,36 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
 });
 
+test("a scoped saved copy shadows a translated command only where the copy is enabled", (t) => {
+  const { engine, pack, plugin, homes } = setup(t);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  const draft = engine.stageImprove({ pack: pack.id, skill: "review-pr", mode: "fork", name: "git-push" });
+  const saved = engine.confirmDraft(draft.id, { person: true, via: "app" });
+  const copy = engine.list().packs.find((item) => item.id === saved.id)!.skills[0];
+  const copyBytes = fs.readFileSync(path.join(copy.directory, "SKILL.md"));
+  const command = fs.readFileSync(path.join(toolkit, "commands", "git", "push.md"));
+  const translated = Buffer.concat([Buffer.from('---\nname: git-push\ndescription: "Push the current branch"\n---\n'), command]);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.addToProfile("Work", copy.packId, copy.name);
+  engine.on("Work");
+
+  const manifests = { claude: ".claude-plugin/plugin.json", codex: ".codex-plugin/plugin.json", antigravity: "plugin.json", grok: ".claude-plugin/plugin.json" } as const;
+  const harnesses = ["claude", "codex", "antigravity", "grok"] as const;
+  for (let mask = 0; mask < 1 << harnesses.length; mask++) {
+    const scopes = harnesses.map((harness, bit) => ({ harness, enabled: (mask & (1 << bit)) !== 0 }));
+    engine.skillSwitchMany(scopes.map((scope) => ({ packId: copy.packId, name: copy.name, ...scope })));
+    for (const { harness, enabled } of scopes) {
+      const destination = harness === "grok" ? path.join(homes.grok, "plugins", "pd-work") : plugin;
+      const manifest = JSON.parse(fs.readFileSync(path.join(destination, manifests[harness]), "utf8"));
+      const roots: string[] = [manifest.skills].flat();
+      const bytes = roots.map((root) => path.join(destination, root, "git-push", "SKILL.md")).filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file));
+      assert.deepEqual(bytes, enabled ? [copyBytes] : harness === "claude" || harness === "grok" ? [] : [translated], `${harness}: copy enabled for ${scopes.filter((scope) => scope.enabled).map((scope) => scope.harness).join(", ")}`);
+    }
+    assert.deepEqual(fs.readFileSync(path.join(plugin, "commands", "git", "push.md")), command);
+  }
+});
+
 test("a profile holding single skills from a pack carries none of its plugin parts", (t) => {
   const { engine, pack, files } = setup(t);
   engine.createProfile("Work");

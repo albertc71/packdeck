@@ -1873,6 +1873,63 @@ async function stageMixInWindow(page: Page): Promise<void> {
   await page.locator("[aria-label=Request]").getByText(/mix v1/).waitFor();
 }
 
+test("Organizer refreshes an audit-only library and restores a checked reply and its route after desktop restart", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const replyFile = path.join(root, "organizer-answer.json");
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
+  programStandIns(root).claude("signed-in");
+  fs.appendFileSync(path.join(programFolder(root), "claude.env"), `CLAUDE_STAND_IN_REPLY_FILE=${windows ? replyFile : shellQuote(replyFile)}\n`);
+  const installed = path.join(env.PACKDECK_CLAUDE_SKILLS!, "ub-mode", "SKILL.md");
+  const duplicate = path.join(env.PACKDECK_CODEX_SKILLS!, "ub-mode", "SKILL.md");
+  fs.mkdirSync(path.dirname(duplicate), { recursive: true });
+  const original = fs.readFileSync(installed, "utf8");
+  const screened = original.replace("name: ub-mode", "name: sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
+  for (const file of [installed, duplicate]) fs.writeFileSync(file, screened);
+  openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!).save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
+  const open = async (page: Page) => {
+    await tab(page, "AI Studio");
+    await click(page, "Organize library");
+    await click(page, "Show request");
+    return page.locator('[aria-label="Library organizer"]');
+  };
+  const duplicates = (view: ReturnType<Page["locator"]>) => view.locator('[aria-label="Duplicates, from fingerprints on this computer"]');
+  const app = await launch(root, env);
+  const view = await open(app.page);
+  await view.getByText("No skill can be sent for tagging right now.", { exact: false }).waitFor();
+  assert.deepEqual(await duplicates(view).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
+  assert.equal(await view.getByRole("button", { name: /Check reply|Send to/ }).count(), 0);
+  for (const file of [installed, duplicate]) fs.writeFileSync(file, original);
+  await click(app.page, "Read the library again");
+  const text = await view.locator('[aria-label="Request text"]').innerText();
+  const id = JSON.parse(text.split("\n").find((line) => line.startsWith('{"id":'))!).id;
+  fs.writeFileSync(replyFile, JSON.stringify({ tags: [{ id, add: ["testing"] }], duplicates: [], drift: [] }));
+  await view.getByRole("button", { name: "Send to Codex", exact: true }).waitFor();
+  await view.getByRole("button", { name: "Other ways to send" }).click();
+  await app.page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
+  const pick = (page: Page) => page.getByRole("checkbox", { name: "Add testing to installed:claude:ub-mode" });
+  await pick(app.page).waitFor();
+  assert.equal(await pick(app.page).getAttribute("aria-checked"), "true");
+  await view.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+  await quit(t, app);
+
+  const restarted = await launch(root, env);
+  const restored = await open(restarted.page);
+  await pick(restarted.page).waitFor();
+  await restored.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+  assert.ok((await sendMenu(restarted.page)).some((row) => row.startsWith("Send to Codex: Ready")));
+  assert.match(await restored.locator('[aria-label="Request text"]').innerText(), /"name":"ub-mode"/);
+  assert.equal(await restored.getByRole("button", { name: "Apply 1 tag", exact: true }).isEnabled(), true);
+  const folder = path.join(env.PACKDECK_HOME!, "organizer-replies");
+  const [saved] = fs.readdirSync(folder);
+  fs.writeFileSync(path.join(folder, saved), "Not a complete saved reply");
+  await click(restarted.page, "Read the library again");
+  await restored.getByRole("status").filter({ hasText: "could not verify the saved reply" }).waitFor();
+  assert.deepEqual(await duplicates(restored).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
+  assert.equal(await restored.getByRole("button", { name: "Check reply", exact: true }).isEnabled(), true);
+  assert.equal(await restored.getByRole("button", { name: /^Apply/ }).count(), 0);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "tags.json")), false);
+});
+
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
 // Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop

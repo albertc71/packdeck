@@ -31,7 +31,7 @@ export function discoverSkills(
     const folderName = path.basename(directory);
     const name = frontmatter(text, "name") ?? folderName;
     const skillAuthor = frontmatter(text, "author") ?? author;
-    const relativePath = path.relative(root, directory).replaceAll("\\", "/") || ".";
+    const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     skills.push({
