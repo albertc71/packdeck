@@ -796,6 +796,43 @@ test("cancelling a stage stops it while it waits on DNS and removes its scratch"
   assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
 });
 
+// Intent: an import cancelled in its start callback rejects before any hostname lookup, so the host
+// of a link the person already cancelled never reaches a resolver. The cases are every route a
+// staged link takes to its first network step: each link kind, both marketplace entry routes, and a
+// host given as an address.
+test("an import cancelled in its start callback rejects before looking up any host, whatever the link", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cases: { link: string; entry?: string }[] = [
+    { link: "example/skills" },
+    { link: "https://github.com/example/skills/tree/main/skills/tdd" },
+    { link: "https://gitlab.example.com/group/skills/-/tree/main/skills" },
+    { link: "https://example.com/skills.zip" },
+    { link: `https://example.com/skills.tar.gz#sha256=${"a".repeat(64)}` },
+    { link: "https://example.com/skills/tdd/SKILL.md" },
+    { link: "https://skills.example.com" },
+    { link: "https://example.com/.well-known/skills/index.json" },
+    { link: "https://skills.sh/example/skills/tdd" },
+    { link: "https://github.com/example/skills/blob/main/.claude-plugin/marketplace.json", entry: "tdd" },
+    { link: "https://example.com/.claude-plugin/marketplace.json", entry: "tdd" },
+    { link: "https://140.82.112.3/example/skills.git" },
+  ];
+  const outcomes: Record<string, { error: string; looked: string[]; sent: string[] }> = {};
+  for (const { link, entry } of cases) {
+    const looked: string[] = [];
+    const sent: string[] = [];
+    const network: NetworkOptions = {
+      lookup: async (host) => { looked.push(host); return [{ address: "140.82.112.3", family: 4 }]; },
+      transport: async (url) => { sent.push(url.href); throw new Error("no network in this test"); },
+      connect: (address) => { sent.push(address.address); throw new Error("no network in this test"); },
+    };
+    const staged = stageImport(env.PACKDECK_HOME, link, (started) => { cancelImport(env.PACKDECK_HOME, started); }, { network, ...(entry === undefined ? {} : { entry }) });
+    const error = await staged.then(() => "staged", (failure: Error) => failure.message);
+    outcomes[link] = { error, looked, sent };
+  }
+  assert.deepEqual(outcomes, Object.fromEntries(cases.map(({ link }) => [link, { error: "import cancelled", looked: [], sent: [] }])));
+});
+
 test("Git follows a repository's redirect only after the guarded check of each hop", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
