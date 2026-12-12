@@ -266,6 +266,30 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   return marked;
 }
 
+// The one reader of a yes record: JSON whose approvals is a list of entries that each carry an id, or an error naming what it was.
+function parseLedger(bytes: Buffer, what: string, file: string): { doc: Ledger; approvals: { id: string }[] } {
+  try {
+    const doc = JSON.parse(bytes.toString("utf8")) as Ledger;
+    if (Array.isArray(doc.approvals) && doc.approvals.every((item) => item !== null && typeof item === "object" && typeof item.id === "string")) return { doc, approvals: doc.approvals };
+  } catch { /* reported below */ }
+  throw new Error(`${what} ${file} cannot be read as a list of yeses; it and the recovery copy were kept`);
+}
+
+// The one writer of a yes record: staged beside it with the live file's access (owner-only when it is new), flushed, and put
+// in place only while the file still holds the bytes that were read.
+function replaceLedger(file: string, read: Buffer | undefined, text: string): void {
+  const staged = `${file}.${randomUUID()}.merge`;
+  try {
+    const mode = (stat(file)?.mode ?? 0o600) & 0o777;
+    fs.writeFileSync(staged, text, { flag: "wx", mode, flush: true });
+    const now = stat(file);
+    if (read ? !now?.isFile() || !fs.readFileSync(file).equals(read) : now !== undefined) throw new Error(`${file} changed while Packdeck finished the interrupted write; it and the recovery copy were kept`);
+    fs.renameSync(staged, file);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
+
 // Finishes the interrupted write's ledger with the yeses withdrawn since taken out, whether or not the ledger already
 // shows it: every yes still standing or saved, less those withdrawn; none at all after Restore. The recovery copy and the
 // ledger are each read once and checked, the result is built from those bytes, and neither file is touched when one cannot
@@ -278,13 +302,7 @@ function restoreLedger(step: Step, record: () => void): void {
   checkWriteRoute(step.file);
   checkWriteRoute(step.backup);
   const sum = (bytes: Buffer) => `f:${createHash("sha256").update(bytes).digest("hex")}`;
-  const parse = (bytes: Buffer, what: string): { id: string }[] => {
-    try {
-      const read = JSON.parse(bytes.toString("utf8")) as Ledger;
-      if (Array.isArray(read.approvals)) return read.approvals;
-    } catch { /* reported below */ }
-    throw new Error(`${what} ${step.file} cannot be read as a list of yeses; it and the recovery copy were kept`);
-  };
+  const parse = (bytes: Buffer, what: string) => parseLedger(bytes, what, step.file).approvals;
   let saved: { id: string }[] = [];
   if (step.old !== ABSENT && step.merged === undefined) {
     const info = stat(step.backup);
@@ -298,15 +316,7 @@ function restoreLedger(step: Step, record: () => void): void {
   const live = liveBytes ? parse(liveBytes, "the yes record") : [];
   const withdrawn = new Set(step.withdrawn === "all" ? [] : step.withdrawn ?? []);
   const result = step.withdrawn === "all" ? [] : [...saved.filter((approval) => !live.some((item) => item.id === approval.id)), ...live].filter((approval) => !withdrawn.has(approval.id));
-  const staged = `${step.file}.${randomUUID()}.merge`;
-  try {
-    fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: result }, null, 2) + "\n", { flag: "wx" });
-    const now = stat(step.file);
-    if (liveBytes ? !now?.isFile() || !fs.readFileSync(step.file).equals(liveBytes) : now !== undefined) throw new Error(`${step.file} changed while Packdeck finished the interrupted write; it and the recovery copy were kept`);
-    fs.renameSync(staged, step.file);
-  } finally {
-    fs.rmSync(staged, { force: true });
-  }
+  replaceLedger(step.file, liveBytes, JSON.stringify({ version: 1, approvals: result }, null, 2) + "\n");
   step.merged = applied;
   record();
 }
@@ -531,22 +541,10 @@ function applyRevoked(home: string, pending: Pending): void {
   if (!info) return;
   if (!info.isFile()) throw new Error(`${revoked.file} is not a plain file; the recorded withdrawal was kept`);
   const bytes = fs.readFileSync(revoked.file);
-  let read: Ledger | undefined;
-  try {
-    read = JSON.parse(bytes.toString("utf8")) as Ledger;
-  } catch { /* reported below */ }
-  if (!read || !Array.isArray(read.approvals)) throw new Error(`${revoked.file} cannot be read as a list of yeses; the recorded withdrawal was kept`);
-  const kept = revoked.ids === "all" ? [] : read.approvals.filter((approval) => !(revoked.ids as string[]).includes(approval?.id));
-  if (kept.length === read.approvals.length) return;
-  const staged = `${revoked.file}.${randomUUID()}.merge`;
-  try {
-    fs.writeFileSync(staged, JSON.stringify({ ...read, approvals: kept }, null, 2) + "\n", { flag: "wx" });
-    const now = stat(revoked.file);
-    if (!now?.isFile() || !fs.readFileSync(revoked.file).equals(bytes)) throw new Error(`${revoked.file} changed while Packdeck applied the recorded withdrawal; it was kept`);
-    fs.renameSync(staged, revoked.file);
-  } finally {
-    fs.rmSync(staged, { force: true });
-  }
+  const { doc, approvals } = parseLedger(bytes, "the yes record", revoked.file);
+  const kept = revoked.ids === "all" ? [] : approvals.filter((approval) => !(revoked.ids as string[]).includes(approval.id));
+  if (kept.length === approvals.length) return;
+  replaceLedger(revoked.file, bytes, JSON.stringify({ ...doc, approvals: kept }, null, 2) + "\n");
 }
 
 // A rollback that finished a write whose yeses were withdrawn leaves the record in place until the plugins it put back

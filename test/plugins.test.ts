@@ -1731,3 +1731,42 @@ test("a recorded withdrawal stays owed and leaves a damaged ledger as it was", (
   assert.equal(fs.readFileSync(ledger, "utf8"), damaged);
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".plugin-write.json"), "utf8")).revoked.ids[0], "a");
 });
+
+// Intent: the restart choice does not change who can read the yes record, and an entry that cannot be read keeps the withdrawal
+// owed and the record as it was.
+for (const [name, ledgerText, mode] of [["a restricted ledger keeps its access", null, 0o600], ["a list with an unreadable entry is left as it was", '{"version":1,"approvals":[{"id":"a"},7]}\n', 0o644]] as const) {
+  test(`applying a recorded withdrawal: ${name}`, (t) => {
+    const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    saveApprovals(home, [yes("a"), yes("b")]);
+    const ledger = path.join(home, "approvals.json");
+    const target = path.join(home, "other.txt");
+    fs.writeFileSync(target, "old\n");
+    const rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === target && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back other.txt");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.txt");
+      fs.writeFileSync(staged, "new\n");
+      replacePluginPath(target, staged, { expected: writeDigest(target) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    releasePluginRecovery(home, ledger, ["a"]);
+    mock.mock.restore();
+    onWithdrawnRecovery(home, () => [], () => false, path.join(home, "plugins"));
+    if (ledgerText !== null) fs.writeFileSync(ledger, ledgerText);
+    fs.chmodSync(ledger, mode);
+    if (ledgerText === null) {
+      recoverPluginWrites(home);
+      assert.deepEqual(JSON.parse(fs.readFileSync(ledger, "utf8")).approvals.map((approval: { id: string }) => approval.id), ["b"]);
+    } else {
+      assert.throws(() => recoverPluginWrites(home), /cannot be read as a list of yeses/);
+      assert.equal(fs.readFileSync(ledger, "utf8"), ledgerText);
+      assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")));
+    }
+    assert.equal(fs.statSync(ledger).mode & 0o777, mode);
+  });
+}
