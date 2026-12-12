@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { SendRoute } from "./send-rule"
 
@@ -237,12 +237,12 @@ function usePanelState() {
   const sendCount = React.useRef(0)
 
   const profiles = state.data?.profiles ?? []
-  const agents = React.useMemo(() => state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom"), [state.data])
+  const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
   const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
   const packs = React.useMemo(() => (state.data?.packs ?? []).map((pack) => {
     const id = harnessIconKeyFromPackId(pack.id, agents)
     const agent = id && agents.find((agent) => agent.id === id)
-    return agent ? { ...pack, agent } : pack
+    return id ? { ...pack, sourceHarness: id, agent: agent || undefined } : pack
   }), [state.data, agents])
   const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
   const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
@@ -269,7 +269,7 @@ function usePanelState() {
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
       void run(() => request("packdeck.tags.batch", { keys, ...ops })),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
-      if (pack === "installed:grok") {
+      if (grokOnly(packFor(pack))) {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name
         void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))

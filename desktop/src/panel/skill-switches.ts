@@ -114,6 +114,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     const key = identity(item.packId, item.name)
     const holder = { packId: item.packId, name: item.name, ...(item.relativePath ? { path: item.relativePath } : {}) }
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
+    if (item.harness && data?.pluginsOff?.includes(`agent:${item.harness}`)) continue
     const targets = item.harness ? [item.harness] : library ? active : [...(settingsAgents.get(item.packId) ?? [])]
     if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
     if (targets.includes("grok")) {

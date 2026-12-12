@@ -21,6 +21,8 @@ import {
   CommandStillRunning,
   PackdeckError,
   addPackAtomic,
+  checkImportSlot,
+  checkPackSlot,
   assertUniqueNames,
   ensureHome,
   fileStep,
@@ -193,7 +195,7 @@ export function openEngine(options: EngineOptions) {
       packStamp: (id) => digest(packDir(options.home, id)),
     };
   };
-  const pluginTargets = (operations: Operation[], touchesSettings: boolean): Target[] => {
+  const pluginTargets = (operations: Operation[], touchesSettings: boolean, recipients: Set<string>): Target[] => {
     const targets = new Map<string, Target>();
     const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
     const agentFile = (file: string, agentSettings?: Target["agentSettings"]) => add(settingsPlace(file, options.allowRoots), { agentSettings });
@@ -218,7 +220,8 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "state.json"), { journal: true });
       add(path.join(options.home, "generated"), { consent: true });
       add(path.join(options.home, "backups"), { backups: true });
-      for (const { file, agent } of profileSettingsFiles(options.homes)) agentFile(file, agent);
+      const inactiveAgents = HARNESSES.filter(({ id }) => !recipients.has(id)).map(({ id }) => id);
+      for (const { file, agent } of profileSettingsFiles({ ...options.homes, inactiveAgents })) agentFile(file, agent);
       // Grok Build and Pi are written by the same profile changes, so their settings and Grok's published folders are
       // part of the set: a late refusal puts them back, and Undo restores them.
       // A path that is not a plain file is never written by an editor: one a switch needs is refused by Check, and one it
@@ -227,10 +230,10 @@ export function openEngine(options: EngineOptions) {
         const info = fs.lstatSync(file, { throwIfNoEntry: false });
         return info === undefined || info.isFile();
       };
-      if (written(grokConfigFile(options))) agentFile(grokConfigFile(options));
-      if (options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
+      if (recipients.has("grok") && written(grokConfigFile(options))) agentFile(grokConfigFile(options));
+      if (recipients.has("pi") && options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
       const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
-      for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
+      if (recipients.has("grok")) for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
     }
     return [...targets.values()];
   };
@@ -279,10 +282,10 @@ export function openEngine(options: EngineOptions) {
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
-    undoTrouble: (removed, restored, profiles) => {
+    undoTrouble: (removed, restored, profiles, existingQuarantine) => {
       for (const packId of removed) {
         if (loadSwitches(options.home).some((item) => item.packId === packId)) return `${packId} has switches in agent settings made since; use Restore settings first`;
-        if (loadQuarantine(options.home).some((item) => item.packId === packId)) return `${packId} has a quarantined skill; put it back first`;
+        if (loadQuarantine(options.home).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
         if (loadApprovals(options.home).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
       }
       const going = new Set(removed);
@@ -301,21 +304,35 @@ export function openEngine(options: EngineOptions) {
       ...stillActive(options.home, options.homes, loadApprovals(options.home)),
     ],
   });
+  const libraryReaders = () => {
+    const readers = configHarnessesForRoot("library");
+    const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
+    if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
+    return { active, paused: readers.filter((id) => !active.includes(id)) };
+  };
+  // A blanket exclusion belongs to paused readers too. Split it before replacing only active switches.
+  const switchLibrary = (replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
+    const { active, paused } = libraryReaders();
+    const remaining = loadSwitches(options.home).flatMap((item) => {
+      if (!replace(item)) return [item];
+      if (item.harness) return paused.includes(item.harness) ? [item] : [];
+      return paused.map((harness) => ({ ...item, harness }));
+    });
+    const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
+    const pending = [...remaining, ...targeted];
+    const report = apply(options.home, options, { switches: pending });
+    saveSwitches(options.home, pending.filter((item) => !item.enabled));
+    return report;
+  };
   const engine = {
     add(source: string, skillFolders: string[] = []) {
-      if (!isBuiltinSource(source)) {
-        let local: string | null | undefined;
-        try {
-          local = parseSource(source).local;
-        } catch {
-          // Neither a repository nor a folder: the add refuses it in its own words.
-        }
-        if (local !== undefined) assertOn(`link-source:${local === null ? "github" : "folder"}`, "Links from this kind of source");
-      }
       if (isBuiltinSource(source)) {
         if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
         return addBuiltinPack(options.home, source);
       }
+      const parsed = parseSource(source);
+      assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
+      checkImportSlot(parsed.id, () => registry().all);
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
@@ -420,7 +437,7 @@ export function openEngine(options: EngineOptions) {
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return confirmBuild(options.home, id, confirmation);
-      return kind === "import" ? confirmImport(options.home, id) : confirmMix(options.home, options.homes.skillRoots, id);
+      return kind === "import" ? confirmImport(options.home, id, () => registry().all) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
     // cannot reach outside the draft; links are never listed or followed.
@@ -609,6 +626,7 @@ export function openEngine(options: EngineOptions) {
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
+      checkPackSlot(options.home, packId);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
       const standing = loadApprovals(options.home);
@@ -652,17 +670,15 @@ export function openEngine(options: EngineOptions) {
         });
       }
       if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
-      const remaining = loadSwitches(options.home).filter((item) => item.packId !== packId);
       const changed = pack.skills
         .filter((s) => enabled || !s.system)
         .map((s) => ({ name: s.name, packId, enabled }));
-      const pending = [...remaining, ...changed];
-      const report = apply(options.home, options, { switches: pending });
-      saveSwitches(options.home, enabled ? remaining : pending);
-      return report;
+      return switchLibrary((item) => item.packId === packId, changed);
     },
     allPacksOff(): ApplyReport {
       const packs = loadPacks(options.home);
+      const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
+      if (libraryPacks.some((p) => p.skills.length)) libraryReaders();
       const inventory = engine.installed();
       const installedItems = inventory
         .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
@@ -670,18 +686,14 @@ export function openEngine(options: EngineOptions) {
       const installedReport = installedItems.length > 0
         ? engine.toggleInstalledMany({ items: installedItems, enabled: false })
         : null;
-      const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
       const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
-      const remaining = loadSwitches(options.home).filter((item) => !libraryPackIds.has(item.packId));
       const libraryOff = libraryPacks.flatMap((p) =>
         p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
       );
       if (libraryOff.length === 0) {
         return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
       }
-      const pending = [...remaining, ...libraryOff];
-      const libraryReport = apply(options.home, options, { switches: pending });
-      saveSwitches(options.home, pending);
+      const libraryReport = switchLibrary((item) => libraryPackIds.has(item.packId), libraryOff);
       if (!installedReport) return libraryReport;
       return {
         clashes: libraryReport.clashes,
@@ -716,6 +728,7 @@ export function openEngine(options: EngineOptions) {
       }
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
+      if (libraryTargets.length) libraryReaders();
       const installedReport = installedTargets.length > 0
         ? engine.toggleInstalledMany({
             items: installedTargets.map((skill) => ({
@@ -728,11 +741,8 @@ export function openEngine(options: EngineOptions) {
         : null;
       if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
-      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
-      const pending = [...remaining];
-      for (const id of libraryPackIds) pending.push({ name, packId: id, enabled });
-      const report = apply(options.home, options, { switches: pending });
-      saveSwitches(options.home, enabled ? remaining : pending);
+      const report = switchLibrary((item) => item.name === name && libraryPackIds.has(item.packId),
+        [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
       if (!installedReport) return report;
       return {
         clashes: report.clashes,
@@ -795,15 +805,16 @@ export function openEngine(options: EngineOptions) {
           }
           const usesConfig = harness ? allowedConfig.includes(harness) : allowedConfig.length > 0;
           if (usesConfig) {
-            configOps.push({
+            const split = !harness && allowedConfig.length < configHarnesses.length;
+            for (const reader of split ? allowedConfig : [harness]) configOps.push({
               packId: skill.packId,
               name: skill.name,
               ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
-              ...(harness ? { harness } : {}),
+              ...(reader ? { harness: reader } : {}),
               enabled: target.enabled,
             });
           } else {
-            quarantineOps.push({ skill, harness, enabled: target.enabled });
+            quarantineOps.push({ skill, harness: harness ?? harnesses[0], enabled: target.enabled });
           }
         }
       }
@@ -1009,6 +1020,7 @@ export function openEngine(options: EngineOptions) {
       const skill = findSkill(options.home, packId, skillName, relativePath);
       const files = listSkillFiles(skill.directory);
       if (!file) return { files };
+      if (packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
       return { files, text: readSkillFile(skill.directory, file) };
     },
     status() {
@@ -1096,7 +1108,7 @@ export function openEngine(options: EngineOptions) {
       }
     },
     fingerprint() {
-      return fingerprint(options.homes.skillRoots.map((root) => root.path));
+      return fingerprint(registry().homes.skillRoots);
     },
     // Every plugin part of the library's packs, or of the whole packs one profile holds, with what each needs to run.
     parts(profileName?: string) {

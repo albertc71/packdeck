@@ -8,11 +8,11 @@ import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES } from "./harnesses.ts";
-import { packDir, pluginSlug } from "./paths.ts";
+import { encodePackId, packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, PackdeckError, profileSkills, scanRoot } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, PackdeckError, profileSkills, rootSkills, scanRoot } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
@@ -317,7 +317,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void;
+  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): string[];
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
@@ -418,8 +418,17 @@ export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Librar
   return inspectChangeSet(set, loaded, library, new Map());
 }
 
-function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>): Checked {
+function skillPreview(skills: SkillRecord[]) {
+  return skills.map(({ name, directory }) => ({ name, folder: directory }));
+}
+
+function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
   const world = virtualWorld(loaded, library);
+  // Only this pass can reuse resolutions. The locked review and the final scan each start afresh.
+  const resolved = new Map<Manifest, ReturnType<typeof resolveManifest>>();
+  let current: ReturnType<typeof agentRegistry> | undefined;
+  const registry = () => current ??= agentRegistry(library.homes, [...world.plugins.values()], false, resolved);
+  const destinations: { n: number; agents: string[]; files: string[] }[] = [];
   const steps: Step[] = [];
   const refusals: Checked["refusals"] = [];
   const dependents: Checked["dependents"] = [];
@@ -435,8 +444,11 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const settings = (n: number, previousProfiles?: Profile[]) => {
     touchesSettings = true;
     try {
-      const { homes } = agentRegistry(library.homes, [...world.plugins.values()]);
-      library.checkProfileSettings(homes, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      const { homes, specs } = registry();
+      const agents = specs.filter((spec) => spec.settings && !homes.inactiveAgents.includes(spec.id)).map((spec) => spec.id);
+      const files = library.checkProfileSettings(homes, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      destinations.push({ n, agents, files });
+      for (const agent of agents) recipients.add(agent);
     }
     catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
   };
@@ -474,12 +486,22 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
     const known = world.plugins.get(id);
     if (kind === "agent") {
       try {
-        const before = agentRegistry(library.homes, [...world.plugins.values()]);
+        const before = registry();
         if (op.op === "add") {
           if (known || !op.manifest || id !== `agent:${op.manifest.id}`) throw new PackdeckError(`${id} needs a new, matching Agent manifest`);
-          const { spec, roots, skills, stamps } = resolveManifest(op.manifest, library.homes, before.all, true);
+          const registration = resolveManifest(op.manifest, library.homes, before.all);
+          const { spec, roots, stamps } = registration;
+          for (const root of roots) {
+            const pack = `installed:${root.id}`;
+            checkPackSlot(library.homes.packdeck, pack);
+            if (world.packs.has(encodePackId(pack))) throw new PackdeckError(`${pack} conflicts with a library pack`);
+          }
+          const skills = skillPreview(roots.flatMap((root) => rootSkills(root, library.held)));
           const record = manifestPlugin(op.manifest);
+          resolved.set(record.manifest!, registration);
           world.plugins.set(id, record);
+          current = undefined;
+          readers.set(op, registry().homes);
           const logo = checkedLogo(op.manifest.logo);
           const folders = [
             ...roots.map((root) => ({ kind: "Skills", path: root.path })),
@@ -502,11 +524,14 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         }
         const spec = before.specs.find((item) => item.id === key);
         const roots = spec?.reads ?? known.manifest?.skills.map((_, index) => `agent-${key}-${index}`) ?? [];
+        for (const root of roots) checkPackSlot(library.homes.packdeck, `installed:${root}`);
         const remove = op.op === "remove";
         const held = library.held.filter((entry) => {
           if (returned.has(entry.id) || !quarantined.has(entry.packId)) return false;
           if (entry.harness) return entry.harness === key;
-          return roots.includes(entry.rootId) && (!known.manifest || spec?.own.includes(entry.rootId) || !spec);
+          // Old entries have no owner. Only a unique built-in folder switch could have moved one.
+          const possible = HARNESSES.filter((item) => item.reads.includes(entry.rootId) && !item.configRoots.includes(entry.rootId));
+          return possible.length === 1 && possible[0].id === key;
         });
         if (!spec && (!remove || held.length)) throw new PackdeckError(`${known.name}: repair its folders before continuing`);
         const restores: NonNullable<AgentStep["restores"]> = [];
@@ -529,7 +554,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           else known.removed = true;
         }
         known.enabled = op.op === "switch" && op.enabled;
-        const after = agentRegistry(library.homes, [...world.plugins.values()]);
+        current = undefined;
+        const after = registry();
+        readers.set(op, after.homes);
         for (const root of roots) {
           const pack = `installed:${root}`;
           if (after.homes.skillRoots.some((item) => item.id === root)) continue;
@@ -562,6 +589,8 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       const pack = packIdOf(id);
       if (pack === null) return refuse(n, `${id} is not a pack id`);
       if (world.packs.has(pack)) return refuse(n, `${id} is already in the library`);
+      try { checkImportSlot(pack, () => registry().all); }
+      catch (error) { return refuse(n, error instanceof Error ? error.message : String(error)); }
       if (op.draft === undefined) return refuse(n, `${id}: a pack comes through a staged import draft; add it with the draft's id`);
       if (drafts.has(op.draft)) return refuse(n, `draft ${op.draft} was already saved earlier in this set`);
       const draft = library.draft(op.draft);
@@ -661,7 +690,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
-  const seen = { agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
+  const seen = { destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
 
@@ -695,7 +724,7 @@ export function promptCopyTrouble(id: string, text: string): string | null {
 // What the engine does for a set. Every method runs inside the write lock the caller holds.
 export interface Host {
   // Every file and folder these operations can change, besides the plugin list itself.
-  targets(operations: Operation[], touchesSettings: boolean): Target[];
+  targets(operations: Operation[], touchesSettings: boolean, recipients: Set<string>): Target[];
   profiles(): Profile[];
   useAgents(homes: Homes): void;
   createProfile(name: string): void;
@@ -714,7 +743,7 @@ export interface Host {
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
-  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined): string | null;
+  undoTrouble(removed: string[], restored: string[], profiles: string | null | undefined, existingQuarantine: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
   notices(): string[];
 }
@@ -770,7 +799,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const history = readHistory(home);
   const historyText = readText(path.join(home, HISTORY_FILE));
   const restores = new Map<Operation, string[]>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores);
+  const readers = new Map<Operation, Homes>();
+  const recipients = new Set<string>();
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, readers, recipients);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -780,7 +811,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const reports: ApplyReport[] = [];
   const keep = (report: ApplyReport | null) => { if (report) reports.push(report); };
   const pluginsPath = path.join(home, PLUGINS_FILE);
-  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings)];
+  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, recipients)];
   const refresh = new Set<string>();
   const track = (file: string, flags: Omit<Target, "path"> = {}) => {
     if (!targets.some((item) => item.path === file)) targets.push({ path: file, ...flags });
@@ -791,7 +822,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     for (const root of agent.roots ?? []) {
       refresh.add(root);
       const pack = `installed:${root}`;
-      track(path.join(packDir(home, pack), "pack.json"), { pack });
+      checkPackSlot(home, pack);
+      const existingQuarantine = library.held.filter((entry) => entry.packId === pack).map((entry) => entry.id);
+      track(path.join(packDir(home, pack), "pack.json"), { pack, existingQuarantine });
     }
     for (const { only } of agent.restores ?? []) {
       track(path.join(home, "disabled", "manifest.json"));
@@ -837,7 +870,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         if (op.op === "remove" && agent.record.manifest) byId.delete(agent.record.id);
         else byId.set(agent.record.id, agent.record);
         // A later profile switch in this set must see the same readers as it did in Check.
-        if (agent.roots) host.useAgents(agentRegistry(library.homes, [...byId.values()]).homes);
+        if (agent.roots) host.useAgents(readers.get(op)!);
       } else if (op.op === "add-member") {
         keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }));
       } else if (op.op === "remove-member") {
@@ -865,19 +898,26 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     }
     const records = [...byId.values()];
     if (refresh.size) {
-      const { homes, specs } = agentRegistry(library.homes, records);
-      for (const { agent, op } of checked.steps) {
-        if (!agent?.record.manifest || op.op !== "add" || !byId.has(agent.record.id)) continue;
-        const spec = specs.find((item) => item.id === agent.record.manifest!.id);
-        if (!spec) throw new PackdeckError(`${agent.record.name} folders changed during Apply; review this set again`);
-      }
+      const { homes, resolved } = agentRegistry(library.homes, records);
+      const scanned = new Map<string, SkillRecord[]>();
       const referenced = new Set(host.profiles().flatMap((profile) => profile.members.map((member) => member.packId)));
       for (const rootId of refresh) {
         const root = homes.skillRoots.find((item) => item.id === rootId);
-        if (root) scanRoot(home, root, referenced);
+        if (root) scanned.set(rootId, scanRoot(home, root, referenced));
         else {
+          checkPackSlot(home, `installed:${rootId}`);
           const file = path.join(packDir(home, `installed:${rootId}`), "pack.json");
           if (fs.existsSync(file)) replacePluginPath(file);
+        }
+      }
+      for (const { agent, op } of checked.steps) {
+        if (!agent?.record.manifest || op.op !== "add") continue;
+        const manifest = byId.get(agent.record.id)?.manifest;
+        if (!manifest) continue;
+        const actual = resolved.get(manifest);
+        const skills = skillPreview(actual?.roots.flatMap((root) => scanned.get(root.id) ?? rootSkills(root, library.held)) ?? []);
+        if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || JSON.stringify(skills) !== JSON.stringify(agent.skills)) {
+          throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`);
         }
       }
     }
@@ -1017,7 +1057,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
     if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
-  return host.undoTrouble(removed, restored, profiles);
+  return host.undoTrouble(removed, restored, profiles, new Set(entry.targets.flatMap((item) => item.existingQuarantine ?? [])));
 }
 
 // Whether this set changed the ownership record of a Grok folder whose bytes it left as they were, as when it switched

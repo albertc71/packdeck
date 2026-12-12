@@ -37,9 +37,12 @@ export interface ApplyOptions {
 
 export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
   const packs = loadPacks(home);
+  // A lost Agent folder cannot supply a clash, but its profile must stay visible for repair.
+  const unavailable = new Set(packs.filter((pack) => pack.manifestHome && pack.libraryOnly).map((pack) => pack.id));
   const names = new Map<string, string[]>();
   for (const profile of profiles.filter((item) => item.on)) {
-    for (const skill of profileSkills(profile, packs)) {
+    const members = profile.members.filter((member) => !unavailable.has(member.packId));
+    for (const skill of profileSkills({ ...profile, members }, packs)) {
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
       names.set(skill.name, holders);
@@ -87,7 +90,7 @@ export function apply(
     }
     return refusal === null;
   };
-  for (const profile of profiles) mayChange(pluginSlug(profile.name));
+  if (!options.homes.inactiveAgents?.includes("antigravity")) for (const profile of profiles) mayChange(pluginSlug(profile.name));
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
@@ -154,11 +157,14 @@ export function apply(
       atomicWrite(journal, text, deferred ? guard : undefined);
       expected = `f:${digest(text)}`;
     };
+    // A set can switch readers again before the deferred callback runs. Re-enabling alone
+    // must not register a plugin for an editor that did not participate in this write.
+    const writtenFor = profileAgents.filter((spec) => active(options.homes, spec));
     const register = () => {
       if (deferred) guard();
       const written = new Set(profiles.map((profile) => JSON.stringify(profile)));
       const ready = deferred ? loadProfiles(home).filter((profile) => written.has(JSON.stringify(profile))) : profiles;
-      for (const spec of [...profileAgents].reverse()) {
+      for (const spec of [...writtenFor].reverse()) {
         if (!active(options.homes, spec)) continue;
         if (spec.profile === "codex-marketplace") report.commands.push(...registerCodex(codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
         if (spec.profile === "claude-marketplace") report.commands.push(...registerWithAgents(runner, marketplace, ready, state.takeovers, singleSkillSwitch));
@@ -179,6 +185,7 @@ export function apply(
       // Antigravity is never launched; its copies stay where they are and the audit names them.
       if (command === "agy") continue;
       const run = () => {
+        if (options.homes.inactiveAgents?.includes(command)) return;
         if (deferred && desiredPlugins("claude", loadProfiles(home), loadState(home).takeovers, singleSkillSwitch).has(id)) return;
         report.commands.push(runAgentCommand(runner, command, ["plugin", enabled ? "enable" : "disable", id]));
       };
@@ -757,13 +764,16 @@ function restoreTrouble(file: string, roots: string[]): string | null {
   return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
 }
 
-export function profileSettingsFiles(homes: Homes): { file: string; agent?: "codex" | "antigravity" }[] {
-  return [
-    { file: path.join(homes.claude, "settings.json") },
-    { file: path.join(homes.codex, "config.toml"), agent: "codex" },
-    { file: path.join(homes.gemini, "config.json"), agent: "antigravity" },
-    { file: path.join(homes.gemini, "skills.json") },
-  ];
+type SettingsDestination = { file: string; agent?: "codex" | "antigravity" };
+
+export function profileSettingsFiles(homes: Homes): SettingsDestination[] {
+  return profileAgents.filter((spec) => active(homes, spec)).flatMap((spec): SettingsDestination[] => {
+    const { home, file } = spec.settings!;
+    const primary = path.join(homes[home]!, file);
+    if (spec.profile === "installed-settings") return [{ file: path.join(homes.gemini, "config.json"), agent: "antigravity" }, { file: primary }];
+    if (spec.profile === "codex-marketplace") return [{ file: primary, agent: "codex" }];
+    return [{ file: primary }];
+  });
 }
 
 // The change-set checker can preview several edits before any are written. Keep the simulated texts and journal
@@ -771,18 +781,20 @@ export function profileSettingsFiles(homes: Homes): { file: string; agent?: "cod
 export function profileSettingsChecker(home: string, base: ApplyOptions, switches: SkillSwitch[]) {
   let journal: StateFile | undefined;
   let texts = new Map<string, string>();
-  return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): void => {
+  return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): string[] => {
     const options = { ...base, homes };
     assertCommandsStopped(home, { readOnly: true });
     for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
     const state = journal === undefined ? loadState(home) : structuredClone(journal);
     checkProfileOwnership(home, options, profiles, state);
     const draft = new Map(texts);
+    const destinations = new Set<string>();
     const read = (file: string) => draft.get(bookKey(file)) ?? readIf(file);
     const edit: EditAgentSettings = (file, mutate, confirm) => {
       const place = settingsPlace(file, options.allowRoots);
       const next = settingsEdit(file, () => mutate(read(place), place));
       confirm?.(place);
+      destinations.add(place);
       draft.set(bookKey(place), next);
       return place;
     };
@@ -794,15 +806,16 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
     writeAgentSettings(home, edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
     journal = state;
     texts = draft;
+    return [...destinations];
   };
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
   assertGrokSettingsProtected(options, [
-    ...(options.homes.pi ? [path.join(options.homes.pi, "settings.json")] : []),
+    ...(options.homes.pi && !options.homes.inactiveAgents?.includes("pi") ? [path.join(options.homes.pi, "settings.json")] : []),
     ...profileSettingsFiles(options.homes).map(({ file }) => file),
   ]);
-  assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
+  if (!options.homes.inactiveAgents?.includes("codex")) assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
 }
 
 export function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
@@ -3093,6 +3106,7 @@ function ownGrokNames(entries: FileJournal["entries"]): Set<string> {
 // The names Grok Build's settings switch off, read now. packdeck is true for an entry that switching a library skill on
 // takes out again (grokSettings): Packdeck's own entry in disabled, while no ignore entry also keeps the name off.
 export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name: string; packdeck: boolean }> {
+  if (options.homes.inactiveAgents?.includes("grok")) return [];
   const file = grokConfigFile(options);
   const text = readIf(file);
   const book = Object.values(loadState(home).files).find((journal) => sameFile(journal.path, file));
@@ -3366,13 +3380,15 @@ export function discoverTakeovers(homes: Homes, packs: PackRecord[], read = read
     const text = read(file);
     return text.trim() ? Object.keys(JSON.parse(text)[key] ?? {}) : [];
   });
-  for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
-  for (const id of keys(path.join(homes.claude, "plugins", "installed_plugins.json"), "plugins")) add("claude", id);
-  for (const header of tomlTableHeaders(read(path.join(homes.codex, "config.toml")))) {
+  if (!homes.inactiveAgents?.includes("claude")) {
+    for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
+    for (const id of keys(path.join(homes.claude, "plugins", "installed_plugins.json"), "plugins")) add("claude", id);
+  }
+  if (!homes.inactiveAgents?.includes("codex")) for (const header of tomlTableHeaders(read(path.join(homes.codex, "config.toml")))) {
     const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
     if (match) add("codex", match[1]);
   }
-  for (const id of keys(path.join(homes.gemini, "config.json"), "plugins")) add("antigravity", id);
+  if (!homes.inactiveAgents?.includes("antigravity")) for (const id of keys(path.join(homes.gemini, "config.json"), "plugins")) add("antigravity", id);
   return found;
 }
 

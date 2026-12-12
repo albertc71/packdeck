@@ -27,6 +27,7 @@ import { Library } from "./library"
 import {
   agentList,
   buildCatalogSkills,
+  grokOnly,
   count,
   packSwitchState,
   tagBadgeClass,
@@ -319,7 +320,7 @@ function BatchToolbar({
     : 0
   const skippedLibraryCount = batchLibraryOn ? 0 : libraryTargets.length
   const profileTargets = selectedItems
-    .filter((item) => item.packId !== "installed:grok" && !item.pack.libraryOnly && !item.system)
+    .filter((item) => !grokOnly(item.pack) && !item.pack.libraryOnly && !item.system)
     .map((item) => ({ packId: item.packId, skillName: item.name, ...(item.relativePath ? { relativePath: item.relativePath } : {}) }))
 
   const activeProfile = profiles.some((p) => p.name === profileName) ? profileName : target?.name ?? ""

@@ -36,6 +36,7 @@ export type Skill = { name: string; packId: string; relativePath?: string; folde
 // builtWithAi is set only when Packdeck saved a build draft: an AI wrote the pack's files from Packdeck's build prompt.
 export type Pack = {
   agent?: AgentIdentity
+  sourceHarness?: HarnessIconKey
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[]
   builtWithAi?: { kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string }
 }
@@ -122,7 +123,7 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
 }
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
-export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok"
+export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok" && (pack.sourceHarness ?? "grok") === "grok"
 
 const INSTALLED_PACK_META: Record<string, { dotFolder: string; aliases: string }> = {
   "installed:claude": { dotFolder: "~/.claude/skills", aliases: "claude .claude .claude/skills" },
@@ -140,14 +141,14 @@ const INSTALLED_PACK_META: Record<string, { dotFolder: string; aliases: string }
   "installed:pi": { dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
 }
 
-export function installedPackInfo(pack: Pick<Pack, "agent" | "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
+export function installedPackInfo(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
   if (!pack.id.startsWith("installed:")) return null
   const known = INSTALLED_PACK_META[pack.id]
   if (known) {
     const normalizedSource = pack.source.replace(/\\/g, "/").replace(/\/+$/, "")
     const suffix = known.dotFolder.slice(1)
     const compactPath = normalizedSource.endsWith(suffix) ? known.dotFolder : pack.source
-    const key = harnessIconKeyFromPackId(pack.id)
+    const key = pack.sourceHarness ?? harnessIconKeyFromPackId(pack.id)
     const agent = pack.agent ?? HARNESSES.find(({ id }) => id === key)
     const title = (agent?.display ?? "Shared agents") + (pack.id === "installed:cursor-system" ? " (system)" : "")
     return {
@@ -213,7 +214,7 @@ export function switchedCopies(pack: Pack | undefined, name: string): number {
   return counts.get(name) ?? 1
 }
 
-export function packTitle(pack: Pick<Pack, "agent" | "id" | "author" | "source">): string {
+export function packTitle(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): string {
   return installedPackInfo(pack)?.title ?? pack.id
 }
 
@@ -230,7 +231,7 @@ export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) =>
 // Another skill as a person reads it: its name and the pack it is in.
 export const skillIn = (where: { packId: string; name: string }) => `${where.name} in ${packName(where.packId)}`
 
-export function packSearchHaystack(pack: Pick<Pack, "agent" | "id" | "author" | "source">): string {
+export function packSearchHaystack(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
   return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
 }
@@ -342,7 +343,7 @@ export function buildCatalogSkills(
       folderName: item.folderName,
       sourceKind: "installed",
       sourceLabel: info?.title ?? item.rootId,
-      sourceHarness: pack.agent?.id ?? harnessIconKeyFromPackId(item.packId),
+      sourceHarness: pack.sourceHarness ?? pack.agent?.id ?? harnessIconKeyFromPackId(item.packId),
       compactPath: info ? `${info.compactPath}/${item.relativePath}` : item.directory,
       harnesses: item.harnesses,
       states: item.states,

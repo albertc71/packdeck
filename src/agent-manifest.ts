@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
 import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
-import { discoverSkills } from "./skills.ts";
 import { PackdeckError } from "./store.ts";
 import type { Homes, SkillRoot } from "./types.ts";
 
@@ -51,7 +50,7 @@ export function parseManifest(value: unknown): Manifest {
 }
 
 // Validate on every use, not just on registration. A previously safe folder can become a link between launches.
-export function resolveManifest(manifest: Manifest, homes: Homes, existing: SkillRoot[], preview = false) {
+export function resolveManifest(manifest: Manifest, homes: Homes, existing: SkillRoot[]) {
   const home = path.resolve(homes.userHome ?? os.homedir());
   const seen: string[] = [];
   const stamps: string[] = [];
@@ -76,7 +75,7 @@ export function resolveManifest(manifest: Manifest, homes: Homes, existing: Skil
       if (path.resolve(shared.path) !== dir || shared.system || shared.custom || shared.manifest) throw new PackdeckError(`${dir} overlaps another skill folder`);
       return { ...shared, harnesses: [...(shared.harnesses ?? []), manifest.id] };
     }
-    return { id: `agent-${manifest.id}-${index}`, path: dir, harnesses: [manifest.id], configHarnesses: [], manifest: true };
+    return { id: `agent-${manifest.id}-${index}`, path: dir, harnesses: [manifest.id], configHarnesses: [], manifest: true, manifestHome: home };
   });
   const reads = roots.map((root) => root.id);
   const spec: HarnessSpec = {
@@ -84,7 +83,5 @@ export function resolveManifest(manifest: Manifest, homes: Homes, existing: Skil
     reads, own: roots.filter((root) => root.manifest).map((root) => root.id), configRoots: [],
     hooks: manifest.hooks.map(folder), agents: manifest.agents.map(folder), reload: manifest.reload, profile: "none", restore: "quarantine",
   };
-  const skills = preview ? roots.flatMap((root) => discoverSkills(root.path, `installed:${root.id}`, "", false)
-    .map((skill) => ({ name: skill.name, folder: skill.directory }))) : [];
-  return { spec, roots, skills, stamps };
+  return { spec, roots, stamps };
 }

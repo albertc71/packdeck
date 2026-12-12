@@ -2149,3 +2149,32 @@ test('Agent manifest preview and skill cards show the selected name and image', 
   assert.equal(doc.querySelector('[role=complementary]')?.textContent?.includes('DeepSeek Harness'), false);
   assert.ok(fs.existsSync(path.join(dir, '.deepseek/skills/tdd/SKILL.md')));
 });
+
+// A shared folder's surviving reader supplies both the source identity and the working Library switch.
+test('Agent shared-folder identity follows the reader after Grok is removed', async t => {
+  const { dir, service, doc, nav, until, button } = await setup(t, undefined, (dir) => ({
+    homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'grok', path: path.join(dir, 'grok/skills'), harnesses: ['grok'], configHarnesses: ['grok'] }] },
+  }));
+  const skills = path.join(dir, 'grok/skills');
+  fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
+  const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
+  const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
+  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
+  button('Refresh').click();
+  await until('the surviving Agent is active', () => doc.querySelector('[data-sidebar=footer] [title="Orbit"]'));
+  nav('installed');
+  const control = 'button[aria-label^="Toggle tdd for Orbit:"]';
+  await until('the shared skill is drawn', () => doc.querySelector(control));
+  const card = doc.querySelector(control)!.closest('.skill-card')!;
+  assert.equal(card.querySelector('[title="Orbit"] img')?.getAttribute('src'), logo);
+  nav('library');
+  await until('the surviving reader labels the folder', () => doc.querySelector('[data-focus-key="pack:installed:grok"]'));
+  const row = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:grok"]')!;
+  assert.equal(row.querySelector('b')?.textContent, 'Orbit');
+  row.click();
+  await until('the shared skill is available', () => doc.querySelector('.detail [aria-label="Switch tdd"]'));
+  doc.querySelector<HTMLButtonElement>('.detail [aria-label="Switch tdd"]')!.click();
+  await until('the switch has finished', () => doc.querySelector('#app[aria-busy=false]') && (!fs.existsSync(path.join(skills, 'tdd')) || doc.querySelector('#messages .error')));
+  assert.equal(fs.existsSync(path.join(skills, 'tdd')), false);
+});
