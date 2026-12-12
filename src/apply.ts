@@ -1842,8 +1842,21 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     }
     const folder = path.join(plugins, slot.name);
     const profile = profiles.get(slot.name);
+    // Custody comes before any deep read of the folder, so one that is not Packdeck's, even an unreadable one, is left alone.
+    if (managedOnly && !publishedAsWritten(output, slot.name, folder, check)) {
+      effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
+      continue;
+    }
     // The bytes this pass checks are the bytes a rebuild replaces: a change in between refuses the replacement.
-    const seen = managedOnly ? { digest: writeDigest(folder), node: writeNode(folder) } : undefined;
+    let seen: { digest: string; node: string | null } | undefined;
+    if (managedOnly) {
+      try {
+        seen = { digest: writeDigest(folder), node: writeNode(folder) };
+      } catch (error) {
+        effects.push(`Packdeck left ${folder} as it is: ${errorMessage(error)}`);
+        continue;
+      }
+    }
     const expected = new Map<string, Buffer>();
     if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected);
     const source = folderSource(folder);
@@ -1855,18 +1868,14 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
         recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
       } catch { recorded = false; }
     }
-    // A parts list only describes payload; the folder is Packdeck's when it is the one its published record names, with the
-    // contents that record lists.
-    if (managedOnly && !publishedAsWritten(output, slot.name, folder, check)) {
-      effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
-      continue;
-    }
     // The contents this pass checked or wrote, which a Grok Build copy must still match when it is made.
     const verify = (rebuilt: boolean) => {
       // A folder that changed while its payload was read is not what was verified, so no copy is made from it.
       if (!rebuilt && seen !== undefined && writeDigest(folder) !== seen.digest) return;
+      const before = writeDigest(folder);
       const hash = wholeCopyHash(folder);
-      if (hash !== null) verified?.set(slot.name, hash);
+      // The hash handed to the Grok Build copy is of bytes that did not move while it was taken, rebuilt or not.
+      if (hash !== null && writeDigest(folder) === before) verified?.set(slot.name, hash);
     };
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
       verify(false);
@@ -2776,6 +2785,8 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   const dest = path.join(folder, slug);
   const key = copyKey(dest);
   let before: Custody | null = null;
+  // The folder, or the empty slot, this publication checks custody of: the write inside a set replaces only that.
+  const observed = pathExists(dest) ? { digest: writeDigest(dest), node: writeNode(dest) } : { digest: "-", node: null };
   if (pathExists(dest)) {
     if (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory()) return `Grok Build has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for Grok Build`;
     before = antigravityCopy(dest);
@@ -2816,7 +2827,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       return null;
     });
     if (inSet) {
-      replacePluginPath(dest, stage, { expected: writeDigest(dest) });
+      replacePluginPath(dest, stage, { expected: observed.digest, expectedNode: observed.node });
     } else {
       if (before) {
         fs.renameSync(dest, aside);
