@@ -436,11 +436,11 @@ export const REFRESH_EARLY_MS = 5 * 60 * 1000;
 // caller that waited uses the token the holder already wrote.
 export async function freshAccount(store: AccountStore, route: RouteId, options: { endpoints?: Endpoints; signal?: AbortSignal; now?: () => number } = {}): Promise<Account> {
   const now = options.now ?? Date.now;
-  const current = store.read(route);
-  if (!current) throw new PackdeckError(`no ${route} account is connected; run packdeck account connect ${route}`);
+  const current = await store.readYielding(route, options.signal);
+  if (!current) throw new PackdeckError(`the ${route} route is off: no Packdeck sign-in; run packdeck account connect ${route}`);
   if (current.expires - now() > REFRESH_EARLY_MS) return current;
   return store.withLock(route, options.signal, async () => {
-    const account = store.read(route);
+    const account = await store.readYielding(route, options.signal);
     if (!account) throw new PackdeckError(`no ${route} account is connected; run packdeck account connect ${route}`);
     if (account.expires - now() > REFRESH_EARLY_MS) return account;
     const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
@@ -453,7 +453,8 @@ export async function freshAccount(store: AccountStore, route: RouteId, options:
       throw new PackdeckError(`${refused.message}; run packdeck account connect ${route} again`);
     }
     const refreshed = route === "codex" ? codexTokens(response.body, now(), account) : xaiTokens(response.body, now(), account);
-    store.save(refreshed);
+    // The provider has rotated the refresh token; save it even if the Send was cancelled meanwhile.
+    await store.saveYielding(refreshed);
     return refreshed;
   });
 }
