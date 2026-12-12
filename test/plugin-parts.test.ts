@@ -8576,6 +8576,37 @@ test("a recovery stopped after it moved an edited saved plugin aside still names
   assert.ok(said.some((line) => /Packdeck kept .*\.plugin-kept-/.test(line)), said.join("\n"));
 });
 
+// Intent: looking at a kept place only to name it never blocks the retry ("notices without sacrificing retry"): when the listing of
+// the folder an edited saved plugin was kept in is refused after the move, a fresh engine still finishes the recovery.
+test("a recovery stopped after it moved an edited saved plugin aside finishes when the kept folder cannot be listed", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t, (homes) => {
+    fs.writeFileSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "my-note.txt"), "mine\n");
+  });
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (stop.on && /\.plugin-kept-[^\\/]+[\\/]pd-work$/.test(String(to))) throw new Error("stopped by the test");
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  const kept = JSON.parse(fs.readFileSync(pending, "utf8")).keptAside as string[];
+  assert.ok(kept.length > 0 && fs.existsSync(path.join(kept[0]!, "pd-work", "my-note.txt")));
+  const list = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", ((dir: fs.PathLike, ...rest: unknown[]) => {
+    if (kept.includes(String(dir))) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return (list as (...args: unknown[]) => unknown)(dir, ...rest);
+  }) as typeof fs.readdirSync);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assert.equal(fs.readFileSync(path.join(kept[0]!, "pd-work", "my-note.txt"), "utf8"), "mine\n");
+});
+
 // Intent: "report the kept location" through a restart, whichever step the first run stopped after: the files an edited saved
 // plugin left in storage, or an edited saved plugin kept beside the live folder once the saved tree is back, are named by the
 // fresh engine that finishes the recovery.
@@ -8605,15 +8636,23 @@ for (const [name, editedPlugin, edit, stopAt, journalEdit] of [
     stop.on = false;
     const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
     handlers["packdeck.recoveryNotes"]();
-    const locked = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-locked-"));
-    t.after(() => { fs.chmodSync(locked, 0o700); fs.rmSync(locked, { recursive: true, force: true }); });
+    const refused = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-refused-"));
+    t.after(() => fs.rmSync(refused, { recursive: true, force: true }));
     if (journalEdit !== undefined) {
       const held = JSON.parse(fs.readFileSync(pending, "utf8"));
       // The last save left nothing to redo and no rebuild owed: the record only waits to be removed.
       if (journalEdit === "no steps") { held.steps = []; delete held.refresh; delete held.withheld; delete held.revoked; delete held.rebound; }
       else {
-        fs.chmodSync(locked, 0);
-        held.keptAside = [path.join(locked, "x", ".plugin-kept-0"), ...(held.keptAside ?? [])];
+        // A recorded place that holds a file but whose listing the filesystem refuses; a mode bit would not refuse on Windows or as root.
+        const unreadable = path.join(refused, ".plugin-kept-0");
+        fs.mkdirSync(unreadable);
+        fs.writeFileSync(path.join(unreadable, "mine.txt"), "mine\n");
+        held.keptAside = [unreadable, ...(held.keptAside ?? [])];
+        const list = fs.readdirSync;
+        t.mock.method(fs, "readdirSync", ((dir: fs.PathLike, ...rest: unknown[]) => {
+          if (String(dir) === unreadable) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          return (list as (...args: unknown[]) => unknown)(dir, ...rest);
+        }) as typeof fs.readdirSync);
       }
       fs.writeFileSync(pending, JSON.stringify(held));
     }
@@ -8681,10 +8720,12 @@ test("Undo refuses after a recovery when a file was added to the put-back tree b
 // without the yes, a second boundary that can stop or be refused after the record), strip (S loses the plugins Packdeck
 // published, judged against the consent that stands, so only once the withdrawal is recorded), restore (S replaces G), rebuild
 // (G is made from the consent that stands: without the part once the withdrawal is recorded, with it before), copy (K is made
-// from G) and restart (a stop or refusal after which recovery runs again from its journal; a withdrawal that was not durable
-// is lost, and the ledger with it).
+// from G) and restart (a stop or refusal after which recovery runs again from its journal; the bytes of the ledger are never changed by a restart,
+// and a withdrawal that was not durable is lost from the journal only, so a later rebuild reads the surviving ledger, which still
+// holds the yes).
 // The protocol under check gates ledger on the record, restore on a strip that saw the record, rebuild on the record and copy on
-// rebuild. Checked: every order of up to six events over the seven, which holds the shortest finishing order (record, ledger,
+// rebuild; rebuild itself is never gated, it uses whatever consent the journal record or the ledger then shows. Checked: every
+// order of up to six events over the seven, each at most twice, which holds the shortest finishing order (record, ledger,
 // strip, rebuild, copy: five) and one finishing order through a restart (six), never raises a place that was N, and a finishing
 // order exists for each. Orders longer than six are not explored.
 type Slot = "P" | "N";
@@ -8753,9 +8794,9 @@ test("the withdrawal order model: at six events over seven, the gated durable pr
 // survive a restart puts the yes back in the ledger.
 test("the withdrawal order model: each missing guard lets a place rise", () => {
   assert.equal(explore({ gated: false, durable: true }, 6).rise?.at(-1), "restore");
-  // The journal loses the record at a restart while the ledger still holds the yes, so the next rebuild makes the generated plugin
-  // from it: the order the "recorded, ledger write owed" replay walks (record, a stop, a fresh engine, rebuild), where the journal
-  // keeps the record and the rebuild is made without the part.
+  // The restart leaves the ledger bytes as they are but the journal forgets the record, so the next rebuild reads the yes that is
+  // still in the ledger and makes the generated plugin with the part: record, restart, rebuild is the shortest such order. The
+  // "recorded, ledger write owed" replay walks the same order with the record kept, and its rebuild is made without the part.
   const lost = explore({ gated: true, durable: false }, 6).rise;
   assert.equal(lost?.at(-1), "rebuild");
   assert.ok(lost.includes("restart") && lost.indexOf("record") < lost.indexOf("restart"), lost.join(","));
@@ -8768,6 +8809,15 @@ function assertRebuiltGrokCopy(watch: ReturnType<typeof observer>, plugin: strin
   assert.equal(fs.existsSync(path.join(watch.folder, ".mcp.json")), false, "without the withdrawn part");
   assert.equal(writeDigest(watch.folder), writeDigest(plugin), "it is the rebuilt generated plugin");
 }
+
+// Intent: a part that comes back for one sample, even inside a call that later returns with everything gone, fails the check from
+// the durable withdrawal on; a rise before the withdrawal is the refused set's own move and does not.
+test("the output check fails on a transient republication after the withdrawal and ignores one before it", () => {
+  const series = { ledger: [true, false, false, false], generated: [true, false, true, false], grok: [true, true, false, false] };
+  assert.throws(() => assertOnlyFalls(series, ["generated"], 1), /generated only falls/);
+  assert.doesNotThrow(() => assertOnlyFalls(series, ["generated"], 2));
+  assert.doesNotThrow(() => assertOnlyFalls(series, ["ledger", "grok"], 1));
+});
 
 function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: string[]) {
   const folder = path.join(homes.grok, "plugins", "pd-work");
@@ -8896,10 +8946,16 @@ test("each output separately never rises after a withdrawal: a real Undo refused
   const rename = fs.renameSync;
   const generated = path.join(homes.packdeck, "generated");
   const block = { history: true, retire: true };
+  let withdrawnAt: number | undefined;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
     if (block.history && String(to) === history) throw new Error("could not save History");
     if (block.retire && String(from) === generated && /plugin-history|\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
     (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    // The withdrawal counts from the journal save that makes it durable, inside the deny, not from where the call returns.
+    if (withdrawnAt === undefined && String(to) === pending) {
+      const held = JSON.parse(fs.readFileSync(pending, "utf8")) as { steps: { withdrawn?: unknown }[]; revoked?: unknown };
+      if (held.revoked !== undefined || held.steps.some((step) => step.withdrawn !== undefined)) withdrawnAt = watch.series.ledger.length;
+    }
     watch.sample();
   });
   assert.throws(() => engine.plugins.undo(second.id), /could not save History|recovery/);
@@ -8907,7 +8963,7 @@ test("each output separately never rises after a withdrawal: a real Undo refused
   assert.ok(fs.existsSync(pending), "the refused Undo left its recovery pending");
   try { engine.denyPart(id); } catch { /* recovery stops at the blocked move; the withdrawal is recorded */ }
   watch.sample();
-  const withdrawnAt = watch.series.ledger.length - 1;
+  assert.notEqual(withdrawnAt, undefined, "the journal held the withdrawal");
   assert.throws(() => engine.createProfile("Probe"), /could not put back the generated tree|recovery/);
   watch.sample();
   block.history = false;
@@ -8924,7 +8980,7 @@ test("each output separately never rises after a withdrawal: a real Undo refused
   again.add(other);
   t.mock.restoreAll();
   assert.equal(fs.existsSync(pending), false, "the recovery finished");
-  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"], withdrawnAt);
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"], withdrawnAt!);
   // The set the refused Undo was reverting left the profile enabled, so Grok Build ends with the rebuilt plugin.
   assertRebuiltGrokCopy(watch, plugin);
   // The History entry the refused Undo left is still usable: the retry reverts that same set with its owned Grok copy.

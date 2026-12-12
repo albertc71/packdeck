@@ -545,7 +545,7 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
     fs.renameSync(place, path.join(aside, name));
   }
   // A restart that finds everything already moved still says where it went.
-  if (step.strip.keepAt !== undefined && node(step.strip.keepAt) === step.strip.keepNode && fs.readdirSync(step.strip.keepAt).length > 0) announce(step.strip.keepAt, step.file);
+  if (step.strip.keepAt !== undefined) announceIfFilled(step.strip.keepAt, step.file);
   step.old = to;
   record();
 }
@@ -662,12 +662,14 @@ function retireStrip(step: Step, pending: Pending, record: () => void): void {
 // yet, holds nothing, or cannot be looked at is not named, and never stops the recovery: only a place seen holding something is
 // claimed as kept.
 function announceRecorded(pending: Pending): void {
-  for (const place of pending.keptAside ?? []) {
-    try {
-      const found = stat(place);
-      if (found && (!found.isDirectory() || fs.readdirSync(place).length > 0)) announce(place);
-    } catch { /* not confirmed, so not named */ }
-  }
+  for (const place of pending.keptAside ?? []) announceIfFilled(place);
+}
+
+function announceIfFilled(place: string, near = place): void {
+  try {
+    const found = stat(place);
+    if (found && (!found.isDirectory() || fs.readdirSync(place).length > 0)) announce(place, near);
+  } catch { /* not confirmed, so not named */ }
 }
 
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
