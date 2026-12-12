@@ -86,7 +86,9 @@ test("the built-in registry holds the core of four and every part kind", () => {
   assert.deepEqual(all.filter((plugin) => plugin.locked).map((plugin) => plugin.id).filter((id) => id.startsWith("core:")), ["core:library", "core:journal", "core:blockers", "core:consent"]);
   assert.equal(count("link-source"), 8);
   assert.equal(count("warning"), 11);
-  assert.equal(count("route"), 4);
+  // Three: the standing rule keeps Antigravity out of the list, so no switch can reach its Send.
+  assert.equal(count("route"), 3);
+  assert.equal(all.some((plugin) => plugin.id === "route:antigravity"), false);
   assert.equal(count("prompt"), 8);
   assert.equal(count("agent"), 9);
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);

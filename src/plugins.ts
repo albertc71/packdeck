@@ -69,11 +69,11 @@ const WARNINGS: Array<[string, string, boolean]> = [
   ["tool-server", "Tool server that connects out", true],
 ];
 
+// Antigravity is not listed: its Send stays out of reach until the vendor allows it, so no switch can turn it on.
 const ROUTES: Array<[string, string]> = [
   ["codex", "Codex"],
   ["grok", "Grok Build"],
   ["claude-code", "Claude Code"],
-  ["antigravity", "Antigravity"],
 ];
 
 const VIEWS: Array<[string, string]> = [
