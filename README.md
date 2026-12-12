@@ -158,6 +158,8 @@ Press Ctrl+F in Skills to search the current view. On macOS, use Command in plac
 
 A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `settings.json`), controls whether batch Enable/Disable also switches library-pack skills.
 
+A library skill's switch, and a batch that includes it, reach every copy with that name in its pack: when a pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that are not selected. Each agent's state follows how that agent switches skills: Claude Code and Grok Build by skill name, so a skill switched off for them is off for every skill with that name; Codex by each copy's `SKILL.md`; Antigravity by folder name.
+
 The app can add and remove packs, scan existing skills, toggle installed skills per harness, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
 
 Before removing a pack:
