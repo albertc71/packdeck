@@ -8234,3 +8234,37 @@ test("a recovery that kept a live tree and then refused still says where it kept
   assert.equal(kept.length, 1);
   assert.ok(said.includes(kept[0]!), said);
 });
+
+// Intent: "check a failing snapshot ... at the reply boundary": a snapshot that ran a recovery in installed() and then failed
+// in status() still leaves the notice for the notes request the engine process asks for beside that refused reply.
+test("a desktop snapshot that ran a recovery and then failed still leaves the recovery's notice", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger, { recursive: true });
+  fs.writeFileSync(path.join(stranger, ".mcp.json"), "{}\n");
+  fs.writeFileSync(path.join(stranger, ".packdeck-parts.json"), JSON.stringify({ parts: [{ id: "gone", hash: "gone" }] }));
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const blocked = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  blocked.on = false;
+  const failing = Object.assign(Object.create(engine), { status: () => { throw new Error("status failed"); }, installed: engine.installed.bind(engine) });
+  const handlers = createPanelRequests(failing) as unknown as Record<string, (input?: unknown) => unknown>;
+  assert.throws(() => handlers["packdeck.snapshot"](), /status failed/);
+  t.mock.restoreAll();
+  const said = handlers["packdeck.recoveryNotes"]() as string[];
+  assert.equal(said.length, 1);
+  assert.match(said[0], /someone-elses/);
+});
