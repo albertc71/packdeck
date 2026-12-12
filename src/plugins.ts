@@ -428,6 +428,8 @@ function skillPreview(skills: SkillRecord[]) {
 
 function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
   const world = virtualWorld(loaded, library);
+  // Removal must not free an ID for a different Restore destination within this set.
+  const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
   // Only this pass can reuse resolutions. The locked review and the final scan each start afresh.
   const resolved = new Map<Manifest, ReturnType<typeof resolveManifest>>();
   let current: ReturnType<typeof agentRegistry> | undefined;
@@ -492,7 +494,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       try {
         const before = registry();
         if (op.op === "add") {
-          if (known || !op.manifest || id !== `agent:${op.manifest.id}`) throw new PackdeckError(`${id} needs a new, matching Agent manifest`);
+          if (agentIds.has(id) || !op.manifest || id !== `agent:${op.manifest.id}`) throw new PackdeckError(`${id} needs a new, matching Agent manifest`);
           const registration = resolveManifest(op.manifest, library.homes, before.all);
           const { spec, roots, stamps } = registration;
           for (const root of roots) {
@@ -503,6 +505,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           const skills = skillPreview(roots.flatMap((root) => rootSkills(root, library.held)));
           const record = manifestPlugin(op.manifest);
           resolved.set(record.manifest!, registration);
+          agentIds.add(id);
           world.plugins.set(id, record);
           current = undefined;
           readers.set(op, registry().homes);
@@ -1073,9 +1076,17 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     if (item.pack !== undefined) (item.before === "-" ? removed : restored).push(item.pack);
     if (path.resolve(item.path) === path.resolve(home, "profiles.json")) profiles = item.before === "-" ? null : fs.readFileSync(copy, "utf8");
   }
-  return host.undoTrouble(removed, restored, profiles,
+  const dependency = host.undoTrouble(removed, restored, profiles,
     new Set(entry.targets.flatMap((item) => item.existingQuarantine ?? [])),
     new Set(entry.targets.flatMap((item) => item.existingSwitches ?? [])));
+  if (dependency) return dependency;
+  // Name a dependency first. Even without one, unregistering a root would orphan a later scan.
+  for (const item of entry.targets) {
+    if (!item.addedRoot || changed(item)) continue;
+    checkWriteRoute(item.path);
+    if (digest(item.path) !== item.after) return `pack.json changed after this set (${item.path}); Undo would leave the later scan without its Agent`;
+  }
+  return null;
 }
 
 // Whether this set changed the ownership record of a Grok folder whose bytes it left as they were, as when it switched
@@ -1302,7 +1313,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
       atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }
-  }, entry.targets.filter(changed).map((item) => [item.path, item.after!] as const));
+  }, entry.targets.filter((item) => changed(item) || item.addedRoot).map((item) => [item.path, item.after!] as const));
   if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
   else try {
     fs.rmSync(folder, { recursive: true, force: true });

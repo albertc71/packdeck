@@ -23,7 +23,7 @@ import {
   addPackAtomic,
   checkImportSlot,
   checkPackSlot,
-  isInventory,
+  packStorage,
   retireInventory,
   assertUniqueNames,
   ensureHome,
@@ -208,7 +208,7 @@ export function openEngine(options: EngineOptions) {
         const packId = op.id.slice("pack:".length);
         const existing = op.op === "remove" && loadPack(options.home, packId);
         const slot = packDir(options.home, packId);
-        add(existing && isInventory(options.home, existing) ? path.join(slot, "pack.json") : slot, { pack: packId });
+        add(existing && packStorage(options.home, existing) !== "copy" ? path.join(slot, "pack.json") : slot, { pack: packId });
         if (op.op === "add") add(path.join(options.home, "drafts", op.draft!));
         else {
           add(path.join(options.home, "approvals.json"), { undo: false });
@@ -630,7 +630,7 @@ export function openEngine(options: EngineOptions) {
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
       if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
-      const inventory = isInventory(options.home, pack);
+      const inventory = packStorage(options.home, pack) === "inventory";
       checkPackSlot(options.home, packId, inventory);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
