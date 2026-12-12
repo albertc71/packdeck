@@ -237,6 +237,7 @@ packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
+packdeck plugins inspect|deny <code:id>
 packdeck plugins check|apply <file>
 packdeck plugins history
 packdeck plugins undo
@@ -245,6 +246,8 @@ packdeck parts allow <part-id>
 packdeck parts deny <part-id>
 packdeck restore
 ```
+
+For [local WebAssembly views](docs/plugins.md#local-code-views), only the Linux x64 desktop can approve and open code. The CLI can inspect, pause, resume or revoke it.
 
 Installed skills and status:
 

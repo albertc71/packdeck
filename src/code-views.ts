@@ -1,0 +1,309 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { withLibraryLock } from "./transaction.ts";
+import { pluginRecoveryPending } from "./plugin-writes.ts";
+import { loadPlugins } from "./plugins.ts";
+import { loadPacks, loadProfiles, PackdeckError } from "./store.ts";
+import { bounded, copyPackage, hash, installed, slug } from "./view-package.ts";
+
+const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+const revoked = "Code off. Review this installation again in Plugins.";
+const uncertain = "Code withdrawal could not be confirmed. Do not run code until you repair storage and run Restore.";
+const stale = () => new PackdeckError("This plugin review or view is no longer current");
+const uuid = () => randomBytes(16).toString("hex");
+const root = (home: string) => path.join(home, ".code-views");
+const permits = (home: string) => path.join(root(home), "permissions");
+const seal = (home: string, id: string) => path.join(root(home), `.seal-${slug(id)}`);
+const blocked = (home: string) => path.join(home, ".code-withdrawal-failed");
+function failedWithdrawal(home: string, cause: unknown): never {
+  try {
+    fs.writeFileSync(blocked(home), "Restore before running any code", { mode: 0o600, flag: "wx", flush: true });
+    sync(home);
+  } catch { /* Read-only storage also fails the required writable launch check. */ }
+  throw new PackdeckError(uncertain, { cause });
+}
+const active = (home: string) => path.join(root(home), "running");
+const warning = (home: string) => exists(active(home)) ? "A worker may still be stopping. Its result cannot be used; stop not confirmed." : "";
+
+function plain(dir: string) {
+  if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) throw new PackdeckError("Code storage needs a plain local folder");
+}
+function sync(dir: string) {
+  const fd = fs.openSync(dir, "r");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function publish(file: string, text: string) {
+  const dir = path.dirname(file);
+  const temp = path.join(dir, `.${randomUUID()}`);
+  fs.writeFileSync(temp, text, { flag: "wx", mode: 0o600, flush: true });
+  try { fs.renameSync(temp, file); sync(dir); }
+  finally { fs.rmSync(temp, { force: true }); }
+}
+
+// Withdrawal is a deletion, not an edit of a journalled preference. Even an
+// unreadable grant or a missing package can be withdrawn without parsing either.
+function forget(home: string, id: string) {
+  const file = path.join(permits(home), slug(id));
+  try {
+    // Separate parents let either deletion block execution if the other fails.
+    let failure;
+    try {
+      if (exists(seal(home, id))) {
+        fs.unlinkSync(seal(home, id));
+        sync(root(home));
+      }
+    } catch (error) { failure = error; }
+    if (failure && !exists(permits(home))) throw failure;
+    if (!exists(permits(home))) return;
+    plain(permits(home));
+    if (exists(file)) {
+      fs.unlinkSync(file);
+      sync(permits(home));
+    }
+    if (failure) throw failure;
+  } catch (cause) { failedWithdrawal(home, cause); }
+}
+
+// Called with the library lock held, before recovery reads any saved settings.
+export function withdrawViews(home: string) {
+  home = path.resolve(home);
+  if (!exists(root(home))) return "";
+  try {
+    plain(root(home));
+    if (exists(permits(home))) {
+      const retired = path.join(root(home), `.withdrawn-${uuid()}`);
+      fs.renameSync(permits(home), retired);
+      sync(root(home));
+      fs.rmSync(retired, { recursive: true });
+    }
+    if (exists(blocked(home))) {
+      fs.unlinkSync(blocked(home));
+      sync(home);
+    }
+    return warning(home);
+  } catch (cause) { failedWithdrawal(home, cause); }
+}
+
+type Scope = ReturnType<typeof installed>["scope"];
+type Mode = "review" | "on" | "off";
+function ticket(scope: Scope, mode: Mode, generation: string) {
+  const body = { scope, mode, generation };
+  return JSON.stringify({ ...body, checksum: hash(JSON.stringify(body)) });
+}
+
+function summaries(home: string) {
+  const profiles = loadProfiles(home).filter(p => p.on);
+  const result = [];
+  for (const pack of loadPacks(home)) {
+    for (const skill of pack.skills) {
+      const { name, relativePath } = skill;
+      if (typeof name !== "string" || name.length > 256 || typeof pack.id !== "string" || pack.id.length > 512 ||
+          (relativePath !== undefined && (typeof relativePath !== "string" || relativePath.length > 1024))) throw new PackdeckError("Invalid library summary");
+      const enabled = profiles.some(p => p.members.some(m => m.packId === pack.id && (!m.skillName || (m.skillName === name && (!m.relativePath || m.relativePath === relativePath)))));
+      result.push({ pack: pack.id, name, relativePath, enabled });
+      if (result.length === 256) return result;
+    }
+  }
+  return result;
+}
+
+type Invoke = typeof import("../runner/client.ts").invoke;
+export function codeViews(folder: string) {
+  const home = path.resolve(folder);
+  const file = (id: string) => path.join(root(home), `${slug(id)}.pkg`);
+  const grant = (id: string) => path.join(permits(home), slug(id));
+  function lock<T>(fn: () => T) {
+    fs.mkdirSync(home, { recursive: true });
+    plain(home);
+    return withLibraryLock(home, () => {
+      if (exists(root(home))) plain(root(home));
+      return fn();
+    });
+  }
+  function ready(id: string) {
+    if (process.platform !== "linux" || process.arch !== "x64") throw new PackdeckError("Code off: only the Linux x64 worker is verified");
+    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.");
+    if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
+    if (loadPlugins(home).extra.some(entry => (entry as { id?: unknown })?.id === id)) {
+      forget(home, id);
+      throw new PackdeckError("Conflicting plugin record. Permission withdrawn.");
+    }
+  }
+  function write(scope: Scope, mode: Mode) {
+    const generation = uuid();
+    try {
+      if (!exists(permits(home))) {
+        fs.mkdirSync(permits(home), { mode: 0o700 });
+        sync(root(home));
+      }
+      plain(permits(home));
+      const data = ticket(scope, mode, generation);
+      publish(grant(scope.id), data);
+      // A copied-back ticket is a different file, even if its bytes match.
+      publish(seal(home, scope.id), hash(bounded(grant(scope.id), 65536).stamp + data));
+      return generation;
+    } catch (error) { forget(home, scope.id); throw error; }
+  }
+  function current(id: string) {
+    let pkg;
+    try { pkg = installed(home, file(id), id); }
+    catch (cause) {
+      forget(home, id);
+      throw new PackdeckError("Package missing or damaged. Code off; remove it and add again.", { cause });
+    }
+    if (exists(permits(home))) plain(permits(home));
+    if (exists(grant(id))) {
+      try {
+        const { bytes: data, stamp } = bounded(grant(id), 65536);
+        const { mode, generation } = JSON.parse(data.toString());
+        if (["review", "on", "off"].includes(mode) && typeof generation === "string" && /^[a-f0-9]{32}$/.test(generation) &&
+            data.equals(Buffer.from(ticket(pkg.scope, mode, generation))) &&
+            bounded(seal(home, id), 64).bytes.toString() === hash(stamp + data.toString())) return { ...pkg, mode: mode as Mode, generation: generation as string };
+      } catch { /* An unreadable permit must also be retired before a retry. */ }
+      forget(home, id);
+      throw new PackdeckError("Code or permission changed. Permission withdrawn.");
+    }
+    if (exists(seal(home, id))) forget(home, id);
+    return { ...pkg, mode: null, generation: null };
+  }
+  function info(id: string) {
+    const { scope, mode } = current(id);
+    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.");
+    return { ...scope, enabled: mode === "on", approved: mode === "on" || mode === "off" };
+  }
+  function authorize(id: string, generation?: string) {
+    const pkg = current(id);
+    if (pkg.mode !== "on" || !pkg.generation) throw new PackdeckError(revoked);
+    if (generation && pkg.generation !== generation) throw stale();
+    ready(id);
+    fs.accessSync(root(home), fs.constants.W_OK);
+    fs.accessSync(permits(home), fs.constants.W_OK);
+    return { ...pkg, generation: pkg.generation };
+  }
+  const list = () => !exists(root(home)) ? [] : lock(() => {
+    if (!exists(root(home))) return [];
+    const ids = new Set(fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).map(n => `code:${n.slice(0, -4)}`));
+    if (exists(permits(home))) {
+      plain(permits(home));
+      for (const n of fs.readdirSync(permits(home))) if (!n.startsWith(".")) ids.add(`code:${n}`);
+    }
+    return [...ids].sort().map(id => {
+      slug(id);
+      try { return info(id); }
+      catch (error) { return { id, enabled: false, approved: false, error: (error as Error).message }; }
+    });
+  });
+  return {
+    list,
+    inspect: (id: string) => lock(() => info(id)),
+    add(origin: string) {
+      const pkg = copyPackage(origin);
+      return lock(() => {
+        ready(pkg.id);
+        if (!exists(root(home))) fs.mkdirSync(root(home), { mode: 0o700 });
+        if (exists(file(pkg.id))) throw new PackdeckError("Duplicate ID. Remove the old installation before replacing it.");
+        if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local views");
+        forget(home, pkg.id);
+        publish(file(pkg.id), pkg.data);
+        return info(pkg.id);
+      });
+    },
+    deny: (id: string) => lock(() => {
+      forget(home, id);
+      return { id, approved: false, enabled: false, notice: warning(home) };
+    }),
+    remove: (id: string) => lock(() => {
+      forget(home, id);
+      fs.unlinkSync(file(id));
+      sync(root(home));
+      return { id, removed: true, notice: warning(home) };
+    }),
+    switch: (id: string, enabled: boolean) => lock(() => {
+      const { scope, mode } = current(id);
+      if (typeof enabled !== "boolean" || (mode !== "on" && mode !== "off")) throw new PackdeckError(revoked);
+      if (enabled) ready(id);
+      write(scope, enabled ? "on" : "off");
+      return { id, enabled, notice: warning(home) };
+    }),
+    // This closure stays in the desktop main process. Neither the challenge nor
+    // a callable approval operation enters the shared request table.
+    review: (id: string) => lock(() => {
+      ready(id);
+      const { scope, mode } = current(id);
+      if (mode === "off" || mode === "on") throw new PackdeckError("Revoke the existing permission first");
+      const challenge = write(scope, "review");
+      let used = false;
+      return { scope, apply() {
+        if (used) throw stale();
+        used = true;
+        return lock(() => {
+          const now = current(id);
+          if (now.mode !== "review" || now.generation !== challenge || JSON.stringify(now.scope) !== JSON.stringify(scope)) throw stale();
+          ready(id);
+          write(now.scope, "on");
+        });
+      } };
+    }),
+    async open(id: string, invoke: Invoke, signal: AbortSignal) {
+      const op = uuid();
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      if (signal.aborted) throw stale();
+      const run = lock(() => {
+        const { module, generation } = authorize(id);
+        const skills = summaries(home);
+        const rows = skills.map(({ enabled }) => ({ id: uuid(), enabled }));
+        const input = Buffer.from(JSON.stringify({ rows }));
+        function verify() {
+          if (controller.signal.aborted) throw stale();
+          authorize(id, generation);
+          if (JSON.stringify(summaries(home)) !== JSON.stringify(skills)) throw stale();
+        }
+        if (exists(active(home))) {
+          const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
+          if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
+          try { process.kill(owner.pid, 0); throw new PackdeckError("A local view is already running"); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+        }
+        publish(active(home), JSON.stringify({ pid: process.pid, op }));
+        const result = invoke(module, "view", BigInt(`0x${generation.slice(0, 16)}`) || 1n, input, controller.signal,
+          send => lock(() => { verify(); send(); }));
+        return { rows, skills, generation, verify, result };
+      });
+      signal.addEventListener("abort", cancel, { once: true });
+      // The CLI changes the ticket under the same lock. Poll for prompt worker
+      // cancellation; correctness never depends on this interval winning a race.
+      const timer = setInterval(() => {
+        try { if (JSON.parse(bounded(grant(id), 65536).bytes.toString()).generation !== run.generation) cancel(); }
+        catch { cancel(); }
+      }, 25);
+      try {
+        const value = await run.result;
+        return lock(() => {
+          run.verify();
+          const { rows } = value as { rows?: unknown };
+          if (!Array.isArray(rows) || rows.length > run.rows.length || Object.keys(value).length !== 1) throw stale();
+          const seen = new Set<string>();
+          const items = rows.map(row => {
+            const i = run.rows.findIndex(item => item.id === row?.id);
+            if (i < 0 || seen.has(row.id) || JSON.stringify(row) !== JSON.stringify(run.rows[i])) throw new PackdeckError("Invalid view row");
+            seen.add(row.id);
+            return { ...row, name: run.skills[i].name };
+          });
+          return { items, navigate: (key: string) => lock(() => {
+            run.verify();
+            if (!seen.has(key) || !loadPlugins(home).plugins.find(p => p.id === "view:inspector")?.enabled) throw stale();
+            return run.skills[run.rows.findIndex(row => row.id === key)];
+          }) };
+        });
+      } finally {
+        clearInterval(timer);
+        signal.removeEventListener("abort", cancel);
+        // No other writer retires the marker of a live process. A busy
+        // library must not leave this process permanently marked as running.
+        if (exists(active(home)) && JSON.parse(bounded(active(home), 256).bytes.toString()).op === op) fs.unlinkSync(active(home));
+      }
+    },
+  };
+}

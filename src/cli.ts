@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { codeViews } from "./code-views.ts";
+import { homesFromEnv } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import { engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
@@ -17,6 +19,13 @@ async function main(): Promise<void> {
   const [command, ...rest] = args;
   if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
+  if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
+    if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
+    const views = codeViews(homesFromEnv(process.env).packdeck);
+    const [action, id] = rest;
+    emit(action === "deny" ? views.deny(id) : action === "inspect" ? views.inspect(id) : views.switch(id, action === "on"));
+    return;
+  }
   const engine = engineFromEnv();
   try {
     await run(engine);
@@ -374,7 +383,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const action = rest[0];
     if (action === undefined || action === "list" || action === "--kind") {
       const kind = flag(rest, "--kind");
-      emit(engine.plugins.list().filter((item) => kind === undefined || item.kind === kind));
+      const records = engine.plugins.list().filter((item) => kind === undefined || item.kind === kind);
+      const views = kind === undefined || kind === "view" ? codeViews(homesFromEnv(process.env).packdeck).list() : [];
+      emit([...records, ...views.map(view => ({ ...view, kind: "view", name: view.id, locked: false, settings: {} }))]);
       return;
     }
     if (action === "on" || action === "off") {
@@ -407,7 +418,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(undone);
       return;
     }
-    throw new PackdeckError("plugins needs list, on <id>, off <id>, check <file>, apply <file>, history or undo");
+    throw new PackdeckError("plugins needs list, inspect <code:id>, deny <code:id>, on <id>, off <id>, check <file>, apply <file>, history or undo");
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
     const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");

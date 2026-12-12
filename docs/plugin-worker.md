@@ -1,7 +1,6 @@
 # Isolated code worker
 
-**Code plugins are off.** No panel message, engine operation, profile, pack,
-command or startup path calls the transport. Installing a pack, including one
+**Only explicitly opened [local code views](plugins.md#local-code-views) can call the transport.** Installing a pack, including one
 containing a `.wasm` file, gives it no code permissions. The internal client
 reports why execution is unavailable. It is not a grant API. Missing or damaged
 components never select an in-process interpreter or an external command.
@@ -17,7 +16,7 @@ a final symlink, checks the digest and executes that open inode via `/proc`.
 The installation, client and OS must be trusted. This is not protection against
 an account owner replacing the installation, a compromised OS or side channels.
 
-There is no public execution switch. Before exposing the transport, a host
+There is no public execution command. A host
 must bind a desktop grant to the installation, home, exact package bytes,
 origin, target, point, permissions and policy; require an enabled record; and
 serialize dispatch and withdrawal across processes. Pass only the verified
