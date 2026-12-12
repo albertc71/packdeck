@@ -31,3 +31,41 @@ contextBridge.exposeInMainWorld("packdeckZoom", {
     return () => ipcRenderer.removeListener("packdeck:zoom-changed", handler);
   },
 });
+
+// This isolated world sees real input before page handlers. A call through
+// packdeckRequest, a programmatic click or a pasted value supplies no gesture.
+let typed = "";
+let field: HTMLInputElement | undefined;
+let gesture: HTMLButtonElement | undefined;
+window.addEventListener("keydown", event => {
+  const input = event.target;
+  if (!event.isTrusted || !(input instanceof HTMLInputElement) || input.id !== "local-view-answer") return;
+  if (field !== input || typed !== input.value) typed = "";
+  field = input;
+  if (event.key === "Tab" || event.key === "Shift") return;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.repeat) typed = "";
+  else if (event.key === "Backspace") typed = typed.slice(0, -1);
+  else typed = /^[yes]$/.test(event.key) ? (typed + event.key).slice(0, 4) : "";
+}, true);
+window.addEventListener("beforeinput", event => {
+  if (event.target === field && !["insertText", "deleteContentBackward"].includes((event as InputEvent).inputType)) typed = "";
+}, true);
+window.addEventListener("click", event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  gesture = event.target.closest<HTMLButtonElement>("button[data-local-view]") ?? undefined;
+  setTimeout(() => { gesture = undefined; }, 0);
+}, true);
+contextBridge.exposeInMainWorld("packdeckLocalView", async (action: string, value = "") => {
+  if (action !== "list" && action !== "close") {
+    const button = gesture;
+    gesture = undefined;
+    if (!button || button.dataset.localView !== action || button.disabled) throw Error("Use the button in Plugins");
+    if (action === "apply" && (!field?.isConnected || typed !== "yes" || field.value !== typed || field.dataset.package !== value)) {
+      throw Error("Clear the field and type yes on your keyboard");
+    }
+  }
+  if (action !== "list") { typed = ""; field = undefined; }
+  const reply = await ipcRenderer.invoke("packdeck:local-view", action, value);
+  if (reply.error) throw Error(reply.error);
+  return reply.value;
+});
