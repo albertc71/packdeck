@@ -93,7 +93,9 @@ test("Send excludes Antigravity for every request and route state", () => {
   let cases = 0;
   for (const prompt of prompts) {
     for (const draft of ["build", "import", "mix"]) {
-      const sendable = sendableAgents({ prompt, draft });
+      const current = sendableAgents({ prompt, draft });
+      assert.ok(!current.includes("antigravity"));
+      const sendable = prompt === "revise" ? current : [...current, "antigravity"];
       for (let mask = 0; mask < states.length ** agents.length; mask++) {
         const routes = agents.map(([agent, label, route], i) => ({ agent, label, route, state: states[Math.floor(mask / states.length ** i) % states.length], model: null }));
         const allowed = (agent: string) => prompt !== "revise" && agent !== "antigravity";
