@@ -101,7 +101,7 @@ export const HARNESS_LABELS: Record<HarnessId, string> = {
 declare global {
   interface Window {
     packdeckRequest: (name: string, input?: unknown) => Promise<any>
-    packdeckNotes?: () => string[]
+    packdeckNotes?: (name?: string) => string[]
     packdeckZoom?: {
       get: () => Promise<number>
       set: (action: "in" | "out" | "reset") => Promise<number>

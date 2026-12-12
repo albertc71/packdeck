@@ -229,6 +229,9 @@ function ThreadView({ id }: { id: string }) {
       const t = await request("packdeck.thread.get", { id }).catch(() => null)
       let d: any = null
       if (open && summary?.status !== "staging" && summary?.status !== "cancelling") d = await request("packdeck.draft.inspect", { id }).catch(() => null)
+      // What a recovery that this background read ran left alone shows with the read that ran it.
+      const said = window.packdeckNotes?.("packdeck.draft.inspect") ?? []
+      if (live && said.length) set({ notice: said.join("\n") })
       if (live) { setThread(t); setDraft(d) }
     })()
     return () => { live = false }

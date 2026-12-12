@@ -7835,27 +7835,71 @@ test("recovery of a whole generated tree resumes after a new engine made an empt
   assert.ok(homes.packdeck);
 });
 
-// Intent: the recovery can be stopped and started again at any point: here after the saved tree went back and before the
-// pending record was updated, a point where the saved copy no longer exists to strip.
-test("recovery of a whole generated tree finishes when it stopped right after the saved tree was put back", (t) => {
-  const { engine, plugin, id, generated, pending, block, live } = interruptedApply(t);
+// Intent: the recovery can be stopped and started again at any point (approved retry behavior). Each stop below is followed by a
+// fresh engine on the same home, and the saved tree never reaches the live path with the withdrawn part in it.
+function stopRecovery(t: test.TestContext, when: (from: string, to: string, armed: { on: boolean }) => "before" | "after" | undefined) {
+  const ctx = interruptedApply(t);
+  const { homes, engine, id, block, pending, plugin, live, generated } = ctx;
+  engine.denyPart(id);
+  live.length = 0;
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const armed = { on: false };
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const at = stop.on ? when(String(from), String(to), armed) : undefined;
+    if (at === "before") throw new Error("stopped by the test");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+    if (at === "after") throw new Error("stopped by the test");
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped by the test/);
+  stop.on = false;
+  const root = path.dirname(homes.packdeck);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(live.length > 0 && live.every((reachable) => !reachable), "the saved tree is never reachable with the withdrawn part");
+  assert.deepEqual(fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-")), [], "Packdeck's own rebuild is not kept aside");
+  assert.ok(fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")), "the plugin was rebuilt");
+}
+
+test("recovery of a whole generated tree finishes through a fresh engine after it stopped right after the saved tree was put back", (t) => {
+  stopRecovery(t, (from, to) => (/plugin-history/.test(from) && /[\\/]generated$/.test(to) ? "after" : undefined));
+});
+
+test("recovery of a whole generated tree finishes through a fresh engine after it stopped inside the strip of the saved copy", (t) => {
+  stopRecovery(t, (_from, to) => (/\.strip[\\/]/.test(to) ? "after" : undefined));
+});
+
+// Intent: "preserve outside files": a saved plugin folder replaced by another with the same bytes after it was recorded is kept.
+test("recovery of a whole generated tree keeps a saved plugin folder that was swapped for a copy with the same bytes", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t);
   engine.denyPart(id);
   block.retire = false;
   block.history = false;
   const rename = fs.renameSync;
-  const stop = { on: true };
+  let swapped = false;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    if (stop.on && live.length > 0 && String(to) === pending) throw new Error("stopped after the saved tree was put back");
+    // The moment the strip is recorded, someone replaces a recorded saved plugin with a folder of the same bytes.
+    if (!swapped && String(to) === pending && fs.readFileSync(String(from), "utf8").includes('"slots"')) {
+      swapped = true;
+      const history = path.join(homes.packdeck, "plugin-history");
+      const set = fs.readdirSync(history).find((name) => name.startsWith("set-"))!;
+      const saved = path.join(history, set, "before", "generated", "marketplace", "plugins", "pd-work");
+      fs.cpSync(saved, `${saved}.copy`, { recursive: true });
+      fs.rmSync(saved, { recursive: true });
+      rename(`${saved}.copy`, saved);
+    }
     rename(from, to);
-    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
   });
-  assert.throws(() => engine.createProfile("Other"), /stopped after the saved tree was put back/);
-  stop.on = false;
-  live.length = 0;
-  engine.createProfile("Another");
+  assert.throws(() => engine.createProfile("Other"), /is not the folder that was recorded/);
   t.mock.restoreAll();
-  assert.equal(fs.existsSync(pending), false);
-  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+  assert.ok(swapped);
+  assert.ok(fs.existsSync(pending), "the record is kept");
 });
 
 // Intent: "History and Undo": a recovery that rebuilt the generated tree does not leave the newest set unable to be undone.
