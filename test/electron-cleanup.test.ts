@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import test from "node:test";
-import { runElectronProof } from "../desktop/test/electron-cleanup.ts";
+import { runElectronProof, watchElectron } from "../desktop/test/electron-cleanup.ts";
 
 // The desktop proof incident hid a signal behind passing UI checks and also occurred after a locator timeout.
 test("proofs disconnect and quit main first, retaining both UI and exit failures", { skip: process.platform === "win32" }, async (t) => {
@@ -59,4 +60,27 @@ test("an early main exit sweeps the surviving helper during the journey", { skip
     for await (const chunk of child.stdout!) output += chunk;
     assert.equal(output.trim(), "swept");
   });
+});
+
+// An AppImage runtime exiting is not evidence that its Electron main has quit.
+test("a wrapper exit does not signal the live Electron group", { skip: process.platform === "win32" }, async (t) => {
+  const program = `
+    process.once('disconnect', () => { console.log('alive'); process.exit(0); });
+    setTimeout(() => process.exit(99), 5000);
+    process.send('ready');`;
+  const wrapper = spawn(process.execPath, ["-e", `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(program)}], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
+    child.once('message', () => process.send(child.pid, () => process.exit(0)));
+    setTimeout(() => process.exit(99), 10000);`], { detached: true, stdio: ["ignore", "pipe", "inherit", "ipc"] });
+  const signals = t.mock.method(process, "kill");
+  let main: number | undefined;
+  const stop = watchElectron(wrapper, () => main);
+  const exited = once(wrapper, "exit");
+  [main] = await once(wrapper, "message");
+  await exited;
+  await stop();
+  assert.equal(signals.mock.callCount(), 0);
+  let output = "";
+  for await (const chunk of wrapper.stdout!) output += chunk;
+  assert.equal(output.trim(), "alive");
 });
