@@ -23,7 +23,7 @@ declare const INLINE_PANEL: boolean
 
 // React 19 can delay revealing a suspended screen even after its module has loaded.
 // A screen whose file cannot load says so and applies `failed`, so nothing stays open unseen.
-function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P>>, failed: Partial<PanelState> = {}) {
+function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P>>, failed: Partial<PanelState> = {}, Pending?: React.ComponentType) {
   let loaded: React.ComponentType<P> | undefined
   async function get() {
     loaded ??= await load()
@@ -40,14 +40,27 @@ function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P
         () => set({ ...failed, error: "Packdeck could not load this screen. Restart Packdeck and try again." }),
       )
     }, [open, Component, set])
-    return Component ? <Component {...(props as unknown as P)} /> : null
+    if (Component) return <Component {...(props as unknown as P)} />
+    return open && Pending ? <Pending /> : null
   }
+}
+
+// The reader's dialog answers Escape itself once loaded. Until then this does, unless a newer dialog took the key.
+function ReaderPending() {
+  const { actions } = usePanel()
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) actions.closeReader() }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [actions])
+  return null
 }
 
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
-const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null })
-const PaletteResults = onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false })
+const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
+// Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
+const PaletteResults = React.memo(onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false }))
 
 // The dialog and its input are part of the first script, so the keys typed while the results load stay in the palette.
 function PaletteDialog() {
