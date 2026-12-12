@@ -1593,15 +1593,17 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   for (const oldProtocol of [true, false]) {
     const what = oldProtocol ? "protocol version 0" : "protocol version 2";
-    // A stage that fails is reported as its message and the Git commands it ran, so the assertions
-    // below tell a refused or stalled fetch from a failed ref lookup.
     const resolve = async (link?: string) => {
       staging = stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol });
       try {
         const draft = await staging;
         return "choices" in draft ? draft.version : "no draft";
       } catch (error) {
-        return `${(error as Error).message.slice(0, 400)} (Git ran: ${gitTrace(dir).commands.slice(-8).join(" ")})`;
+        const commands = fs.existsSync(path.join(dir, "git-trace.txt")) ? gitTrace(dir).commands.slice(-8).join(" ") : "no trace";
+        const failure = `${(error as Error).message.slice(0, 400)} (Git ran: ${commands})`;
+        // After a runner timeout the assertion no longer reports the stopped stage's error.
+        if (t.signal.aborted) t.diagnostic(`${what}, ${link ? "tree link" : "default branch"}: ${failure}`);
+        return failure;
       } finally {
         staging = undefined;
       }
