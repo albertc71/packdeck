@@ -35,14 +35,22 @@ export interface ApplyOptions {
   runner?: CommandRunner;
 }
 
+// Missing Agent files must block publication, not deactivation. Only filter the working copy:
+// once the source is repaired the saved profile must still name the same members.
+function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
+  const members = profile.members.filter((member) => {
+    const pack = packs.find((item) => item.id === member.packId);
+    return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
+  });
+  return { ...profile, members };
+}
+
 export function clashes(home: string, profiles = loadProfiles(home)): Clash[] {
   const packs = loadPacks(home);
-  // A lost Agent folder cannot supply a clash, but its profile must stay visible for repair.
-  const unavailable = new Set(packs.filter((pack) => pack.manifestHome && pack.libraryOnly).map((pack) => pack.id));
   const names = new Map<string, string[]>();
   for (const profile of profiles.filter((item) => item.on)) {
-    const members = profile.members.filter((member) => !unavailable.has(member.packId));
-    for (const skill of profileSkills({ ...profile, members }, packs)) {
+    for (const skill of profileSkills(availableMembers(profile, packs), packs)) {
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
       names.set(skill.name, holders);
@@ -922,7 +930,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   ensurePluginDirectory(path.join(directory, ".agents", "plugins"));
   const plugins = profiles.map((profile) => ({
     name: pluginSlug(profile.name),
-    description: describe(profile, packs),
+    description: describe(profile.on ? profile : availableMembers(profile, packs), packs),
   }));
   const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
   write(
@@ -973,6 +981,7 @@ const CODEX_SERVERS = "codex-mcp.json";
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }): string[] {
+  if (!profile.on) profile = availableMembers(profile, packs);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -1327,7 +1336,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
-  writeProfilePlugin(home, profile, packs, [], inventory, target, undefined, skillFolders);
+  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders);
   const notices: string[] = [];
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);

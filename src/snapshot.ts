@@ -13,7 +13,9 @@ export interface Target {
   agentSettings?: "codex" | "antigravity";
   allowsLink?: boolean;
   pack?: string;
+  addedRoot?: boolean;
   existingQuarantine?: string[];
+  existingSwitches?: string[];
   consent?: boolean;
   // A folder Packdeck published for Grok Build, copied from the generated plugin of the same name.
   grokCopy?: boolean;

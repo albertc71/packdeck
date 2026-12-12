@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, harnessesForRoot, insideSource, libraryRoot, packDir, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
+import { encodePackId, harnessesForRoot, insideSource, libraryRoot, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -51,19 +51,21 @@ export function ensureHome(home: string): void {
 
 // A cached scan outlives its folder. Never let a replacement link turn a profile, file read or
 // duplicate comparison into access to a different tree. Keep members and the quarantine ledger intact.
-function checkedSource(home: string, pack: PackRecord): PackRecord {
+function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
-  const safe = plain && pack.skills.every((skill) => {
+  const selected = requested && pack.skills.find(requested);
+  const skills = requested ? (selected ? [selected] : []) : pack.skills;
+  const safe = plain && skills.every((skill) => {
     const file = path.join(skill.directory, "SKILL.md");
     return routeLeaf(file, pack.source)?.isFile() ||
       (insideSource(file, path.join(home, "disabled", skill.rootId!)) && routeLeaf(file, home)?.isFile());
   });
-  return safe ? pack : { ...pack, skills: [], libraryOnly: true };
+  return safe ? { ...pack, skills } : { ...pack, skills: [], libraryOnly: true };
 }
 
 // Pack ids encode ':' as '--'. An imported folder can have that spelling without owning the inventory.
-export function checkPackSlot(home: string, id: string): void {
+export function checkPackSlot(home: string, id: string, inventory = id.startsWith("installed:"), source?: string): void {
   const dir = packDir(home, id);
   if (path.dirname(dir) !== libraryRoot(home)) throw new PackdeckError("invalid pack id");
   if (fs.lstatSync(libraryRoot(home), { throwIfNoEntry: false })?.isSymbolicLink()) throw new PackdeckError("the library must not be a link");
@@ -72,10 +74,10 @@ export function checkPackSlot(home: string, id: string): void {
   if (!routeLeaf(dir, libraryRoot(home))?.isDirectory()) throw new PackdeckError(`${id} is not a plain pack folder`);
   const names = fs.readdirSync(dir);
   if (!names.length) return;
-  if (!routeLeaf(file, dir)?.isFile() || readJson<PackRecord>(file)?.id !== id ||
-      (id.startsWith("installed:") && names.some((name) => name !== "pack.json"))) {
-    throw new PackdeckError(`${id} conflicts with an existing library folder`);
-  }
+  // A built-in can be configured to scan its own slot or its files subtree. It owns only pack.json.
+  if (inventory && source && insideSource(source, dir) && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
+  const owner = routeLeaf(file, dir)?.isFile() && readJson<PackRecord>(file);
+  if (!owner || owner.id !== id || inventory !== isInventory(home, owner)) throw new PackdeckError(`${id} conflicts with an existing library folder`);
 }
 
 // An empty inventory has no pack.json yet, but the next scan will still need its slot.
@@ -102,14 +104,14 @@ export function loadPacks(home: string): PackRecord[] {
 
 // Description reads visit every visible skill. Look up its saved pack directly, checking the same
 // links as loadPacks on every read. Fall back to the inventory for older or renamed pack folders.
-export function loadPack(home: string, packId: string): PackRecord | undefined {
+export function loadPack(home: string, packId: string, requested?: (skill: SkillRecord) => boolean): PackRecord | undefined {
   const name = typeof packId === "string" ? encodePackId(packId) : "";
   if (name && name !== "." && name !== ".." && !name.includes("\\")) {
     const root = libraryRoot(home);
     const file = path.join(root, name, "pack.json");
     if (!reachedThroughLink(file, root)) {
       const pack = readJson<PackRecord>(file);
-      if (pack?.id === packId) return checkedSource(home, pack);
+      if (pack?.id === packId) return checkedSource(home, pack, requested);
     }
   }
   return loadPacks(home).find((pack) => pack.id === packId);
@@ -638,6 +640,20 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
 
 export const INSTALLED_AUTHOR = "already on this computer";
 
+// Older scans have no origin. Metadata can mimic a scan's author, but a copy's files lie in
+// its own library folder, outside its source. A configured scan can itself be under the library.
+export function isInventory(home: string, pack: PackRecord): boolean {
+  if (pack.origin === "installed") return true;
+  if (!pack.id.startsWith("installed:") || pack.author !== INSTALLED_AUTHOR || pack.commit !== null || pack.branch !== null) return false;
+  const files = packFilesRoot(home, pack.id);
+  return pack.skills.some((skill) => insideSource(skill.directory, pack.source)) || pack.skills.some((skill) => reachedThroughLink(skill.directory, files));
+}
+
+export function retireInventory(home: string, id: string): void {
+  const file = path.join(packDir(home, id), "pack.json");
+  if (fs.existsSync(file)) replacePluginPath(file);
+}
+
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
   const profiles = loadProfiles(home);
@@ -645,9 +661,9 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   const quarantine = loadQuarantine(home);
   const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
   for (const existing of loadPacks(home)) {
-    if (existing.id.startsWith("installed:") && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
+    if (isInventory(home, existing) && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
       checkPackSlot(home, existing.id);
-      removeTree(packDir(home, existing.id), true);
+      retireInventory(home, existing.id);
     }
   }
   const found: SkillRecord[] = [];
@@ -685,14 +701,10 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
 
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home)): SkillRecord[] {
   const packId = `installed:${root.id}`;
-  checkPackSlot(home, packId);
+  checkPackSlot(home, packId, true, root.path);
   const skills = rootSkills(root, quarantine);
   if (skills.length === 0 && !referenced.has(packId)) {
-    const dir = packDir(home, packId);
-    if (pluginWriteActive()) {
-      const file = path.join(dir, "pack.json");
-      if (fs.existsSync(file)) replacePluginPath(file);
-    } else if (fs.existsSync(dir)) removeTree(dir, true);
+    retireInventory(home, packId);
     return [];
   }
   const pack: PackRecord = {

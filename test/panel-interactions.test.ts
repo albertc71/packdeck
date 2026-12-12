@@ -2178,3 +2178,28 @@ test('Agent shared-folder identity follows the reader after Grok is removed', as
   await until('the switch has finished', () => doc.querySelector('#app[aria-busy=false]') && (!fs.existsSync(path.join(skills, 'tdd')) || doc.querySelector('#messages .error')));
   assert.equal(fs.existsSync(path.join(skills, 'tdd')), false);
 });
+
+// Grok and Kimi still share this folder after Claude leaves. The switch must name their source row.
+test('Agent switch explanations use the live shared-folder name on cards, in Library and in the inspector', async t => {
+  const { service, doc, button, row, nav, tick, until } = await setup(t, undefined, (dir) => {
+    const skills = path.join(dir, 'claude/skills');
+    fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
+    return { homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'claude', path: skills, harnesses: ['claude', 'grok', 'kimi'], configHarnesses: ['claude', 'grok'] }] } };
+  });
+  service.plugins.apply({ operations: [{ op: 'remove', id: 'agent:claude' }] });
+  service.toggleInstalledSkill({ packId: 'installed:claude', relativePath: 'tdd', harness: 'grok', enabled: false });
+  button('Refresh').click();
+  nav('installed');
+  const detail = '.skill-card[data-skill-key="matt:skills/tdd"] [title^="Off by the switch of"]';
+  await until('the shared switch is listed', () => doc.querySelector(detail));
+  const explanation = doc.querySelector(detail)!.getAttribute('title')!;
+  nav('library'); row('matt').click(); await tick();
+  const title = doc.querySelector('[data-focus-key="pack:installed:claude"] b')!.textContent!;
+  assert.equal(title, 'Shared agents');
+  assert.ok(explanation.includes(`tdd in ${title}:`), explanation);
+  assert.ok(doc.querySelector('.detail [title^="Off by the switch of"]')!.getAttribute('title')!.includes(`tdd in ${title} for Grok`));
+  button('tdd').click(); await tick();
+  button('Agents & Security').click();
+  assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`Grok stays off while ${title} switches tdd off`));
+});

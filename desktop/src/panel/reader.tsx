@@ -342,7 +342,7 @@ export function Reader() {
                     {kept.length || grokSettings || elsewhere.length ? (
                       <div className="inspector-switch-notes mt-1 text-foreground">
                         {[
-                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
+                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
                           ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
                           ...(grokSettings === "off-external" ? [`Grok stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
                           ...(grokSettings === "off-packdeck" ? [`Off for Grok by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),

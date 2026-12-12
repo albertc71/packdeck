@@ -49,6 +49,8 @@ export function quarantineSkill(
   }
 
   const quarantinePath = path.join(home, "disabled", rootId, rel);
+  checkWriteRoute(skill.directory);
+  checkWriteRoute(quarantinePath);
   if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
     throw new PackdeckError(`Quarantine destination already exists for ${skill.name}: ${quarantinePath}`);
   }
@@ -108,19 +110,19 @@ export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: strin
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
+  checkWriteRoute(entry.originalPath);
+  checkWriteRoute(entry.quarantinePath);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }
   if (entry.isSymlink && !entry.symlinkTarget) {
     throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
   }
-  if (checkedSet) checkWriteRoute(entry.originalPath);
   let copy = "-";
   if (!entry.isSymlink) {
-    if (checkedSet) checkWriteRoute(entry.quarantinePath);
     if (!fs.existsSync(entry.quarantinePath)) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
+    if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`);
     if (checkedSet) {
-      if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`);
       copy = writeDigest(entry.quarantinePath);
       if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
     }
