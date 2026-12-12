@@ -703,23 +703,23 @@ test("report Skills, query and palette times with 400 skills", async (t) => {
   t.diagnostic(`400 skills in jsdom: Skills ${(opened - start).toFixed(1)} ms, query through results ${(filtered - typed).toFixed(1)} ms, palette ${(palette - shortcut).toFixed(1)} ms`);
 });
 
-// approved plan: faster lists. A link can be a child, never a movable parent, and a root skill always counts.
-test("nested parents agree with a quadratic oracle on seeded sets of real folders and links", (t) => {
+// approved plan: faster lists. A skill folder is marked as holding other skills exactly when it is
+// the root folder, or it is a real folder (not a link) with another skill somewhere inside it,
+// whatever order the folders are found in.
+test("nested parents match the rule on every subset of a tree of real folders and links", (t) => {
   const { root } = library(t);
   const base = path.join(root, "installed");
-  const random = randomIndex(0xf01de2);
-  for (const folder of [".", "a", "a-b", "a/child", "a/child/deep", "s", "s-other", "links"]) {
+  const folders = [".", "a", "a-b", "a b", "a/child", "a/child/deep", "s", "s-other", "links"];
+  for (const folder of folders) {
     writeSkill(path.join(base, folder), folder === "." ? "root" : path.basename(folder));
-  }
-  for (let i = 0; i < 48; i++) {
-    const parts = Array.from({ length: 1 + random(4) }, () => `dir-${random(7)}`);
-    writeSkill(path.join(base, ...parts), `review-${i}`);
   }
   const target = path.join(root, "external");
   writeSkill(target, "linked-parent");
   writeSkill(path.join(target, "nested"), "linked-child");
   fs.symlinkSync(target, path.join(base, "links", "external"), "junction");
   const pool = discoverSkills(base, "installed:codex", "local", true);
+  assert.deepEqual(pool.map((skill) => skill.relativePath).sort(),
+    [...folders, "links/external", "links/external/nested"].sort());
   const expected = (skills: SkillRecord[]) => {
     const parents = new Set<string>();
     for (const skill of skills) {
@@ -729,24 +729,36 @@ test("nested parents agree with a quadratic oracle on seeded sets of real folder
       else if (!skill.isSymlink) {
         for (const other of skills) {
           const child = path.relative(skill.directory, other.directory);
-          if (child && child !== ".." && !child.startsWith(".." + path.sep) && !path.isAbsolute(child)) parents.add(key);
+          if (child && child !== ".." && !child.startsWith(".." + path.sep) && !path.isAbsolute(child)) {
+            parents.add(key);
+            break;
+          }
         }
       }
     }
     return parents;
   };
-  const fixed = pool.filter((s) => !s.relativePath!.startsWith("dir-"));
-  assert.deepEqual([...nestedSkillParents(fixed)].sort(), [
+  assert.deepEqual([...nestedSkillParents(pool)].sort(), [
     "installed:codex:.", "installed:codex:a", "installed:codex:a/child", "installed:codex:links",
   ]);
-  for (let i = 0; i < 250; i++) {
-    const skills = pool.filter(() => random(3) !== 0);
-    if (skills.length) {
-      const copy = skills[random(skills.length)]!;
-      skills.unshift({ ...copy, packId: "installed:agents", relativePath: undefined });
-    }
-    assert.deepEqual([...nestedSkillParents(skills)], [...expected(skills)], `folder set ${i}`);
+  const n = pool.length;
+  let cases = 0;
+  function check(skills: SkillRecord[]) {
+    const parents = [...expected(skills)];
+    assert.deepEqual([...nestedSkillParents(skills)], parents, `folder set ${cases}`);
+    cases++;
   }
+  for (let mask = 0; mask < 2 ** n; mask++) {
+    const subset = pool.filter((_, i) => (mask & (1 << i)) !== 0);
+    for (const ordered of [subset, [...subset].reverse()]) {
+      check(ordered);
+      for (const copy of ordered) {
+        check([{ ...copy, packId: "installed:agents", relativePath: undefined }, ...ordered]);
+      }
+    }
+  }
+  // Each candidate for duplication belongs to exactly half the subsets in each order.
+  assert.equal(cases, 2 * (2 ** n + n * 2 ** (n - 1)));
 });
 
 // approved plan: faster lists. Resolving a linked ancestor must preserve the first visit and suppress the loop.
