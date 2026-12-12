@@ -1,0 +1,136 @@
+import { report } from './suites.mjs';
+import { verify } from './evidence.mjs';
+import { built, staged, install } from './packages.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { decoys, requireDenied, requireDrained } from './boundary.mjs';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+
+const [mode, port, revision] = process.argv.slice(2);
+const root = path.resolve('..');
+const cache = path.join(root, 'cache');
+const home = path.join(root, 'home');
+const linux = process.platform === 'linux';
+const win = process.platform === 'win32';
+let phase = 'containment';
+function run(label, args, env = process.env) {
+  phase = label;
+  const result = spawnSync(win && args[0] === 'npm' ? 'cmd.exe' : args[0],
+    win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
+    { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 1800000 });
+  assert.equal(result.status, 0, label);
+  console.log('CHECK ' + label);
+  return result.stdout;
+}
+
+async function isolate() {
+  assert.ok(linux && process.arch === 'x64' && home === '/trial/home');
+  assert.equal(process.env.HOME, home);
+  assert.notEqual(process.getuid?.(), 0);
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  if (linux) {
+    for (const ns of ['net', 'pid']) {
+      const outer = process.env['OUTSIDE_' + ns.toUpperCase()];
+      assert.ok(outer && outer !== fs.readlinkSync(`/proc/self/ns/${ns}`));
+    }
+    assert.match(fs.readFileSync('/proc/self/status', 'utf8'), /^CapEff:\s*0+$/m);
+    assert.deepEqual(Object.keys(os.networkInterfaces()), ['lo']);
+    assert.equal(fs.existsSync('/run/user/' + process.getuid()), false);
+  }
+  await requireDenied(port);
+  Object.assign(process.env, {
+    PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
+    npm_config_offline: 'true', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
+    electron_config_cache: path.join(cache, 'electron'), ELECTRON_BUILDER_CACHE: path.join(cache, 'builder'), CSC_IDENTITY_AUTO_DISCOVERY: 'false',
+  });
+  for (const agent of ['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI']) {
+    const folder = path.join(home, agent.toLowerCase());
+    fs.mkdirSync(folder);
+    process.env[`PACKDECK_${agent}_HOME`] = folder;
+  }
+  for (const name of ['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI', 'AGENTS', 'CURSOR', 'CURSOR_SYSTEM', 'COPILOT', 'KIMI', 'KIMI_CODE', 'CONFIG_AGENTS', 'OPENCODE']) {
+    process.env[`PACKDECK_${name}_SKILLS`] = path.join(home, 'skills', name);
+  }
+  const paths = [...process.env.PATH.split(path.delimiter), path.join(home, '.local/bin'), '/usr/local/bin', '/opt/homebrew/bin'];
+  if (win) paths.push(path.join(process.env.LOCALAPPDATA, 'agy/bin'));
+  for (const dir of paths) for (const name of ['agy', 'claude', 'codex', 'grok']) {
+    for (const suffix of win ? ['', '.exe', '.cmd', '.bat', '.com'] : ['']) assert.ok(!fs.existsSync(path.join(dir, name + suffix)));
+  }
+  const { findAgy } = await import('../../src/antigravity.ts');
+  assert.equal(findAgy(process.env), null);
+  if (!win) {
+    const shell = path.join(home, 'login');
+    fs.writeFileSync(shell, '#!/bin/sh\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+    process.env.SHELL = shell;
+    assert.equal(run('login-path', [shell, '-ilc', 'printf %s "$PATH"']), process.env.PATH);
+  }
+  console.log(`CHECK contained ${process.platform} ${process.arch} ${process.version}`);
+}
+
+async function main() {
+  await isolate();
+  const checkDecoys = decoys(home);
+  const node = process.execPath;
+  const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
+  const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
+  run('guards', [node, '--test', 'desktop/platform/guards.test.mjs']);
+  if (mode === 'guards') return checkDecoys();
+  for (const tool of ['npm', 'git']) {
+    const version = run(tool, [tool, '--version']).match(/\b\d+\.\d+\.\d+/)[0];
+    console.log(`CHECK ${tool} ${version}`);
+  }
+  run('root-install', ['npm', 'ci']);
+  run('desktop-install', npm('ci'));
+  const electron = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
+  assert.match(electron, /^\d+\.\d+\.\d+$/);
+  console.log(`CHECK Electron ${electron} display=${linux ? 'Xvfb' : win ? 'Windows' : 'Aqua'}`);
+  const suite = (name, command, exe) => {
+    const env = { ...process.env, NODE_OPTIONS: `--test-reporter=${new URL('./reporter.mjs', import.meta.url).href}` };
+    if (exe) env.PACKDECK_DESKTOP_EXE = exe;
+    const output = run(name, command, env);
+    report(output, name, exe);
+  };
+  if (mode === 'broad' || mode === 'full') {
+    suite('root', ['npm', 'test']);
+    suite('icons', npm('run', 'test:icons'));
+    suite('ui', display(npm('run', 'test:ui')));
+    suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'));
+  }
+  run('build', npm('run', 'build'));
+  fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify({ contained: true, port, revision }));
+  function journey(candidate) {
+    const env = { ...process.env };
+    if (candidate) env.PACKDECK_DESKTOP_EXE = candidate.exe;
+    const args = [node, 'desktop/platform/journey.mjs', mode];
+    const output = run(candidate ? 'package-journey' : 'source-journey', mode === 'cli' ? args : display(args), env);
+    for (const key of mode === 'cli' ? ['linked'] : ['linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit']) {
+      assert.ok(output.split(/\r?\n/).includes(`CHECK ${key}`));
+      console.log(`CHECK ${key}`);
+    }
+  }
+  if (mode !== 'installed' && mode !== 'unpacked') journey();
+  if (['installed', 'broad', 'unpacked'].includes(mode)) {
+    if (mode !== 'installed') run('dist', npm('run', 'dist'));
+    phase = 'package-integrity';
+    const input = mode === 'installed' ? staged() : built();
+    const candidate = await install(input, run);
+    if (mode === 'unpacked') {
+      assert.ok(linux);
+      candidate.exe = input.unpacked;
+      console.log('CHECK unpacked-only');
+    }
+    fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
+    verify(candidate.file, candidate.sha256);
+    journey(candidate);
+    suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
+    verify(candidate.file, candidate.sha256);
+  }
+  phase = 'cleanup';
+  checkDecoys();
+  await requireDrained();
+  console.log('CHECK workers-drained');
+}
+main().then(() => console.log('CHECK complete'), () => { console.log(`CHECK failed ${phase}`); process.exitCode = 1; });
