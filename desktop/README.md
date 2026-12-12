@@ -12,12 +12,15 @@ From this folder:
 npm install
 npm start          # build and open the app
 npm run test:e2e   # drive the panel in the app with scratch settings
+npm run test:e2e:xvfb  # run the same checks on a private Linux display
 npm run gallery    # open the design system gallery
 npm run test:ui    # check the design system in the gallery
 npm run icons      # regenerate PNG, ICO, and ICNS assets from assets/icon.svg
 npm run test:icons # check deterministic icon generation and build/manifest wiring
 npm run dist       # build installers for this system
 ```
+
+For headless Linux runs, including Bubblewrap sandboxes, use `npm run test:e2e:xvfb` with `xvfb-run`, `Xvfb` and `xauth` installed. The command starts its own display, runs the clipboard check there and stops the display when the tests finish. Without `/dev/dri`, it selects Mesa for this run or disables Xvfb's GLX extension if the Mesa vendor file is unavailable. This avoids a crash in NVIDIA's EGL driver during Xvfb startup.
 
 `npm run dist` builds an NSIS installer on Windows, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. A dmg builds only on macOS. The installers are not code signed and nothing is published: Windows signing is turned off, the macOS signing identity is set to none so no certificate is looked up, the macOS app keeps only the ad hoc signature written after its fuses are set, and the app does not update itself.
 
