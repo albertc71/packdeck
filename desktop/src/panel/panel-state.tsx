@@ -183,7 +183,8 @@ function usePanelState() {
       const said = window.packdeckNotes?.() ?? []
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
-      set(done)
+      // A notice a background read added while the action ran is kept beside the action's own.
+      set((s) => ({ ...done, notice: [done.notice ?? "", s.notice].filter(Boolean).join("\n") }))
     }
   }, [set])
   React.useLayoutEffect(() => {

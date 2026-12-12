@@ -108,7 +108,7 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
-  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved) => savedPluginUnsafe(options.home, saved, name, folder));
+  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   const promptCopies = () => pluginEffects(options.home).prompts;
   const assertOn = (id: string, what: string) => {
     if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
@@ -1157,7 +1157,7 @@ export function openEngine(options: EngineOptions) {
       },
     },
     // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
-    recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map((note) => `Packdeck finished an interrupted plugin write. ${note}`),
+    recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map(recoveryLine),
     restore(): string[] {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
@@ -1253,6 +1253,9 @@ function record(write: () => unknown): void {
 // Runs an operation under the write lock and says beside its result what the recovery it ran left as it was: appended to
 // effects or notices when the result has them, to the message when the operation refuses, and otherwise kept for the next
 // operation that can say it. A recovery that could not finish is reported through onRecoveryTrouble instead.
+// A kept location is a fact of its own, true whether or not the recovery that made it went on to finish.
+const kept = (note: string) => note.startsWith("Packdeck kept ");
+const recoveryLine = (note: string) => (kept(note) ? note : `Packdeck finished an interrupted plugin write. ${note}`);
 function lockedFor(home: string) {
   return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void): T => {
     let result: T;
@@ -1260,10 +1263,10 @@ function lockedFor(home: string) {
       result = withWriteLock(home, run, undefined, onRecoveryTrouble);
     } catch (error) {
       const said = takeRecoveryNotes(home);
-      if (said.length > 0 && error instanceof Error) error.message = `${error.message}. After finishing an interrupted plugin write: ${said.join(". ")}`;
+      if (said.length > 0 && error instanceof Error) error.message = `${error.message}. ${said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`)).join(". ")}`;
       throw error;
     }
-    const lines = peekRecoveryNotes(home).map((note) => `Packdeck finished an interrupted plugin write. ${note}`);
+    const lines = peekRecoveryNotes(home).map(recoveryLine);
     // Notices ride only on a result made of lines, never on records such as a scan or an installed list; any other result
     // leaves them for recoveryNotices, which each command reports itself.
     const carry = (result as { effects?: unknown })?.effects;
