@@ -21,7 +21,7 @@ export function Ask() {
   const { state, set, run, actions, recentRoutes, installed, packs } = usePanel()
   const { list, current, text, library, attachment, shown: asked, pasted, refused } = state.ask
   const choices = [...installed.filter((skill) => !skill.isSymlink).map((skill) => ({ key: skill.key, name: skill.name, source: `${skill.rootId}: ${skill.relativePath}` })),
-    ...packs.filter((pack) => !pack.id.startsWith("installed:")).flatMap((pack) => pack.skills.map((skill) => ({ key: `${pack.id}:${skill.relativePath ?? skill.name}`, name: skill.name, source: pack.id })))]
+    ...packs.filter((pack) => !pack.id.startsWith("installed:")).flatMap((pack) => pack.skills.map((skill) => ({ key: skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`, name: skill.name, source: skill.studioKey ?? pack.id })))]
   const sending = state.sending.ask
   const { updateAsk, refreshAsk } = actions
   React.useEffect(() => { if (!sending) void refreshAsk() }, [refreshAsk])

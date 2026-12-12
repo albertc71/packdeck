@@ -216,13 +216,27 @@ export function openEngine(options: EngineOptions) {
     if (held.quarantinePath !== expected || !routeLeaf(expected, disabled)?.isDirectory()) return undefined;
     return { key, name: held.name, harnesses, directory: expected, boundary: disabled, tags: tags[key] ?? [] };
   };
+  // Several --skills roots can each register ".". Preserve legacy tag keys, but give every
+  // colliding folder a separate, read-only address that a normal relative path cannot spell.
+  const addressed = (pack: PackRecord) => {
+    const counts = new Map<string, number>();
+    for (const skill of pack.skills) {
+      const key = skill.relativePath ?? skill.name;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return pack.skills.map((skill) => {
+      if (counts.get(skill.relativePath ?? skill.name) === 1) return skill;
+      const folder = path.relative(packFilesRoot(options.home, pack.id), skill.directory).split(path.sep).join("/");
+      return { ...skill, studioKey: `${pack.id}:/${folder}` };
+    });
+  };
   const catalog = () => {
     const tags = loadTags(options.home);
     const quarantine = new Map(loadQuarantine(options.home).map((item) => [`${item.packId}:${item.relativePath}`, item]));
     const library = path.resolve(libraryRoot(options.home));
-    const localSkills = (pack: PackRecord): OrganizerSkill[] => pack.origin === "installed" || pack.id.startsWith("installed:") ? [] : pack.skills.map((skill) => {
-      const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
-      return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, tags: tags[key] ?? [] };
+    const localSkills = (pack: PackRecord): OrganizerSkill[] => pack.origin === "installed" || pack.id.startsWith("installed:") ? [] : addressed(pack).map((skill) => {
+      const key = skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`;
+      return { key, name: skill.name, harnesses: [], directory: skill.directory, boundary: library, sourceRoot: packFilesRoot(options.home, pack.id), auditOnly: !!skill.studioKey, tags: tags[key] ?? [] };
     });
     const examined = new Map<string, PackRecord | null>();
     const fromPack = (directory: string) => {
@@ -296,7 +310,7 @@ export function openEngine(options: EngineOptions) {
     const pause = inventoryPause(signal);
     const attached = input.attachment === undefined ? undefined : catalog().resolve(input.attachment);
     if (input.attachment !== undefined && !attached?.boundary) throw new AskRequestChanged("the attached skill is no longer in the library; choose it again");
-    const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary } : undefined;
+    const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary, sourceRoot: attached.sourceRoot } : undefined;
     const codexSkillIsOn = input.library ? codexSkillAvailability(options) : () => false;
     const listing = input.library ? await libraryListing(options.home, (await organizerSkills(pause)).skills, CONVERSATION_LIMITS.libraryNames, pause) : null;
     const names = listing?.map(({ line, skill, file }) => ({ line, target: switchOffTarget(skill, file, codexSkillIsOn) })) ?? null;
@@ -576,10 +590,14 @@ export function openEngine(options: EngineOptions) {
     },
     // Resolve the exact catalog key without running the link-following installed scan.
     stageImprove(input: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {
-      const relative = input.relativePath ?? (input.pack.startsWith("installed:") ? undefined : findSkill(options.home, input.pack, input.skill).relativePath);
-      const found = catalog().resolve(`${input.pack}:${relative ?? input.skill}`);
+      const installed = input.pack.startsWith("installed:");
+      const pack = installed ? undefined : loadPack(options.home, input.pack);
+      const matches = pack && addressed(pack).filter((s) => s.name === input.skill && (!input.relativePath || s.relativePath === input.relativePath));
+      const selected = matches?.length === 1 ? matches[0] : undefined;
+      const key = selected?.studioKey ?? `${input.pack}:${input.relativePath ?? selected?.relativePath ?? input.skill}`;
+      const found = installed || selected ? catalog().resolve(key) : undefined;
       if (!found?.boundary) throw new PackdeckError("a copy must carry every file of the skill; choose a plain skill folder again");
-      return stageImprove(options.home, { directory: found.directory, boundary: found.boundary, name: input.skill, pack: input.pack }, input.mode, input.name);
+      return stageImprove(options.home, { directory: found.directory, boundary: found.boundary, sourceRoot: found.sourceRoot, name: input.skill, pack: input.pack }, input.mode, input.name);
     },
     improveDiff(id: string, hash?: string) {
       return improveDiff(options.home, id, hash);
@@ -949,7 +967,7 @@ export function openEngine(options: EngineOptions) {
       });
     },
     list() {
-      const packs = loadPacks(options.home);
+      const packs = loadPacks(options.home).map((pack) => pack.origin === "installed" ? pack : { ...pack, skills: addressed(pack) });
       return { packs, skills: packs.flatMap((pack) => pack.skills) };
     },
     scan() {

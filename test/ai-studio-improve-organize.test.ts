@@ -1474,9 +1474,14 @@ test("Studio copies refuse linked roots and ancestors before opening skill files
   fs.symlinkSync(other, original.directory, "junction");
   fs.mkdirSync(installed, { recursive: true });
   fs.symlinkSync(path.join(here, "fixtures", "matt", "skills"), path.join(installed, "redirect"), "junction");
+  const opened = t.mock.method(fs, "openSync");
+  const read = t.mock.method(fs, "readFileSync");
+  const linked = [original.directory, other, path.join(installed, "redirect"), path.join(here, "fixtures", "matt", "skills")];
   for (const mode of ["improve", "fork"] as const) {
     for (const target of [{ pack, relativePath: original.relativePath }, { pack: "installed:claude", relativePath: "redirect/tdd" }]) {
       assert.throws(() => engine.stageImprove({ ...target, skill: "tdd", mode }), /a copy must carry every file/);
+      const attempted = [...opened.mock.calls, ...read.mock.calls].map(({ arguments: [file] }) => file);
+      assert.deepEqual(attempted.filter((file) => typeof file === "string" && linked.some((dir) => file.startsWith(dir + path.sep))), []);
     }
   }
 });
@@ -1557,4 +1562,66 @@ test("Studio copy choices survive Restore and removal Undo", (t) => {
   assert.deepEqual(choices(), []);
   engine.plugins.undo();
   assert.deepEqual(choices(), before);
+});
+
+// The review-request boundary keeps declared plugin parts local, even inside a skill.
+test("Studio excludes plugin-owned helpers before opening a skill for Ask or a copy", async (t) => {
+  const { root, engine } = workspace(t);
+  const source = path.join(root, "deploy-tools");
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
+    fs.writeFileSync(path.join(source, file), text);
+  };
+  write(".claude-plugin/plugin.json", JSON.stringify({ name: "deploy-tools", agents: ["./skills/deploy/helpers"], hooks: "./skills/deploy/setup/deploy-hooks.json" }));
+  write("skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploys the site.\n---\nDeploy the site.\n");
+  write("skills/deploy/reference/guide.md", "Check the release first.\n");
+  write("skills/deploy/helpers/checker.md", "Check the deploy log.\n");
+  write("skills/deploy/setup/deploy-hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "make deploy-check" }] }] } }));
+  write("skills/deploy/bundle/.claude-plugin/plugin.json", JSON.stringify({ name: "bundle" }));
+  write("skills/deploy/bundle/commands/ship.md", "Ship it.\n");
+  const pack = engine.add(source);
+  const skill = pack.skills.find((item) => item.name === "deploy")!;
+  const open = t.mock.method(fs, "openSync");
+  const read = t.mock.method(fs, "readFileSync");
+  const ask = await engine.converseRequest({ conversation: null, text: "Review the release.", library: false, attachment: `${pack.id}:${skill.relativePath}` });
+  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "reference/guide.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, relativePath: skill.relativePath, mode });
+    const request = engine.draftRequest(copy.id, "Clarify the release step.", { revise: true });
+    assert.match(request.prompt.text, /Check the release first/);
+    assert.doesNotMatch(request.prompt.text, /deploy log|deploy-check|Ship it/);
+  }
+  const files = [...open.mock.calls, ...read.mock.calls].map(({ arguments: [file] }) => file);
+  assert.deepEqual(files.filter((file) => typeof file === "string" && /(?:checker|ship)\.md$/.test(file)), []);
+});
+
+// Multiple --skills roots can share a legacy tag key. Read each but never write to that ambiguous key.
+test("Studio audits and reads both selected roots while only unambiguous tags can be applied", async (t) => {
+  const { engine, root } = workspace(t);
+  const source = path.join(root, "guides");
+  for (const [folder, name] of [["a", "billing"], ["b", "reports"], ["c/check", "review"]]) {
+    fs.mkdirSync(path.join(source, folder), { recursive: true });
+    fs.writeFileSync(path.join(source, folder, "SKILL.md"), `---\nname: ${name}\ndescription: Review ${name}.\n---\nChecklist for ${name}.\n`);
+  }
+  const pack = engine.add(source, ["a", "b", "c"]);
+  const snapshot = createPanelRequests(engine)["packdeck.snapshot"]();
+  const roots = snapshot.packs.find((p) => p.id === pack.id)!.skills.filter((s) => s.relativePath === ".");
+  assert.equal(roots.length, 2);
+  assert.notEqual(roots[0].studioKey, roots[1].studioKey);
+  const shown = await engine.organizerRequest();
+  assert.deepEqual(shown.keys, [`${pack.id}:check`]);
+  assert.equal(shown.omitted, 2);
+  for (const skill of roots) {
+    const request = await engine.converseRequest({ conversation: null, text: "Explain this skill.", library: false, attachment: skill.studioKey });
+    assert.ok(request.prompt.text.includes(`Checklist for ${skill.name}.`));
+    const copy = engine.stageImprove({ pack: pack.id, skill: skill.name, relativePath: skill.relativePath, mode: "fork" });
+    assert.ok(engine.readDraft(copy.id, `${skill.name}-fork/SKILL.md`).text?.includes(`Checklist for ${skill.name}.`));
+  }
+  const pick = { tags: [{ id: Object.keys(shown.ids)[0], add: ["testing"] }], duplicates: [], drift: [] };
+  const reply = await engine.organizerCheck(pick, shown.sha256, 0, shown.snapshot);
+  await engine.organizerApply(reply.tags, shown.sha256, 0, shown.snapshot);
+  assert.deepEqual(loadTags(path.join(root, "library")), { [`${pack.id}:check`]: ["testing"] });
+  fs.copyFileSync(path.join(roots[0].directory, "SKILL.md"), path.join(roots[1].directory, "SKILL.md"));
+  const audit = (await engine.organizerRequest()).audit;
+  assert.deepEqual(audit.duplicates.map((group) => group.keys.sort()), [roots.map((skill) => skill.studioKey).sort()]);
 });

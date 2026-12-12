@@ -5,7 +5,7 @@ import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
-import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { describeTree, directory, keptPartKinds, listTree, studioOwnership, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { packDir, routeLeaf, sameEntry } from "./paths.ts";
 import { pluginEffects } from "./plugins.ts";
@@ -159,12 +159,12 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
 // Improve and Fork copy an existing skill into a build draft under a new name, so the original is never written:
 // the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
 // a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
-export function stageImprove(home: string, source: { directory: string; boundary?: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
+export function stageImprove(home: string, source: { directory: string; boundary?: string; sourceRoot?: string; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
   if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
   const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
   if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
   if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
-  const { shared, omitted } = copyFiles(source.directory, source.boundary ?? source.directory);
+  const { shared, omitted } = copyFiles(source.directory, source.boundary ?? source.directory, source.sourceRoot);
   if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
   const skillMd = shared.find((file) => file.path === "SKILL.md");
   if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top");
@@ -186,12 +186,12 @@ export function stageImprove(home: string, source: { directory: string; boundary
 }
 
 // A copy replaces the whole skill on revision. Refuse incomplete inventories instead of silently dropping files.
-function copyFiles(root: string, boundary: string) {
+function copyFiles(root: string, boundary: string, source?: string) {
   const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed");
   const observed = new Map<string, fs.BigIntStats>();
   const files: string[] = [];
-  let bytes = 0;
-  const visit = (folder: string, depth: number) => {
+  let bytes = 0, entries = 0;
+  const visit = (folder: string, depth: number, owner: ReturnType<typeof studioOwnership>) => {
     const before = routeLeaf(folder, boundary);
     if (!before?.isDirectory() || depth > 32) throw rejected;
     observed.set(folder, before);
@@ -200,9 +200,11 @@ function copyFiles(root: string, boundary: string) {
       if (!sameEntry(before, routeLeaf(folder, boundary))) throw rejected;
       for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
         if (entry.name === ".git") continue;
-        if (observed.size >= 512 || entry.name.includes("\\")) throw rejected;
+        if (++entries > 512 || entry.name.includes("\\")) throw rejected;
         const full = path.join(folder, entry.name);
-        if (entry.isDirectory()) { visit(full, depth + 1); continue; }
+        if (entry.isSymbolicLink()) throw rejected;
+        if (!owner.owns(full, entry.isDirectory())) continue;
+        if (entry.isDirectory()) { visit(full, depth + 1, owner); continue; }
         const seen = routeLeaf(full, boundary);
         if (!seen?.isFile() || seen.nlink !== 1n || seen.size > FILES_REPLY_LIMITS.fileBytes || files.length >= FILES_REPLY_LIMITS.files) throw rejected;
         bytes += Number(seen.size);
@@ -213,8 +215,10 @@ function copyFiles(root: string, boundary: string) {
     } finally { dir.closeSync(); }
   };
   try {
-    visit(root, 0);
-    const result = shareFiles(root, files, { boundary, observed });
+    const owner = studioOwnership(root, boundary, source);
+    visit(root, 0, owner);
+    const result = shareFiles(root, files, { boundary, observed, owner });
+    owner.verify();
     for (const [file, seen] of observed) if (!sameEntry(seen, routeLeaf(file, boundary))) throw rejected;
     return result;
   } catch { throw rejected; }
