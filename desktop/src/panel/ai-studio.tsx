@@ -123,9 +123,11 @@ function Composer() {
   const parsers = useCodePlugins("source", mode === "review")
   const [parser, setParser] = React.useState("")
   const [chosen, setChosen] = React.useState<{ link: string; choice: SourceChoice } | null>(null)
-  const reading = parsers.includes(parser) ? parser : ""
+  // A chosen parser stays chosen when its approval or the list goes: the link never falls back to Packdeck by itself.
+  const unavailable = parser !== "" && !parsers.includes(parser)
+  const reading = parser
   // A choice stands only for the link and parser it was made for.
-  const named = chosen && chosen.link === source.trim() && chosen.choice.plugin.id === reading ? chosen.choice : null
+  const named = chosen && !unavailable && chosen.link === source.trim() && chosen.choice.plugin.id === reading ? chosen.choice : null
   const stageLink = (link: string, entry?: string, code?: { parser: string; destination: string }) => void run(async () => {
     const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}), ...code })
     if (started?.kind === "catalog") { setCatalog(started); return }
@@ -144,6 +146,8 @@ function Composer() {
     } else if (mode === "review") {
       const link = source.trim()
       if (!link) { set({ error: "Paste a link or a folder path." }); return }
+      if (reading && LOCAL_PATH.test(link)) { set({ error: "A parser reads links only. Choose Packdeck to review a folder." }); return }
+      if (unavailable) { set({ error: `${reading} is not available. Choose how to read the link.` }); return }
       if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) })
       else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) })
       else stageLink(link)
@@ -184,12 +188,13 @@ function Composer() {
           <span className="font-normal text-muted-foreground">Packdeck downloads linked files or reads a local folder. Review the checks and choose what to save to your library.</span>
         </label>
       ) : null}
-      {mode === "review" && parsers.length ? (
+      {mode === "review" && (parsers.length || reading) ? (
         <label className="flex flex-col gap-1.5 text-xs font-medium">
           Read the link with
-          <NativeSelect size="sm" value={reading} disabled={busy} onChange={(e) => setParser(e.target.value)}>
+          <NativeSelect size="sm" value={reading} disabled={busy} onChange={(e) => { setParser(e.target.value); setCatalog(null) }}>
             <NativeSelectOption value="">Packdeck</NativeSelectOption>
             {parsers.map((id) => <NativeSelectOption key={id} value={id}>{id}</NativeSelectOption>)}
+            {unavailable ? <NativeSelectOption value={reading}>{`${reading} (not available)`}</NativeSelectOption> : null}
           </NativeSelect>
         </label>
       ) : null}

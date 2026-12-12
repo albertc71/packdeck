@@ -8,14 +8,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import type { ImportDraft } from "../src/import-draft.ts";
 import type { ResolvedAddress, TransportResponse } from "../src/net-guard.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
-import { answer, gitArchive, plainRepository } from "./local-git.ts";
+import { answer, gitArchive, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
 
 const supported = { skip: process.platform !== "linux" || process.arch !== "x64" };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -99,7 +101,8 @@ test("a source outside the declared host, or anything but a supported source and
     [{ source: `${archive}#main` }, /only plain links/],
     [{ source: `http://${host}/skills.zip` }, /not an https link/],
     [{ source: `git@${host}:acme/skills.git` }, /not an https link/],
-    [{ source: `https://user:secret@${host}/skills.zip` }, /./],
+    [{ source: `https://user:secret@${host}/skills.zip` }, /credentials/],
+    [{ source: `https://${host}/%67hp_${"a1B2".repeat(9)}/skills.zip` }, /looks like it holds a credential/],
     [{ source: `https://${host}/.claude-plugin/marketplace.json` }, /marketplace/],
     [{ source: archive, run: "setup.sh" }, /other than a source and an optional pin/],
     [{ source: archive, pin: 7 }, /other than a source and an optional pin/],
@@ -119,10 +122,23 @@ test("a source outside the declared host, or anything but a supported source and
 test("only a checked public link reaches a parser", supported, async (t) => {
   const { engine, install, stand } = setup(t);
   install({ source: archive });
-  for (const bad of ["http://links.example.net/a", "https://127.0.0.1/a", "https://10.0.0.5/a", `${link}?token=abc`, `${link}#part`,
-    "https://user:secret@links.example.net/a", "file:///etc/passwd", "skills"]) {
-    await assert.rejects(engine.sourceChoice(bad, id), Error, bad);
-  }
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  const refused: [string, RegExp][] = [
+    ["http://links.example.net/a", /http links are refused/],
+    ["https://127.0.0.1/a", /private and loopback/],
+    ["https://10.0.0.5/a", /private and loopback/],
+    ["https://localhost./a", /private and loopback/],
+    ["https://intranet/a", /private and loopback/],
+    ["https://nas.home.arpa/a", /private and loopback/],
+    [`${link}?token=abc`, /no query/],
+    [`${link}#part`, /no query/],
+    ["https://user:secret@links.example.net/a", /credentials/],
+    [`https://links.example.net/%67hp_${token.slice(4)}`, /looks like it holds a credential/],
+    [`https://links.example.net/%2567hp_${token.slice(4)}`, /looks like it holds a credential/],
+    ["file:///etc/passwd", /file links are refused/],
+    ["skills", /public https link/],
+  ];
+  for (const [bad, why] of refused) await assert.rejects(engine.sourceChoice(bad, id), why, bad);
   assert.deepEqual(stand.inputs, []);
 });
 
@@ -178,6 +194,55 @@ test("the CLI shows the destination without fetching and refuses any other one",
   assert.throws(() => cli("stage", "import", link, "--source", id, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("stage", "import", link, "--destination", "0".repeat(64)), /goes with --source/);
   assert.deepEqual(drafts(), []);
+});
+
+// A repository on github.com is fetched by Git over its own connections, which the approval holds too.
+test("a parser's Git source imports at its pin, and a withdrawal after the probe allows no connection", supported, async (t) => {
+  const { dir, home, drafts } = setup(t);
+  const repo = plainRepository(fs.mkdtempSync(path.join(dir, "git-")));
+  const served = await serveRepository(repo, { sent: 0 });
+  t.after(() => served.close());
+  let dials = 0;
+  let probe: () => void = () => {};
+  const engine = openEngine({
+    home, homes: homesFromEnv({ PACKDECK_HOME: home }, dir), allowRoots: [dir], registerWithCli: false,
+    worker: standInWorker().worker,
+    network: {
+      lookup: async () => [githubAddress],
+      connect: (_address, _port, servername) => { dials++; return tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }); },
+      transport: async (url) => { if (url.href !== refList) return answer(404); await new Promise((resolve) => setImmediate(resolve)); probe(); return answer(200); },
+    },
+  });
+  const plugins = codeViews(home);
+  plugins.add(codePackage(dir, id, "source", "github.com", guest(JSON.stringify({ source: "https://github.com/example/skills", pin: runGit(repo, ["rev-parse", "HEAD"]) }))));
+  plugins.review(id).apply();
+  const shown = await engine.sourceChoice(link, id);
+  const fetch = () => engine.stageImport(link, undefined, undefined, { parser: id, destination: shown.destination });
+  const draft = await fetch() as ImportDraft;
+  assert.ok(dials > 0);
+  assert.deepEqual(drafts(), [draft.id]);
+  engine.cancelDraft(draft.id);
+  dials = 0;
+  probe = () => plugins.deny(id);
+  await assert.rejects(fetch(), /approval changed|Review this installation/);
+  assert.deepEqual([dials, drafts()], [0, []]);
+});
+
+test("another process's withdrawal during a download keeps nothing", supported, async (t) => {
+  const { dir, home, engine, install, hooks, requests, drafts, fetch } = setup(t);
+  install({ source: archive });
+  const shown = await engine.sourceChoice(link, id);
+  const env = { HOME: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0", PATH: "" };
+  hooks.request = () => { execFileSync(process.execPath, [path.resolve(here, "../src/cli.ts"), "plugins", "deny", id], { env, stdio: "pipe" }); };
+  await assert.rejects(fetch(shown.destination), /approval changed|Review this installation/);
+  assert.deepEqual([requests, drafts()], [[archive], []]);
+});
+
+// A destination is only ever a parser's: without one the app takes no import for it.
+test("the app refuses a destination that names no parser before fetching", supported, async (t) => {
+  const { engine, lookups, requests, drafts } = setup(t);
+  await assert.rejects(async () => createPanelRequests(engine)["packdeck.draft.import"]({ source: archive, destination: "0".repeat(64) }), /goes with the parser/);
+  assert.deepEqual([lookups, requests, drafts()], [[], [], []]);
 });
 
 // The machine check: a lookup or request starts, and a draft is kept, only while the parser shown is still approved

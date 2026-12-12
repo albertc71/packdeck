@@ -2381,6 +2381,21 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   assert.equal(args[args.indexOf("--model") + 1], "sonnet");
   assert.notEqual(engine.inspectDraft(mix.id).selection, null);
 
+  // The command line switches the route off while claude is working on the window's Send.
+  await stageMixInWindow(page);
+  const next = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { id: string; kind: string }) => draft.kind === "mix" && draft.id !== mix.id);
+  programs.claude("hang");
+  fs.rmSync(programs.record);
+  await (await choose()).getByRole("button", { name: "Send", exact: true }).click();
+  await until("claude to start", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
+  const running = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  cli("off", "code:by-purpose");
+  await page.getByText("Send stopped: the route plugin's approval changed. Nothing was applied.").first().waitFor({ timeout: ROUTES_CHECK_MS });
+  await until("claude and what it started to stop", Date.now() + ROUTES_CHECK_MS, () => !alive(running.pid) && !alive(running.descendant));
+  assert.equal(engine.inspectDraft(next.id).selection, null);
+  const thread = await page.evaluate((id) => (window as any).packdeckRequest("packdeck.thread.get", { id }), next.id);
+  assert.deepEqual(thread.messages.filter((message: { role: string }) => message.role === "reply"), []);
+
   await tab(page, "Library");
   await page.click("#open-add");
   const form = page.getByRole("form", { name: "New thread" });
@@ -2398,6 +2413,18 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   await idle(page);
   assert.match(await errorText(page), /Review this installation/);
   assert.equal(await drafts(), before);
+  // The withdrawn parser stays chosen: neither the link nor a folder goes to Packdeck until the person says so.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await form.getByRole("option", { name: "code:catalog (not available)" }).waitFor({ state: "attached" });
+  assert.equal(await form.getByRole("combobox").inputValue(), "code:catalog");
+  await click(page, "Show destination");
+  assert.match(await errorText(page), /code:catalog is not available/);
+  await form.getByLabel("Link or folder").fill(path.join(root, "matt"));
+  await click(page, "Show destination");
+  assert.match(await errorText(page), /A parser reads links only/);
+  assert.equal(await drafts(), before);
+  await form.getByRole("combobox").selectOption("");
+  await form.getByRole("button", { name: "Stage for review" }).waitFor();
 });
 
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {

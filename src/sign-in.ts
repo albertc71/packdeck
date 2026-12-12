@@ -434,7 +434,7 @@ export const REFRESH_EARLY_MS = 5 * 60 * 1000;
 // One refresh per account at a time, across processes: both routes rotate refresh tokens, so two refreshes
 // with the same one would leave the loser signed out. The account is read again inside the lock, and a
 // caller that waited uses the token the holder already wrote.
-export async function freshAccount(store: AccountStore, route: RouteId, options: { endpoints?: Endpoints; signal?: AbortSignal; now?: () => number } = {}): Promise<Account> {
+export async function freshAccount(store: AccountStore, route: RouteId, options: { endpoints?: Endpoints; signal?: AbortSignal; now?: () => number; dispatch?: <T>(start: () => T) => T } = {}): Promise<Account> {
   const now = options.now ?? Date.now;
   const current = await store.readYielding(route, options.signal);
   if (!current) throw new PackdeckError(`the ${route} route is off: no Packdeck sign-in; run packdeck account connect ${route}`);
@@ -445,9 +445,11 @@ export async function freshAccount(store: AccountStore, route: RouteId, options:
     if (account.expires - now() > REFRESH_EARLY_MS) return account;
     const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
     const signal = options.signal ?? new AbortController().signal;
-    const response = route === "codex"
-      ? await postForm(new URL("/oauth/token", endpoints.openaiAuth).toString(), { grant_type: "refresh_token", refresh_token: account.refresh, client_id: CODEX_CLIENT_ID }, signal)
-      : await postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), { grant_type: "refresh_token", refresh_token: account.refresh, client_id: XAI_CLIENT_ID }, signal);
+    // Only the start of the refresh is the caller's to refuse: once sent, the rotated token is saved whatever happens.
+    const dispatch = options.dispatch ?? (<T>(start: () => T) => start());
+    const response = await dispatch(() => route === "codex"
+      ? postForm(new URL("/oauth/token", endpoints.openaiAuth).toString(), { grant_type: "refresh_token", refresh_token: account.refresh, client_id: CODEX_CLIENT_ID }, signal)
+      : postForm(new URL("/oauth2/token", endpoints.xaiAuth).toString(), { grant_type: "refresh_token", refresh_token: account.refresh, client_id: XAI_CLIENT_ID }, signal));
     if (!response.ok) {
       const refused = failure(`${route === "codex" ? "ChatGPT" : "xAI"} token refresh`, response);
       throw new PackdeckError(`${refused.message}; run packdeck account connect ${route} again`);

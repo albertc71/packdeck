@@ -1,5 +1,5 @@
 import { codeViews, withdrawViews, type CodeRun } from "./code-views.ts";
-import { binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
+import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { restoreSwitches } from "./harness-switch.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -1035,7 +1035,8 @@ export function openEngine(options: EngineOptions) {
         const request = sendRequest(id, input.text, ask);
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
         if (input.revise && request.revision !== input.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and send it");
-        if (chosen && input.destination !== chosen.shown.destination) throw new PackdeckError("the route's choice differs from the one shown; read it again and send the destination it shows now");
+        // The route chose for the request as it stood before the worker ran, so that one is the only one its choice covers.
+        if (chosen && (chosen.shown.request !== request.sha256 || input.destination !== chosen.shown.destination)) throw new PackdeckError("the route's choice differs from the one shown; read it again and send the destination it shows now");
         return request;
       };
       // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
@@ -1079,7 +1080,9 @@ export function openEngine(options: EngineOptions) {
         input.signal?.removeEventListener("abort", forward);
       }
       const reply = result.text;
-      input.onReply?.(reply);
+      if (chosen && !answersAs(chosen.shown.model, result.model)) throw new PackdeckError(`${result.model} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+      // A routed reply is handed on only once it may be applied, so a late one reaches no history.
+      if (!chosen) input.onReply?.(reply);
       input.onStage?.("checking");
       const record = (): SendRecord => ({
         route: result.route,
@@ -1096,6 +1099,7 @@ export function openEngine(options: EngineOptions) {
         chosen?.run.verify();
         if (chosen) routeOn();
         shown();
+        if (chosen) input.onReply?.(reply);
       };
       if (input.review) {
         const review = input.review;

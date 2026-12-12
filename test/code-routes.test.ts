@@ -2,18 +2,21 @@
 // alone, the choice and exact request are bound to the plugin version before one tool-free Send, and no call or
 // applied reply happens without a current approval. Codex and Claude Code are local stand-ins.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { openAccounts } from "../src/accounts.ts";
+import { claudeState } from "../src/claude-code.ts";
 import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { getPrompt } from "../src/prompts.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
-import { codexAccess, providerStandIn, replying, type Answer } from "./provider-stand-in.ts";
+import { codexAccess, codexEvents, providerStandIn, replying, type Answer } from "./provider-stand-in.ts";
 
 const supported = { skip: process.platform !== "linux" || process.arch !== "x64" };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -26,13 +29,17 @@ const instruction = "Keep the skills for test-first work";
 // The route answers Codex for a mix request and Claude Code for every other purpose.
 const byPurpose = guest([["m", JSON.stringify(codex)], ["", JSON.stringify(claude)]]);
 
-async function setup(t: import("node:test").TestContext, module = byPurpose) {
+async function setup(t: import("node:test").TestContext, module = byPurpose, { choices = [codex, claude], claudeMode = "signed-in" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "code-route-"));
   const home = path.join(dir, "packdeck");
   const homes = homesFromEnv({ PACKDECK_HOME: home }, dir);
   const accountsHome = path.join(dir, "accounts");
   let answer: Answer = replying(() => mixReply);
-  const provider = await providerStandIn({ "POST /backend-api/codex/responses": (seen, response) => answer(seen, response) });
+  let refreshes = 0;
+  const provider = await providerStandIn({
+    "POST /backend-api/codex/responses": (seen, response) => answer(seen, response),
+    "POST /oauth/token": (_seen, response) => { refreshes++; response.writeHead(400).end("{}"); },
+  });
   t.after(async () => {
     await provider.close();
     fs.rmSync(dir, { force: true, recursive: true });
@@ -42,16 +49,17 @@ async function setup(t: import("node:test").TestContext, module = byPurpose) {
   let worker = stand.invoke;
   const engine = openEngine({
     home, homes, allowRoots: [dir], registerWithCli: false, accountsHome, endpoints: provider.endpoints,
-    claude: { command: [process.execPath, "--experimental-strip-types", "--no-warnings", path.join(here, "claude-stand-in.ts")], env: { ...process.env, CLAUDE_STAND_IN: "signed-in", CLAUDE_STAND_IN_RECORD: record } },
+    claude: { command: [process.execPath, "--experimental-strip-types", "--no-warnings", path.join(here, "claude-stand-in.ts")], env: { ...process.env, CLAUDE_STAND_IN: claudeMode, CLAUDE_STAND_IN_RECORD: record } },
     worker: async () => worker,
   });
-  openAccounts(accountsHome, home).save({ route: "codex", access: codexAccess(), refresh: "rt_codex_1", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", label: "person@example.com", connectedAt: Date.now() });
+  const signIn = (expires: number) => openAccounts(accountsHome, home).save({ route: "codex", access: codexAccess(), refresh: "rt_codex_1", expires, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", label: "person@example.com", connectedAt: Date.now() });
+  signIn(Date.now() + 3_600_000);
   const imported = engine.stageFolder(path.join(here, "fixtures", "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice) => choice.code) });
   engine.confirmDraft(imported.id);
   engine.createProfile("Source");
   engine.addToProfile("Source", "matt");
-  const source = codePackage(dir, id, "route", [codex, claude], module);
+  const source = codePackage(dir, id, "route", choices, module);
   const plugins = codeViews(home);
   plugins.add(source);
   plugins.review(id).apply();
@@ -62,7 +70,8 @@ async function setup(t: import("node:test").TestContext, module = byPurpose) {
   };
   const applied = (draft: string) => (engine.inspectDraft(draft) as { selection: string[] | null }).selection !== null;
   return {
-    dir, home, engine, plugins, source, provider, stand, mix, applied, record,
+    dir, home, engine, plugins, source, provider, stand, mix, applied, record, signIn,
+    refreshes: () => refreshes,
     launches: () => fs.existsSync(`${record}.launches`) ? fs.readFileSync(`${record}.launches`, "utf8").trim().split("\n").length : 0,
     setAnswer: (next: Answer) => { answer = next; },
     setWorker: (next: typeof worker) => { worker = next; },
@@ -164,28 +173,155 @@ test("a disabled backend, a revoked plugin, an undeclared choice and a cancelled
 
 test("a redirect or an unusable reply ends the Send after its one call and applies nothing", supported, async (t) => {
   const { engine, provider, mix, applied, setAnswer } = await setup(t);
-  for (const answer of [
-    ((_seen, response) => { response.writeHead(307, { location: `${provider.endpoints.codexResponses}/elsewhere` }); response.end(); }) as Answer,
-    replying(() => "not the JSON asked for"),
-    replying(() => JSON.stringify({ selection: ["S99"], name: "x" })),
-  ]) {
+  for (const [answer, kept] of [
+    [((_seen, response) => { response.writeHead(307, { location: `${provider.endpoints.codexResponses}/elsewhere` }); response.end(); }) as Answer, []],
+    [replying(() => "not the JSON asked for"), ["not the JSON asked for"]],
+    [replying(() => JSON.stringify({ selection: ["S99"], name: "x" })), [JSON.stringify({ selection: ["S99"], name: "x" })]],
+  ] as const) {
     provider.seen.length = 0;
     const draft = mix();
     const shown = await choose(engine, draft);
     setAnswer(answer);
-    await assert.rejects(send(engine, draft, shown.destination));
+    const replies: string[] = [];
+    await assert.rejects(send(engine, draft, shown.destination, { onReply: (reply) => replies.push(reply) }));
+    // A reply the checks refuse is kept beside the refusal, as a pasted one is; a redirect brought none.
+    assert.deepEqual(replies, kept);
     assert.equal(provider.seen.length, 1);
     assert.equal(applied(draft.id), false);
   }
+});
+
+// PACK-201: one named route picks by purpose, and what a person was shown is what goes out.
+const chosenModels = {
+  build: { backend: "codex", model: "gpt-6.1-sol" },
+  fix: { backend: "codex", model: "gpt-6.1-luna" },
+  review: { backend: "codex", model: "gpt-5.5" },
+  mix: { backend: "claude-code", model: "opus" },
+};
+const everyPurpose = guest([["b", JSON.stringify(chosenModels.build)], ["f", JSON.stringify(chosenModels.fix)], ["r", JSON.stringify(chosenModels.review)], ["", JSON.stringify(chosenModels.mix)]]);
+const skill = (body: string) => ({ path: "release-notes/SKILL.md", text: `---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\n${body}` });
+const notes = (body: string) => JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [skill(body)] });
+
+test("one route chooses by purpose for build, fix, review and mix, and each Send makes the call it showed", supported, async (t) => {
+  const { engine, provider, mix, record, setAnswer } = await setup(t, everyPurpose, { choices: Object.values(chosenModels), claudeMode: "requested-model" });
+  let reply = "";
+  // The provider names a dated release of the model asked for, as a real one may.
+  setAnswer((seen, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(codexEvents(reply, `${(JSON.parse(seen.body) as { model: string }).model}-2026-11-01`));
+  });
+  async function sendShown(purpose: keyof typeof chosenModels, draft: string, ask: { fix?: boolean; review?: "security" } = {}, text?: string) {
+    const preview = engine.draftRequest(draft, text, ask) as { sha256: string; prompt: { text: string } };
+    const shown = await engine.routeChoice(draft, { route: id, text, ...ask });
+    assert.deepEqual([shown.backend, shown.model, shown.request], [chosenModels[purpose].backend, chosenModels[purpose].model, preview.sha256], purpose);
+    const calls = provider.seen.length;
+    await engine.send(draft, { route: id, destination: shown.destination, sha256: preview.sha256, text, ...ask });
+    if (shown.backend === "codex") {
+      assert.equal(provider.seen.length, calls + 1, purpose);
+      const body = JSON.parse(provider.seen[calls].body) as { model: string; input: { content: { text: string }[] }[] };
+      assert.deepEqual([body.model, body.input[0].content[0].text], [shown.model, preview.prompt.text], purpose);
+    } else {
+      assert.equal(provider.seen.length, calls, purpose);
+      const { args, stdin } = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; stdin: string };
+      assert.deepEqual([args[args.indexOf("--model") + 1], stdin], [shown.model, preview.prompt.text], purpose);
+    }
+  }
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill");
+  reply = notes("Read the git log since the last tag and group changes by type.\n");
+  await sendShown("build", build.id);
+  // An invisible character is something the checks block on, so there is something to fix; claude answers a fix.
+  engine.validateDraft(build.id, notes(`Read the log${String.fromCodePoint(0x200b)} and write notes.\n`));
+  reply = JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes from the git log.", files: [skill("Read the log and write notes.\n")] });
+  await sendShown("fix", build.id, { fix: true });
+  reply = JSON.stringify({ findings: [] });
+  await sendShown("review", build.id, { review: "security" });
+  await sendShown("mix", mix().id, {}, instruction);
+});
+
+test("an answering model other than the chosen one applies nothing and reaches no history", supported, async (t) => {
+  // The stand-ins answer as gpt-6.1-terra and claude-sonnet-5-5 whatever was asked.
+  for (const chosen of [chosenModels.build, chosenModels.mix]) {
+    const { engine, mix, applied } = await setup(t, guest(JSON.stringify(chosen)), { choices: [chosen] });
+    const draft = mix();
+    const shown = await choose(engine, draft);
+    const replies: string[] = [];
+    await assert.rejects(send(engine, draft, shown.destination, { onReply: (text) => replies.push(text) }), new RegExp(`answered, not the ${chosen.model} the route chose`));
+    assert.deepEqual([replies, applied(draft.id)], [[], false]);
+  }
+});
+
+test("a prompt edited while the route chooses sends neither the old nor the new request", supported, async (t) => {
+  const { engine, provider, mix, stand, setWorker, launches } = await setup(t);
+  const draft = mix();
+  const edit = () => engine.plugins.apply({ operations: [{ op: "set", id: "prompt:mix", key: "text", value: `${getPrompt("mix").text}\nAnswer briefly.` }] });
+  edit();
+  const edited = (engine.draftRequest(draft.id, instruction) as { sha256: string }).sha256;
+  engine.plugins.undo();
+  const shown = await choose(engine, draft);
+  setWorker(async (...args) => {
+    const reply = await stand.invoke(...args);
+    edit();
+    return reply;
+  });
+  // The destination shown for the old request beside the sha256 of the new one.
+  await assert.rejects(send(engine, draft, shown.destination, { sha256: edited }), /differs from the one shown/);
+  assert.equal(provider.seen.length, 0);
+  assert.equal(launches(), 0);
+});
+
+test("another process's withdrawal stops a Send in flight, and its reply is never taken", supported, async (t) => {
+  const { dir, home, engine, mix, applied, setAnswer } = await setup(t);
+  const draft = mix();
+  const shown = await choose(engine, draft);
+  const env = { HOME: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0", PATH: "" };
+  let denied: Promise<unknown> | undefined;
+  // The provider holds its answer: only the other process's Deny can end this Send.
+  setAnswer(() => { denied = promisify(execFile)(process.execPath, [path.resolve(here, "../src/cli.ts"), "plugins", "deny", id], { env }); });
+  const replies: string[] = [];
+  await assert.rejects(send(engine, draft, shown.destination, { timeoutMs: 60_000, onReply: (text) => replies.push(text) }), /approval changed/);
+  await denied;
+  assert.deepEqual([replies, applied(draft.id)], [[], false]);
+});
+
+test("a reply that arrives as approval is withdrawn reaches no history", supported, async (t) => {
+  const { engine, mix, applied, plugins } = await setup(t);
+  const draft = mix();
+  const shown = await choose(engine, draft);
+  const replies: string[] = [];
+  await assert.rejects(send(engine, draft, shown.destination, { onReply: (text) => replies.push(text), onStage: (stage) => { if (stage === "checking") plugins.deny(id); } }), /Review this installation/);
+  assert.deepEqual([replies, applied(draft.id)], [[], false]);
+});
+
+test("a withdrawal before a sign-in refresh or a claude check starts neither", supported, async (t) => {
+  const { engine, mix, plugins, signIn, refreshes, provider } = await setup(t);
+  const draft = mix();
+  const shown = await choose(engine, draft);
+  signIn(Date.now());
+  // The second "starting" comes after the route chose, as the Send goes to the backend.
+  let starts = 0;
+  await assert.rejects(send(engine, draft, shown.destination, { onStage: (stage) => { if (stage === "starting" && ++starts === 2) plugins.deny(id); } }), /Review this installation/);
+  assert.deepEqual([refreshes(), provider.seen.length], [0, 0]);
+  // claude is asked for its help and then its sign-in; each start is the caller's to refuse.
+  let dispatched = 0;
+  const program = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", path.join(here, "claude-stand-in.ts")], env: { ...process.env, CLAUDE_STAND_IN: "signed-in" } };
+  await assert.rejects(claudeState(program, undefined, (start) => {
+    if (++dispatched === 2) throw new Error("withdrawn after the help");
+    return start();
+  }), /withdrawn after the help/);
+  assert.equal(dispatched, 2);
 });
 
 // The CLI starts the built worker, so this needs npm run build:runner in desktop first.
 const built = { skip: supported.skip || (!fs.existsSync(path.join(here, "../desktop/dist-runner/client.mjs")) && "the isolated worker is not built") };
 
 test("the CLI shows a route's choice from the real worker and sends only to that destination", built, async (t) => {
-  const { dir, engine, mix, home, provider } = await setup(t);
+  const { dir, engine, mix, home, record, launches, applied } = await setup(t, guest(JSON.stringify(claude)));
   const draft = mix();
-  const env = { HOME: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0", PATH: "" };
+  // The only claude on the child's PATH is the stand-in.
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nCLAUDE_STAND_IN_RECORD='${record}' exec '${process.execPath}' --experimental-strip-types --no-warnings '${path.join(here, "claude-stand-in.ts")}' "$@"\n`, { mode: 0o755 });
+  const env = { HOME: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0", PATH: bin };
   const cli = (...args: string[]) => execFileSync(process.execPath, [path.resolve(here, "../src/cli.ts"), ...args], { env, encoding: "utf8", stdio: "pipe" });
   const listed = JSON.parse(cli("plugins", "list", "--kind", "route", "--json")) as { id: string; enabled: boolean }[];
   assert.ok(listed.some((row) => row.id === id && row.enabled));
@@ -193,28 +329,33 @@ test("the CLI shows a route's choice from the real worker and sends only to that
   assert.deepEqual(request.route, await choose(engine, draft));
   const sendArgs = ["send", draft.id, "--route", id, "--request", request.sha256, "--text", instruction];
   assert.throws(() => cli(...sendArgs), /needs --destination/);
-  // Every check passes and it stops for want of a sign-in: this home has none, so nothing can be called.
-  assert.throws(() => cli(...sendArgs, "--destination", request.route.destination), /no Packdeck sign-in/);
+  assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("send", draft.id, "--agent", "codex", "--destination", request.route.destination, "--request", request.sha256, "--text", instruction), /goes with --route/);
-  assert.equal(provider.seen.length, 0);
+  assert.equal(launches(), 0);
+  cli(...sendArgs, "--destination", request.route.destination);
+  assert.equal(launches(), 1);
+  assert.ok(applied(draft.id));
 });
 
-// The machine check: a call starts, and its reply is applied, only while the approval shown is still the current one
-// and the backend is on. Every pair of changes, at every pair of the three moments a Send passes, on the real engine.
-const changes = ["unchanged", "off", "off-on", "deny", "approve-again", "reinstall", "backend-off", "backend-off-on", "restore"] as const;
-const moments = ["before Send", "as the call starts", "while the call is out"] as const;
+// The machine check: a call starts, and its reply is applied, only while the approval shown is still the current one,
+// the backend is on and the request is the one shown. Every pair of changes, at every pair of the four moments a Send
+// passes, on the real engine.
+const changes = ["unchanged", "off", "off-on", "deny", "approve-again", "reinstall", "backend-off", "backend-off-on", "restore", "edit-request"] as const;
+const moments = ["before Send", "while the route chooses", "as the call starts", "while the call is out"] as const;
 
 test("every pair of changes between choice, call and reply dispatches only what is currently approved", supported, async (t) => {
-  const { engine, provider, mix, applied, plugins, source, setAnswer } = await setup(t);
-  for (const [early, late] of [[0, 1], [0, 2], [1, 2]]) for (const first of changes) for (const second of changes) {
+  const { engine, provider, mix, applied, plugins, source, setAnswer, setWorker, stand } = await setup(t);
+  const pairs = moments.flatMap((_, early) => moments.map((__, late) => [early, late])).filter(([early, late]) => early < late);
+  for (const [early, late] of pairs) for (const first of changes) for (const second of changes) {
     const label = `${first} ${moments[early]}, then ${second} ${moments[late]}`;
     // A fresh approval and both switches on for each case.
     if (plugins.list().length) plugins.remove(id);
     plugins.add(source);
     plugins.review(id).apply();
-    engine.plugins.apply({ operations: [{ op: "switch", id: "route:codex", enabled: true }] });
+    engine.plugins.apply({ operations: [{ op: "switch", id: "route:codex", enabled: true }, { op: "set", id: "prompt:mix", key: "text", value: null }] });
     let approval: "shown" | "changed" | "off" | "gone" = "shown";
     let backend = true;
+    let request = true;
     function change(action: typeof changes[number]) {
       switch (action) {
         case "unchanged": break;
@@ -228,10 +369,11 @@ test("every pair of changes between choice, call and reply dispatches only what 
           if (action === "backend-off-on") engine.plugins.apply({ operations: [{ op: "switch", id: "route:codex", enabled: true }] });
           backend = action === "backend-off-on";
           break;
-        case "restore": engine.restore(); approval = "gone"; break;
+        case "restore": engine.restore(); approval = "gone"; request = true; break;
+        case "edit-request": engine.plugins.apply({ operations: [{ op: "set", id: "prompt:mix", key: "text", value: `${getPrompt("mix").text}\nAnswer briefly.` }] }); request = false; break;
       }
     }
-    const allowed = () => approval === "shown" && backend;
+    const allowed = () => approval === "shown" && backend && request;
     const draft = mix();
     const shown = await choose(engine, draft);
     provider.seen.length = 0;
@@ -242,16 +384,25 @@ test("every pair of changes between choice, call and reply dispatches only what 
       if (moment === late) change(second);
     };
     at(0);
-    const startable = allowed();
+    // Refused before the call's start unless everything still stands once the route has chosen.
+    let startable = false;
+    setWorker(async (...args) => {
+      const reply = await stand.invoke(...args);
+      at(1);
+      startable = allowed();
+      return reply;
+    });
     setAnswer((seen, response) => {
-      at(2);
+      at(3);
       apply = allowed();
       return replying(() => mixReply)(seen, response);
     });
+    const replies: string[] = [];
     const sending = send(engine, draft, shown.destination, {
+      onReply: (text) => replies.push(text),
       onStage: (stage) => {
         if (stage !== "waiting") return;
-        at(1);
+        at(2);
         dispatch = allowed();
       },
     });
@@ -259,6 +410,8 @@ test("every pair of changes between choice, call and reply dispatches only what 
     assert.equal(provider.seen.length, dispatch ? 1 : 0, `${label}: calls`);
     assert.equal(outcome, dispatch && apply ? "applied" : "refused", `${label}: outcome`);
     assert.equal(applied(draft.id), outcome === "applied", `${label}: draft`);
+    assert.equal(replies.length, outcome === "applied" ? 1 : 0, `${label}: replies handed on`);
+    setWorker(stand.invoke);
     // A Send refused at its start never reaches the later moments; any other reaches the call's start.
     assert.equal(dispatch !== undefined, startable, `${label}: reached the call`);
   }

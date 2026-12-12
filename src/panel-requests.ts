@@ -307,8 +307,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
       return draft;
     },
-    "packdeck.draft.import": ({ source, entry, parser, destination }: { source: string; entry?: string; parser?: string; destination?: string }) =>
-      imports.start(source, entry, parser === undefined ? undefined : { parser, destination: destination ?? "" }),
+    "packdeck.draft.import": ({ source, entry, parser, destination }: { source: string; entry?: string; parser?: string; destination?: string }) => {
+      if (parser === undefined && destination !== undefined) throw new PackdeckError("a destination goes with the parser that named it");
+      return imports.start(source, entry, parser === undefined ? undefined : { parser, destination: destination ?? "" });
+    },
     // Approved code plugins, and what a route or source parser among them chooses, shown before anything is sent.
     "packdeck.code.list": () => engine.codePlugins(),
     "packdeck.source.choose": ({ source, parser }: { source: string; parser: string }) => tracked("packdeck.source.choose", {}, (signal) => engine.sourceChoice(source, parser, signal)),
