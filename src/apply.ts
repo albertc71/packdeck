@@ -2794,7 +2794,8 @@ export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name
   const book = Object.values(loadState(home).files).find((journal) => sameFile(journal.path, file));
   const ignored = new Set(tomlStringArrayItems(text, "skills", "ignore").map((item) => item.value));
   const off = new Map<string, boolean>();
-  for (const { value } of tomlStringArrayItems(text, "skills", "disabled")) off.set(value, !ignored.has(value) && ownGrokEntry(book, value));
+  for (const { value } of tomlStringArrayItems(text, "skills", "disabled")) off.set(value, ownGrokEntry(book, value));
+  // An ignore entry keeps its name off whatever disabled lists, so switching the skill on cannot turn it back on.
   for (const name of ignored) off.set(name, false);
   return [...off].map(([name, packdeck]) => ({ name, packdeck }));
 }
