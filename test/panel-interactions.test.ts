@@ -108,7 +108,7 @@ function chooseFilter(doc: Document, label: string, value: string) {
 }
 
 test('first profile is a single keyboard-cancellable form and Add skills opens the full library for it', async t => {
-  const { doc, nav, button, type, tick } = await setup(t);
+  const { requests, doc, nav, button, row, type, tick } = await setup(t);
   button('Create first profile').click();
   assert.equal(doc.querySelector('[data-focus-key="first-profile"]'), null);
   const name = doc.querySelector<HTMLInputElement>('#input-name')!;
@@ -133,6 +133,14 @@ test('first profile is a single keyboard-cancellable form and Add skills opens t
   button('View profile').click();
   assert.equal(doc.querySelector('.detail h2')?.textContent, 'Daily');
   assert.equal(doc.querySelector('.detail .link')?.textContent, 'tdd');
+  // With another profile selected, View profile opens the profile the library adds to, not the selected one.
+  requests['packdeck.profile.create']({ name: 'Review' });
+  button('Refresh').click(); await tick();
+  row('Review').click();
+  button('Add skills').click();
+  chooseFilter(doc, 'Profile to add to', 'Daily');
+  button('View profile').click();
+  assert.equal(doc.querySelector('.detail h2')?.textContent, 'Daily');
 });
 
 test('clear filters resets search and every skill filter, and the palette can open a filtered-out pack', async t => {
