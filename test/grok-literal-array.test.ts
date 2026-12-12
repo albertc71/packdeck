@@ -79,3 +79,20 @@ ${delimiter}]
     assert.equal(read(), original);
   });
 }
+
+// With no skill switches saved, a profile switch has no say over [skills].disabled, so it switches with any list there,
+// even one Packdeck cannot read.
+for (const delimiter of ['"""', "'''"]) {
+  test(`a ${delimiter} string in [skills].disabled is left untouched while the profile switches on and off`, (t) => {
+    const skills = `[skills]\ndisabled = [${delimiter}tdd${delimiter}]\n`;
+    const original = `${fixture}\n${skills}`;
+    const { engine, read } = withGrokConfig(t, original);
+
+    engine.on(profile);
+    assert.equal(read(), `${fixture}\n${skills}\n[plugins]\nenabled = ["pd-daily-mix"]\n`);
+    engine.off(profile);
+    assert.equal(read(), `${fixture}\n${skills}\n[plugins]\ndisabled = ["pd-daily-mix"]\n`);
+    engine.restore();
+    assert.equal(read(), original);
+  });
+}
