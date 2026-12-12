@@ -1,0 +1,147 @@
+use libc::*;
+use std::ffi::CString;
+
+fn limit(resource: __rlimit_resource_t, value: u64) -> bool {
+    unsafe {
+        setrlimit(
+            resource,
+            &rlimit {
+                rlim_cur: value,
+                rlim_max: value,
+            },
+        ) == 0
+    }
+}
+
+fn landlock() -> bool {
+    unsafe {
+        let abi = syscall(SYS_landlock_create_ruleset, 0, 0, 1);
+        if abi < 3 {
+            return false;
+        }
+        // ABI 3 added truncate, 5 device ioctl, 9 Unix pathname resolution.
+        let rights: u64 =
+            (1 << match abi {
+                3..=4 => 15,
+                5..=8 => 16,
+                _ => 17,
+            }) - 1;
+        let fd = syscall(SYS_landlock_create_ruleset, &rights, 8, 0) as i32;
+        if fd < 0 {
+            return false;
+        }
+        let restricted = syscall(SYS_landlock_restrict_self, fd, 0) == 0;
+        close(fd);
+        restricted
+            && open(c"/".as_ptr(), O_RDONLY | O_DIRECTORY) == -1
+            && *__errno_location() == EACCES
+    }
+}
+
+fn filter() -> bool {
+    let load = |k| sock_filter {
+        code: (BPF_LD | BPF_W | BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let eq = |k, jf| sock_filter {
+        code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let ret = |k| sock_filter {
+        code: (BPF_RET | BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let allow = ret(SECCOMP_RET_ALLOW);
+    let deny = ret(SECCOMP_RET_ERRNO | EPERM as u32);
+    // seccomp_data: architecture at 4, syscall at 0, six little-endian u64 args at 16.
+    let mut code = vec![
+        load(4),
+        sock_filter {
+            jt: 1,
+            ..eq(0xc000003e, 0)
+        },
+        ret(SECCOMP_RET_KILL_PROCESS),
+        load(0),
+    ];
+    for nr in [
+        SYS_exit,
+        SYS_exit_group,
+        SYS_brk,
+        SYS_munmap,
+        SYS_rt_sigreturn,
+    ] {
+        code.extend([eq(nr as u32, 1), allow]);
+    }
+    for (nr, fd) in [(SYS_read, 0), (SYS_write, 1)] {
+        code.extend([eq(nr as u32, 4), load(16), eq(fd, 1), allow, deny]);
+    }
+    code.extend([
+        eq(SYS_mmap as u32, 5),
+        load(32),
+        eq((PROT_READ | PROT_WRITE) as u32, 3),
+        load(40),
+        eq((MAP_PRIVATE | MAP_ANONYMOUS) as u32, 1),
+        allow,
+        deny,
+    ]);
+    let prog = sock_fprog {
+        len: code.len() as u16,
+        filter: code.as_mut_ptr(),
+    };
+    unsafe {
+        syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) == 0
+            && syscall(SYS_getpid) == -1
+            && *__errno_location() == EPERM
+    }
+}
+
+pub fn confine(parent: pid_t) -> bool {
+    unsafe {
+        if parent <= 0
+            || getuid() == 0
+            || std::env::vars_os().next().is_some()
+            || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0
+            || getppid() != parent
+            || prctl(PR_SET_DUMPABLE, 0) != 0
+            || syscall(SYS_close_range, 2u32, u32::MAX, 0) != 0
+            || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1
+        {
+            return false;
+        }
+        let mut mask = std::mem::zeroed();
+        if sigemptyset(&mut mask) != 0
+            || sigprocmask(SIG_SETMASK, &mask, std::ptr::null_mut()) != 0
+            || signal(SIGALRM, SIG_DFL) == SIG_ERR
+        {
+            return false;
+        }
+        alarm(2);
+    }
+    limit(RLIMIT_AS, 192 << 20)
+        && limit(RLIMIT_CPU, 2)
+        && limit(RLIMIT_STACK, 4 << 20)
+        && limit(RLIMIT_CORE, 0)
+        && landlock()
+        && limit(RLIMIT_NOFILE, 2)
+        && filter()
+}
+
+pub fn probe(check: &str) -> bool {
+    unsafe {
+        let result = match check {
+            "socket" => socket(AF_INET, SOCK_STREAM, 0),
+            "child" => fork(),
+            "descriptor" => read(3, [0u8; 1].as_mut_ptr().cast(), 1) as i32,
+            path if path.starts_with('/') => open(CString::new(path).unwrap().as_ptr(), O_RDONLY),
+            _ => return false,
+        };
+        result == -1 && *__errno_location() == EPERM
+    }
+}
