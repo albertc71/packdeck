@@ -1,5 +1,6 @@
 // Slide-over Inspector drawer: Rendered, Raw, Files, Agents & Security, and Tags tabs without leaving the hub.
 import * as React from "react"
+import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
@@ -108,11 +109,16 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
-  // A copy result belongs to the inspector and file it copied, and only the latest Copy shows one: a write that
-  // finishes after the file or inspector changed, or after a later Copy started, is not shown.
-  const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; reader: typeof r; file: string } | null>(null)
+  // Each showing of a file in the inspector is a visit of its own. A Copy result belongs to the visit it was made on, and
+  // only the latest Copy shows one: a write that finishes after the person left the file, even if they came back to it,
+  // or after a later Copy started, shows nothing.
+  const [visit, setVisit] = React.useState({ reader: r, file: state.file, id: 0 })
+  if (visit.reader !== r || visit.file !== state.file) setVisit({ reader: r, file: state.file, id: visit.id + 1 })
+  const visitShown = React.useRef(visit.id)
+  React.useLayoutEffect(() => { visitShown.current = visit.id }, [visit.id])
+  const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; visit: number } | null>(null)
   const latestCopy = React.useRef(0)
-  const copyStatus = copyResult && copyResult.reader === r && copyResult.file === state.file ? copyResult.status : "idle"
+  const copyStatus = copyResult && copyResult.visit === visit.id ? copyResult.status : "idle"
   React.useEffect(() => {
     if (copyStatus !== "copied") return
     const timer = window.setTimeout(() => setCopyResult(null), 2000)
@@ -137,12 +143,12 @@ export function Reader() {
   const info = p ? installedPackInfo(p) : null
 
   const copy = async () => {
-    const attempt = { reader: r, file: state.file }
-    const id = ++latestCopy.current
+    const attempt = { id: ++latestCopy.current, visit: visit.id }
     const finish = (status: "copied" | "failed") => {
-      if (id !== latestCopy.current) return
-      set((s) => (s.reader === attempt.reader && s.file === attempt.file ? { notice: status === "copied" ? "Copied" : "" } : {}))
-      setCopyResult({ ...attempt, status })
+      if (attempt.id !== latestCopy.current || attempt.visit !== visitShown.current) return
+      set({ notice: status === "copied" ? "Copied" : "" })
+      // Drawn at once, as set draws the notice, so the button or alert and the notice change together.
+      flushSync(() => setCopyResult({ visit: attempt.visit, status }))
     }
     try {
       await navigator.clipboard.writeText(state.text ?? "")
