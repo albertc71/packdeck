@@ -1767,7 +1767,7 @@ for (const [name, ledgerText, mode] of [["a restricted ledger keeps its access",
       assert.equal(fs.readFileSync(ledger, "utf8"), ledgerText);
       assert.ok(fs.existsSync(path.join(home, ".plugin-write.json")));
     }
-    assert.equal(fs.statSync(ledger).mode & 0o777, mode);
+    if (process.platform !== "win32") assert.equal(fs.statSync(ledger).mode & 0o777, mode);
   });
 }
 
