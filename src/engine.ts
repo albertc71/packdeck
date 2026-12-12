@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, discoverTakeovers, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, discoverTakeovers, grokSkillsOff, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -21,6 +21,7 @@ import {
   assertUniqueNames,
   ensureHome,
   fileStep,
+  loadPack,
   loadPacks,
   loadProfiles,
   profilesVersion,
@@ -817,6 +818,9 @@ export function openEngine(options: EngineOptions) {
         customSkillRoots: settings.customSkillRoots ?? [],
         agentDraftSave: settings.agentDraftSave ?? "app",
       };
+    },
+    grokSkillsOff() {
+      return grokSkillsOff(options.home, options);
     },
     agentDraftSave(): "app" | "typed-name" {
       return loadSettings(options.home).agentDraftSave ?? "app";
@@ -1677,7 +1681,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
 }
 
 function findSkill(home: string, packId: string, skillName: string, relativePath?: string): SkillRecord {
-  const pack = loadPacks(home).find((item) => item.id === packId);
+  const pack = loadPack(home, packId);
   if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
   const skill = pack.skills.find((item) => item.name === skillName && (!relativePath || item.relativePath === relativePath));
   if (!skill) throw new PackdeckError(`no skill ${skillName} in ${packId}`);

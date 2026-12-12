@@ -2,24 +2,28 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LockIcon, PlusIcon, SearchIcon } from "@/components/icons"
+import { LockIcon, PlusIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
-import { Toggle } from "@/components/ui/toggle"
 
-import { count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, type Pack, type Skill } from "./model"
+import { agentList, count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
-import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows } from "./parts"
-
-const FILTERS: Array<[Filter, string]> = [["all", "All"], ["github", "GitHub"], ["installed", "Installed"], ["overrides", "Overrides"]]
+import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
+import { ClearFilters, FilterSelect } from "./skill-filters"
+import { LIBRARY_AGENTS } from "./skill-switches"
 
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
-  const anyPackOn = packs.some((p) => packSwitchState(p, installed, enabled).onCount > 0)
+  const hasOverride = React.useCallback((pack: string, skill: Skill) =>
+    LIBRARY_AGENTS.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath)), [enabled])
+  const counts = React.useMemo(() => ({
+    github: packs.filter((p) => p.commit).length,
+    installed: packs.filter((p) => p.id.startsWith("installed:")).length,
+    overrides: packs.filter((p) => p.skills.some((skill) => hasOverride(p.id, skill))).length,
+  }), [packs, hasOverride])
   const query = state.search.toLowerCase().trim()
   const shown: Array<{ pack: Pack; skills: Skill[] }> = []
   for (const p of packs) {
@@ -27,29 +31,29 @@ export function Library() {
     if ((state.filter === "installed" && !isInstalled) || (state.filter === "github" && !github)) continue
     const packHay = packSearchHaystack(p)
     const packMatch = !query || packHay.includes(query)
-    const matches = p.skills.filter((s) => (state.filter !== "overrides" || !enabled(p.id, s.name)) && (packMatch || s.name.toLowerCase().includes(query)))
+    const matches = p.skills.filter((s) => (state.filter !== "overrides" || hasOverride(p.id, s)) && (packMatch || s.name.toLowerCase().includes(query)))
     if ((state.filter === "overrides" && !matches.length) || (query && !packMatch && !matches.length)) continue
     shown.push({ pack: p, skills: query || state.filter === "overrides" ? matches : p.skills })
   }
   const selected = shown.find((x) => x.pack.id === state.pack) ?? shown[0]
   useKeepShown("pack", selected?.pack.id, Boolean(packFor(state.pack)))
-  if (!packs.length) return <EmptyView kind="library" />
+  if (!packs.length) return <EmptyView />
+  const active = Boolean(state.search || state.filter !== "all")
+  const clear = () => set({ search: "", filter: "all" })
   const head = (
-    <>
-      <InputGroup className="h-8">
-        <InputGroupAddon><SearchIcon /></InputGroupAddon>
-        <InputGroupInput id="input-search" type="search" className="text-[12.5px]" placeholder="Search packs and skills" aria-label="Search packs and skills" value={state.search} onChange={(e) => set({ search: e.target.value })} />
-      </InputGroup>
-      {/* Each filter is its own Tab stop, as in SCR-290's panel; a toggle group would make them one stop with arrow keys. */}
-      <div className="flex flex-wrap items-center gap-1">
-        <div role="group" aria-label="Show" className="flex flex-wrap items-center gap-1">
-          {FILTERS.map(([value, name]) => (
-            <Toggle key={value} variant="outline" size="sm" pressed={state.filter === value} onPressedChange={(pressed) => { if (pressed) set({ filter: value as Filter }) }} data-focus-key={`filter:${value}`} disabled={state.busy} className="h-6 rounded-full px-2.5 text-[11.5px] aria-pressed:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground">{name}</Toggle>
-          ))}
-        </div>
-        <Button variant="outline" size="sm" data-focus-key="library-all-off" disabled={state.busy || !anyPackOn} onClick={actions.allPacksOff} className="ml-auto h-6 px-2 text-[11.5px]">All off</Button>
-      </div>
-    </>
+    <div className="flex flex-wrap items-center justify-between gap-1">
+      <FilterSelect<Filter>
+        label="Filter packs"
+        focusKey="filter"
+        value={state.filter}
+        options={[["all", "All packs"], ["github", "GitHub", counts.github], ["installed", "Installed", counts.installed], ["overrides", "Overrides", counts.overrides]]}
+        onChange={(filter) => set({ filter })}
+      />
+      <span role="status" className="text-xs text-muted-foreground tabular-nums">
+        {active ? `${shown.length} of ` : ""}{count(packs.length, "pack")}
+      </span>
+      {active && shown.length > 0 ? <ClearFilters onClear={clear} /> : null}
+    </div>
   )
   return (
     <>
@@ -71,7 +75,6 @@ export function Library() {
                   disabled={state.busy}
                   onSelect={() => set({ pack: q.id, confirmPack: "" })}
                 >
-                  <PackBadge pack={q} />
                   {sw.total > 0 ? (
                     <PanelSwitch checked={sw.checked} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
                   ) : null}
@@ -80,10 +83,13 @@ export function Library() {
             })}
           </Rows>
         ) : (
-          <div className="rows flex-1 p-1.5"><Note>No packs or skills match this filter.</Note></div>
+          <div className="rows flex flex-col items-start gap-2 p-3 text-xs">
+            No packs or skills match your search or filters.
+            <ClearFilters onClear={clear} />
+          </div>
         )}
       </ListPane>
-      <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-4 overflow-auto px-5 pt-4 pb-5 *:shrink-0">
+      <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-3 overflow-auto px-4 py-3 max-[680px]:px-2 *:shrink-0">
         {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchState(selected.pack, installed, enabled)} /> : null}
       </div>
     </>
@@ -95,15 +101,15 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   skills: Skill[]
   switchInfo: { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string }
 }) {
-  const { state, set, run, profiles, target, memberSkills, enabled, want, generation, actions } = usePanel()
+  const { state, set, run, profiles, target, memberSkills, enabled, wantMany, generation, actions } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
-  const names = p.libraryOnly ? "" : skills.map((s) => s.name).join("\n")
   React.useLayoutEffect(() => {
-    want(p.id, names ? names.split("\n") : [])
-    return () => want(p.id, [])
-  }, [p.id, names, generation, want])
+    wantMany(p.libraryOnly ? [] : skills.map((s) => ({ pack: p.id, skill: s.name, relativePath: s.relativePath })))
+    return () => wantMany([])
+  }, [p.id, p.libraryOnly, skills, generation, wantMany])
+  const memberNames = new Set(target ? memberSkills(target).map((s) => s.name) : [])
   const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
   const switched = state.data?.switches.some((s) => s.packId === p.id)
   let add: React.ReactNode
@@ -113,13 +119,16 @@ function PackDetail({ pack: p, skills, switchInfo }: {
     const whole = target.members.some((m) => m.packId === p.id && !m.skillName)
     add = (
       <Note brand>
-        <span>Add to</span>
-        <NativeSelect size="sm" className="max-w-full min-w-0" aria-label="Profile to add to" value={target.name} onChange={(e) => set({ target: e.target.value })}>
+        <span className="font-medium">Add to</span>
+        <NativeSelect size="sm" className="min-w-20 max-w-full flex-1 [&_select]:truncate [&_select]:bg-background [&_select]:text-[13px]" title={target.name} aria-label="Profile to add to" value={target.name} onChange={(e) => set({ target: e.target.value })}>
           {profiles.map((q) => <NativeSelectOption key={q.name} value={q.name}>{q.name}</NativeSelectOption>)}
         </NativeSelect>
-        <span className="flex-1" />
-        <Button variant="outline" size="sm" aria-label={whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`} data-focus-key={`pack-add:${p.id}`} disabled={busy || whole} onClick={() => actions.addMember(p.id)}>
-          <PlusIcon data-icon="inline-start" />{whole ? "Whole pack added" : "Whole pack"}
+        <Button variant="ghost" size="sm" data-focus-key="view-profile" disabled={busy}
+          onClick={() => set({ view: "profiles", selected: target.name, create: false, confirmPack: "" })}>
+          View profile
+        </Button>
+        <Button variant={whole ? "outline" : "brand"} size="sm" aria-label={whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`} data-focus-key={`pack-add:${p.id}`} disabled={busy || whole} onClick={() => actions.addMember(p.id)}>
+          {whole ? "Whole pack added" : <><PlusIcon data-icon="inline-start" />Add whole pack</>}
         </Button>
       </Note>
     )
@@ -135,17 +144,17 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   const title = packTitle(p)
   return (
     <>
-      <div className="detail-head flex items-start gap-2.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
+      <div className="detail-head flex flex-wrap items-start gap-2">
+        <div className="min-w-36 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
             {p.id.startsWith("installed:") ? <HarnessIcon packId={p.id} className="size-5 text-foreground" /> : null}
             <h2 className="text-[17px] font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h2>
           </div>
-          <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]" title={p.source}>
+          <div className="sub mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]" title={p.source}>
             {info ? `${info.compactPath}${switchInfo.systemCount ? ` · ${switchInfo.systemCount} system kept on` : ""}` : `${p.author} · ${p.source}`}
           </div>
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <PackBadge pack={p} />
           {switchInfo.total > 0 ? (
             <Badge variant={switchInfo.checked ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
@@ -156,24 +165,41 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </div>
       </div>
       {add}
+      {skills.length !== p.skills.length ? (
+        <span className="text-xs text-muted-foreground">{`Showing ${skills.length} of ${count(p.skills.length, "skill")}`}</span>
+      ) : null}
       {!p.libraryOnly && skills.length ? (
         <Card size="sm" className="py-0">
           <Table>
             <TableBody>
               {skills.map((s) => {
                 const inside = inProfile(target, p.id, s.name)
-                const taken = !inside && target && memberSkills(target).some((x) => x.name === s.name)
+                const taken = !inside && memberNames.has(s.name)
+                const library = !p.id.startsWith("installed:")
+                const offFor = library ? LIBRARY_AGENTS.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath)) : []
+                const kept = library ? enabled.kept(p.id, s.name) : []
+                const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
+                const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
+                const isOn = enabled(p.id, s.name, undefined, s.relativePath)
+                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, LIBRARY_AGENTS, !isOn) : []
+                const offWhy = [
+                  ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
+                  grokSettings === "off-external" ? "Grok's own settings, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in Grok's settings, which switching it on here takes out" : "",
+                ].filter(Boolean)
                 return (
                   <TableRow key={`${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
-                    <TableCell className="px-3 whitespace-normal">
+                    <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
-                      {enabled(p.id, s.name) ? null : <Badge variant="secondary" className="ml-1.5">off</Badge>}
-                      <SkillDescription pack={p.id} skill={s.name} />
+                      {!isOn ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
+                        <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
+                      ) : null}
+                      {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: another skill named ${s.name} is in a folder ${agentList(kept)} reads, and ${agentList(kept)} switches by name.`}>{`${agentList(kept)} kept on`}</Badge> : null}
+                      <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} />
                     </TableCell>
-                    <TableCell className="w-px px-3 text-right">
+                    <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       {grokOnly(p) || !target ? null : inside ? (
-                        <Badge variant="success" className="h-auto w-max max-w-40 text-left whitespace-normal [overflow-wrap:anywhere]">{`In ${target.name}`}</Badge>
+                        <Badge variant="success" className="h-auto w-max max-w-32 text-left max-[680px]:max-w-20 whitespace-normal [overflow-wrap:anywhere]">{`In ${target.name}`}</Badge>
                       ) : taken ? (
                         <Badge variant="warning" title="This profile already holds a skill with this name">Name taken</Badge>
                       ) : (
@@ -182,8 +208,11 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                         </Button>
                       )}
                     </TableCell>
-                    <TableCell className="w-px px-3 text-right">
-                      <PanelSwitch checked={enabled(p.id, s.name)} label={`Switch ${s.name}`} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                    <TableCell className="w-px px-2 text-right max-[680px]:px-1">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
+                        <PanelSwitch checked={isOn} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                      </div>
                     </TableCell>
                   </TableRow>
                 )
@@ -208,7 +237,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   )
 }
 
-function SkillDescription({ pack, skill }: { pack: string; skill: string }) {
-  const description = useDescription(pack, skill)
-  return description ? <div className="sub text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
+function SkillDescription({ pack, skill, relativePath }: { pack: string; skill: string; relativePath?: string }) {
+  const description = useDescription(pack, skill, relativePath)
+  return description ? <div className="sub mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
 }

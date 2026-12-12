@@ -120,6 +120,7 @@ function Showcase() {
       <Section title="Button">
         <Row>
           <Button>Turn on</Button>
+          <Button variant="brand">New profile</Button>
           <Button variant="secondary">Secondary</Button>
           <Button variant="outline">Outline</Button>
           <Button variant="ghost">Ghost</Button>

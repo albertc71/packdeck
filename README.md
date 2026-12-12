@@ -8,11 +8,13 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
 
-![A skill switched off for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette](docs/media/teaser.gif)
+![A skill switched off for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette, recorded with v0.1.0](docs/media/teaser.gif)
+
+The teaser shows the v0.1.0 controls; the screenshots below show the current ones.
 
 | Skills hub | Profiles |
 | --- | --- |
-| ![The Skills hub listing installed skills and pack skills as cards, each with a switch per agent](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
+| ![The Skills hub showing four filters, skill cards and per-agent status](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
 | **Inspector drawer** | **Ctrl+K command palette** |
 | ![The Inspector drawer showing a skill file rendered beside the Skills hub](docs/media/screenshot-inspector.png) | ![The command palette searching for review across skills, profiles and actions](docs/media/screenshot-command-palette.png) |
 | **Skills hub, dark theme** | |
@@ -150,9 +152,17 @@ Its window has:
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
 - Quick Profile Pills;
-- a Ctrl+K Command Palette.
+- a command palette for finding skills, packs, profiles and actions with Ctrl+K.
+
+Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
 
 A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `settings.json`), controls whether batch Enable/Disable also switches library-pack skills.
+
+A library skill's switch, and a batch that includes it, reach every copy with that name in its pack: when a pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that are not selected. Each agent's state follows how that agent switches skills: Claude Code and Grok Build by skill name, so a skill switched off for them is off for every skill with that name; Codex by each copy's `SKILL.md`; Antigravity by folder name.
+
+Because of that, a library skill's switch can also reach other skills: Claude Code and Grok Build every skill with the same name, and Antigravity every skill in a folder with the same name, whatever that skill is called. The switch then shows **Also in 1 other pack** (or however many), its label and the inspector name each skill it reaches, with its pack and agents, and the batch toolbar counts them before Enable or Disable. When another skill's switch holds a skill off for an agent, the inspector names that skill and says that switching this one on leaves that agent off, and the batch toolbar says so before Enable, unless the same Enable also clears that switch.
+
+Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. Grok Build's own settings then decide that name. While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for. While they switch it off, the skill shows Grok off: switching it on takes out an entry Packdeck wrote there, and leaves one it did not write.
 
 The app can add and remove packs, scan existing skills, toggle installed skills per harness, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
 
@@ -166,7 +176,7 @@ Before removing a pack:
 AI Studio does three things:
 
 - builds a skill or plugin with AI;
-- reviews a link or local folder (Add from link); a local folder is a full path or one starting with `~` for your home folder;
+- reviews a link or local folder (**Add link or folder**); a local folder is a full path or one starting with `~` for your home folder;
 - mixes a profile (Mix with AI, beside New profile).
 
 Each is a thread. A thread:

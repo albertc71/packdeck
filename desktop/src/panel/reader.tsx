@@ -1,8 +1,9 @@
 // Slide-over Inspector drawer: Rendered, Raw, Files, Agents & Security, and Tags tabs without leaving the hub.
 import * as React from "react"
+import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -12,16 +13,20 @@ import { Input } from "@/components/ui/input"
 import {
   frontMatter,
   grokOnly,
+  agentList,
   HARNESS_LABELS,
   inProfile,
   installedPackInfo,
+  packName,
   packTitle,
   skillTagKey,
+  switchedCopies,
   tagBadgeClass,
   type HarnessId,
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch } from "./parts"
+import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { LIBRARY_AGENTS } from "./skill-switches"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -106,6 +111,21 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
+  // Each showing of a file in the inspector is a visit of its own. A Copy result belongs to the visit it was made on, and
+  // only the latest Copy shows one: a write that finishes after the person left the file, even if they came back to it,
+  // or after a later Copy started, shows nothing.
+  const [visit, setVisit] = React.useState({ reader: r, file: state.file, id: 0 })
+  if (visit.reader !== r || visit.file !== state.file) setVisit({ reader: r, file: state.file, id: visit.id + 1 })
+  const visitShown = React.useRef(visit.id)
+  React.useLayoutEffect(() => { visitShown.current = visit.id }, [visit.id])
+  const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; visit: number } | null>(null)
+  const latestCopy = React.useRef(0)
+  const copyStatus = copyResult && copyResult.visit === visit.id ? copyResult.status : "idle"
+  React.useEffect(() => {
+    if (copyStatus !== "copied") return
+    const timer = window.setTimeout(() => setCopyResult(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copyStatus, copyResult])
 
   if (!r) return null
 
@@ -115,20 +135,33 @@ export function Reader() {
   const isMarkdown = /\.(?:md|markdown)$/i.test(state.file)
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
-  const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill)
+  const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
+  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
   const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
+  const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
+  const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
+  const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
+  const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
 
   const copy = async () => {
+    const attempt = { id: ++latestCopy.current, visit: visit.id }
+    const finish = (status: "copied" | "failed") => {
+      if (attempt.id !== latestCopy.current || attempt.visit !== visitShown.current) return
+      set({ notice: status === "copied" ? "Copied" : "" })
+      // Drawn at once, as set draws the notice, so the button or alert and the notice change together.
+      flushSync(() => setCopyResult({ visit: attempt.visit, status }))
+    }
     try {
       await navigator.clipboard.writeText(state.text ?? "")
-      set({ notice: "Copied" })
-    } catch (error) {
-      set({ error: (error as Error)?.message || String(error) })
+      finish("copied")
+    } catch {
+      finish("failed")
     }
   }
 
@@ -176,14 +209,16 @@ export function Reader() {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
             {r.draft ? null : <PanelSwitch
-              checked={enabled(r.pack, r.skill)}
-              label={`Switch ${r.skill}`}
+              checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
+              label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
-              <CopyIcon data-icon="inline-start" />Copy
+              {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+              <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>
             </Button>
             <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
               <XIcon />
@@ -191,6 +226,7 @@ export function Reader() {
           </div>
         </div>
 
+        {copyStatus === "failed" && <p role="alert" className="px-4 py-2 text-sm text-destructive">Couldn’t copy to the clipboard. Select the text in Raw and copy it manually.</p>}
         <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
           {TABS.filter(([id]) => !r.draft || DRAFT_TABS.includes(id)).map(([id, label]) => {
             const active = state.inspectorTab === id
@@ -298,10 +334,22 @@ export function Reader() {
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : override
-                          ? (override.enabled ? "Packdeck switched it on" : "Packdeck switched it off")
-                          : "No Packdeck switch: profiles decide"}
+                        : offFor.length === LIBRARY_AGENTS.length ? "Packdeck switched it off"
+                        : offFor.length ? `Off for ${offFor.map((id) => HARNESS_LABELS[id]).join(", ")}. Profiles decide for other agents.`
+                        : override?.enabled ? "Packdeck switched it on"
+                        : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
+                        : "No Packdeck switch: profiles decide"}
                     </div>
+                    {kept.length || grokSettings || elsewhere.length ? (
+                      <div className="inspector-switch-notes mt-1 text-foreground">
+                        {[
+                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
+                          ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
+                          ...(grokSettings === "off-external" ? [`Grok stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
+                          ...(grokSettings === "off-packdeck" ? [`Off for Grok by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),
+                        ].join(" ")}
+                      </div>
+                    ) : null}
                     <div className="mt-1">
                       {p?.libraryOnly
                         ? "Library-only manifest pack: cannot be switched on in agents."

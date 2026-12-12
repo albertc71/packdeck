@@ -19,7 +19,7 @@ import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
-import { buildCatalogSkills, fuzzyScore, packTitle } from "./model"
+import { agentList, buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
 import { usePanel } from "./panel-state"
 
 type PaletteItem = {
@@ -37,14 +37,23 @@ export function CommandPalette() {
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
+        const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
+        if (search) {
+          event.preventDefault()
+          search.focus()
+          search.select()
+        }
+      }
+      if (event.key.toLowerCase() === "k") {
         event.preventDefault()
         set((s) => ({ paletteOpen: !s.paletteOpen }))
       }
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set])
+  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen])
 
   if (!state.paletteOpen) return null
   return <CommandPaletteDialog />
@@ -55,7 +64,9 @@ function CommandPaletteDialog() {
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
 
-  const catalog = buildCatalogSkills(packs, installed, enabled, tags)
+  const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
+  const resultsId = React.useId()
+  const list = React.useRef<HTMLUListElement>(null)
   const close = () => set({ paletteOpen: false })
 
   const allItems: PaletteItem[] = [
@@ -71,7 +82,7 @@ function CommandPaletteDialog() {
     {
       id: "action:all-off",
       kind: "action",
-      title: "All off (packs & harnesses)",
+      title: "Turn off all skills",
       subtitle: "Disable all toggleable skills across library packs and installed folders",
       badge: "Action",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
@@ -80,8 +91,8 @@ function CommandPaletteDialog() {
     {
       id: "action:all-profiles-off",
       kind: "action",
-      title: "All profiles off",
-      subtitle: "Turn off all active stackable profiles",
+      title: "Turn off all profiles",
+      subtitle: "Turn off all active profiles",
       badge: "Action",
       icon: <LayersIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); actions.allProfilesOff() },
@@ -90,7 +101,7 @@ function CommandPaletteDialog() {
       id: "action:new-profile",
       kind: "action",
       title: "New profile",
-      subtitle: "Create a new stackable skill profile",
+      subtitle: "Group skills to switch them on together",
       badge: "Action",
       icon: <PlusIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); actions.startCreate() },
@@ -116,7 +127,7 @@ function CommandPaletteDialog() {
     {
       id: "action:add-from-link",
       kind: "action",
-      title: "Add from link",
+      title: "Add link or folder",
       subtitle: "Review a GitHub link, archive link or local folder before it joins the Library",
       badge: "AI Studio",
       icon: <LinkIcon className="size-4 text-muted-foreground" />,
@@ -139,6 +150,21 @@ function CommandPaletteDialog() {
       badge: "Action",
       icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); actions.refresh() },
+    },
+    {
+      id: "action:connections",
+      kind: "action",
+      title: "AI connections",
+      subtitle: "Sign in or check which agents can receive requests",
+      badge: "Settings",
+      icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
+      run: () => {
+        close()
+        actions.go("settings")
+        const section = document.getElementById("ai-connections")
+        section?.focus()
+        section?.scrollIntoView?.({ block: "start" })
+      },
     },
     {
       id: "action:restore",
@@ -187,12 +213,12 @@ function CommandPaletteDialog() {
       id: `pack:${pack.id}`,
       kind: "pack",
       title,
-      subtitle: `${pack.skills.length} skills · ${pack.source}`,
+      subtitle: `${count(pack.skills.length, "skill")} · ${pack.source}`,
       badge: pack.id.startsWith("installed:") ? "Harness" : "Pack",
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", skillsMode: "packs", pack: pack.id, reader: null }) },
+      run: () => { close(); set({ view: "skills", skillsMode: "packs", pack: pack.id, search: "", filter: "all", confirmPack: "", reader: null }) },
     })
   }
 
@@ -202,7 +228,8 @@ function CommandPaletteDialog() {
       kind: "skill",
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
-      badge: skill.isOn ? "On" : "Off",
+      // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
+      badge: skill.isOn ? "On" : skill.kept.length ? `${agentList(skill.kept)} kept on` : "Off",
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
@@ -224,6 +251,10 @@ function CommandPaletteDialog() {
       .map((entry) => entry.item)
 
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
+
+  React.useLayoutEffect(() => {
+    list.current?.children[clampedIndex]?.scrollIntoView?.({ block: "nearest" })
+  }, [clampedIndex, query])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown") {
@@ -250,8 +281,12 @@ function CommandPaletteDialog() {
           <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
           <Input
             autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={resultsId}
+            aria-activedescendant={results.length ? `${resultsId}-${clampedIndex}` : undefined}
             aria-label="Command palette search"
-            placeholder="Search skills, harnesses, profiles, or actions..."
+            placeholder="Search skills, packs, profiles or actions…"
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
             value={query}
             onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
@@ -259,14 +294,15 @@ function CommandPaletteDialog() {
           />
           <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
         </div>
-        <ul role="listbox" aria-label="Command palette results" className="m-0 max-h-[360px] list-none overflow-auto p-1.5">
+        <ul ref={list} id={resultsId} role="listbox" aria-label="Command palette results" className="m-0 max-h-[min(360px,62vh)] list-none overflow-auto scroll-py-1.5 p-1.5">
           {results.length ? results.map((item, idx) => (
-            <li key={item.id} role="option" aria-selected={idx === clampedIndex}>
+            <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
               <button
                 type="button"
-                onMouseEnter={() => setActiveIndex(idx)}
+                tabIndex={-1}
+                onMouseMove={() => setActiveIndex(idx)}
                 onClick={item.run}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
               >
                 {item.icon}
                 <div className="min-w-0 flex-1">

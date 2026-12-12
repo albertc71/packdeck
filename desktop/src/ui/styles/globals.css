@@ -228,3 +228,12 @@
     line-height: 1.45;
   }
 }
+
+/* Keep state changes immediate when the system asks for reduced motion, including portalled dialogs. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

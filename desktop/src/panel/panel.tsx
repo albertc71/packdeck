@@ -2,10 +2,14 @@
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Spinner } from "@/components/ui/spinner"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
 import { CommandPalette } from "./command-palette"
+import { request } from "./model"
 import { Notices } from "./notices"
 import { PanelProvider, usePanel } from "./panel-state"
 import { Profiles } from "./profiles"
@@ -55,6 +59,35 @@ function ZoomHud() {
   )
 }
 
+// All entry points, including command palette actions, confirm the same library-wide scope.
+function ConfirmOff() {
+  const { state, set, run } = usePanel()
+  const skills = state.confirmOff === "skills"
+  const cancel = () => set({ confirmOff: null })
+  const confirm = () => {
+    cancel()
+    void run(() => request(skills ? "packdeck.pack.allOff" : "packdeck.profile.allOff"))
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) cancel() }}>
+      <DialogContent showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle className="font-semibold">Turn off all {state.confirmOff}?</DialogTitle>
+          <DialogDescription>
+            {skills
+              ? "This affects every switchable skill in your packs and installed folders, including skills hidden by filters. System skills stay on."
+              : "This turns off every active profile. You can turn them back on later with the same packs and skills."}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" onClick={cancel}>Cancel</Button>
+          <Button variant="destructive" disabled={state.busy} onClick={confirm}>Turn off {state.confirmOff}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
@@ -67,10 +100,13 @@ function Panel() {
         <TopBar />
         <Notices />
         <main id="content" className="flex min-h-0 flex-1 border-t">
-          {state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : state.view === "studio" ? <Studio /> : <Settings />}
+          {state.busy && !state.data ? (
+            <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
+          ) : state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : state.view === "studio" ? <Studio /> : <Settings />}
         </main>
         <Reader />
         <CommandPalette />
+        {state.confirmOff ? <ConfirmOff /> : null}
         <ZoomHud />
       </div>
     </SidebarProvider>

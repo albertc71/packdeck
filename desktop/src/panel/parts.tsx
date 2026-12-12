@@ -1,7 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon } from "@/components/icons"
+import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -9,12 +9,13 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { type Pack } from "./model"
+import { agentList, count, skillIn, type Pack } from "./model"
+import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`text-[10.5px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
+  return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
 export function PackBadge({ pack }: { pack: Pack }) {
@@ -41,6 +42,33 @@ export function Note({ children, brand = false }: { children: React.ReactNode; b
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
 
+const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.some((where) => where.agents.includes(agent)))
+
+// Shown beside a library skill's main switch when the switch reaches more than this copy, whether or not the rest is
+// selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
+// switch with it, which are in other packs unless a folder shares its name with one in this pack.
+export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
+  if (copies < 2 && reach.length === 0) return null
+  const samePack = reach.some((where) => where.packId === pack)
+  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
+  const text = [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
+  const title = [
+    copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
+    reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
+  ]
+  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text.filter(Boolean).join(" + ")}</Badge>
+}
+
+export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
+  const names = [...new Set(reach.map((where) => where.name))]
+  const packs = [...new Set(reach.map((where) => where.packId))]
+  const reached = reach.length === 1 ? skillIn(reach[0]!)
+    : names.length === 1 && !packs.includes(pack) ? `${names[0]} in ${count(packs.length, "other pack")}`
+    : count(reach.length, "other skill")
+  return [label, copies > 1 ? `all ${copies} copies in this pack` : "", reach.length ? `also ${reached} for ${agentList(agentsIn(reach))}` : ""]
+    .filter(Boolean).join(", ")
+}
+
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
 export function PanelSwitch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void }) {
   return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} disabled={disabled} onCheckedChange={() => onChange()} />
@@ -49,7 +77,7 @@ export function PanelSwitch({ checked, label, disabled, onChange }: { checked: b
 // The left pane of Profiles and Library: a head with its controls over the rows.
 export function ListPane({ head, children }: { head: React.ReactNode; children?: React.ReactNode }) {
   return (
-    <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[900px]:w-[236px]">
+    <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[1000px]:w-[236px] max-[680px]:w-[38%]">
       <div className="list-head flex flex-col gap-2 border-b px-3 py-2.5">{head}</div>
       {children}
     </div>
@@ -59,7 +87,7 @@ export function ListPane({ head, children }: { head: React.ReactNode; children?:
 // shows names the rows on screen: rows for another view, search or filter are a new list that starts at the top,
 // while picking a row keeps the list where it was scrolled.
 export function Rows({ label, shows, children }: { label: string; shows: string; children: React.ReactNode }) {
-  return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-0.5 overflow-auto p-1.5">{children}</ul>
+  return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-1 overflow-auto p-2">{children}</ul>
 }
 
 export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, children }: {
@@ -69,11 +97,12 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
     <Item
       render={<li />}
       size="xs"
-      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 hover:bg-muted ${selected ? "selected border-border bg-card hover:bg-card" : ""}`}
+      className={`flex-nowrap gap-2 py-0 pr-2.5 pl-0 ${selected ? "selected border-brand-border bg-brand-soft" : "hover:bg-muted"}`}
     >
       <button
         type="button"
-        className="row-main flex min-w-0 flex-1 flex-col items-start rounded-lg py-2 pl-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-foreground/25 disabled:cursor-not-allowed"
+        className="row-main flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-lg py-2.5 pl-2.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed"
+        title={title + " · " + sub}
         aria-current={selected ? "true" : undefined}
         data-focus-key={focusKey}
         disabled={disabled}
@@ -81,7 +110,7 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
       >
         <span className="flex max-w-full min-w-0 items-center gap-1.5">
           {icon}
-          <b className="max-w-full truncate font-semibold">{title}</b>
+          <b className={`min-w-0 truncate font-semibold ${selected ? "text-brand-foreground" : ""}`}>{title}</b>
         </span>
         <span className="sub max-w-full truncate text-xs text-muted-foreground">{sub}</span>
       </button>
@@ -90,29 +119,20 @@ export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, 
   )
 }
 
-export function EmptyView({ kind }: { kind: "profiles" | "library" }) {
-  const { state, packs, actions } = usePanel()
-  const library = kind === "library", busy = state.busy
-  const first = <Button variant="outline" disabled={busy} onClick={actions.startCreate}>Create first profile</Button>
+export function EmptyView() {
+  const { state, actions } = usePanel()
   return (
-    <Empty className="m-auto max-w-[380px] flex-none">
+    <Empty className="m-auto max-w-md flex-none">
       <EmptyHeader>
-        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground [&_svg:not([class*='size-'])]:size-[22px]">
-          {library ? <LibraryIcon /> : <LayersIcon />}
+        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
+          <LibraryIcon />
         </EmptyMedia>
-        <EmptyTitle className="text-[15px] font-semibold">{library ? "Your library is empty" : "No profiles yet"}</EmptyTitle>
-        <EmptyDescription>
-          {library ? "Add a GitHub link or a folder, or scan the skills your agents already have." : packs.length ? "Create a profile to stack whole packs or single skills." : "Add a pack to your library, then build a profile from its skills."}
-        </EmptyDescription>
+        <EmptyTitle className="text-lg font-semibold">Your library is empty</EmptyTitle>
+        <EmptyDescription>Add a link or folder, or scan the skills your agents already have.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent className="flex-row flex-wrap justify-center">
-        {!library && packs.length ? (
-          <Button disabled={busy} onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />Create first profile</Button>
-        ) : (
-          <Button disabled={busy} onClick={actions.startAdd}><LinkIcon data-icon="inline-start" />Add from link</Button>
-        )}
-        <Button variant="outline" disabled={busy} onClick={actions.scan}><ScanLineIcon data-icon="inline-start" />Scan installed skills</Button>
-        {!library && !packs.length ? first : null}
+        <Button variant="brand" disabled={state.busy} onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
+        <Button variant="outline" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
       </EmptyContent>
     </Empty>
   )
