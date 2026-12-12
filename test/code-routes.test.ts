@@ -13,6 +13,7 @@ import { openAccounts } from "../src/accounts.ts";
 import { claudeState } from "../src/claude-code.ts";
 import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
@@ -256,6 +257,29 @@ test("an answering model other than the chosen one applies nothing and reaches n
   }
 });
 
+// PACK-201 and docs/ai-routes.md: a provider's failure is told by its code alone, and its words reach no history.
+test("a failed or differently named reply puts no provider text in the error or the thread", supported, async (t) => {
+  const marker = "stand-in-marker";
+  const events = (type: string, response: object) => ((_seen, out) => {
+    out.writeHead(200, { "content-type": "text/event-stream" });
+    out.end(`data: ${JSON.stringify({ type, response })}\n\n`);
+  }) satisfies Answer;
+  for (const [answer, told] of [
+    [events("response.failed", { model: marker, error: { code: "server_error" } }), /error: server_error/],
+    [events("response.created", { model: marker }), /another model answered/],
+  ] as const) {
+    const { engine, mix, setAnswer } = await setup(t);
+    setAnswer(answer);
+    const draft = mix();
+    const shown = await choose(engine, draft);
+    const panel = createPanelRequests(engine);
+    await assert.rejects(panel["packdeck.send"]({ id: draft.id, route: id, destination: shown.destination, request: draft.sha256, text: instruction }), (error: Error) => told.test(error.message) && !error.message.includes(marker));
+    const thread = JSON.stringify(panel["packdeck.thread.get"]({ id: draft.id }));
+    assert.match(thread, told);
+    assert.doesNotMatch(thread, new RegExp(marker));
+  }
+});
+
 test("a prompt edited while the route chooses sends neither the old nor the new request", supported, async (t) => {
   const { engine, provider, mix, stand, setWorker, launches } = await setup(t);
   const draft = mix();
@@ -342,6 +366,11 @@ test("the CLI shows a route's choice from the real worker and sends only to that
     assert.equal(plain.route, undefined);
     assert.throws(() => cli("send", draft.id, "--text", text, "--agent", "codex", "--request", plain.sha256), /no Packdeck sign-in/);
   }
+  // A --text value is passed over before --route is read, and a --route never stands in for another option's value.
+  const literal = ["--text", "--agent", "--route", id];
+  const previewed = JSON.parse(cli("request", draft.id, ...literal, "--json")) as { sha256: string; route: { destination: string } };
+  assert.throws(() => cli("send", draft.id, ...literal, "--request", previewed.sha256, "--destination", "0".repeat(64)), /differs from the one shown/);
+  assert.throws(() => cli("send", draft.id, "--model", "--route", id, "--agent", "claude", "--request", request.sha256), /--model needs a value/);
   assert.throws(() => cli(...sendArgs), /needs --destination/);
   assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("send", draft.id, "--agent", "codex", "--destination", request.route.destination, "--request", request.sha256, "--text", instruction), /goes with --route/);

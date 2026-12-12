@@ -1063,7 +1063,8 @@ export function openEngine(options: EngineOptions) {
       const unwatch = chosen?.run.watch(() => { withdrawn = true; controller.abort(); });
       // Every name counts: a stream may open as another model and finish naming none.
       const checkModel = chosen && ((name: string) => {
-        if (!answersAs(chosen.shown.model, name)) throw new PackdeckError(`${name} answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+        // The provider's own name for it is left out: its words reach the thread's history.
+        if (!answersAs(chosen.shown.model, name)) throw new PackdeckError(`another model answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
       });
       let result;
       input.onStage?.("starting");
