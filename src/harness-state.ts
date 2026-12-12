@@ -65,11 +65,12 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 }
 
 export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[]): InstalledSkillView[] {
-  const claudeOverrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
-  const codexText = readIf(path.join(homes.codex, "config.toml"));
-  const geminiExcludes = readGeminiExcludes(path.join(homes.gemini, "skills.json"));
-  const grokDisabled = readGrokDisabled(path.join(homes.grok, "config.toml"));
-  const piExcluded = readPiExcluded(homes.pi ? path.join(homes.pi, "settings.json") : "");
+  const paused = new Set(homes.inactiveAgents);
+  const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"));
+  const codexText = paused.has("codex") ? "" : readIf(path.join(homes.codex, "config.toml"));
+  const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"));
+  const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"));
+  const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "");
   const switches = loadSwitches(home);
   const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));

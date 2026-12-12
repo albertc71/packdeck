@@ -3,7 +3,7 @@ import { cn } from "cn"
 import { HARNESSES, type HarnessSpec } from "../../../../src/harness-registry"
 
 export type HarnessIconKey = string
-export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile">
+export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile"> & { paused?: boolean; roots?: { id: string }[] }
 const defaults = HARNESSES.filter((agent) => agent.id !== "custom")
 export const AgentContext = React.createContext<AgentIdentity[]>(defaults)
 export const useAgents = () => React.useContext(AgentContext)
@@ -11,8 +11,11 @@ export const useAgents = () => React.useContext(AgentContext)
 export function harnessIconKeyFromPackId(packId: string, agents: AgentIdentity[] = defaults): string | null {
   if (!packId.startsWith("installed:")) return null
   const id = packId.slice("installed:".length)
+  const active = agents.filter((agent) => !agent.paused)
+  const readers = active.filter((agent) => agent.roots?.some((root) => root.id === id))
+  if (readers.length === 1 && readers[0].manifest) return readers[0].id
   if (id === "agents" || id === "config-agents") return "agents"
-  return agents.find((agent) => agent.own.includes(id))?.id ?? "custom"
+  return active.find((agent) => agent.own.includes(id))?.id ?? (readers.length === 1 ? readers[0].id : readers.length ? "agents" : "custom")
 }
 
 export function AgentImage({ name, logo, className }: { name: string; logo?: string; className?: string }) {

@@ -15,6 +15,7 @@ export interface SkillRecord {
 }
 
 export interface PackRecord {
+  manifestHome?: string;
   id: string;
   source: string;
   author: string;
@@ -134,6 +135,7 @@ export interface SkillRoot {
   configHarnesses?: HarnessId[];
   custom?: boolean;
   manifest?: boolean;
+  manifestHome?: string;
   system?: boolean;
 }
 

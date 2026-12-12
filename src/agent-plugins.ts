@@ -31,7 +31,7 @@ function agentSpec(home: string, spec: HarnessSpec, plugin?: Plugin): HarnessSpe
 }
 
 // Keep the complete set of safe destinations for Restore even while scanning an Agent is paused.
-export function agentRegistry(base: Homes, plugins: Plugin[], images = false) {
+export function agentRegistry(base: Homes, plugins: Plugin[], images = false, cache = new Map<Manifest, ReturnType<typeof resolveManifest>>()) {
   const records = new Map(plugins.filter((plugin) => plugin.kind === "agent").map((plugin) => [plugin.id.slice(6), plugin]));
   const inactive = new Set([...records].filter(([, plugin]) => !plugin.enabled).map(([id]) => id));
   const roots = new Map(base.skillRoots.map((root) => [root.id, root]));
@@ -39,9 +39,13 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false) {
   for (const plugin of records.values()) {
     if (!plugin.manifest) continue;
     try {
-      const resolved = resolveManifest(plugin.manifest, base, [...roots.values()]);
+      const resolved = cache.get(plugin.manifest) ?? resolveManifest(plugin.manifest, base, [...roots.values()]);
+      cache.set(plugin.manifest, resolved);
       specs.push(resolved.spec);
-      for (const root of resolved.roots) roots.set(root.id, root);
+      for (const root of resolved.roots) {
+        const shared = roots.get(root.id);
+        roots.set(root.id, shared ? { ...shared, harnesses: [...(shared.harnesses ?? []), resolved.spec.id] } : root);
+      }
     } catch (error) {
       // A moved or linked folder must never be scanned. Its Agent stays visible for removal or repair.
       plugin.detail = error instanceof Error ? error.message : String(error);
@@ -56,11 +60,11 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false) {
   });
   const agentNames = new Map(specs.map((spec) => [spec.id, spec.short]));
   const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames };
-  return { homes, all, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
+  return { homes, all, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
 }
 
-// Network work finishes before the lock. Review returns the actual sanitized bytes so Apply never requests a
-// mutable URL again. A file chosen in the desktop carries only its bytes, never a path supplied by a proposal.
+// The desktop applies the reviewed bytes; the CLI prepares the file anew and can pin the review digest.
+// A chosen file carries only its bytes, never a path supplied by a proposal.
 export async function prepareLogos(set: ChangeSet, network?: NetworkOptions): Promise<ChangeSet> {
   const links = new Map<string, string | null>();
   for (const op of set.operations) {

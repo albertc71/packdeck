@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { insideSource, packDir, skillLinkName } from "./paths.ts";
-import { describePack, loadPacks, PackdeckError } from "./store.ts";
+import { checkImportSlot, checkPackSlot, describePack, loadPacks, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1077,6 +1077,7 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
   if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
+  checkPackSlot(home, draft.packId);
   draft.selection = selection;
   const retained = withRetention(home, draft);
   draft.checks = runChecks(home, draft, retained);
@@ -1175,13 +1176,14 @@ function importRecord(draft: ImportDraft, dir: string, target: string) {
   return { ...described, ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
 }
 
-export function confirmImport(home: string, id: string) {
+export function confirmImport(home: string, id: string, roots: Parameters<typeof checkImportSlot>[1] = () => []) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
   const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
+  checkImportSlot(valid.packId, roots);
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
@@ -1216,6 +1218,7 @@ export function confirmImport(home: string, id: string) {
     if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
     if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    checkPackSlot(home, valid.packId);
     replacePluginPath(target, temporary);
   } finally {
     removeTree(temporary, true);

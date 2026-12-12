@@ -2036,3 +2036,195 @@ test("Agent switches govern profile changes in the same set and built-in removal
   engine.restore();
   assert.deepEqual(fs.readFileSync(claude), original);
 });
+
+const switchPlugin = (id: string, enabled: boolean) => ({ op: "switch", id, enabled });
+
+// An Agent's generated inventory must never replace a local pack with the same encoded folder name.
+test("Agent inventory refuses a local pack's directory, including an empty scan", (t) => {
+  const { engine, dir } = scratch(t);
+  const source = path.join(dir, "installed--agent-deepseek-0");
+  fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+  engine.add(source);
+  fs.mkdirSync(path.join(dir, ".deepseek/skills"), { recursive: true });
+  const before = tree(dir);
+  const set = addAgent(agentManifest);
+  assert.equal(engine.plugins.check(set).ok, false);
+  assert.throws(() => engine.plugins.apply(set), /conflicts/);
+  assert.deepEqual(tree(dir), before);
+  engine.removePack(path.basename(source));
+  const draft = engine.stageFolder(source);
+  engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+  engine.plugins.apply(set);
+  assert.throws(() => engine.add(source), /conflicts/);
+  assert.throws(() => engine.confirmDraft(draft.id), /conflicts/);
+  assert.deepEqual(engine.installed({ harness: "deepseek" }), []);
+});
+
+// A profile keeps its member, not permission to read a new target behind a link.
+test("Agent inventory rejects stale source links in reads, fingerprints and generated profiles", (t) => {
+  const { engine, dir, home } = scratch(t);
+  const skills = path.join(dir, ".deepseek/skills");
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+  const empty = engine.fingerprint();
+  engine.plugins.apply(addAgent(agentManifest));
+  const [{ packId }] = engine.installed({ harness: "deepseek" });
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", packId);
+  engine.on("Daily");
+  const generated = path.join(home, "generated/marketplace/plugins/pd-daily/skills/tdd/SKILL.md");
+  const original = fs.readFileSync(generated);
+  fs.renameSync(skills, `${skills}-old`);
+  fs.symlinkSync(path.join(home, "library"), skills, process.platform === "win32" ? "junction" : "dir");
+  fs.cpSync(path.join(fixtures, "matt/skills/grill-with-docs"), path.join(home, "library/tdd"), { recursive: true });
+  assert.throws(() => engine.read(packId, "tdd", "SKILL.md"), PackdeckError);
+  assert.deepEqual(engine.fingerprint(), empty);
+  assert.throws(() => engine.on("Daily"), /library-only|unavailable/);
+  assert.equal(engine.status().profiles[0].members[0].packId, packId);
+  assert.deepEqual(fs.readFileSync(generated), original);
+});
+
+// The user must see every shared skill the new reader would gain, including existing quarantines.
+test("Agent preview and installed inventory agree on shared links and quarantines", (t) => {
+  const { engine, config, dir } = scratch(t);
+  const shared = config.homes.skillRoots.find((r) => r.id === "agents")!.path;
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(shared, "tdd"), { recursive: true });
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "kimi", enabled: false });
+  const target = path.join(dir, "grill-with-docs");
+  fs.cpSync(path.join(fixtures, "matt/skills/grill-with-docs"), target, { recursive: true });
+  fs.symlinkSync(target, path.join(shared, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const set = addAgent({ ...agentManifest, skills: [agentFolder(shared)] });
+  const review = engine.plugins.check(set);
+  const shown = review.steps[0].agent?.skills?.map((skill) => skill.name);
+  assert.deepEqual(shown, ["grill-with-docs", "tdd"]);
+  engine.plugins.apply(set, review.digest);
+  assert.deepEqual(engine.installed({ harness: "deepseek" }).map((skill) => skill.name).sort(), shown);
+});
+
+// A profile change reviewed without a recipient must not silently write that recipient's settings.
+test("Agent changes invalidate a profile-only digest across engine instances", (t) => {
+  const { engine, config, dir } = scratch(t);
+  engine.createProfile("Daily");
+  engine.plugins.apply({ operations: [switchPlugin("agent:claude", false)] });
+  const set = { operations: [switchPlugin("profile:Daily", true)] };
+  const checked = engine.plugins.check(set);
+  openEngine(config).plugins.apply({ operations: [switchPlugin("agent:claude", true)] });
+  const before = tree(dir);
+  assert.throws(() => engine.plugins.apply(set, checked.digest), /differs from what was shown/);
+  assert.deepEqual(tree(dir), before);
+});
+
+// An incomplete CLI opt-in must fail before any proposal or link is applied.
+test("Agent review digest cannot be silently dropped on the command line", (t) => {
+  const { dir, home } = scratch(t);
+  const proposal = path.join(dir, "change.json");
+  fs.writeFileSync(proposal, JSON.stringify({ operations: [switchPlugin("agent:pi", false)] }));
+  const before = tree(home);
+  const run = spawnSync(process.execPath, [path.join(root, "src/cli.ts"), "plugins", "apply", proposal, "--digest"], {
+    env: { HOME: dir, USERPROFILE: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0" }, encoding: "utf8",
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /--digest/);
+  assert.deepEqual(tree(home), before);
+});
+
+// Registration runs after the set commits, but only for readers active at both the write and commit.
+test("Agent registration requires a participating editor and a still-enabled reader", (t) => {
+  for (const before of [true, false]) for (const after of [true, false]) {
+    const { engine, config } = scratch(t);
+    addPack(engine, "matt");
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "matt", "tdd");
+    const calls: string[] = [];
+    const client = openEngine({ ...config, registerWithCli: true, runner: {
+      run(command) { calls.push(command); return { code: 0, stdout: "", stderr: "" }; },
+    } });
+    client.plugins.apply({ operations: [switchPlugin("agent:codex", false), switchPlugin("agent:claude", before),
+      switchPlugin("profile:Daily", true), switchPlugin("agent:claude", after)] });
+    assert.equal(calls.includes("claude"), before && after);
+    assert.ok(calls.every((command) => command === "claude"));
+  }
+});
+
+// Off pauses a settings editor without making its input a dependency of other readers.
+test("Agent off skips an unreadable settings destination in ordinary profile and scan work", (t) => {
+  const { engine, config } = scratch(t);
+  const file = path.join(config.homes.claude, "settings.json");
+  fs.mkdirSync(file, { recursive: true });
+  engine.createProfile("Daily");
+  const set = { operations: [switchPlugin("agent:claude", false), switchPlugin("profile:Daily", true)] };
+  assert.deepEqual(engine.plugins.check(set).refusals, []);
+  engine.plugins.apply(set);
+  assert.deepEqual(engine.installed(), []);
+  assert.ok(fs.statSync(file).isDirectory());
+});
+
+// Pausing a reader must preserve its own exclusion, even one originally saved for all readers.
+test("Agent library switches preserve paused exclusions and refuse no-reader actions", (t) => {
+  const { engine } = scratch(t);
+  addPack(engine, "matt");
+  engine.skillSwitch("tdd", false, "matt");
+  engine.plugins.apply({ operations: [switchPlugin("agent:claude", false)] });
+  const paused = () => engine.status().switches.filter((item) => item.harness === "claude").map((item) => item.name);
+  engine.skillSwitch("tdd", true, "matt");
+  assert.deepEqual(paused(), ["tdd"]);
+  engine.allPacksOff();
+  assert.deepEqual(paused(), ["tdd"]);
+  engine.packSwitch("matt", true);
+  assert.deepEqual(paused(), ["tdd"]);
+  engine.plugins.apply({ operations: ["codex", "antigravity", "grok"].map((id) => switchPlugin(`agent:${id}`, false)) });
+  assert.throws(() => engine.skillSwitch("tdd", true, "matt"), /no Agent/);
+  assert.throws(() => engine.packSwitch("matt", true), /no Agent/);
+  assert.throws(() => engine.allPacksOff(), /no Agent/);
+});
+
+// A settings-only reader cannot own a legacy shared quarantine; Undo only rejects new dependencies.
+test("Agent removal leaves ambiguous old quarantines for Restore", (t) => {
+  const { engine, config, home } = scratch(t);
+  const folder = path.join(config.homes.skillRoots.find((r) => r.id === "agents")!.path, "tdd");
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), folder, { recursive: true });
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "kimi", enabled: false });
+  const file = path.join(home, "disabled/manifest.json");
+  const old = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete old[0].harness;
+  fs.writeFileSync(file, JSON.stringify(old));
+  engine.plugins.apply({ operations: [{ op: "remove", id: "agent:codex" }] });
+  assert.equal(fs.existsSync(folder), false);
+  engine.restore();
+  assert.ok(fs.existsSync(path.join(folder, "SKILL.md")));
+});
+
+test("Agent Undo after reactivation accepts the same pre-existing quarantine", (t) => {
+  const { engine, dir } = scratch(t);
+  fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(dir, ".deepseek/skills/tdd"), { recursive: true });
+  engine.plugins.apply(addAgent(agentManifest));
+  const [skill] = engine.installed();
+  engine.toggleInstalledSkill({ packId: skill.packId, relativePath: "tdd", harness: "deepseek", enabled: false });
+  engine.plugins.apply({ operations: [switchPlugin("agent:deepseek", false)] });
+  const before = tree(dir, true);
+  const on = engine.plugins.apply({ operations: [switchPlugin("agent:deepseek", true)] });
+  engine.plugins.undo(on.id);
+  assert.deepEqual(tree(dir, true), before);
+});
+
+// Apply must commit the reviewed folders and skills, even when a later settings step gives another writer time to change them.
+test("Agent changes during Apply roll back the set before registration", (t) => {
+  for (const change of ["folder", "skill"]) {
+    let changed = false;
+    const { engine, home, dir } = scratch(t, { beforeWrite() {
+      if (changed) return;
+      changed = true;
+      if (change === "folder") {
+        fs.renameSync(skills, `${skills}-previous`);
+        fs.mkdirSync(skills);
+      } else fs.cpSync(path.join(fixtures, "matt/skills/tdd"), path.join(skills, "tdd"), { recursive: true });
+    } });
+    const skills = path.join(dir, ".deepseek/skills");
+    fs.mkdirSync(skills, { recursive: true });
+    engine.createProfile("Daily");
+    const set = { operations: [...addAgent(agentManifest).operations, switchPlugin("profile:Daily", true)] };
+    const before = tree(home);
+    const review = engine.plugins.check(set);
+    assert.throws(() => engine.plugins.apply(set, review.digest), /folders or skills changed during Apply/);
+    assert.deepEqual(tree(home), before);
+  }
+});
