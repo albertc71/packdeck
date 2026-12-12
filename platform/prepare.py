@@ -1,57 +1,71 @@
 """Networked staging only. Never execute checkout, dependency or installer code here."""
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
-import tempfile
+import tarfile
 import urllib.request
+
+
+class RegistryOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError('Unexpected registry redirect')
 
 
 def fetch(url, file):
     file.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url, timeout=120) as response, file.open('xb') as out:
+    opener = urllib.request.build_opener(RegistryOnly) if url.startswith('https://registry.npmjs.org/') else urllib.request.build_opener()
+    with opener.open(url, timeout=120) as response, file.open('xb') as out:
         shutil.copyfileobj(response, out)
 
 
 def prepare(root, cache, broad, cli=False):
     cache.mkdir(mode=0o700)
-    node = Path(shutil.which('node')).resolve()
-    npm = node.parent / ('node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else '../lib/node_modules/npm/bin/npm-cli.js')
-    with tempfile.TemporaryDirectory() as scratch:
-        env = {k: os.environ[k] for k in ('SystemRoot', 'ComSpec') if k in os.environ}
-        env.update(HOME=scratch, USERPROFILE=scratch, PATH=str(node.parent), npm_config_cache=str(cache / 'npm'))
-        for folder in ([root] if cli else [root, root / 'desktop']):
-            for name in ('package.json', 'package-lock.json'):
-                shutil.copyfile(folder / name, Path(scratch) / name)
-            lock = json.loads((folder / 'package-lock.json').read_text())
-            for key, item in lock['packages'].items():
-                if item.get('inBundle') and 'resolved' not in item:
-                    continue
-                if key and (not re.fullmatch(r'https://registry\.npmjs\.org/[a-zA-Z0-9@_./+~-]+\.tgz', item.get('resolved', ''))
-                            or not item.get('integrity', '').startswith('sha512-')):
-                    raise ValueError('Only integrity-locked registry tarballs may be staged')
-            subprocess.run([node, npm, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--no-update-notifier'],
-                           cwd=scratch, env=env, check=True, capture_output=True)
-        if cli:
-            (cache / 'ready').touch()
-            return
-        version = lock['packages']['node_modules/electron']['version']
-        if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-            raise ValueError('Expected a stable locked Electron release')
-        target = {'linux': 'linux-x64', 'win32': 'win32-x64', 'darwin': 'darwin-arm64'}[sys.platform]
-        base = f'https://github.com/electron/electron/releases/download/v{version}'
-        name = f'electron-v{version}-{target}.zip'
-        archive = cache / 'electron' / hashlib.sha256(base.encode()).hexdigest() / name
-        fetch(f'{base}/{name}', archive)
-        checks = json.loads((Path(scratch) / 'node_modules/electron/checksums.json').read_text())
-        with archive.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != checks[name]:
-                raise ValueError('Electron archive mismatch')
-        (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
+    archives = {}
+    for folder in ([root] if cli else [root, root / 'desktop']):
+        lock = json.loads((folder / 'package-lock.json').read_text())
+        for key, item in lock['packages'].items():
+            if not key or (item.get('inBundle') and 'resolved' not in item):
+                continue
+            url, integrity = item.get('resolved', ''), item.get('integrity', '')
+            if (not re.fullmatch(r'https://registry\.npmjs\.org/(?:@[\w.~-]+/)?[\w.~-]+/-/[\w.+~-]+\.tgz', url, re.ASCII)
+                    or '..' in url or not re.fullmatch(r'sha512-[A-Za-z0-9+/]{86}==', integrity)):
+                raise ValueError('Only integrity-locked registry tarballs may be staged')
+            digest = base64.b64decode(integrity[7:], validate=True).hex()
+            # npm reads locked tarballs by digest from cacache. Never resolve a proposed graph online.
+            file = cache / 'npm/_cacache/content-v2/sha512' / digest[:2] / digest[2:4] / digest[4:]
+            archives[file] = (url, digest)
+            if key == 'node_modules/electron' and folder != root:
+                electron = file
+    for file, (url, digest) in archives.items():
+        fetch(url, file)
+        with file.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha512').hexdigest() != digest:
+                raise ValueError('Registry archive mismatch')
+    if cli:
+        (cache / 'ready').touch()
+        return
+    version = lock['packages']['node_modules/electron']['version']
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise ValueError('Expected a stable locked Electron release')
+    target = {'linux': 'linux-x64', 'win32': 'win32-x64', 'darwin': 'darwin-arm64'}[sys.platform]
+    base = f'https://github.com/electron/electron/releases/download/v{version}'
+    name = f'electron-v{version}-{target}.zip'
+    archive = cache / 'electron' / hashlib.sha256(base.encode()).hexdigest() / name
+    fetch(f'{base}/{name}', archive)
+    with tarfile.open(electron, 'r:gz') as package:
+        member = package.getmember('package/checksums.json')
+        if not member.isfile():
+            raise ValueError('Expected packaged Electron checksums')
+        checks = json.load(package.extractfile(member))
+    with archive.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != checks[name]:
+            raise ValueError('Electron archive mismatch')
+    (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
     if broad:
         # The locked builder verifies these archives against its own checksums before extraction.
         tools = [('7zip@1.0.0', '7zip-' + target.replace('win32', 'win') + '.tar.gz')]

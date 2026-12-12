@@ -68,7 +68,9 @@ def command(work, node, kind, mode):
                  '--symlink', '../lib/node_modules/npm/bin/npm-cli.js', '/opt/node/bin/npm'])
     (work / 'passwd').write_text(f'trial:x:{os.getuid()}:{os.getgid()}:trial:/trial/home:/bin/sh\n')
     (work / 'hosts').write_text('127.0.0.1 localhost trial\n::1 localhost\n')
-    for name in ('passwd', 'hosts'):
+    # No local resolver fallback: a missed hosts entry must register a route miss in this disconnected namespace.
+    (work / 'resolv.conf').write_text('nameserver 192.0.2.53\noptions attempts:1 timeout:1\n')
+    for name in ('passwd', 'hosts', 'resolv.conf'):
         args.extend(['--ro-bind', str(work / name), '/etc/' + name])
     for key, value in {'HOME': '/trial/home', 'PATH': '/opt/node/bin:/usr/bin', 'LANG': 'C.UTF-8',
                        'SHELL': '/bin/sh', 'TMPDIR': '/tmp', 'USER': 'trial', 'XDG_CACHE_HOME': '/trial/cache',

@@ -26,6 +26,7 @@ export function report(text, suite, exe) {
   const passed = count('pass');
   const skipped = count('skipped');
   assert.ok(passed > 0 && passed + skipped === count('tests'));
+  if (suite === 'guards') assert.equal(skipped, 0, 'skipped safety checks');
   const reasons = {};
   for (const line of text.split(/\r?\n/)) {
     const match = line.match(/^\s*ok \d+ - (.+?) # SKIP(?: (.*))?$/);
