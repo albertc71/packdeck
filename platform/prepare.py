@@ -60,7 +60,7 @@ def worker(root, cache):
         '[source.crates-io]\nreplace-with = "locked"\n[source.locked]\ndirectory = "/trial/cache/cargo/vendor"\n')
 
 
-def prepare(root, cache, broad, cli=False):
+def prepare(root, cache, broad, cli=False, *, source_worker=False):
     cache.mkdir(mode=0o700)
     archives = {}
     for folder in ([root] if cli else [root, root / 'desktop']):
@@ -103,9 +103,9 @@ def prepare(root, cache, broad, cli=False):
         if hashlib.file_digest(stream, 'sha256').hexdigest() != checks[name]:
             raise ValueError('Electron archive mismatch')
     (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
+    if (broad or source_worker) and sys.platform == 'linux':
+        worker(root, cache)
     if broad:
-        if sys.platform == 'linux':
-            worker(root, cache)
         # The locked builder verifies these archives against its own checksums before extraction.
         tools = [('7zip@1.0.0', '7zip-' + target.replace('win32', 'win') + '.tar.gz')]
         if sys.platform == 'linux':

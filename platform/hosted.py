@@ -46,14 +46,16 @@ def main(out):
             blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
             (inputs / file).write_bytes(blob)
         broad = mode in ('broad', 'unpacked')
-        if broad:
+        if broad or mode == 'full':
             (inputs / 'runner').mkdir()
             (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
-        prepare(inputs, cache, broad, mode == 'cli')
+        prepare(inputs, cache, broad, mode == 'cli', source_worker=mode == 'full')
         result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode], capture_output=True, text=True)
         for line in result.stdout.splitlines():
             if line.startswith('CHECK '):
-                print('    ' + checked(line), file=out)
+                record = checked(line)
+                print(record, flush=True)
+                print('    ' + record, file=out)
         result.check_returncode()
 
 
@@ -62,5 +64,6 @@ if __name__ == '__main__':
         try:
             main(summary)
         except Exception as error:
+            print('Failed or blocked:', type(error).__name__)
             print('Failed or blocked:', type(error).__name__, file=summary)
             sys.exit(1)
