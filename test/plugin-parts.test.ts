@@ -7865,6 +7865,47 @@ test("a rebuild refused after it replaced a generated plugin keeps that plugin o
   assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
 });
 
+// Intent: "leave outside folders alone" (docs/plugins.md, Recovery): the folder recovery checked as Packdeck's is the one it
+// rebuilds. A folder with the same bytes put in its place after the check is somebody else's, so it is kept and the rebuild is refused.
+test("a rebuild after a recovery leaves a same-bytes folder that took the checked plugin's place", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  block.ledger = false;
+  const mkdtemp = fs.mkdtempSync;
+  let swapped = false;
+  t.mock.method(fs, "mkdtempSync", (prefix: string, ...rest: unknown[]) => {
+    const made = (mkdtemp as (...all: unknown[]) => string)(prefix, ...rest);
+    if (!swapped && path.basename(prefix) === ".publish-" && fs.existsSync(plugin)) {
+      swapped = true;
+      const same = `${plugin}.copy`;
+      fs.cpSync(plugin, same, { recursive: true });
+      fs.rmSync(plugin, { recursive: true });
+      rename(same, plugin);
+    }
+    return made;
+  });
+  assert.throws(() => engine.createProfile("Other"), /no longer the folder that was checked|changed|could not/);
+  t.mock.restoreAll();
+  assert.ok(swapped, "the folder was swapped after it was checked");
+  assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")), "the same-bytes folder was not replaced");
+  assert.ok(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), "the rebuild stays owed");
+});
+
 // Intent: Packdeck rebuilds a plugin it withheld only into the empty slot it left; a folder that took the slot meanwhile, even
 // one holding a part, is somebody else's and stays as it is, with the retry saying so.
 test("the rebuild leaves a folder that took a withheld plugin's place alone", (t) => {

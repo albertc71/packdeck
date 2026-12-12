@@ -143,7 +143,9 @@ function backupOf(home: string, file: string): string {
 
 // The intent is durable before the destination can change. Directories are parked by rename, so losing the process
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; retain?: string; returnSource?: boolean; confirm?: () => void } = {}): void {
+export const writeNode = node;
+
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void } = {}): void {
   if (!current) {
     options.confirm?.();
     if (source === undefined) removeTree(file, true);
@@ -180,6 +182,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   checkWriteRoute(backup);
   if (stat(backup)) throw new Error(`the recovery location for ${file} is occupied`);
   const oldNode = node(file);
+  // A folder checked as Packdeck's is replaced only while it is still that folder, not one with the same bytes.
+  if (options.expectedNode !== undefined && oldNode !== options.expectedNode) throw new Error(`${file} is no longer the folder that was checked`);
   const nextNode = source === undefined ? null : node(source);
   if (old !== ABSENT && !parked) {
     fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
