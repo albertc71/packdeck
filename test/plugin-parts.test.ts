@@ -8172,3 +8172,65 @@ test("a desktop request that ran a recovery leaves its notice to the notes reque
   assert.match(said[0], /interrupted plugin write.*someone-elses/);
   assert.deepEqual(handlers["packdeck.recoveryNotes"](), []);
 });
+
+function savedTree(homes: ReturnType<typeof defaultHomes>) {
+  const history = path.join(homes.packdeck, "plugin-history");
+  const set = fs.readdirSync(history).find((name) => name.startsWith("set-"))!;
+  return path.join(history, set, "before", "generated");
+}
+
+// Intent: "preserve outside files": a folder already sitting where the strip would keep what it takes out is not reused or
+// deleted by the recovery.
+test("recovery of a whole generated tree leaves a folder that occupies the strip's storage alone", (t) => {
+  const { homes, engine, id, block, pending } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const aside = `${savedTree(homes)}.strip`;
+  fs.mkdirSync(aside);
+  fs.writeFileSync(path.join(aside, "mine.txt"), "not Packdeck's\n");
+  assert.throws(() => engine.createProfile("Other"), /./);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(path.join(aside, "mine.txt"), "utf8"), "not Packdeck's\n");
+  assert.ok(fs.existsSync(pending), "the record is kept");
+});
+
+// Intent: the same rule when the same outside edit is in both the live and the saved tree: the live copy is not discarded
+// before the saved one is verified, and a retry after the saved copy is repaired still keeps the edit.
+test("recovery of a whole generated tree keeps the live tree when the saved copy fails its check, and again on retry", (t) => {
+  const { homes, engine, id, generated, block, pending } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const live = path.join(generated, "marketplace", "mine.txt");
+  const saved = path.join(savedTree(homes), "marketplace", "mine.txt");
+  fs.writeFileSync(live, "mine\n");
+  fs.writeFileSync(saved, "mine\n");
+  assert.throws(() => engine.createProfile("Other"), /./);
+  const kept = () => fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(fs.readdirSync(homes.packdeck).filter((name) => name.endsWith(".discard")).length, 0, "nothing is moved to be deleted");
+  assert.equal(kept().length, 1, "the live copy is kept beside the folder");
+  fs.rmSync(saved);
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(kept().length, 1);
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, kept()[0]!, "marketplace", "mine.txt"), "utf8"), "mine\n");
+});
+
+// Intent: the kept location is said even when the recovery then refuses ("report the kept location").
+test("a recovery that kept a live tree and then refused still says where it kept it", (t) => {
+  const { homes, engine, id, generated, block } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  fs.writeFileSync(path.join(generated, "marketplace", "mine.txt"), "mine\n");
+  const edited = path.join(savedTree(homes), "marketplace", "edited-by-hand.txt");
+  fs.writeFileSync(edited, "mine too\n");
+  let said = "";
+  assert.throws(() => engine.createProfile("Other"), (error: Error) => ((said = error.message), true));
+  t.mock.restoreAll();
+  const kept = fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".plugin-kept-"));
+  assert.equal(kept.length, 1);
+  assert.ok(said.includes(kept[0]!), said);
+});

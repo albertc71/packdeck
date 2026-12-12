@@ -52,7 +52,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }> }; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -486,7 +486,13 @@ function stripSavedPlugins(step: Step, plugins: string, pending: Pending, owns: 
     if (!stat(place)) continue;
     const slot = step.strip.slots[name]!;
     if (writeDigest(place) !== slot.digest || node(place) !== slot.node) throw new Error(`the saved plugin ${name} is not the folder that was recorded; it was kept`);
-    fs.mkdirSync(aside, { recursive: true });
+    // The storage is a folder this recovery made and recorded; one that was already there, or was replaced, is never used or removed.
+    if (step.strip.aside === undefined) {
+      if (stat(aside)) throw new Error(`the recovery location for the saved plugins of ${step.file} is occupied`);
+      fs.mkdirSync(aside);
+      step.strip.aside = node(aside);
+      record();
+    } else if (node(aside) !== step.strip.aside) throw new Error(`the recovery location for the saved plugins of ${step.file} is not the folder that was recorded`);
     if (stat(path.join(aside, name))) throw new Error(`the recovery location for the saved plugin ${name} is occupied`);
     fs.renameSync(place, path.join(aside, name));
   }
@@ -504,6 +510,8 @@ function onlyPublishedDiffers(step: Step, plugins: string, owns: ((folder: strin
   const where = relative.split(path.sep);
   const live = readTree(step.file);
   const saved = readTree(step.backup);
+  // The saved tree stands in for what the set saved only once it matches the journal; otherwise the live tree is kept.
+  if (treeDigest(saved) !== step.old) return false;
   const slots = subtree(live, where);
   if (!(slots instanceof Map)) return false;
   const names = [...slots.keys()].filter((name) => owns(path.join(step.file, relative, name), name, step.file));
@@ -545,6 +553,27 @@ function withholdWhole(step: Step, pending: Pending, record: () => void, plugins
   fs.renameSync(step.file, retired);
 }
 
+// Removes only what the strip moved into the storage it recorded, then the storage itself if nothing else is in it; an entry or
+// folder Packdeck cannot vouch for stays where it is.
+// Said when the tree is set aside, so a recovery that then refuses still tells where the files are.
+const announced = new Set<string>();
+function announceKept(step: Step): void {
+  if (!step.kept || announced.has(step.kept)) return;
+  announced.add(step.kept);
+  const home = fs.realpathSync.native(path.dirname(step.file));
+  recoveryNotes.set(home, [...(recoveryNotes.get(home) ?? []), `It kept ${step.kept}, which holds files Packdeck did not write, and left it alone.`]);
+}
+
+function retireStrip(step: Step): void {
+  const aside = `${step.backup}.strip`;
+  if (!step.strip || !step.strip.aside || !stat(aside) || node(aside) !== step.strip.aside) return;
+  for (const name of step.strip.names) {
+    const place = path.join(aside, name);
+    if (stat(place)) removeTree(place, true);
+  }
+  if (fs.readdirSync(aside).length === 0) fs.rmdirSync(aside);
+}
+
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
   const kept = hold ? refreshers.get(home) : undefined;
   const managed = kept?.managed;
@@ -574,6 +603,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
       pending.refresh = true;
       record();
       withholdWhole(step, pending, record, kept!.plugins, kept!.owns);
+      announceKept(step);
       // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
       if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, record);
       restore(step, record);
@@ -595,7 +625,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     } else if (pending.phase === "writing") restore(step, record);
     if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
     if (step.phase === "restoring" && !step.kept) dispose(step, "discard", record);
-    if (stat(`${step.backup}.strip`)) removeTree(`${step.backup}.strip`, true);
+    retireStrip(step);
     pending.steps.pop();
     save(home, pending);
   }
@@ -645,7 +675,6 @@ export function recoverPluginWrites(home: string): boolean {
   if (!refresh) {
     rebindHistory(home, pending);
     fs.unlinkSync(file);
-    if (pending.keptAside?.length) recoveryNotes.set(home, [...(recoveryNotes.get(home) ?? []), ...pending.keptAside.map((place) => `It kept ${place}, which holds files Packdeck did not write, and left it alone.`)]);
     return false;
   }
   pending.phase = "writing";
@@ -684,7 +713,6 @@ export function recoverPluginWrites(home: string): boolean {
   } catch (error) {
     notes.push(`Packdeck could not finish a native step after rebuilding plugins: ${String(error)}`);
   }
-  for (const place of pending.keptAside ?? []) notes.push(`It kept ${place}, which holds files Packdeck did not write, and left it alone.`);
   // Said only once recovery has finished, so a refused or interrupted one never reports itself as done.
   if (notes.length > 0) recoveryNotes.set(home, [...(recoveryNotes.get(home) ?? []), ...notes]);
   return true;
