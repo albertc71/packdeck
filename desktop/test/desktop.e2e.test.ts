@@ -670,6 +670,9 @@ test("with a short inherited PATH the app finds git and agent commands through t
   const { page } = await launch(root, env);
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  // The clone used the login shell's logging git, so the agent commands come from the same PATH; without it, switching
+  // Daily on below would start the agents installed in /usr/bin.
+  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   await tab(page, "Profiles");
   await page.getByRole("button", { name: "Create first profile" }).click();
   await page.getByLabel("New profile name").fill("Daily");
@@ -693,7 +696,6 @@ test("with a short inherited PATH the app finds git and agent commands through t
     "Grok Build: start a new session",
   ]);
   assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
-  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
   assert.match(agents, /^claude plugin marketplace add /m);
   assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
