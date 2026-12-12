@@ -35,7 +35,7 @@ import {
   type HarnessId,
   type HarnessSkillState,
 } from "./model"
-import { useDescription, usePanel } from "./panel-state"
+import { useDescription, usePanel, viewOn } from "./panel-state"
 import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import { LIBRARY_AGENTS, type Holder } from "./skill-switches"
@@ -108,11 +108,11 @@ export function Skills() {
               <LibraryIcon />
             </EmptyMedia>
             <EmptyTitle className="text-[15px] font-semibold">No skills found</EmptyTitle>
-            <EmptyDescription>Scan your agent skill folders, add a custom folder in Settings, or add a pack from GitHub or a local folder.</EmptyDescription>
+            <EmptyDescription>{viewOn(state.data, "studio") ? "Scan your agent skill folders, add a custom folder in Settings, or add a pack from GitHub or a local folder." : "Scan your agent skill folders, or switch AI Studio on in Plugins to add a pack."}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row flex-wrap justify-center">
             <Button variant="brand" disabled={busy} onClick={actions.scan}>Re-scan</Button>
-            <Button variant="outline" disabled={busy} onClick={actions.startAdd}>Add pack</Button>
+            {viewOn(state.data, "studio") ? <Button variant="outline" disabled={busy} onClick={actions.startAdd}>Add pack</Button> : null}
           </EmptyContent>
         </Empty>
       </div>

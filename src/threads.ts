@@ -12,7 +12,7 @@ export type ThreadKind = "build" | "import" | "mix";
 export type ThreadMessage =
   // ask is what the request was made with, so a Send can render it again for its sha256; sendable names the agents
   // a Send may take it to. A request kept before Send existed has neither and is copied only.
-  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]; ask?: RequestAsk; sendable?: string[] }
+  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]; ask?: RequestAsk; sendable?: string[] }
   | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
   // route is set on the event that notes a Send whose reply was checked: the route it went through.
   | { role: "event"; at: number; text: string; route?: string };

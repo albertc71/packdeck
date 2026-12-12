@@ -3,7 +3,7 @@ import path from "node:path";
 import { reachedThroughLink, skillLinkName } from "./paths.ts";
 import type { Compatibility, PartKind } from "./compatibility.ts";
 import { readFrontMatter, SKILL_MD_BYTES, type FrontMatterField } from "./front-matter.ts";
-import { getPrompt } from "./prompts.ts";
+import { getPrompt, type PromptCopies } from "./prompts.ts";
 import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
 
@@ -1157,8 +1157,8 @@ export const AI_FINDINGS_LIMIT = 1000;
 
 // AI review only ever adds advisory findings: it cannot touch, remove or downgrade built-in ones, and never changes blocked.
 // Every caller's reply passes the same byte cap here, whether it arrives as text, bytes or a parsed object.
-export function attachReview(report: CheckReport, review: "security" | "compatibility", reply: unknown): CheckReport {
-  const prompt = getPrompt(review === "security" ? "security-review" : "compatibility-review");
+export function attachReview(report: CheckReport, review: "security" | "compatibility", reply: unknown, copies: PromptCopies = {}): CheckReport {
+  const prompt = getPrompt(review === "security" ? "security-review" : "compatibility-review", copies);
   const value = reviewReply(reply);
   const parsed = review === "security" ? { ...parseSecurityReply(value, prompt.version), agents: null } : parseCompatibilityReply(value, prompt.version);
   const aiFindings = [...report.aiFindings, ...parsed.findings];

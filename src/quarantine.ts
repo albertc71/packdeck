@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, skillRootMeta } from "./paths.ts";
+import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles } from "./skills.ts";
 import { loadQuarantine, PackdeckError, saveQuarantine } from "./store.ts";
@@ -101,23 +102,56 @@ export function quarantineSkill(
   return entry;
 }
 
-export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[]): void {
+export function checkQuarantineRestore(entry: QuarantineEntry, allowRoots: string[], checkedSet = true): { destination: string; stamp: string; copy: string } {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }
-  fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
-  if (entry.isSymlink) {
-    if (!entry.symlinkTarget) {
-      throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
+  if (entry.isSymlink && !entry.symlinkTarget) {
+    throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
+  }
+  if (checkedSet) checkWriteRoute(entry.originalPath);
+  let copy = "-";
+  if (!entry.isSymlink) {
+    if (checkedSet) checkWriteRoute(entry.quarantinePath);
+    if (!fs.existsSync(entry.quarantinePath)) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
+    if (checkedSet) {
+      if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`);
+      copy = writeDigest(entry.quarantinePath);
+      if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
     }
-    fs.symlinkSync(entry.symlinkTarget, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
+  }
+  const destination = path.resolve(entry.originalPath);
+  const stamp = JSON.stringify([entry.id, destination, entry.quarantinePath, entry.isSymlink, entry.symlinkTarget, entry.sha256, copy]);
+  return { destination, stamp, copy };
+}
+
+export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string): void {
+  const journaled = pluginWriteActive();
+  const { stamp, copy } = checkQuarantineRestore(entry, allowRoots, journaled);
+  if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
+  ensurePluginDirectory(path.dirname(entry.originalPath));
+  if (pluginWriteActive()) {
+    const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
+    try {
+      if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
+      else {
+        checkWriteRoute(entry.quarantinePath);
+        fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
+      }
+      if (checkQuarantineRestore(entry, allowRoots).stamp !== stamp || (!entry.isSymlink && writeDigest(staged) !== copy)) {
+        throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
+      }
+      replacePluginPath(entry.originalPath, staged, { expected: "-" });
+      if (!entry.isSymlink) replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
+    } finally {
+      removeTree(staged, true);
+    }
+  } else if (entry.isSymlink) {
+    fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
   } else {
-    if (!fs.existsSync(entry.quarantinePath)) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
-    }
     try {
       fs.renameSync(entry.quarantinePath, entry.originalPath);
     } catch (error) {
@@ -133,7 +167,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   }
   const remaining = loadQuarantine(home).filter((item) => item.id !== entry.id);
   saveQuarantine(home, remaining);
-  pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
+  if (!pluginWriteActive()) pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 
 export function restoreAllQuarantined(

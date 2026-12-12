@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { validateBuild } from "../src/build-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { finishRequest } from "../src/draft-requests.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -75,6 +76,20 @@ function snapshot(folder: string): Record<string, string> {
 
 type Build = { id: string; rounds: number; preview: null | { checks: { blocked: boolean; findings: { rule: string; file: string | null; blocking: boolean }[] } } };
 type Request = { prompt: { id: string; version: number; text: string }; shared: { path: string }[]; omitted: { path: string; reason: string }[] };
+
+// Intent: the review of the plugin list: a saved pack names the prompt version its reply was asked with.
+test("a pack built from a Send names the prompt copy the request showed, not the version staged earlier", (t) => {
+  const { env, engine } = workspace(t);
+  const draft = engine.stageBuild("A skill that writes release notes from the git log", ["codex"], "skill") as { id: string };
+  const built = getPrompt("build-skill");
+  engine.plugins.apply({ operations: [{ op: "set", id: "prompt:build-skill", key: "text", value: `${built.text}\nKeep it short.` }] });
+  const request = engine.draftRequest(draft.id) as Request;
+  assert.equal(request.prompt.version, built.version + 1);
+  const send = { route: "codex", model: "m", prompt: { id: "send", version: 1, sha256: "0" }, request: { prompt: { id: request.prompt.id, version: request.prompt.version }, sha256: request.sha256 }, replySha256: "0", usage: null, sentAt: 0 };
+  validateBuild(env.PACKDECK_HOME!, draft.id, JSON.stringify(RELEASE_NOTES), send);
+  const pack = engine.confirmDraft(draft.id) as { builtWithAi: { promptVersion: number } };
+  assert.equal(pack.builtWithAi.promptVersion, built.version + 1);
+});
 
 test("a build draft returns its whole build prompt, saves the checked reply and confirms an off pack built with AI", (t) => {
   const { env, engine } = workspace(t);

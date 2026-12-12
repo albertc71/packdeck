@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { newCommandRecord } from "../src/command-records.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { CommandStillRunning } from "../src/store.ts";
+import { CommandStillRunning, loadState } from "../src/store.ts";
 import type { CommandResult } from "../src/types.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
@@ -71,6 +72,168 @@ test("Codex profile switching installs active profiles and restores only Packdec
 
   engine.on("Daily mix");
   assert.deepEqual(commands, [["plugin", "add", "pd-daily-mix@packdeck"]]);
+});
+
+// Undo leaves verified native installs for Restore, without making an older plugin set impossible to undo.
+test("consecutive plugin Undos leave the verified native installs and their settings backup for Restore", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  for (const [name, skill] of [["Daily mix", "tdd"], ["Matt Pocock", "grill-with-docs"]]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id, skill);
+  }
+  for (const name of ["Daily mix", "Matt Pocock"]) engine.plugins.apply({ operations: [{ op: "switch", id: `profile:${name}`, enabled: true }] });
+  engine.plugins.undo();
+  engine.plugins.undo();
+  assert.equal(engine.plugins.history().sets.length, 0);
+  assert.ok(engine.status().profiles.every((profile) => !profile.on));
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+  const journal = path.join(homes.packdeck, "state.json");
+  assert.ok(fs.existsSync(journal), "the verified native installs still have an ownership journal");
+  const state = JSON.parse(fs.readFileSync(journal, "utf8")) as { files: Record<string, { backup?: string; codexInstalls?: string[] }> };
+  const book = Object.values(state.files).find((item) => item.codexInstalls?.includes("pd-daily-mix@packdeck"));
+  assert.ok(book?.backup && fs.existsSync(book.backup), "the ownership journal still has its backup");
+  assert.equal(fs.readFileSync(book.backup, "utf8"), baseline);
+  commands.length = 0;
+  engine.restore();
+  assert.deepEqual(commands.map((args) => args.join(" ")).sort(), ["plugin remove pd-daily-mix@packdeck", "plugin remove pd-matt-pocock@packdeck"]);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+});
+
+// A whole-set refusal cannot leave a native install that the reversible transaction cannot recover.
+test("a failure saving History leaves native registration unstarted", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.basename(String(to)) === "plugin-history.json") throw new Error("could not commit History");
+    return rename(from, to);
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] }), /could not commit History/);
+  assert.deepEqual(commands, []);
+  assert.equal(engine.plugins.history().sets.length, 0);
+  assert.equal(engine.status().profiles[0].on, false);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+  assert.ok(!fs.existsSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix")));
+});
+
+// The agent can write settings as it installs. Those bytes are not part of Apply's reversible replacements.
+test("a post-commit native install remains owned even when a later command stops and changes settings", (t) => {
+  const line = 'model_reasoning_effort = "high"\n';
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add" || args[2] !== "pd-matt-pocock@packdeck") return undefined;
+    fs.writeFileSync(context.config, line + fs.readFileSync(context.config, "utf8"));
+    throw new Error("second registration stopped");
+  });
+  const { homes, config, commands, engine } = context;
+  const pack = engine.add(path.join(fixtures, "matt"));
+  for (const [name, skill] of [["Daily mix", "tdd"], ["Matt Pocock", "grill-with-docs"]]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack.id, skill);
+  }
+  const result = engine.plugins.apply({ operations: [
+    { op: "switch", id: "profile:Daily mix", enabled: true },
+    { op: "switch", id: "profile:Matt Pocock", enabled: true },
+  ] });
+  assert.ok(result.effects.some((effect) => /Apply committed.*second registration stopped/.test(effect)), result.effects.join("\n"));
+  assert.equal(engine.plugins.history().sets[0].id, result.id);
+  assert.ok(engine.status().profiles.every(({ on }) => on));
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
+  assert.ok(fs.existsSync(cache));
+  const edited = fs.readFileSync(config);
+  assert.throws(() => engine.plugins.undo(result.id), /config\.toml changed after this set/);
+  assert.deepEqual(fs.readFileSync(config), edited);
+  commands.length = 0;
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", "pd-daily-mix@packdeck"]]);
+  assert.ok(!fs.existsSync(cache));
+  assert.ok(fs.readFileSync(config, "utf8").includes(line.trimEnd()));
+});
+
+// The existing stopped-command rule applies to Undo before it reads or writes agent state.
+test("Undo waits until a native command is confirmed stopped", (t) => {
+  const context = withEngine(t, (args) => {
+    if (args[1] !== "add") return undefined;
+    const record = newCommandRecord(context.homes.packdeck);
+    const claimed = `${record}-claimed`;
+    fs.renameSync(record, claimed);
+    fs.writeFileSync(path.join(claimed, process.platform === "win32" ? "job" : "group"), "");
+    throw new CommandStillRunning("codex", context.homes.codex);
+  });
+  const { homes, config, baseline, engine } = context;
+  engine.createProfile("Daily mix");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] });
+  assert.ok(set.effects.some((line) => line.includes("could not confirm")));
+  const bytes = fs.readFileSync(config);
+  assert.throws(() => engine.plugins.undo(set.id), /agent command.*may still be running/);
+  assert.equal(engine.plugins.history().sets[0].id, set.id);
+  assert.deepEqual(fs.readFileSync(config), bytes);
+  const records = path.join(homes.packdeck, "commands");
+  const claimed = path.join(records, fs.readdirSync(records)[0]);
+  fs.unlinkSync(path.join(claimed, process.platform === "win32" ? "job" : "group"));
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+});
+
+// A temporarily unreadable cache is not evidence that a previously verified install is gone.
+test("Undo keeps a verified Codex install and its backup while the cache cannot be read", (t) => {
+  const { homes, config, baseline, commands, engine } = withEngine(t);
+  const pack = engine.add(path.join(fixtures, "matt"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id, "tdd");
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: true }] });
+  const id = "pd-daily-mix@packdeck";
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix");
+  const book = () => Object.values(loadState(homes.packdeck).files).find((item) => item.codexInstalls?.includes(id));
+  const verified = book();
+  assert.ok(verified?.backup && verified.codexCopies?.[id]);
+  const list = fs.readdirSync;
+  const unavailable = t.mock.method(fs, "readdirSync", (file: fs.PathLike, options: Parameters<typeof fs.readdirSync>[1]) => {
+    if (file === cache) throw Object.assign(new Error("the cache is unavailable"), { code: "EACCES" });
+    return list(file, options);
+  });
+  commands.length = 0;
+  engine.plugins.undo(set.id);
+  const retained = book();
+  assert.deepEqual(retained?.codexCopies, verified.codexCopies);
+  assert.equal(retained?.backup, verified.backup);
+  assert.equal(fs.readFileSync(verified.backup, "utf8"), baseline);
+  assert.deepEqual(commands, []);
+  unavailable.mock.restore();
+  engine.restore();
+  assert.deepEqual(commands, [["plugin", "remove", id]]);
+  assert.ok(!fs.existsSync(cache));
+  assert.equal(fs.readFileSync(config, "utf8"), baseline);
+});
+
+// The mixed-set decision does not permit Undo to re-enable a native copy left stale by a failed refresh.
+test("mixed Undo restores the profile but leaves a stale cached Codex plugin disabled", (t) => {
+  let refresh = true;
+  const { homes, config, engine } = withEngine(t, (args) => args[1] === "add" && !refresh ? { code: 1, stdout: "", stderr: "could not refresh the cached plugin" } : undefined);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily mix");
+  engine.addToProfile("Daily mix", pack.id);
+  engine.on("Daily mix");
+  const hook = engine.parts().find((part) => "hash" in part && part.label === "hook on PostToolUse matching Edit|Write");
+  assert.ok(hook && "hash" in hook);
+  engine.allowPart(hook.id, hook.hash);
+  const cachedHook = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily-mix", "0.0.0", "hooks", "codex-hooks.json");
+  const stale = fs.readFileSync(cachedHook);
+  refresh = false;
+  engine.denyPart(hook.id);
+  engine.plugins.apply({ operations: [
+    { op: "switch", id: "profile:Daily mix", enabled: false },
+    { op: "remove-member", profile: "profile:Daily mix", pack: `pack:${pack.id}` },
+    { op: "remove", id: `pack:${pack.id}` },
+  ] });
+  const result = engine.plugins.undo();
+  assert.deepEqual(engine.status().profiles.map(({ on, members }) => [on, members[0]?.packId]), [[true, pack.id]]);
+  assert.match(fs.readFileSync(config, "utf8"), /\[plugins\."pd-daily-mix@packdeck"\]\r?\nenabled = false/);
+  assert.deepEqual(fs.readFileSync(cachedHook), stale);
+  assert.ok(!fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily-mix", "hooks", "codex-hooks.json")));
+  assert.ok(result.effects.some((notice) => /Codex: left pd-daily-mix off/.test(notice)));
 });
 
 // A codex command that may still be running can write config.toml at any moment, so a failed restore must not
@@ -426,6 +589,12 @@ test("Codex profile switching refuses a same-name install not owned by this Pack
   fs.mkdirSync(cache, { recursive: true });
   fs.copyFileSync(path.join(fixtures, "matt", "plugin.json"), path.join(cache, "plugin.json"));
   engine.createProfile("Daily mix");
+  const set = { operations: [{ op: "add", id: "profile:Earlier" }, { op: "switch", id: "profile:Daily mix", enabled: true }] };
+  const check = engine.plugins.check(set);
+  assert.deepEqual(check.refusals.map(({ n }) => n), [2]);
+  assert.match(check.refusals[0].text, /this Packdeck library cannot verify it installed that copy/);
+  assert.throws(() => engine.plugins.apply(set), /the set is refused and nothing changed.*cannot verify/);
+  assert.deepEqual(engine.status().profiles.map(({ name }) => name), ["Daily mix"]);
   assert.throws(
     () => engine.on("Daily mix"),
     (error: Error) =>

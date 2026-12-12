@@ -11,7 +11,8 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { CommandPalette } from "./command-palette"
 import { request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel } from "./panel-state"
+import { PanelProvider, usePanel, shownView } from "./panel-state"
+import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
 import { Reader } from "./reader"
 import { Settings } from "./settings"
@@ -91,6 +92,7 @@ function ConfirmOff() {
 function Panel() {
   const { state } = usePanel()
   const narrow = useNarrow()
+  const shown = shownView(state)
   return (
     <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />
@@ -102,7 +104,7 @@ function Panel() {
         <main id="content" className="flex min-h-0 flex-1 border-t">
           {state.busy && !state.data ? (
             <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-          ) : state.view === "profiles" ? <Profiles /> : state.view === "skills" ? <Skills /> : state.view === "studio" ? <Studio /> : <Settings />}
+          ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
         </main>
         <Reader />
         <CommandPalette />

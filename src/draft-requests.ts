@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { CheckReport } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
+import { pluginEffects } from "./plugins.ts";
 import { renderPrompt, type PromptId } from "./prompts.ts";
 import { FILES_REPLY_LIMITS } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
@@ -1348,7 +1349,7 @@ export function finishRequest(
   // fence is broken without changing the files a fix reply hands back.
   const json = (value: string) => JSON.stringify(leaves(JSON.parse(value)), null, 2).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
   const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? json(value) : local(value)]));
-  const rendered = renderPrompt(promptId, placed);
+  const rendered = renderPrompt(promptId, placed, pluginEffects(home).prompts);
   const clean = (value: string) => safePathLabel(home, value, folders);
   const text = visible(rendered.text);
   // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that

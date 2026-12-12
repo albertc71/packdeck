@@ -90,6 +90,7 @@ export interface JournalEntry {
   pointer: string;
   before: string;
   wrote?: string;
+  undoHeld?: true;
 }
 
 export interface FileJournal {

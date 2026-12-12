@@ -263,6 +263,34 @@ test("a build Send posts exactly the shown build request, validates the reply as
   assert.equal((engine.confirmDraft(build.id) as { builtWithAi: { rounds: number } }).builtWithAi.rounds, 1);
 });
 
+// Send returns the same warning display as a pasted reply, including the nested Build preview.
+test("Send hides a muted draft warning in the build reply and review result", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const file = RELEASE_NOTES.files[0];
+  let reply = JSON.stringify({ ...RELEASE_NOTES, files: [{ ...file, text: `${file.text}\nCheck the release page with \`curl https://example.com/releases\`.\n` }] });
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": replying(() => reply) });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "warning:network-command", enabled: false }] });
+  const build = engine.stageBuild("Write release notes that link to the release page", ["codex"], "skill");
+  const shown = engine.draftRequest(build.id) as DraftRequest;
+  const result = await engine.send(build.id, { agent: "codex", sha256: shown.sha256 });
+  const showsCommand = (report: { findings: { rule: string }[] }) => report.findings.some(({ rule }) => rule === "network-command");
+  assert.ok("draft" in result && result.draft && "preview" in result.draft && result.draft.preview?.checks);
+  assert.equal(showsCommand(result.draft.preview.checks), false);
+  const stored = () => JSON.parse(fs.readFileSync(path.join(homes.packdeck, "drafts", build.id, "draft.json"), "utf8"));
+  assert.ok(showsCommand(stored().preview.checks));
+
+  reply = JSON.stringify({ findings: [{ file: file.path, line: 8, severity: "warning", rule: "unpinned-tool", message: "Name the oldest supported git version." }] });
+  const security = engine.draftRequest(build.id, undefined, { review: "security" }) as DraftRequest;
+  const reviewed = await engine.send(build.id, { agent: "codex", sha256: security.sha256, review: "security" });
+  assert.ok("check" in reviewed && reviewed.check);
+  assert.equal(showsCommand(reviewed.check), false);
+  assert.equal(reviewed.check.aiFindings[0].rule, "unpinned-tool");
+  assert.ok(showsCommand(stored().preview.checks));
+});
+
 test("a fix Send posts the shown fix request, and its reply replaces the skill files as a pasted fix reply does", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const reply = JSON.stringify({ fix: true, name: "release-notes", description: "Writes release notes.", files: [RELEASE_NOTES.files[0]] });
