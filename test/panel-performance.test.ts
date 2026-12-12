@@ -10,9 +10,21 @@ import { nestedSkillParents } from "../src/harness-state.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { packDir } from "../src/paths.ts";
 import { discoverSkills } from "../src/skills.ts";
-import { loadPack, savePack } from "../src/store.ts";
+import { INSTALLED_AUTHOR, loadPack, savePack } from "../src/store.ts";
 import type { SkillRecord } from "../src/types.ts";
 import { chooseFilter, setup, waitForDom, waitForResults } from "./panel-setup.ts";
+
+// A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
+function canLinkFiles(t: TestContext, root: string): boolean {
+  try {
+    fs.symlinkSync(path.join(root, "missing"), path.join(root, "link-probe"), "file");
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.diagnostic("this account cannot make file links, so no case holds a linked pack.json");
+    return false;
+  }
+}
 
 function library(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reads-"));
@@ -100,16 +112,7 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ids = ["owner/repo", "installed:codex"];
   const queries = [...ids, "local-a", "", ".", "..", "a\\b", "installed--codex", "owner__repo"];
-  // A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
-  const probe = path.join(root, "link-probe");
-  let fileLinks = true;
-  try {
-    fs.symlinkSync(path.join(root, "missing"), probe, "file");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-    fileLinks = false;
-    t.diagnostic("this account cannot make file links, so no arrangement holds a linked pack.json");
-  }
+  const fileLinks = canLinkFiles(t, root);
   const ownFolder = (["none", "saved", "other-pack", "linked-folder", "linked-file"] as const).filter((state) => fileLinks || state !== "linked-file");
   const renamedCopy = ["none", "saved", "linked-folder"] as const;
   let made = 0;
@@ -1072,6 +1075,41 @@ test("a scan leaves an unchanged pack record alone and picks up a same-size edit
   assert.deepEqual(loadPack(home, "installed:codex")?.skills.map((item) => item.name), ["adopt"]);
 });
 
+// approved plan: faster lists. A scan compares the saved record before writing it, and like every record read it
+// stops at a link.
+test("a scan reads no saved record through a linked library, pack folder or pack.json", (t) => {
+  let fileLinks: boolean | undefined;
+  for (const linked of ["library", "pack folder", "pack.json"] as const) {
+    const { root, home } = library(t);
+    fileLinks ??= canLinkFiles(t, root);
+    if (linked === "pack.json" && !fileLinks) continue;
+    const installed = path.join(root, "installed");
+    writeSkill(path.join(installed, "audit"), "audit");
+    const engine = openEngine({ home, registerWithCli: false, homes: {
+      packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
+      gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+      skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
+    } });
+    engine.installed();
+    const folder = packDir(home, "installed:codex");
+    const record = path.join(folder, "pack.json");
+    const route = [path.join(home, "library"), folder, record];
+    const moved = route[["library", "pack folder", "pack.json"].indexOf(linked)];
+    const elsewhere = path.join(root, "elsewhere");
+    fs.renameSync(moved, elsewhere);
+    fs.symlinkSync(elsewhere, moved, linked === "pack.json" ? "file" : "junction");
+    const read = fs.readFileSync;
+    let throughLink = 0;
+    const spy = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
+      if (args[0] === record && route.some((place) => fs.lstatSync(place).isSymbolicLink())) throughLink++;
+      return read(...args);
+    }) as typeof read);
+    assert.deepEqual(engine.installed().map((item) => item.name), ["audit"], linked);
+    spy.mock.restore();
+    assert.equal(throughLink, 0, linked);
+  }
+});
+
 // approved plan: faster lists. Whatever a scan reuses from the last one, it shows and saves what is on disk now.
 test("after any seeded run of skill and record changes, a scan shows and saves what is on disk", (t) => {
   const { root, home } = library(t);
@@ -1083,6 +1121,7 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
     skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
   } });
   const record = path.join(packDir(home, "installed:codex"), "pack.json");
+  const fileLinks = canLinkFiles(t, root);
   const random = randomIndex(0x1df75f);
   const then = new Date("2026-01-01T00:00:00Z");
   const model = new Map<string, { name: string; author: string }>();
@@ -1113,7 +1152,7 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
     else if (change === 4 && fs.existsSync(record)) {
       fs.writeFileSync(record, fs.readFileSync(record, "utf8").replace(/"author": "./, '"author": "~'));
       fs.utimesSync(record, then, then);
-    } else if (change === 5 && fs.existsSync(record)) {
+    } else if (change === 5 && fileLinks && fs.existsSync(record)) {
       const copy = path.join(root, "record-copy.json");
       fs.renameSync(record, copy);
       fs.symlinkSync(copy, record);
@@ -1125,7 +1164,9 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
       continue;
     }
     assert.ok(fs.lstatSync(record).isFile(), `step ${run}`);
-    assert.deepEqual(shown(loadPack(home, "installed:codex")!.skills), expected, `step ${run}`);
+    const saved = loadPack(home, "installed:codex")!;
+    assert.equal(saved.author, INSTALLED_AUTHOR, `step ${run}`);
+    assert.deepEqual(shown(saved.skills), expected, `step ${run}`);
     fs.utimesSync(record, then, then);
     assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
     assert.equal(fs.statSync(record).mtimeMs, then.getTime(), `step ${run} rewrote an unchanged record`);
