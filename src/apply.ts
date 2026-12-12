@@ -1778,7 +1778,12 @@ export function savedPluginUnsafe(home: string, saved: string, slug: string, fol
   try {
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
-    const payload = () => unexpectedPayload(readPayload(source), readPayload(filesSource(new Map()))).length > 0;
+    // A manifest alone is inert, so the empty-payload route comparison (which names every manifest as pointing elsewhere)
+    // is not applied: only an unreadable place, a hook or tool server, or a file a manifest sends an agent to is payload.
+    const payload = () => {
+      const read = readPayload(source);
+      return read.unreadable.length > 0 || read.declarations.length > 0 || read.files.size > 0;
+    };
     // Without a parts list, any hook or tool server in the folder is unverified payload.
     if (record === null) return payload();
     if (record === "unreadable") return true;
@@ -1895,19 +1900,28 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
         recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
       } catch { recorded = false; }
     }
+    // The folder as it stood before its payload was read: the copy made for Grok Build is bound to this observation, so a change
+    // after the payload check is never taken as a new baseline.
+    let observed: { digest: string; node: string | null } | undefined = seen;
+    if (observed === undefined) { try { observed = { digest: writeDigest(folder), node: writeNode(folder) }; } catch { observed = undefined; } }
+    const unchanged = (from: { digest: string; node: string | null }) => writeDigest(folder) === from.digest && writeNode(folder) === from.node
+      && (!managedOnly || publishedAsWritten(output, slot.name, folder, check));
     // The contents this pass checked or wrote, which a Grok Build copy must still match when it is made.
     const verify = (rebuilt: boolean) => {
-      // A folder that changed while its payload was read is not what was verified, so no copy is made from it.
-      if (!rebuilt && seen !== undefined && writeDigest(folder) !== seen.digest) return;
-      const before = writeDigest(folder);
-      // A rebuilt folder must hold what the transaction wrote, as it tracked it, not whatever a fresh read finds.
-      let wrote: string | undefined;
-      // The digest the write recorded for it is the only source: a fresh scan would accept whatever is there now.
-      if (rebuilt) { try { wrote = pluginExpectedDigest(folder); } catch { return; } }
-      if (wrote !== undefined && before !== wrote) return;
-      const hash = wholeCopyHash(folder);
-      // The hash handed to the Grok Build copy is of bytes that did not move while it was taken.
-      if (hash !== null && writeDigest(folder) === before) verified?.set(slot.name, hash);
+      try {
+        let basis = observed;
+        if (rebuilt) {
+          // A rebuilt folder must hold what the transaction wrote, as it tracked it, not whatever a fresh read finds. The
+          // digest the write recorded for it is the only source: a fresh scan would accept whatever is there now.
+          const wrote = pluginExpectedDigest(folder);
+          basis = { digest: writeDigest(folder), node: writeNode(folder) };
+          if (basis.digest !== wrote) return;
+        }
+        if (basis === undefined || !unchanged(basis)) return;
+        const hash = wholeCopyHash(folder);
+        // The hash handed to the Grok Build copy is of bytes and a folder that did not move while it was taken.
+        if (hash !== null && unchanged(basis)) verified?.set(slot.name, hash);
+      } catch { /* a folder that cannot be read twice is not verified, so no copy is made from it */ }
     };
     if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
       verify(false);
