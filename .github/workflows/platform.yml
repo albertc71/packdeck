@@ -90,7 +90,7 @@ jobs:
           # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = '44545bd1badea22ed182395760875dc1a6f2ad4f'
+            test "$(git rev-parse HEAD:platform)" = '21be970b8421e2278d2f1674be2b4e9412a2a3fa'
             revision=HEAD
           fi
           for file in hosted check prepare linux output candidate; do
