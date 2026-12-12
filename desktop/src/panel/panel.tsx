@@ -69,6 +69,13 @@ function PaletteDialog() {
   const [query, setQuery] = React.useState("")
   const [activeIndex, setActiveIndex] = React.useState(0)
   const [active, setActive] = React.useState<string>()
+  const input = React.useRef<HTMLInputElement>(null)
+  // Enter can follow an arrow before React commits the new highlight.
+  const highlighted = React.useRef(0)
+  const select = React.useCallback((index: number) => {
+    highlighted.current = index
+    setActiveIndex(index)
+  }, [])
   const keys = React.useRef<PaletteResultsProps["keys"]["current"]>(null)
   const resultsId = React.useId()
 
@@ -85,6 +92,7 @@ function PaletteDialog() {
         <div className="flex items-center gap-2 border-b px-3 py-2.5">
           <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
           <Input
+            ref={input}
             autoFocus
             role="combobox"
             aria-expanded="true"
@@ -94,12 +102,12 @@ function PaletteDialog() {
             placeholder="Search skills, packs, profiles or actions…"
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
+            onChange={(e) => { setQuery(e.target.value); select(0) }}
             onKeyDown={(e) => keys.current?.(e)}
           />
           <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
         </div>
-        <PaletteResults id={resultsId} query={query} activeIndex={activeIndex} setActiveIndex={setActiveIndex} keys={keys} onActive={setActive} />
+        <PaletteResults id={resultsId} query={query} activeIndex={activeIndex} highlighted={highlighted} select={select} input={input} keys={keys} onActive={setActive} />
       </DialogContent>
     </Dialog>
   )

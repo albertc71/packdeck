@@ -99,18 +99,19 @@ function rowLayout(catalog: CatalogSkill[], width: number, grid: boolean, labels
     }
     const info = sourceBoxes(item, infoWidth, text)
     const title = text(item.name, 14, 600)
+    const tags = item.tags.map<Box>((tag) => [14 + text(tag, 11, 500), 20])
+    const tagHeight = wrappedHeight(infoWidth, tags, 4)
     // Reserve descriptions before their reads finish. Only the complete height of one skill can set the maximum.
     if (grid) {
       const header = title > infoWidth - 16 - 2 * 8 - controlWidth(item) ? 40 : 20
       info.push([26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500), 24])
       const metadata = wrappedHeight(infoWidth, info, 6)
-      const tags = item.tags.length ? 20 + 6 : 0
-      height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + tags + agents)
+      height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + (tagHeight ? tagHeight + 6 : 0) + agents)
     } else {
       info.unshift([Math.min(infoWidth, title), title > infoWidth ? 40 : 20])
-      if (item.tags.length) {
-        const tags = item.tags.reduce((sum, tag) => sum + 14 + text(tag, 11, 500), 4 * (item.tags.length - 1))
-        info.push([Math.min(infoWidth, tags), 20])
+      if (tags.length) {
+        const tagWidth = tags.reduce((sum, [width]) => sum + width, 4 * (tags.length - 1))
+        info.push([Math.min(infoWidth, tagWidth), tagHeight])
       }
       height = Math.max(height, 18 + Math.max(wrappedHeight(infoWidth, info, 6) + 18, agents))
     }
@@ -123,6 +124,10 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
   const [textWidth, setTextWidth] = React.useState<TextWidth>(() => approximateWidth)
   const [view, setView] = React.useState<{ width: number; height: number; top: number } | null>(null)
   const [focusKey, setFocusKey] = React.useState<string>()
+  const control = React.useRef<HTMLElement | null>(null)
+  const previous = React.useRef<{
+    items: CatalogSkill[]; columns: number; stride: number; height: number; top: number; bottom: number
+  } | null>(null)
   const measure = React.useCallback(() => {
     if (!ref.current) return
     const { clientWidth: width, clientHeight: height, scrollTop: top } = ref.current
@@ -153,7 +158,9 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
     // A disabled button can blur to body until run restores it. Only a new focus destination replaces its pin.
     const focus = (event: FocusEvent) => {
       const target = event.target
-      if (!(target instanceof Element) || target === document.body || target.closest('[role="dialog"]')) return
+      if (!(target instanceof Element) || target === document.body) return
+      control.current = node.contains(target) ? target.closest<HTMLElement>("[data-focus-key]") : null
+      if (target.closest('[role="dialog"]')) return
       setFocusKey(node.contains(target) ? target.closest<HTMLElement>("[data-skill-key]")?.dataset.skillKey : undefined)
     }
     document.addEventListener("focusin", focus)
@@ -165,6 +172,7 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
   }, [measure])
 
   React.useLayoutEffect(() => {
+    previous.current = null
     ref.current!.scrollTop = 0
     measure()
   }, [filters, grid, measure])
@@ -181,6 +189,39 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
     : { height: 1, switchWidth: 80 }, [catalog, rowWidth, grid, labels, textWidth, measured])
   const stride = height + (grid ? gap : 0)
   const total = Math.max(0, count * stride - (grid ? gap : 0))
+  React.useLayoutEffect(() => {
+    if (!view || noLayout) return
+    const old = previous.current
+    previous.current = { items, columns, stride, height, top: view.top, bottom: view.top + view.height }
+    if (!old || (old.columns === columns && old.stride === stride)) return
+
+    // A shorter table may already have clamped scrollTop. Anchor against the last committed viewport.
+    const node = ref.current!
+    const first = Math.max(0, Math.floor((old.top - paddingY + old.stride - old.height) / old.stride))
+    let anchor = first * old.columns
+    for (const key of [readerKey, focusKey]) {
+      if (!key) continue
+      const index = old.items.findIndex((item) => item.key === key)
+      if (index >= anchor && paddingY + Math.floor(index / old.columns) * old.stride < old.bottom) {
+        anchor = index
+        break
+      }
+    }
+    const next = items.findIndex((item) => item.key === old.items[anchor]?.key)
+    if (next >= 0) {
+      const offset = old.top - paddingY - Math.floor(anchor / old.columns) * old.stride
+      const target = paddingY + Math.floor(next / columns) * stride + Math.min(offset, height - 1)
+      node.scrollTop = Math.max(0, Math.min(target, total + 2 * paddingY - view.height))
+      measure()
+    }
+
+    // Moving a card to a different row parent remounts even a keyed control.
+    const key = control.current?.dataset.focusKey
+    if (old.columns !== columns && key && !control.current?.isConnected && document.activeElement === document.body) {
+      const replacement = [...node.querySelectorAll<HTMLElement>("[data-focus-key]")].find((el) => el.dataset.focusKey === key)
+      replacement?.focus({ preventScroll: true })
+    }
+  })
   const top = Math.max(0, Math.min((view?.top ?? 0) - paddingY, total - (view?.height ?? 0) + paddingY))
   const start = noLayout ? 0 : Math.max(0, Math.floor(top / stride) - 1)
   const end = noLayout ? count : Math.min(count, Math.ceil((top + (view?.height ?? 0)) / stride) + 1)

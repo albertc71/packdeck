@@ -34,7 +34,9 @@ export type PaletteResultsProps = {
   id: string
   query: string
   activeIndex: number
-  setActiveIndex: React.Dispatch<React.SetStateAction<number>>
+  highlighted: React.RefObject<number>
+  select: (index: number) => void
+  input: React.RefObject<HTMLInputElement | null>
   // The dialog's input holds the focus and hands its keys here, and names the highlighted result it is told.
   keys: React.RefObject<((event: React.KeyboardEvent<HTMLInputElement>) => void) | null>
   onActive: (id: string | undefined) => void
@@ -258,7 +260,7 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
       .map((entry) => entry.item)
 }
 
-export function PaletteResults({ id: resultsId, query, activeIndex, setActiveIndex, keys, onActive }: PaletteResultsProps) {
+export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
   const { state, set, profiles, packs, getCatalog, latestActions } = usePanel()
   const data = state.data
   const items = React.useMemo(() => {
@@ -283,8 +285,8 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       <button
         type="button"
         tabIndex={-1}
-        onMouseMove={() => setActiveIndex(idx)}
-        onClick={item.run}
+        onMouseMove={() => { if (input.current?.value === deferred) select(idx) }}
+        onClick={() => { if (input.current?.value === deferred) item.run() }}
         className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
       >
         {item.icon}
@@ -297,22 +299,17 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
     </li>
   )) : (
     <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
-  ), [results, resultsId, clampedIndex, setActiveIndex])
+  ), [results, resultsId, clampedIndex, deferred, input, select])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i + 1) % results.length : 0))
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i - 1 + results.length) % results.length : 0))
-    } else if (event.key === "Enter") {
-      event.preventDefault()
-      // A fast Enter can arrive while the previous query (including an empty result) is still painted.
-      const typed = event.currentTarget.value
-      const choice = typed === deferred ? results[clampedIndex] : rank(items, typed)[0]
-      choice?.run()
-    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return
+    event.preventDefault()
+    const typed = event.currentTarget.value
+    const current = typed === deferred ? results : rank(items, typed)
+    const index = highlighted.current < current.length ? highlighted.current : 0
+    if (event.key === "Enter") return current[index]?.run()
+    const step = event.key === "ArrowDown" ? 1 : -1
+    select(current.length ? (index + step + current.length) % current.length : 0)
   }
 
   React.useLayoutEffect(() => {
