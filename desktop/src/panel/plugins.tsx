@@ -80,7 +80,7 @@ export function Plugins() {
 
   const staged = (id: string) => ops.find((o) => o.id === id && (o.op === "switch" || (o.op === "set" && o.key === "text")))
   const effective = (plugin: Plugin) => {
-    const flip = ops.findLast((o) => o.op === "switch" && o.id === plugin.id)
+    const flip = ops.filter((o) => o.op === "switch" && o.id === plugin.id).at(-1)
     return flip ? flip.enabled === true : plugin.enabled
   }
   const toggle = (plugin: Plugin) => {
