@@ -8849,15 +8849,30 @@ test("the output check fails on a transient republication after the withdrawal a
   assert.doesNotThrow(() => assertOnlyFalls(series, ["ledger", "grok"], 1));
 });
 
-// Intent: a yes coming back in one output is caught even when the summed series stays monotone because another yes stays reachable.
-test("the per-yes output check catches one yes returning while another stays, which the summed series hides", () => {
-  const stays = { ledger: [true, true, true], generated: [true, true, true], grok: [true, true, true] };
-  const returns = { ledger: [true, true, true], generated: [true, false, true], grok: [true, true, true] };
-  const sum = { ledger: [true, true, true], generated: [true, true, true], grok: [true, true, true] };
-  const watch = { series: sum, each: { a: stays, b: returns } } as unknown as ReturnType<typeof observer>;
-  assert.doesNotThrow(() => assertNeverRises(watch.series, ["generated"]), "the summed series looks monotone");
-  assert.throws(() => assertEachNeverRises(watch, ["generated"]), /yes b: generated never rises/);
-  assert.doesNotThrow(() => assertEachNeverRises({ each: { a: stays } } as unknown as ReturnType<typeof observer>, ["generated"]));
+// Intent: the replays' per-yes assertion catches one yes returning while another stays reachable, which the summed series cannot see.
+test("assertEachFalls fails on one yes returning behind another that stays, which the summed series passes", () => {
+  const fell = { ledger: [true, false, false, false], generated: [true, true, true, false], grok: [true, false, false, false] };
+  const returns = { ledger: [true, false, false, false], generated: [true, false, true, false], grok: [true, false, false, false] };
+  const sum = { ledger: fell.ledger, generated: [true, true, true, false], grok: fell.grok };
+  assert.doesNotThrow(() => assertOnlyFalls(sum, ["ledger", "generated", "grok"]), "the summed series only falls");
+  assert.doesNotThrow(() => assertEachFalls({ each: { a: fell } } as unknown as ReturnType<typeof observer>));
+  assert.throws(() => assertEachFalls({ series: sum, each: { a: fell, b: returns } } as unknown as ReturnType<typeof observer>), /yes b: generated only falls/);
+});
+
+// Intent: an output that cannot be read fails the replay instead of reading as "the part is gone"; only a missing file is absence.
+test("the observer throws when an output cannot be read and reads a missing one as absent", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pd-observer-"));
+  try {
+    const homes = { packdeck: path.join(root, "pd"), grok: path.join(root, "grok") } as unknown as ReturnType<typeof defaultHomes>;
+    const plugin = path.join(root, "plugin");
+    fs.mkdirSync(homes.packdeck);
+    fs.mkdirSync(plugin);
+    const watch = observer(homes, plugin, ["a"]);
+    watch.sample();
+    assert.deepEqual(watch.series, { ledger: [false], generated: [false], grok: [false] });
+    fs.mkdirSync(path.join(plugin, ".mcp.json"));
+    assert.throws(() => watch.sample(), /EISDIR/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 // servers names the server each yes covers in a plugin's .mcp.json, so a yes is observed in every output by itself and one yes
@@ -8867,23 +8882,26 @@ function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: s
   const ledger = path.join(homes.packdeck, "approvals.json");
   const series = { ledger: [] as boolean[], generated: [] as boolean[], grok: [] as boolean[] };
   const each: Record<string, typeof series> = Object.fromEntries(ids.map((id) => [id, { ledger: [], generated: [], grok: [] }]));
+  // Only ENOENT is absence; an unreadable or unparsable file throws, so a failed observation never reads as "the part is gone".
+  const read = (file: string): string | null => {
+    try { return fs.readFileSync(file, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  };
   const serversIn = (dir: string): string[] => {
-    const file = path.join(dir, ".mcp.json");
-    // Only a missing file is absence; a file that cannot be read or parsed is a failed observation, never "the part is gone".
-    if (!fs.existsSync(file)) return [];
-    return Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers ?? {});
+    const text = read(path.join(dir, ".mcp.json"));
+    return text === null ? [] : Object.keys(JSON.parse(text).mcpServers ?? {});
   };
   const sample = () => {
-    const text = fs.existsSync(ledger) ? fs.readFileSync(ledger, "utf8") : "";
+    const text = read(ledger) ?? "";
+    const has = (dir: string) => read(path.join(dir, ".mcp.json")) !== null;
     series.ledger.push(ids.some((id) => text.includes(id)));
-    series.generated.push(fs.existsSync(path.join(plugin, ".mcp.json")));
-    series.grok.push(fs.existsSync(path.join(folder, ".mcp.json")));
+    series.generated.push(has(plugin));
+    series.grok.push(has(folder));
     const generated = serversIn(plugin);
     const grok = serversIn(folder);
     for (const id of ids) {
       each[id]!.ledger.push(text.includes(id));
-      each[id]!.generated.push(servers[id] === undefined ? fs.existsSync(path.join(plugin, ".mcp.json")) : generated.includes(servers[id]!));
-      each[id]!.grok.push(servers[id] === undefined ? fs.existsSync(path.join(folder, ".mcp.json")) : grok.includes(servers[id]!));
+      each[id]!.generated.push(servers[id] === undefined ? has(plugin) : generated.includes(servers[id]!));
+      each[id]!.grok.push(servers[id] === undefined ? has(folder) : grok.includes(servers[id]!));
     }
   };
   return { series, each, sample, folder };
@@ -8893,12 +8911,6 @@ function observer(homes: ReturnType<typeof defaultHomes>, plugin: string, ids: s
 function assertEachFalls(watch: ReturnType<typeof observer>, from = 0) {
   for (const [id, series] of Object.entries(watch.each)) {
     try { assertOnlyFalls(series, ["ledger", "generated", "grok"], from); } catch (error) { throw new Error(`yes ${id}: ${(error as Error).message}`); }
-  }
-}
-
-function assertEachNeverRises(watch: ReturnType<typeof observer>, outputs: ("ledger" | "generated" | "grok")[], from = 0) {
-  for (const [id, series] of Object.entries(watch.each)) {
-    try { assertNeverRises(series, outputs, from); } catch (error) { throw new Error(`yes ${id}: ${(error as Error).message}`); }
   }
 }
 
