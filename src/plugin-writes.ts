@@ -59,7 +59,7 @@ function node(file: string): string | null {
   if (!info || info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[] };
+type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" } };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
@@ -248,9 +248,17 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   }
   // A set that never touched the ledger still has plugin outputs to rebuild from the yeses that stand, so the obligation is
   // recorded for every interrupted write, not only one with a ledger step.
-  // An id the ledger does not hold withdraws nothing, so it marks nothing.
-  const standing = ids === "all" || ids.some((id) => { const read = readLedger(file)?.approvals; return Array.isArray(read) && read.some((approval) => approval?.id === id); });
-  if ((marked || (pending.phase === "writing" && standing)) && (marked || !pending.refresh)) {
+  // The exact withdrawal is saved with the obligation, ahead of any ledger change, so a restart rebuilds from the yeses
+  // that stand without it even when the ledger still holds the old yes.
+  const live = ids === "all" ? [] : ids.filter((id) => { const read = readLedger(file)?.approvals; return Array.isArray(read) && read.some((approval) => approval?.id === id); });
+  const revoked = ids === "all" ? "all" : live;
+  const revokes = revoked === "all" || revoked.length > 0;
+  if (pending.phase === "writing" && revokes) {
+    const before = pending.revoked?.file === file ? pending.revoked.ids : [];
+    pending.revoked = { file, ids: revoked === "all" || before === "all" ? "all" : [...new Set([...before, ...revoked])] };
+    pending.refresh = true;
+    save(home, pending);
+  } else if (marked && !pending.refresh) {
     pending.refresh = true;
     save(home, pending);
   }
@@ -509,6 +517,24 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
   return withdrew;
 }
 
+// Takes the recorded withdrawal out of the live ledger before anything is rebuilt from it. Taking out what is already gone
+// changes nothing, so a restart repeats it safely; a ledger that cannot be read is left for the withdrawal that replaces it.
+function applyRevoked(pending: Pending): void {
+  const revoked = pending.revoked;
+  if (!revoked) return;
+  const read = readLedger(revoked.file);
+  if (!read || !Array.isArray(read.approvals)) return;
+  const kept = revoked.ids === "all" ? [] : read.approvals.filter((approval) => !(revoked.ids as string[]).includes(approval?.id));
+  if (kept.length === read.approvals.length) return;
+  const temporary = path.join(path.dirname(revoked.file), `.ledger-${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ ...read, approvals: kept }, null, 2) + "\n", { flag: "wx", mode: 0o600, flush: true });
+    fs.renameSync(temporary, revoked.file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 // A rollback that finished a write whose yeses were withdrawn leaves the record in place until the plugins it put back
 // have been rebuilt from the yeses that stand, inside the same kind of recorded write, so a stop or refusal before then
 // is retried by the next write instead of being lost. Returns whether that rebuild ran.
@@ -530,16 +556,18 @@ export function recoverPluginWrites(home: string): boolean {
   }
   pending.phase = "writing";
   save(home, pending);
+  applyRevoked(pending);
   const afterCommit = new Map<string, () => void>();
   current = { home, pending, expected: new Map(), afterCommit };
   let notes: string[] = [];
   try {
     notes = refresh(pending.withheld ?? []);
     // The flag stays on the record a rollback would save until the committed one is durable.
-    const { refresh: _owed, withheld: _held, ...done } = pending;
+    const { refresh: _owed, withheld: _held, revoked: _revoked, ...done } = pending;
     save(home, { ...done, phase: "committed" });
     delete pending.refresh;
     delete pending.withheld;
+    delete pending.revoked;
   } catch (error) {
     current = undefined;
     try {

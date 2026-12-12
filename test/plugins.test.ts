@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { newCommandRecord } from "../src/command-records.ts";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
-import { recoverPluginWrites, releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
+import { onWithdrawnRecovery, recoverPluginWrites, releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plugins.ts";
@@ -1638,3 +1638,41 @@ test("denying a yes a pending write holds works while the live ledger is malform
   fs.writeFileSync(ledger, '{"version":1,"approvals":"damaged"}\n');
   assert.equal(releasePluginRecovery(home, ledger, ["a"]), true);
 });
+
+// Intent: the captain chose to record the exact withdrawal so it survives a restart: a stop after Parts deny or Restore is
+// recorded and before the ledger changes must never let the rebuild see the old yes, even when the interrupted set never
+// wrote the ledger.
+for (const [name, ids, left] of [["Parts deny", ["a"], ["b"]], ["Restore", "all" as const, []]] as const) {
+  test(`${name} recorded for a write that never touched the ledger is honoured by the rebuild after a restart`, (t) => {
+    const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    saveApprovals(home, [yes("a"), yes("b")]);
+    const ledger = path.join(home, "approvals.json");
+    const target = path.join(home, "other.txt");
+    fs.writeFileSync(target, "old\n");
+    const rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === target && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back other.txt");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.txt");
+      fs.writeFileSync(staged, "new\n");
+      replacePluginPath(target, staged, { expected: writeDigest(target) });
+      throw new Error("a later step failed");
+    }), /recovery|could not put back/);
+    assert.equal(releasePluginRecovery(home, ledger, ids as string[] | "all"), false);
+    mock.mock.restore();
+    // The ledger is as the stop left it: the old yes is still there.
+    assert.equal(JSON.parse(fs.readFileSync(ledger, "utf8")).approvals.length, 2);
+    let seen: string[] | undefined;
+    onWithdrawnRecovery(home, () => {
+      seen = JSON.parse(fs.readFileSync(ledger, "utf8")).approvals.map((approval: { id: string }) => approval.id);
+      return [];
+    }, () => false, path.join(home, "plugins"));
+    recoverPluginWrites(home);
+    assert.deepEqual(seen, left);
+    assert.deepEqual(JSON.parse(fs.readFileSync(ledger, "utf8")).approvals.map((approval: { id: string }) => approval.id), left);
+  });
+}
