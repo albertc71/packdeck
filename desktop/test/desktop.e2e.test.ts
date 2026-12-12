@@ -12,18 +12,25 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { openAccounts } from "../../src/accounts.ts";
+import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
+import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
+import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
+import { localGitTransport } from "../../test/local-git-transport.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
 const packaged = process.env.PACKDECK_DESKTOP_EXE;
+// A quit has no bound of its own (waitForQuit), so a test's time limit allows this much for each quit it waits on. On a
+// Windows PC with every processor busy and under 1 GB of memory free, one quit took 181 s.
+const QUIT_ROOM_MS = 300_000;
 
 // The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
@@ -77,8 +84,25 @@ function scratch(root: string): NodeJS.ProcessEnv {
   git(root, repo, "init", "-q", "-b", "main");
   git(root, repo, "add", ".");
   git(root, repo, "commit", "-q", "-m", "ponytail");
-  Object.assign(env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${pathToFileURL(repo).href}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git" });
+  // On Windows git's file transport starts its own sh.exe, which cannot start when the PC is short of memory, so git
+  // reads the fixture through its receiver directly. Git's trace keeps the errors the engine keeps off the panel.
+  const transport = localGitTransport(repo, pathToFileURL(repo).href);
+  Object.assign(env, { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/ponytail.git", GIT_TRACE2_EVENT: gitTrace(root) });
   return env;
+}
+
+function gitTrace(root: string): string {
+  return path.join(root, "git-trace.json");
+}
+
+// The messages of the error events git wrote to its trace from the given offset on. A record git was still writing, or
+// a trace that cannot be read, adds nothing, so the failure the caller reports is never replaced by a trace error.
+function gitErrors(trace: string, from: number): string[] {
+  let text: string;
+  try { text = fs.readFileSync(trace).subarray(from).toString("utf8"); } catch { return []; }
+  return text.split(/\r?\n/).flatMap((line) => {
+    try { const event = JSON.parse(line); return event?.event === "error" && typeof event.msg === "string" ? [event.msg] : []; } catch { return []; }
+  });
 }
 
 // An app opened from the Finder or a menu gets a short PATH; the login shell has the user's.
@@ -114,12 +138,18 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string };
+type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userData: string; main: number };
+
+// How an app a test opened ended, for the test's diagnostics, and whether that was a normal exit.
+type Ended = { ended: string; normal: boolean };
+
+// How long a test's cleanup waits for an app it asked to quit before it stops all of the app's processes at once.
+const CLEANUP_QUIT_MS = 60_000;
 
 // How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
 // removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
 // cleanup that throws skips every later one, which would leave a restarted test's second app running.
-const launched = new Map<string, Array<() => Promise<void>>>();
+const launched = new Map<string, Array<() => Promise<Ended>>>();
 
 // Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
 // sets up its folders or launches the app still removes the folder.
@@ -131,11 +161,18 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
     launched.delete(root);
     // A stuck git or stalled login shell ignores SIGTERM; without its marker it ends by itself, even when the test failed.
     for (const marker of ["hang", "stall-shell"]) fs.rmSync(path.join(root, marker), { force: true });
-    for (const stop of stops) await stop();
+    const abnormal: string[] = [];
+    for (const stop of stops) {
+      const { ended, normal } = await stop();
+      t.diagnostic(ended);
+      if (!normal) abnormal.push(ended);
+    }
     // On Windows, files in Electron's profile can stay locked for a few seconds after the app exits, even with no Electron process left.
     // fs.rmSync's retries do not wait there (Node 25 sleeps a thousandth of the intended delay between them), so it gives up at once;
     // fs.promises.rm waits 100 ms longer before each retry, about 5.5 s in all.
     await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10 });
+    // A test whose own checks passed still fails when its app crashed or would not quit.
+    assert.deepEqual(abnormal, [], "every app the test opened exited normally");
   });
   return root;
 }
@@ -156,18 +193,37 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   });
   const exited = child.exitCode === null ? once(child, "exit") : Promise.resolve();
   let browser: Browser | undefined;
+  // A directly launched Electron is the test's own child; only a packaged app's Electron is read from the debugger.
+  let main = packaged ? undefined : child.pid;
   stops.push(async () => {
     await browser?.close().catch(() => undefined);
-    if (child.exitCode === null && child.signalCode === null) {
-      // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
-      // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
-      // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
-      // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
-      if (windows) {
-        if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
-      } else process.kill(-child.pid!);
+    // Only a launched Electron's exit is judged: an AppImage's runtime exits on its own terms, so for it, or for a
+    // packaged app the debugger never named, the cleanup reports only how the launched process exited.
+    const judged = main === child.pid;
+    const who = judged ? "the app" : "the launched process, whose exit is not read as Electron's,";
+    // Only the cleanup's own taskkill may end the app with a failing exit code; an app that ended before the cleanup, as
+    // a test's Quit ends it, must have exited normally.
+    if (child.exitCode !== null || child.signalCode !== null) return { ended: `${who} had exited ${exitOf(child)} before the cleanup`, normal: !judged || exitedNormally(child) };
+    // On Windows, stopping only the main process leaves the processes it started (the engine's utility process and the
+    // commands the engine runs) able to write into the scratch folder after it is removed, so taskkill /T stops them too.
+    // child.kill() runs only if taskkill could not run, so `exited` still comes. After taskkill it is not called: while the
+    // main process is still terminating, killing it again can fail with EPERM, which rejects `exited`.
+    if (windows) {
+      if (spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).error) child.kill();
+      await exited;
+      return { ended: "the cleanup stopped the app and the processes it started with taskkill", normal: true };
     }
+    // A signal to the whole process group also reaches Electron's GPU process, which ends while the main process still
+    // quits, and the main process then aborts with "GPU process isn't usable" (SIGTRAP). So the main process alone is asked
+    // to quit, which ends its own children, and the group is signalled after it exits, for anything left.
+    const askedAt = Date.now();
+    terminate(child, main);
+    const timer = new AbortController();
+    const quitInTime = await Promise.race([exited.then(() => true), delay(CLEANUP_QUIT_MS, false, { signal: timer.signal })]).finally(() => timer.abort());
+    signal(-child.pid!, quitInTime ? "SIGTERM" : "SIGKILL");
     await exited;
+    if (!quitInTime) return { ended: `${who} did not quit within ${CLEANUP_QUIT_MS} ms of the cleanup's SIGTERM, so the cleanup stopped its processes with SIGKILL`, normal: !judged };
+    return { ended: `${who} exited ${exitOf(child)} ${Date.now() - askedAt} ms after the cleanup's SIGTERM`, normal: !judged || exitedNormally(child) };
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
@@ -177,16 +233,55 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(endpoint);
+  const named = await browserPid(browser);
+  if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
+  main = named;
   const context = browser.contexts()[0];
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   await page.waitForSelector("#content button");
-  return { page, process: child, exited, userData };
+  return { page, process: child, exited, userData, main };
 }
 
+// A process already gone is what the signal was for.
+function signal(pid: number, name: NodeJS.Signals): void {
+  try { process.kill(pid, name); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+}
+
+function exitOf(child: ChildProcess): string {
+  return child.signalCode ? `on ${child.signalCode}` : `with code ${child.exitCode}`;
+}
+
+function exitedNormally(child: ChildProcess): boolean {
+  return child.signalCode === null && child.exitCode === 0;
+}
+
+// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
+async function browserPid(browser: Browser): Promise<number> {
+  const cdp = await browser.newBrowserCDPSession();
+  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
+  return processInfo.find((info) => info.type === "browser")!.id;
+}
+
+// A launched Electron is followed through the test's own handle on its process, whose exit no later process with the
+// same number can stand in for; only an Electron an AppImage's runtime started is followed by its number.
+function electronEnded(child: ChildProcess, main: number): boolean {
+  return main === child.pid ? child.exitCode !== null || child.signalCode !== null : !alive(main);
+}
+
+// SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.
+function terminate(child: ChildProcess, main: number | undefined): void {
+  if (main === undefined || main === child.pid) child.kill("SIGTERM");
+  else signal(main, "SIGTERM");
+}
+
+// On a busy Windows PC a screenshot of the window, which usually takes under a second, once did not finish within
+// Playwright's default 30 s. A test that takes screenshots allows this much more time for each one.
+const SHOT_ROOM_MS = shots ? 120_000 : 0;
+
 async function shot(page: Page, name: string): Promise<void> {
-  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`) });
+  if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), timeout: SHOT_ROOM_MS });
 }
 
 // While a request runs the panel disables every button it draws; each view always draws one that is otherwise enabled.
@@ -214,16 +309,22 @@ async function tab(page: Page, name: string): Promise<void> {
   await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
 }
 
-// A local folder goes through Add from link as a person would: stage, check the choices, save, back to the Library.
 // A link import first asks the network whether the host answers, so this offline test adds a GitHub link (rewritten
 // to a local repository by git's insteadOf) through the engine's direct add and the panel's Refresh instead.
+// A failed add names only the link, so the failure carries git's own errors from the trace scratch() set up.
+async function addGitHubPack(page: Page, root: string, link: string): Promise<void> {
+  const trace = gitTrace(root);
+  // The trace only explains a refusal, so one that cannot be read leaves the add to run and its refusal to stand.
+  let from = 0;
+  try { from = fs.statSync(trace).size; } catch {}
+  const refusal = await page.evaluate((source) => (window as any).packdeckRequest("packdeck.add", { source, folders: [] }).then(() => null, (error: { message?: string }) => String(error?.message ?? error)), link);
+  if (refusal !== null) assert.fail(`${refusal}; git said: ${gitErrors(trace, from).join(" | ") || "nothing"}`);
+  await click(page, "Refresh");
+  await tab(page, "Library");
+}
+
+// A local folder goes through Add from link as a person would: stage, check the choices, save, back to the Library.
 async function addPack(page: Page, source: string): Promise<void> {
-  if (/^https?:/.test(source)) {
-    await page.evaluate((link) => (window as any).packdeckRequest("packdeck.add", { source: link, folders: [] }), source);
-    await click(page, "Refresh");
-    await tab(page, "Library");
-    return;
-  }
   // Add from link sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
   await tab(page, "Library");
   await page.click("#open-add");
@@ -263,7 +364,7 @@ async function on(page: Page, name: string): Promise<boolean> {
   return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
-test("desktop window drives every panel action through the shared engine", { timeout: 180_000 }, async (t) => {
+test("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
@@ -289,7 +390,7 @@ test("desktop window drives every panel action through the shared engine", { tim
   // Library: a local folder, a GitHub pack, and installed skills from a scan.
   await addPack(page, path.join(root, "matt"));
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
-  await addPack(page, "https://github.com/example/ponytail");
+  await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await click(page, "Scan installed agent skills");
   const library = await rows(page);
@@ -478,10 +579,11 @@ test("the window loads only the panel's own files and refuses navigation", { tim
   assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
 });
 
-async function until(what: string, deadline: number, done: () => boolean): Promise<void> {
+// A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
+async function until(what: string, deadline: number, done: () => boolean, signal?: AbortSignal): Promise<void> {
   while (!done()) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50, undefined, { signal });
   }
 }
 
@@ -511,25 +613,17 @@ function running(pid: number, started: string | null): boolean {
   return started !== null && startTime(pid) === started;
 }
 
-// The Electron main process, read from the debugger, since a packaged AppImage runs it as a child.
-async function mainPid(app: App): Promise<number> {
-  const cdp = await app.page.context().browser()!.newBrowserCDPSession();
-  const { processInfo } = (await cdp.send("SystemInfo.getProcessInfo")) as { processInfo: Array<{ type: string; id: number }> };
-  return processInfo.find((info) => info.type === "browser")!.id;
-}
-
 // Starts a GitHub-backed add with git in the given mode, then asks the app to quit while git runs.
 // SIGTERM asks Electron to quit the same way the app menu's Quit does, so it runs the before-quit wait.
 async function quitDuringGit(t: import("node:test").TestContext, mode: "slow" | "hang", env: NodeJS.ProcessEnv = {}): Promise<string> {
   const root = scratchRoot(t);
   const app = await launch(root, { ...scratch(root), ...env });
-  const main = await mainPid(app);
   fs.writeFileSync(path.join(root, mode), "");
   const added = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.add", { source: "https://github.com/example/ponytail", folders: [] })).catch(() => undefined);
   await until("the engine to start git", Date.now() + 20_000, () => fs.existsSync(path.join(root, "git.log")) || app.process.exitCode !== null);
   assert.equal(app.process.exitCode, null, "the app was still open when git started");
-  process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+  terminate(app.process, app.main);
+  await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
   await added;
   return root;
 }
@@ -562,9 +656,8 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
   assert.ok((await rows(app.page)).includes("matt"));
   assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
-  const main = await mainPid(app);
-  process.kill(main, "SIGTERM");
-  await until("the app to quit", Date.now() + 30_000, () => !alive(main));
+  terminate(app.process, app.main);
+  await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
@@ -572,7 +665,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
   const root = scratchRoot(t);
   const env = { ...scratch(root), PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
   const { page } = await launch(root, env);
-  await addPack(page, "https://github.com/example/ponytail");
+  await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await tab(page, "Profiles");
   await page.getByRole("button", { name: "Create first profile" }).click();
@@ -1148,10 +1241,10 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 });
 
 // Intent: the AI runner's plan: a Send can be cancelled, and quitting stops it and applies nothing. The Send
-// here waits for its sign-in's refresh, held by this test process, with no network call, so without the stop
-// the quit would wait for the lock's own one-minute limit. Its claim on the lock is gone after the quit, so the
-// engine finished its own cleanup before it was stopped.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 120_000 }, async (t) => {
+// here waits for its sign-in's refresh, held by this test process, with no network call. Its thread ends cancelled only
+// when the quit stopped it; one left waiting names the lock's limit, or nothing when the app exits first. Its claim on
+// the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
+test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const engine = engineFromEnv({ ...inherited, ...env });
@@ -1168,12 +1261,14 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
   fs.mkdirSync(lock);
   fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, token: "held-by-the-test" }));
   const app = await launch(root, env);
-  const main = await mainPid(app);
   const sending = app.page.evaluate(([id, sha256]) => (window as any).packdeckRequest("packdeck.send", { id, agent: "codex", request: sha256, text: "Only testing skills" }), [mix.id, shown.sha256!]).catch(() => undefined);
-  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh.
-  await until("the Send to wait for the sign-in's lock", Date.now() + 20_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")));
-  await quitWithin(app, main, 30_000);
+  // The Send's own claim on the lock, waiting beside the test's, shows it reached the refresh. On a busy Windows PC
+  // the app took a minute to start and the Send then more than 20 s to reach the lock.
+  await until("the Send to wait for the sign-in's lock", Date.now() + 60_000, () => fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).some((name) => name.startsWith(".codex-claim-")), t.signal);
+  await quit(t, app);
   await sending;
+  const ended = engine.threads.get(mix.id)?.messages.flatMap((message) => (message.role === "event" ? [message.text] : []));
+  assert.deepEqual(ended, ["Send to Codex stopped: Send cancelled"], "the quit cancelled the Send");
   assert.deepEqual(fs.readdirSync(env.PACKDECK_ACCOUNTS_HOME!).filter((name) => name.startsWith(".codex-")), []);
   assert.equal(engine.inspectDraft(mix.id).selection, null);
   assert.equal(JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")).token, "held-by-the-test");
@@ -1183,43 +1278,78 @@ test("quitting during a running Send stops it at once and applies nothing", { ti
 // Intent: the AI runner's plan: a sign-in can be cancelled, and quitting stops it at once, also when the panel
 // has asked for no answer since it showed the link, so no request of the panel's keeps the quit waiting. The
 // ChatGPT return address was free before the app started and answers once the sign-in starts, so Packdeck
-// opened it; after the quit nothing answers there. That the quit waits for the engine's acknowledgement is
-// owned by test/desktop-requests.test.ts.
-test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 }, async (t) => {
-  if (await answers(1455)) return t.skip("another program holds the ChatGPT return port 1455");
+// opened it; the quit closes it, where a sign-in left running would hold it and the quit for its 15-minute limit.
+// That the quit waits for the engine's acknowledgement is owned by test/desktop-requests.test.ts. Other Packdeck test
+// runs on the same computer open this fixed port too, so the test skips when another program took it meanwhile.
+test("quitting during a sign-in the panel is not waiting on stops it at once, closes its return address and saves nothing", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  if (await answers(1455, t.signal)) return t.skip("another program holds the ChatGPT return port 1455");
   const root = scratchRoot(t);
   const env = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const app = await launch(root, env);
-  const main = await mainPid(app);
-  const started = await app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  const request = app.page.evaluate(() => (window as any).packdeckRequest("packdeck.account.connect", { route: "codex" }));
+  const takenMeanwhile = await answeredDuring(1455, request, t.signal);
+  const started = await request;
   assert.match(started.event.url, /^https:\/\/auth\.openai\.com\/oauth\/authorize\?/);
+  // A Packdeck that reports the port busy opened nothing there, so whatever answered was another program, and
+  // Packdeck rightly reported it busy; this test then has nothing left to show.
+  if (started.portBusy && takenMeanwhile) return t.skip("another program took the ChatGPT return port 1455 while the app started");
   assert.equal(started.portBusy, false);
-  assert.equal(await answers(1455), true, "the sign-in opened its return address");
-  await quitWithin(app, main, 30_000);
-  assert.equal(await answers(1455), false, "the return address closed with the quit");
+  assert.equal(await answers(1455, t.signal), true, "the sign-in opened its return address");
+  const askedAt = askToQuit(app);
+  while (await answers(1455, t.signal)) await delay(50, undefined, { signal: t.signal });
+  t.diagnostic(`the sign-in closed its return address ${Date.now() - askedAt} ms after the quit was asked`);
+  await waitForQuit(t, app, askedAt);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false);
 });
 
-// Whether something accepts a connection on a local TCP port.
-async function answers(port: number): Promise<boolean> {
-  const socket = net.connect(port, "127.0.0.1");
-  // once() rejects when the socket reports an error first, as a refused connection does.
-  const result = await once(socket, "connect").then(() => true, () => false);
-  socket.destroy();
-  return result;
+// Whether something accepts a connection on a local TCP port. Only a refused connection means nothing listens there:
+// on a busy Windows PC a connect to a listening port also failed now and then with EADDRINUSE, so any other failure is
+// read again, and one that persists fails the test. The test's signal ends a read in flight.
+async function answers(port: number, signal: AbortSignal): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    const socket = net.connect({ port, host: "127.0.0.1", signal });
+    const error = await once(socket, "connect").then(() => null, (error: NodeJS.ErrnoException) => error);
+    socket.destroy();
+    signal.throwIfAborted();
+    if (!error) return true;
+    if (error.code === "ECONNREFUSED") return false;
+    if (attempt === 20) throw new Error(`could not read local port ${port}: ${error.message}`);
+    await delay(50, undefined, { signal });
+  }
 }
 
-// Quits as each system's Quit does: closing the last window on Windows, and on macOS and Linux the SIGTERM
-// Electron treats as its menu's Quit, since closing the window does not quit on macOS. Packdeck stops its AI
-// work within two seconds, but Electron's own shutdown after that took up to 15 seconds on a busy Windows PC,
-// so the bound tells a quit at once apart from one held for the sign-in lock's 60-second wait.
-async function quitWithin(app: App, main: number, ms: number): Promise<void> {
-  assert.equal(alive(main), true, "the app was running when asked to quit");
-  const askedAt = Date.now();
+// Reads a local TCP port every 50 ms until the work settles, failed or not, then answers whether anything accepted a
+// connection there at any read, the last one taken after it settled.
+async function answeredDuring(port: number, work: Promise<unknown>, signal: AbortSignal): Promise<boolean> {
+  let settled = false;
+  work.then(() => (settled = true), () => (settled = true));
+  let seen = false;
+  while (!settled) {
+    if (await answers(port, signal)) seen = true;
+    await delay(50, undefined, { signal });
+  }
+  return (await answers(port, signal)) || seen;
+}
+
+// Asks the app to quit as each system's Quit does: closing the last window on Windows, and on macOS and Linux the
+// SIGTERM Electron treats as its menu's Quit, since closing the window does not quit on macOS. Answers when it asked.
+function askToQuit(app: App): number {
+  assert.equal(electronEnded(app.process, app.main), false, "the app was running when asked to quit");
   if (windows) app.page.evaluate(() => window.close()).catch(() => undefined);
-  else process.kill(main, "SIGTERM");
-  await until("the app to quit", askedAt + Math.max(ms, 50_000), () => !alive(main));
-  assert.ok(Date.now() - askedAt < ms, `quit took ${Date.now() - askedAt} ms`);
+  else terminate(app.process, app.main);
+  return Date.now();
+}
+
+// Waits for the app to exit with no bound of its own: on a Windows PC under heavy load a quit took 2 s to 3 minutes,
+// even when Packdeck stopped its work at once. A test checks that its quit stopped the work by the work's own signs, and
+// an app that never exits fails at the test's time limit, which allows QUIT_ROOM_MS for each quit.
+async function waitForQuit(t: import("node:test").TestContext, app: App, askedAt: number): Promise<void> {
+  await until("the app to quit", Infinity, () => electronEnded(app.process, app.main), t.signal);
+  t.diagnostic(`the app quit ${Date.now() - askedAt} ms after it was asked`);
+}
+
+async function quit(t: import("node:test").TestContext, app: App): Promise<void> {
+  await waitForQuit(t, app, askToQuit(app));
 }
 
 // The packaging config's fuses must be what the packaged app carries.
@@ -1235,7 +1365,7 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 });
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
-test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 60_000 }, async (t) => {
+test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-zoom-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1279,17 +1409,17 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await page.getByRole("button", { name: "Zoom in" }).click();
   await waitZoom(1.1);
 
-  await quitWithin(app1, await mainPid(app1), 30_000);
+  await quit(t, app1);
 
   const app2 = await launch(root, env);
   assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
-  await quitWithin(app2, await mainPid(app2), 30_000);
+  await quit(t, app2);
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 120_000 }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1401,7 +1531,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.equal(await page.locator(".command-palette").count(), 0);
   assert.ok(await page.locator(".list").isVisible());
 
-  await quitWithin(app1, await mainPid(app1), 30_000);
+  await quit(t, app1);
 
   // Restart and confirm tags survived
   const app2 = await launch(root, env);
@@ -1409,7 +1539,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.ok(await app2.page.locator('[data-focus-key="skills-tag:workflow"]').isVisible());
   await app2.page.locator('[data-focus-key="skills-tag:workflow"]').click();
   assert.equal(await app2.page.locator(".skill-card").count(), 1);
-  await quitWithin(app2, await mainPid(app2), 30_000);
+  await quit(t, app2);
 });
 
 // Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
@@ -1456,6 +1586,18 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   };
 }
 
+// Claude Code's own check runs before the routes reach the panel and before a Send to Claude Code starts the program.
+// It may take up to its check limit and then up to twice STOP_CONFIRM_MS to stop; on a busy Windows PC the Connect
+// button after Disconnect took longer than Playwright's default 30 s to show.
+const CLAUDE_CHECK_MS = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS;
+const ROUTES_CHECK_MS = CLAUDE_CHECK_MS + 30_000;
+
+// Waits up to the timeout for what should show, failing at once with the panel's error when that shows first.
+async function shownUnlessFailed(shown: Locator, failed: Locator, timeout: number): Promise<void> {
+  await shown.or(failed).first().waitFor({ timeout });
+  if (await failed.count()) assert.fail(`the panel showed an error: ${await failed.first().innerText()}`);
+}
+
 // The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
 // to close it.
 async function sendMenu(page: Page): Promise<string[]> {
@@ -1486,8 +1628,16 @@ async function stageMixInWindow(page: Page): Promise<void> {
 
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 300_000 }, async (t) => {
+// Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop
+// on a busy PC.
+test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
+  // Before the scratch folder's cleanup, which fails when the app exited abnormally and so skips later cleanups. A
+  // stand-in that cannot be stopped is reported only after the folder's cleanup, so it cannot skip that either.
+  const stand: { pid: number; started: string | null }[] = [];
+  const unstopped: unknown[] = [];
+  t.after(() => { for (const { pid, started } of stand) try { if (running(pid, started)) signal(pid, "SIGTERM"); } catch (error) { unstopped.push(error); t.diagnostic(`could not stop the stand-in's process ${pid}: ${error}`); } });
   const root = scratchRoot(t);
+  t.after(() => { if (unstopped.length) throw new AggregateError(unstopped, "the cleanup could not stop every stand-in process"); });
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
   programs.claude("hang");
@@ -1498,21 +1648,18 @@ test("quitting during a Send to Claude Code started from the request card stops 
   engine.createProfile("Source");
   engine.addToProfile("Source", "matt");
   const app = await launch(root, env);
-  const main = await mainPid(app);
   const { page } = app;
   await stageMixInWindow(page);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   // Codex and Grok Build have no sign-in, so the split button's own action is Claude Code.
-  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click();
-  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
+  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click({ timeout: ROUTES_CHECK_MS });
+  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: ROUTES_CHECK_MS });
   await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
-  const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
-  t.after(() => { for (const { pid, started } of stand) if (running(pid, started)) process.kill(pid); });
+  stand.push(...[hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) })));
   for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running when the app was asked to quit`);
-  // A quit that waited for the Send would take its 10-minute limit; two minutes leaves room for a slow Electron
-  // shutdown on a busy computer.
-  await quitWithin(app, main, 120_000);
+  // A quit that waited for the Send would take its 10-minute limit, past this test's own time limit.
+  await quit(t, app);
   for (const { pid, started } of stand) assert.equal(running(pid, started), false, `the stand-in's process ${pid} was stopped by the quit`);
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the quit applied nothing");
 });
@@ -1522,7 +1669,9 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // reply in the same check view as a paste; Antigravity is never offered on a review and an off route never; Settings
 // disconnects and connects Codex with its sign-in link shown as text, and says whether Claude Code and Antigravity
 // are found and signed in. The programs are stand-ins, so no real model or sign-in is used.
-test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 }, async (t) => {
+// Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
+// limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
+test("the window sends a mix request to Claude Code, cancels a Send, keeps Antigravity off reviews, and disconnects and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
   const programs = programStandIns(root, env);
@@ -1544,7 +1693,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
   assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
   // Codex has a saved sign-in, so it comes first; Claude Code is signed in; Grok Build has none and Antigravity takes mixes.
-  await card.getByRole("button", { name: "Send to Codex" }).waitFor();
+  await card.getByRole("button", { name: "Send to Codex" }).waitFor({ timeout: ROUTES_CHECK_MS });
   const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
   assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", "Send to Antigravity: Ready · Antigravity chooses the model", grokOff, "Copy prompt instead"]);
   await shot(page, "send-split-button");
@@ -1555,7 +1704,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   const progress = page.locator('[aria-label="Send progress"]');
   await progress.waitFor();
   assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · /);
-  await until("Claude Code to be started", Date.now() + 30_000, () => fs.existsSync(programs.record));
+  await until("Claude Code to be started", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
   // The engine reports the stage: Claude Code was started with the request.
   await progress.getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await shot(page, "send-progress");
@@ -1577,7 +1726,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await card.getByRole("button", { name: "Send to Codex" }).waitFor();
   await page.getByRole("button", { name: "Other ways to send" }).click();
   await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
-  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: 60_000 });
+  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(await page.locator("#messages .error").count(), 0, await messages.innerText());
   assert.match(await messages.innerText(), /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
   assert.equal(JSON.parse(fs.readFileSync(programs.record, "utf8")).stdin, text, "Claude Code was given the request on screen");
@@ -1621,19 +1770,24 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await tab(page, "Settings");
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
-  await row("Antigravity").waitFor();
+  await row("Antigravity").waitFor({ timeout: ROUTES_CHECK_MS });
   assert.match((await row("Claude Code").textContent())!, /Found and signed in as person@example\.com/);
   assert.match((await row("Codex").textContent())!, /readyperson@example\.com/);
   assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
   assert.match((await row("Antigravity").textContent())!, /Found; press Check sign-in/);
   await row("Antigravity").getByRole("button", { name: "Check sign-in" }).click();
-  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: 30_000 });
+  // Check sign-in waits for Antigravity to answer, up to its own check limit, and leaves the same room as a routes check.
+  await row("Antigravity").getByText("Found and signed in").waitFor({ timeout: ANTIGRAVITY_CHECK_MS + 30_000 });
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
+  // Disconnect removes the sign-in under its lock, which it may wait for up to the lock's own limit, and only then checks
+  // the routes again, showing a status row until they come; each step has its own bound and ends on the panel's error.
+  const failed = messages.locator(".error").or(section.locator("p.text-destructive-foreground"));
   await row("Codex").getByRole("button", { name: "Disconnect" }).click();
-  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+  await shownUnlessFailed(section.getByRole("status").or(row("Codex").getByRole("button", { name: "Connect", exact: true })), failed, LOCK_WAIT_MS + 30_000);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "Disconnect removed the saved sign-in");
+  await shownUnlessFailed(row("Codex").getByRole("button", { name: "Connect", exact: true }), failed, ROUTES_CHECK_MS);
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).click();
   const signIn = page.locator('[aria-label="Codex sign-in"]');
   await signIn.waitFor();
@@ -1644,7 +1798,7 @@ test("the window sends a mix request to Claude Code, cancels a Send, keeps Antig
   await signIn.getByRole("button", { name: "Cancel" }).click();
   await messages.getByText("Codex sign-in cancelled. No account was saved.").waitFor({ timeout: 30_000 });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "the cancelled sign-in saved no account");
-  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor();
+  await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
 
   // With Codex disconnected, the security review request no longer offers it.
   await tab(page, "AI Studio");
