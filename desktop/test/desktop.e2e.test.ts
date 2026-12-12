@@ -21,6 +21,7 @@ import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { CHECK_WAIT_MS as ANTIGRAVITY_CHECK_MS } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
+import { defaultHomes } from "../../src/paths.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -67,7 +68,7 @@ function scratch(root: string): NodeJS.ProcessEnv {
     ["GEMINI", "skills.json", "gemini-skills.json"],
     ["GROK", "config.toml", "grok-config.toml"],
   ]) {
-    const home = path.join(root, name.toLowerCase());
+    const home = name === "GEMINI" ? defaultHomes(root).gemini : path.join(root, name.toLowerCase());
     fs.mkdirSync(home, { recursive: true });
     fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(home, file));
     env[`PACKDECK_${name}_HOME`] = home;
@@ -142,6 +143,7 @@ type App = { page: Page; process: ChildProcess; exited: Promise<unknown>; userDa
 
 // How an app a test opened ended, for the test's diagnostics, and whether that was a normal exit.
 type Ended = { ended: string; normal: boolean };
+type Stop = () => Promise<Ended>;
 
 // How long a test's cleanup waits for an app it asked to quit before it stops all of the app's processes at once.
 const CLEANUP_QUIT_MS = 60_000;
@@ -149,13 +151,13 @@ const CLEANUP_QUIT_MS = 60_000;
 // How to stop each app launched on a scratch folder, in launch order. The folder's one cleanup stops them all before it
 // removes the folder: an app still running holds its profile there, so removing the folder first fails on Windows, and a
 // cleanup that throws skips every later one, which would leave a restarted test's second app running.
-const launched = new Map<string, Array<() => Promise<Ended>>>();
+const launched = new Map<string, Stop[]>();
 
 // Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
 // sets up its folders or launches the app still removes the folder.
 function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desktop-"): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const stops: Array<() => Promise<void>> = [];
+  const stops: Stop[] = [];
   launched.set(root, stops);
   t.after(async () => {
     launched.delete(root);
@@ -227,7 +229,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   });
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; ; tries++) {
-    if (child.exitCode !== null) throw new Error(`Desktop app exited with ${child.exitCode}`);
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
     if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
     if (tries === 300) throw new Error("Desktop app did not open its debugging port");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -527,9 +529,9 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   if (testDisplay) {
     await page.bringToFront();
     await click(page, "Copy");
-    assert.match(await page.locator("#messages").innerText(), /Copied/);
-    // A paste into a field of the test's own reads the clipboard back the way a person would.
-    await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
+    // Copy finishes asynchronously, and the open inspector keeps focus inside its dialog.
+    await page.locator("#messages").getByText("Copied", { exact: true }).waitFor();
+    await page.locator(".inspector-drawer").evaluate((dialog) => { const box = document.createElement("textarea"); box.id = "paste-check"; dialog.append(box); box.focus(); });
     await page.keyboard.press("Control+V");
     assert.equal(await page.locator("#paste-check").inputValue(), file, "the pasted text is the file's exact text");
     t.diagnostic(`Copy's clipboard check passed on X display ${testDisplay}`);
@@ -663,10 +665,14 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
 test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = scratchRoot(t);
-  const env = { ...scratch(root), PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
+  // agy only runs when the checked Antigravity settings are under the login user's home.
+  const env = { ...scratch(root), HOME: root, PATH: "/usr/bin:/bin", PACKDECK_REGISTER_CLI: undefined };
   const { page } = await launch(root, env);
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
+  // The clone used the login shell's logging git, so the agent commands come from the same PATH; without it, switching
+  // Daily on below would start the agents installed in /usr/bin.
+  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   await tab(page, "Profiles");
   await page.getByRole("button", { name: "Create first profile" }).click();
   await page.getByLabel("New profile name").fill("Daily");
@@ -681,9 +687,15 @@ test("with a short inherited PATH the app finds git and agent commands through t
   await idle(page);
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
-  assert.equal(await page.locator("#messages .notice.info .chip").count(), 3, await page.locator("#messages").innerText());
+  const chips = await page.locator("#messages .notice.info .chip").evaluateAll((items) =>
+    items.map((chip) => `${chip.firstChild?.textContent}: ${chip.getAttribute("title")}`));
+  assert.deepEqual(chips, [
+    "Claude Code: run /reload-plugins",
+    "Codex: start a new session",
+    "Antigravity: start a new conversation",
+    "Grok Build: start a new session",
+  ]);
   assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
-  assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
   assert.match(agents, /^claude plugin marketplace add /m);
   assert.match(agents, /^codex plugin add pd-daily@packdeck$/m);
@@ -1545,9 +1557,11 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
 // Stand-ins for the installed Claude Code and Antigravity programs, first in the order the app looks for them, so the
 // app never starts the person's own. Each answers as test/claude-stand-in.ts and test/agy-stand-in.mjs describe; the
 // Claude Code stand-in reads CLAUDE_STAND_IN from tools/claude.env on every run, so a test changes how it answers
-// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder. On Windows Packdeck
-// starts only claude.exe and agy.exe, so stand-in-program.cs is built with the .NET Framework compiler and copied
-// under both names, and LOCALAPPDATA moves so Antigravity's own install folder is not searched first.
+// between Sends. On macOS and Linux they are scripts in the scratch login shell's tools folder, and HOME moves to the
+// scratch folder with agy also in its .local/bin, since Packdeck looks for agy there, then in /opt/homebrew/bin and
+// /usr/local/bin, before PATH. On Windows Packdeck starts only claude.exe and agy.exe, so stand-in-program.cs is built
+// with the .NET Framework compiler and copied under both names, and LOCALAPPDATA moves so Antigravity's own install
+// folder is not searched first.
 function programStandIns(root: string, env: NodeJS.ProcessEnv) {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools, { recursive: true });
@@ -1577,6 +1591,10 @@ function programStandIns(root: string, env: NodeJS.ProcessEnv) {
       fs.writeFileSync(path.join(tools, name), `#!/bin/sh\nset -a\n. ${quote(path.join(tools, `${name}.env`))}\nset +a\nexec ${command.map(quote).join(" ")} "$@"\n`, { mode: 0o755 });
     }
     fs.writeFileSync(path.join(tools, "agy.env"), "");
+    const bin = path.join(root, ".local", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.symlinkSync(path.join(tools, "agy"), path.join(bin, "agy"));
+    env.HOME = root;
   }
   return {
     record,
