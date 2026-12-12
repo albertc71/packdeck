@@ -26,7 +26,9 @@ function startDescendant(holdOutput: boolean, leaveGroup = false): number {
   // before Packdeck's own cleanup is tested; detached keeps it in Packdeck's job only. On macOS and Linux detached
   // would leave Packdeck's process group, so there it stays attached.
   const detached = process.platform === "win32" || leaveGroup;
-  const child = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"], detached });
+  // An escaped child is unreachable if the record never publishes its PID. Outlast the 60-second test, then exit.
+  const keepAlive = leaveGroup ? "setTimeout(() => undefined, 120_000)" : "setInterval(() => undefined, 1000)";
+  const child = spawn(process.execPath, ["-e", keepAlive], { stdio: ["ignore", holdOutput ? "inherit" : "ignore", "ignore"], detached });
   child.unref();
   return child.pid!;
 }
