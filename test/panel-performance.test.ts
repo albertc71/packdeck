@@ -348,12 +348,20 @@ async function largePanel(t: TestContext, audits = 58) {
   // Supply layout before navigation so mounting the entire catalog even once is observable.
   const prototype = dom.window.HTMLDivElement.prototype;
   let width = 650, top = 0;
+  let widthOnScroll: number | undefined;
   Object.defineProperties(prototype, {
     clientWidth: { get() { return this.classList.contains("skill-results") ? width : 0; } },
     clientHeight: { get() { return this.classList.contains("skill-results") ? 300 : 0; } },
     scrollTop: {
       get() { return this.classList.contains("skill-results") ? top : 0; },
-      set(value: number) { if (this.classList.contains("skill-results")) top = value; },
+      set(value: number) {
+        if (!this.classList.contains("skill-results")) return;
+        top = value;
+        if (widthOnScroll !== undefined) {
+          width = widthOnScroll;
+          widthOnScroll = undefined;
+        }
+      },
     },
   });
   const results = () => doc.querySelector<HTMLElement>(".skill-results")!;
@@ -376,8 +384,9 @@ async function largePanel(t: TestContext, audits = 58) {
     node.dispatchEvent(new dom.window.Event("scroll"));
     await waitForDom(doc, `visual row ${row}`, () => node.querySelector(`[aria-rowindex="${row}"]`));
   };
-  const resize = (value: number) => {
+  const resize = (value: number, nextWidth?: number) => {
     width = value;
+    widthOnScroll = nextWidth;
     dom.window.dispatchEvent(new dom.window.Event("resize"));
   };
   return { ...panel, skills, calls, snapshot: () => snapshot, results, rows, table, idle, search, scroll, resize };
@@ -622,6 +631,22 @@ test("refreshing the first tag preserves the first visible skill and its partial
   await idle();
   assert.equal(results().scrollTop - before, 20 * (20 + 6));
   assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
+});
+
+// approved plan: faster lists. The focused skill stays in place while a window resize arrives in several steps.
+test("a second width during scroll correction keeps the focused card at its original offset", async (t) => {
+  const { doc, nav, scroll, results, resize, table } = await largePanel(t);
+  resize(960);
+  nav("skills");
+  await scroll(12, 23);
+  const agent = () => results().querySelector<HTMLButtonElement>('[data-focus-key="skill-agent:codex:installed:codex:audit-033"]')!;
+  agent().focus();
+  resize(650, 520);
+  await waitForDom(doc, "the final single-column layout", () => table()?.getAttribute("aria-rowcount") === "64");
+  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
+  assert.ok(doc.activeElement === agent());
+  assert.equal(row.getAttribute("aria-rowindex"), "34");
+  assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
 });
 
 // approved plan: faster lists. The two cards in this row split across different rows at three columns.

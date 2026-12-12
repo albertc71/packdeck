@@ -212,6 +212,9 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
       const offset = old.top - paddingY - Math.floor(anchor / old.columns) * old.stride
       const target = paddingY + Math.floor(next / columns) * stride + Math.min(offset, height - 1)
       node.scrollTop = Math.max(0, Math.min(target, total + 2 * paddingY - view.height))
+      // During a sidebar transition measure can already see the next width.
+      previous.current.top = node.scrollTop
+      previous.current.bottom = previous.current.top + node.clientHeight
       measure()
     }
 
