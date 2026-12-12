@@ -8385,7 +8385,13 @@ test("Undo refuses after a recovery when a file was added to the put-back tree b
   block.retire = false;
   block.history = false;
   block.edit = true;
-  engine.createProfile("Other");
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.cpSync(toolkit, other, { recursive: true });
+  fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
+  const manifest = path.join(other, ".claude-plugin", "plugin.json");
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), name: "otherkit" }, null, 2));
+  engine.add(other);
   t.mock.restoreAll();
   assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
   assert.equal(fs.readFileSync(outside, "utf8"), "mine\n");
