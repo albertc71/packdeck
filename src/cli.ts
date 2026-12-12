@@ -6,8 +6,12 @@ import { homesFromEnv } from "./paths.ts";
 
 try {
   const home = homesFromEnv(process.env).packdeck;
-  // Caching must not be what creates the home: a refused command leaves none behind.
-  if (home && fs.existsSync(home)) module.enableCompileCache(path.join(home, "compile-cache"));
+  if (home) {
+    const cache = path.join(home, "compile-cache");
+    // Caching must not be what creates the home (a refused command leaves none behind), and a linked cache folder
+    // would have Node write outside it.
+    if (fs.existsSync(home) && !fs.lstatSync(cache, { throwIfNoEntry: false })?.isSymbolicLink()) module.enableCompileCache(cache);
+  }
 } catch {
   // A cache failure must leave the command free to run.
 }
