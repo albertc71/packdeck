@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+
+const launcher = path.join(import.meta.dirname, "..", "desktop", "scripts", "with-xvfb.sh");
+const helper = path.join(import.meta.dirname, "xvfb-launcher-case.mjs");
+const layouts = ["none", "lock file", "stale socket file", "socket file", "socket whose file was removed", "abstract name", "compositor", "X server"];
+
+// Each case runs in a user, mount and network namespace of its own with an empty /tmp, so its stand-in X servers and
+// the launcher's display never meet this computer's real displays.
+const sandbox = ["--user", "--map-root-user", "--mount", "--net", "sh", "-c", 'mount -t tmpfs tmpfs /tmp && exec "$@"', "sh"];
+
+function unavailable(): string | false {
+  if (process.platform !== "linux") return "the Xvfb launcher runs only on Linux";
+  for (const command of ["Xvfb", "xauth", "setpriv", "unshare"]) {
+    if (spawnSync("sh", ["-c", 'command -v "$1"', "sh", command]).status !== 0) return `${command} is not installed`;
+  }
+  const [major, minor] = (/^timeout \(GNU coreutils\) (\d+)\.(\d+)/.exec(spawnSync("timeout", ["--version"], { encoding: "utf8" }).stdout ?? "") ?? []).slice(1).map(Number);
+  if (!(major > 9 || (major === 9 && minor >= 5)) && process.env.PACKDECK_TIMEOUT_BACKPORT !== "1") return "the launcher needs GNU timeout 9.5 or later";
+  if (spawnSync("unshare", [...sandbox, "true"]).status !== 0) return "this computer refuses unprivileged user namespaces";
+  return false;
+}
+
+// Intent: a desktop test run must never take a display number a live X server uses, never create, replace or remove a
+// socket name or lock file of another display, and never fail because those names exist. This runs the real launcher
+// with every pair of layouts on displays 0 and 1, from a compositor's Xwayland to a socket file left behind.
+test("the Xvfb launcher leaves every other display's names alone and picks a free number", { skip: unavailable(), timeout: 240_000 }, async () => {
+  const cases = layouts.flatMap((first) => layouts.map((second) => [first, second]));
+  const failures: string[] = [];
+  const run = async ([first, second]: string[]) => {
+    const { stdout } = await promisify(execFile)("unshare", [...sandbox, process.execPath, helper, "case", first, second, launcher], {
+      env: { ...process.env, TMPDIR: undefined },
+    });
+    const result = JSON.parse(stdout);
+    const expected = first === "none" ? 0 : second === "none" ? 1 : 2;
+    try {
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.probe.display, new RegExp(`/tmp/\\.X11-unix/X${expected}$`));
+      assert.ok(!result.probe.display.startsWith("/tmp/.X11-unix/"), "the display's socket is in the launcher's own folder");
+      assert.equal(result.probe.testDisplay, result.probe.display);
+      assert.deepEqual(result.probe.during, result.before, "nothing shared changed while the command ran");
+      assert.deepEqual(result.after, result.before, "nothing shared changed after the launcher exited");
+      assert.equal(result.probe.admitted, 1, "a client with the cookie connects");
+      assert.equal(result.probe.without, 0, "a client without the cookie is refused");
+    } catch (error) {
+      failures.push(`:0 ${first}, :1 ${second}: ${(error as Error).message}`);
+    }
+  };
+  for (let next = 0; next < cases.length; next += 4) await Promise.all(cases.slice(next, next + 4).map(run));
+  assert.deepEqual(failures, []);
+});
