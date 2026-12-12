@@ -609,14 +609,15 @@ const VALUED = {
 function options(argv: string[], command: keyof typeof VALUED): Map<string, string | undefined> {
   const valued = VALUED[command];
   const given = new Map<string, string | undefined>();
+  // The option a word spells, alone or with its value attached.
+  const spelled = (word: string) => /^(--(?:source|destination|route))=/.exec(word)?.[1] ?? word;
   for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
-    const attached = /^(--(?:source|destination|route))=/.exec(name)?.[1];
-    if (attached && valued.includes(attached)) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    if (spelled(name) !== name && valued.includes(spelled(name))) throw new PackdeckError(`${spelled(name)} takes its value as the next argument, after a space`);
     let value: string | undefined;
     if (valued.includes(name)) {
       value = argv[++index];
-      if (name !== "--text" && value !== undefined && valued.includes(value)) throw new PackdeckError(`${name} needs a value`);
+      if (name !== "--text" && value !== undefined && valued.includes(spelled(value))) throw new PackdeckError(`${name} needs a value`);
     }
     // The first of a repeated option counts, as for every other command.
     if (!given.has(name)) given.set(name, value);

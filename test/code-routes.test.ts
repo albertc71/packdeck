@@ -264,9 +264,18 @@ test("a failed or differently named reply puts no provider text in the error or 
     out.writeHead(200, { "content-type": "text/event-stream" });
     out.end(`data: ${JSON.stringify({ type, response })}\n\n`);
   }) satisfies Answer;
+  // The last stream names another model only beside its text, and none when it finishes.
+  const beside: Answer = (_seen, out) => {
+    out.writeHead(200, { "content-type": "text/event-stream" });
+    out.end(codexEvents(mixReply).replaceAll(`,"model":"gpt-6.1-terra"`, "").replace(`"delta":`, `"response":{"model":"${marker}"},"delta":`));
+  };
+  const failed = { model: marker, status: "failed", error: { code: "server_error" } };
   for (const [answer, told] of [
-    [events("response.failed", { model: marker, error: { code: "server_error" } }), /error: server_error/],
+    [events("response.failed", failed), /error: server_error/],
+    [events("response.completed", failed), /error: server_error/],
+    [events("response.done", failed), /error: server_error/],
     [events("response.created", { model: marker }), /another model answered/],
+    [beside, /another model answered/],
   ] as const) {
     const { engine, mix, setAnswer } = await setup(t);
     setAnswer(answer);
@@ -370,7 +379,9 @@ test("the CLI shows a route's choice from the real worker and sends only to that
   const literal = ["--text", "--agent", "--route", id];
   const previewed = JSON.parse(cli("request", draft.id, ...literal, "--json")) as { sha256: string; route: { destination: string } };
   assert.throws(() => cli("send", draft.id, ...literal, "--request", previewed.sha256, "--destination", "0".repeat(64)), /differs from the one shown/);
-  assert.throws(() => cli("send", draft.id, "--model", "--route", id, "--agent", "claude", "--request", request.sha256), /--model needs a value/);
+  for (const route of [["--route", id], [`--route=${id}`]]) {
+    assert.throws(() => cli("send", draft.id, "--model", ...route, "--agent", "claude", "--request", request.sha256, "--text", instruction), /--model needs a value/);
+  }
   assert.throws(() => cli(...sendArgs), /needs --destination/);
   assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("send", draft.id, "--agent", "codex", "--destination", request.route.destination, "--request", request.sha256, "--text", instruction), /goes with --route/);
