@@ -38,6 +38,7 @@ cd packdeck
 ### The packdeck command
 
 ```text
+npm ci --omit=dev                           # installs the SVG reader for the command
 npm link                                    # puts the packdeck command on your PATH
 packdeck scan                               # lists the skills your agents already have
 packdeck add <github-link-or-folder>        # adds a pack of skills and prints its id
@@ -91,7 +92,7 @@ The `packdeck` command and the desktop app share the same engine.
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists every harness Packdeck knows (the eight Infinitary harnesses plus Cursor), whether its own folder is found on this computer (Packdeck does not look for the program), the skill folders it reads and, for each, whether a skill is switched off through the harness's settings or by moving the folder. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
+`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
 
 Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
@@ -458,6 +459,8 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 ## Plugins
 
 Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` lists it, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole, applies in one step and can undo with `packdeck plugins undo`.
+
+To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins.md#adding-an-agent). The preview lists its folders and discovered skills. Choose a logo or keep the letter tile, then press Apply.
 
 [Plugins](docs/plugins.md) gives the list, the operations, what each switch does, what Undo restores and when it cannot.
 
