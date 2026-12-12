@@ -8515,3 +8515,121 @@ for (const stop of ["retire", "put"] as const) for (const restart of [false, tru
     assert.ok(fs.existsSync(path.join(watch.folder, ".claude-plugin", "plugin.json")) || fs.existsSync(watch.folder), "Grok Build holds the rebuilt plugin");
   });
 }
+
+// Intent: the same rule through a real Undo whose History write refuses late, then a Parts deny, a fresh engine and a retry.
+test("each output separately never rises after a withdrawal: a real Undo refused late, then recovered by a fresh engine", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  fs.mkdirSync(homes.grok, { recursive: true });
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  engine.off("Work");
+  engine.on("Work");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const second = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const pending = path.join(homes.packdeck, ".plugin-write.json");
+  const watch = observer(homes, plugin, [id]);
+  const rename = fs.renameSync;
+  const generated = path.join(homes.packdeck, "generated");
+  const block = { history: true, retire: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /plugin-history|\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    if (!block.history) watch.sample();
+  });
+  assert.throws(() => engine.plugins.undo(second.id), /could not save History|recovery/);
+  assert.ok(fs.existsSync(pending), "the refused Undo left its recovery pending");
+  engine.denyPart(id);
+  block.history = false;
+  block.retire = false;
+  watch.sample();
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+});
+
+// Intent: Restore takes back every yes while a recovery is pending, and the recovery that follows never makes a part reachable.
+test("each output separately never rises after a withdrawal: Restore with a recovery pending, then a retry", (t) => {
+  const { homes, engine, plugin, id, pending, block } = interruptedApply(t, (homes, engine) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const watch = observer(homes, plugin, [id]);
+  engine.restore();
+  watch.sample();
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    (rename as (a: fs.PathLike, b: fs.PathLike) => void)(from, to);
+    watch.sample();
+  });
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false, "the recovery finished");
+  assertOnlyFalls(watch.series, ["ledger", "generated", "grok"]);
+});
+
+// Intent: two denials of yeses found only in the interrupted set's saved ledger are both kept, and a retry restores neither.
+test("two Parts denials of yeses held only by an interrupted set are both honoured on retry", (t) => {
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
+  const parts = engine.parts() as (Part & { id: string; hash: string })[];
+  const second = parts.find((part) => part.label === "tool server docs")!;
+  engine.allowPart(second.id, second.hash);
+  const first = notes();
+  engine.allowPart(first.id, first.hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(first.id);
+  engine.denyPart(second.id);
+  block.ledger = false;
+  const watch = observer(homes, plugin, [first.id, second.id]);
+  const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
+  again.createProfile("Other");
+  watch.sample();
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false);
+  assertOnlyFalls(watch.series, ["ledger", "generated"]);
+});
+
+// Intent: a ledger Packdeck cannot verify is never rewritten by recovery; its exact bytes and the owed withdrawal stay.
+test("a recovery leaves an unverifiable approval list byte for byte and keeps the withdrawal owed", (t) => {
+  const { homes, engine, notes } = withRunner(t, () => {});
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  const damaged = '{"version":1,"approvals":[{"id":7}]}\n';
+  fs.writeFileSync(ledger, damaged);
+  block.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /./);
+  t.mock.restoreAll();
+  assert.equal(fs.readFileSync(ledger, "utf8"), damaged, "the unverifiable list is untouched");
+  assert.ok(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), "the record stays");
+});
