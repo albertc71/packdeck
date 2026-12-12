@@ -47,6 +47,8 @@ packdeck on <profile>                       # switches the profile's skills on
 packdeck restore                            # puts back every settings change Packdeck made
 ```
 
+If you ran `npm link` in an earlier copy, run it again so the command starts faster.
+
 ### The desktop app
 
 ```text
