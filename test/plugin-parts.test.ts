@@ -8268,3 +8268,73 @@ test("a desktop snapshot that ran a recovery and then failed still leaves the re
   assert.equal(said.length, 1);
   assert.match(said[0], /someone-elses/);
 });
+
+function ledgerStop(t: test.TestContext, setup?: (ctx: ReturnType<typeof withRunner>) => void) {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  setup?.(ctx);
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const rename = fs.renameSync;
+  const block = { ledger: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("a later step failed");
+  }), /recovery|could not put back/);
+  engine.denyPart(id);
+  block.ledger = false;
+  return { ...ctx, id };
+}
+
+// Intent: "leave unreadable unrelated folders alone with a notice": a folder in the marketplace that Packdeck did not publish and
+// cannot read does not stop the recovery, and is neither read through nor replaced.
+test("a recovery leaves an unreadable folder Packdeck did not publish alone and still finishes", { skip: process.platform === "win32" }, (t) => {
+  const { homes, engine, plugin } = ledgerStop(t);
+  const stranger = path.join(homes.packdeck, "generated", "marketplace", "plugins", "someone-elses");
+  fs.mkdirSync(stranger);
+  fs.writeFileSync(path.join(stranger, "plugin.txt"), "not Packdeck's\n");
+  fs.chmodSync(stranger, 0o000);
+  try {
+    engine.createProfile("Other");
+  } finally {
+    fs.chmodSync(stranger, 0o755);
+    t.mock.restoreAll();
+  }
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  assert.equal(fs.readFileSync(path.join(stranger, "plugin.txt"), "utf8"), "not Packdeck's\n");
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false, "the withdrawn part is gone");
+});
+
+// Intent: "carry verified source bytes": a generated plugin that changes after it was verified, before recovery copies it for
+// Grok Build, is not published there as the approved plugin.
+test("a recovery does not copy a generated plugin to Grok Build once it changed after it was verified", (t) => {
+  const { homes, engine, plugin } = ledgerStop(t, ({ homes, engine }) => {
+    fs.mkdirSync(homes.grok, { recursive: true });
+    engine.off("Work");
+    engine.on("Work");
+  });
+  const folder = path.join(homes.grok, "plugins", "pd-work");
+  const state = path.join(homes.packdeck, "state.json");
+  const read = fs.readFileSync;
+  let changed = false;
+  t.mock.method(fs, "readFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (!changed && String(file) === state && fs.existsSync(path.join(plugin, ".claude-plugin", "plugin.json")) && !fs.existsSync(path.join(plugin, ".mcp.json"))) {
+      changed = true;
+      fs.writeFileSync(path.join(plugin, "added-after-verification.txt"), "changed\n");
+    }
+    return (read as (...all: unknown[]) => unknown)(file, ...rest);
+  });
+  try {
+    engine.createProfile("Other");
+  } catch { /* the refused copy is owed to the retry */ }
+  t.mock.restoreAll();
+  assert.ok(changed, "the plugin changed between its verification and the copy");
+  assert.equal(fs.existsSync(path.join(folder, "added-after-verification.txt")), false, "the changed plugin was not published");
+});
