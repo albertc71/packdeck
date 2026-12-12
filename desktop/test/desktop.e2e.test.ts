@@ -1548,7 +1548,8 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await idle(page);
   assert.ok(await page.locator(".inspector-drawer").isVisible());
   await page.keyboard.press("Control+k");
-  assert.ok(await page.locator(".command-palette").isVisible());
+  // The first open loads the dialog's own file, so it shows a moment after the key.
+  await page.locator(".command-palette").waitFor();
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
   assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");

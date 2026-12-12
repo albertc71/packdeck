@@ -603,6 +603,7 @@ These variables point Packdeck at other folders:
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
+- The `packdeck` command keeps Node's compiled code in `compile-cache` under the Packdeck home so it starts sooner. You can delete that folder; the next command makes it again.
 
 ### Command time limits
 

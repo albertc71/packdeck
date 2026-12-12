@@ -52,6 +52,7 @@ export type State = {
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
   confirmRestore: boolean
+  focusConnections: boolean
   fingerprints: unknown
   // A draft's files open in the same reader, read from the draft instead of the library.
   reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string; draft?: string } | null
@@ -84,7 +85,7 @@ const initial: State = {
   installedSearch: "", installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false,
+  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null,
 }
@@ -245,7 +246,7 @@ function usePanelState() {
   const clashes = state.data?.clashes ?? []
 
   const actions = {
-    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false }),
+    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false, focusConnections: false }),
     toggleProfile: (name: string, nextEnabled: boolean) => void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled })),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
