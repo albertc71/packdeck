@@ -65,6 +65,14 @@ function panelWindow(t: import('node:test').TestContext) {
 }
 
 async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+  // Node runs after hooks in registration order. Release test holds before panelWindow drains
+  // the bridge, even when an assertion prevented the normal release or Cancel click.
+  let releaseSnapshot: (() => void) | undefined;
+  let stop: (() => Promise<unknown>) | undefined;
+  t.after(async () => {
+    releaseSnapshot?.();
+    if (!t.passed) await stop?.();
+  });
   const { dir, dom, mount } = panelWindow(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
@@ -76,13 +84,18 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   const requests = createPanelRequests(service);
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
+  stop = requests['packdeck.stop-ai'];
   let snapshotGate: Promise<void> | undefined;
   const dispatch = async (name: keyof typeof requests, input: never) => {
     const result = answer(name, requests[name](input), input);
     if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
     return result;
   };
-  const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
+  const holdSnapshot = () => {
+    assert.equal(snapshotGate, undefined);
+    snapshotGate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+    return () => { snapshotGate = undefined; releaseSnapshot?.(); };
+  };
   mount(dispatch);
   const doc = dom.window.document;
   // React draws the first screen on a timer, then asks for the first snapshot.
@@ -997,6 +1010,7 @@ test('panes keep their scroll position across redraws of the same view', async t
 test('library reads each description once across redraws during a read', async t => {
   const reads: string[] = []; let release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const { nav, row, tick } = await setup(t, async (name, result, input) => {
     if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); if (reads.length === 1) await gate; }
     return result;
@@ -1081,6 +1095,9 @@ test('description reads follow the Library and never show a reply from before Re
     await t.test(order, async t => {
       let epoch = 0, ready = false;
       const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
+      // Answering one read can immediately start the next. Stop intercepting before releasing.
+      const finishReads = () => { ready = false; for (const resume of waiting.splice(0)) resume(); };
+      t.after(finishReads);
       let doc!: Document;
       const onScreen = () => {
         const pack = doc.querySelector('.detail h2')?.textContent;
@@ -1114,7 +1131,7 @@ test('description reads follow the Library and never show a reply from before Re
           if (epochOf[n] !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
         }
       }
-      release?.(); while (waiting.length) waiting.shift()!(); await settle();
+      release?.(); finishReads(); await settle();
       assert.deepEqual(broken, []);
     });
   }
@@ -1150,8 +1167,10 @@ for (const action of ['Scan', 'Add'] as const) {
   test(`no description read before ${action} is shown after it, even a late reply`, async t => {
     let epoch = 0;
     const epochOf: number[] = [], waiting: Array<() => void> = [];
+    let intercept = true;
+    t.after(() => { intercept = false; for (const resume of waiting.splice(0)) resume(); });
     const { doc, button, nav, row, tick, holdSnapshot, until, stage } = await setup(t, (name, result, input) => {
-      if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+      if (!intercept || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
       const n = epochOf.push(epoch) - 1;
       return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
     });
@@ -1629,6 +1648,7 @@ test('Mix with AI beside New profile stages a mix, shows the mix request and sav
 test('Settings says the subscription routes are being checked until the routes check answers', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
   nav('settings');
   await until('the AI connections section shows', () => doc.querySelector('[aria-label="AI connections"]'));
@@ -1716,6 +1736,7 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
 test('a mix request offers Send to Claude Code beside Copy prompt, shows its progress and lands the reply in the Review as a paste would', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const sent: any[] = [];
   const { requests, doc, dir, button, until, sendButtons, menu, stageMix } = await studioWith(t, (name, result, input) => {
     if (name !== 'packdeck.send') return result;
@@ -2163,6 +2184,9 @@ test('a pasted row that is no operation is refused before staging, and a prompt 
 // Intent: what a background recovery says (the places Packdeck kept files it did not write) is not lost when an action's own
 // answer arrives after it: the panel's one notice line shows both, the action's first.
 test('a notice a background read adds while an action runs stays beside the action\'s own answer', async t => {
+  let answer!: () => void;
+  const gate = new Promise<void>(resolve => { answer = resolve; });
+  t.after(answer);
   const { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until } = await setup(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
@@ -2171,8 +2195,6 @@ test('a notice a background read adds while an action runs stays beside the acti
   const own = 'Packdeck kept /y/.plugin-kept-2, which holds files it did not write, and left it alone.';
   dom.window.packdeckNotes = () => [own];
   // The background read of the open thread's draft answers only once the action below is running.
-  let answer!: () => void;
-  const gate = new Promise<void>(resolve => { answer = resolve; });
   let reads = 0;
   dom.window.packdeckRequestWithNotes = async (name: keyof typeof requests, input: never) => {
     if (reads++ === 0) await gate;
