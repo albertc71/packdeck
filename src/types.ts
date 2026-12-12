@@ -91,6 +91,7 @@ export interface JournalEntry {
   before: string;
   wrote?: string;
   undoHeld?: true;
+  restoreIfUnchanged?: true;
 }
 
 export interface FileJournal {
