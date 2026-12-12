@@ -7835,6 +7835,29 @@ test("recovery of a whole generated tree resumes after a new engine made an empt
   assert.ok(homes.packdeck);
 });
 
+// Intent: the recovery can be stopped and started again at any point: here after the saved tree went back and before the
+// pending record was updated, a point where the saved copy no longer exists to strip.
+test("recovery of a whole generated tree finishes when it stopped right after the saved tree was put back", (t) => {
+  const { engine, plugin, id, generated, pending, block, live } = interruptedApply(t);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  const rename = fs.renameSync;
+  const stop = { on: true };
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (stop.on && live.length > 0 && String(to) === pending) throw new Error("stopped after the saved tree was put back");
+    rename(from, to);
+    if (String(to) === generated) live.push(fs.existsSync(path.join(plugin, ".mcp.json")));
+  });
+  assert.throws(() => engine.createProfile("Other"), /stopped after the saved tree was put back/);
+  stop.on = false;
+  live.length = 0;
+  engine.createProfile("Another");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(fs.existsSync(path.join(plugin, ".mcp.json")), false);
+});
+
 // Intent: "History and Undo": a recovery that rebuilt the generated tree does not leave the newest set unable to be undone.
 test("Undo of the newest set still works after a recovery rebuilt the generated tree", (t) => {
   const ctx = withRunner(t, () => {});

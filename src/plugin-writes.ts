@@ -550,7 +550,8 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
       pending.refresh = true;
       record();
       withholdWhole(step, pending, record);
-      if (step.old !== ABSENT) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, record);
+      // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
+      if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, record);
       restore(step, record);
       if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from });
       withdrew = true;
