@@ -5628,10 +5628,21 @@ test("restore still names a file it left, and what it had changed, when it or a 
   fs.writeFileSync(record, JSON.stringify(saved) + "\n");
   fs.writeFileSync(path.join(plugin, leftover), "{}\n");
   const unlink = fs.unlinkSync;
-  let failing = path.join(plugin, "mcp_config.json");
+  // Restore removes a plugin's files in the order the file system lists the plugin's folder, which differs from one file
+  // system to another, so pd-work's Restore fails on whichever file it removes second rather than on a file named here.
+  const inWork = (place: string) => place.startsWith(plugin + path.sep);
+  const named = (place: string) => path.relative(plugin, place).split(path.sep).join("/");
+  const removed: string[] = [];
+  const refused: string[] = [];
+  let fails = (place: string) => inWork(place) && removed.length === 1;
   t.mock.method(fs, "unlinkSync", (file: fs.PathLike) => {
-    if (path.resolve(String(file)) === failing) throw Object.assign(new Error("the disk is busy"), { code: "EBUSY" });
-    return unlink(file);
+    const place = path.resolve(String(file));
+    if (fails(place)) {
+      refused.push(place);
+      throw Object.assign(new Error("the disk is busy"), { code: "EBUSY" });
+    }
+    unlink(file);
+    if (inWork(place)) removed.push(place);
   });
   const failure = () => {
     try {
@@ -5645,17 +5656,21 @@ test("restore still names a file it left, and what it had changed, when it or a 
   const own = failure();
   assert.match(own, /the disk is busy/);
   assert.ok(own.includes(`Restore left ${leftover} as it is`), own);
-  // What it changed is said as known, and whether a later Restore can finish the plugin as not known.
-  assert.match(own, /pd-work: Packdeck had already removed (?:[^;]*, removed )?\.mcp\.json\b.* in it and had not yet changed .*\bmcp_config\.json\b.*; the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it/);
+  // What it changed is said as known, the file it failed on among what it had not yet changed, and whether a later Restore
+  // can finish the plugin as not known.
+  const stopped = /pd-work: Packdeck had already removed ([^;]*?) in it and had not yet changed ([^;]*); the record Packdeck last saved lists those changes, and whether a later Restore can finish the plugin is not known until that Restore checks it/.exec(own);
+  assert.ok(stopped !== null, own);
+  assert.equal(stopped[1], named(removed[0]));
+  assert.ok(stopped[2].split(", ").includes(named(refused[0])), own);
   assert.ok(!own.includes("so a later Restore can finish it"), own);
   const parts = own.split("; ");
   assert.ok(!parts.some((part, index) => part.includes(plugin + path.sep) && /\bremove\b/.test(parts[index + 1] ?? "")), `no advice to remove what is left in the plugin Restore did not finish; ${own}`);
   // The next Restore finishes pd-work, and a failure in the later plugin pd-zed still leaves pd-work's leftover named.
-  failing = path.join(other, "codex-mcp.json");
+  fails = (place) => place === path.join(other, "codex-mcp.json");
   const later = failure();
   assert.match(later, /the disk is busy/);
   assert.ok(later.includes(`Packdeck's generated plugin pd-work: Restore left ${leftover} as it is`), later);
-  assert.equal(fs.existsSync(path.join(plugin, "mcp_config.json")), false, "the next restore finished pd-work");
+  assert.equal(fs.existsSync(refused[0]), false, "the next restore finished pd-work");
   assert.ok(fs.existsSync(path.join(plugin, leftover)));
 });
 
