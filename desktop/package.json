@@ -15,6 +15,7 @@
     "start": "node build.mjs && electron .",
     "dist": "node build.mjs && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
+    "test:e2e:xvfb": "sh scripts/with-xvfb.sh npm run test:e2e",
     "gallery": "node build.mjs --gallery && electron dist-gallery/gallery-main.mjs",
     "test:ui": "node build.mjs --gallery && node --test test/design-system.e2e.test.ts",
     "test:icons": "node --test test/icons.test.ts"
