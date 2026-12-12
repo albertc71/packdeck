@@ -57,7 +57,7 @@ export type ConverseInput = { conversation: string | null; text: string; library
 
 export class AskRequestChanged extends PackdeckError {}
 
-type Attachment = { directory: string; boundary: string; sourceRoot?: string };
+type Attachment = { directory: string; boundary: string; sourceRoot?: import("./import-draft.ts").StudioSource };
 type LibraryLine = { line: string; target?: ConverseTarget };
 
 const ID = /^[0-9a-f-]{36}$/;

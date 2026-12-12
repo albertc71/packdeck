@@ -58,7 +58,7 @@ export type State = {
   focusConnections: boolean
   fingerprints: unknown
   // A draft's files open in the same reader, read from the draft instead of the library.
-  reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string; draft?: string } | null
+  reader: { pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string } | null
   readerError: string
   inspectorTab: InspectorTab
   files: string[]
@@ -73,7 +73,7 @@ export type State = {
   // null until the engine answers with the link or code.
   signIn: SignIn | null
   // The Improve or Fork the engine refused with its default name, so the reader can offer another name.
-  copyFailed: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork" } | null
+  copyFailed: { pack: string; skill: string; studioKey?: string; relativePath?: string; mode: "improve" | "fork" } | null
   // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: TagPick[] } | null
@@ -111,11 +111,11 @@ const initial: State = {
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
 
-type DescriptionRequest = { pack: string; skill: string; relativePath?: string }
+type DescriptionRequest = { pack: string; studioKey?: string; skill: string; relativePath?: string }
 
 // Installed skills can share a name within a pack. Keep the cache and listeners scoped to the file.
-function descriptionKey({ pack, skill, relativePath }: DescriptionRequest) {
-  return JSON.stringify([pack, skill, relativePath])
+function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionRequest) {
+  return JSON.stringify([pack, skill, relativePath, studioKey])
 }
 
 function usePanelState() {
@@ -153,13 +153,13 @@ function usePanelState() {
     if (r.reading || busy.current) return
     while (r.next < r.wanted.length && descriptions.current.has(descriptionKey(r.wanted[r.next]))) r.next++
     if (r.next === r.wanted.length) return
-    const { pack, skill, relativePath } = r.wanted[r.next++], at = r.generation
+    const { pack, skill, relativePath, studioKey } = r.wanted[r.next++], at = r.generation
     r.reading = true
     let description = ""
-    try { description = frontMatter((await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
+    try { description = frontMatter((await request("packdeck.read", { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
     // A read started before descriptions were last forgotten is stale, so its skill stays unread and is read afresh.
     if (at === r.generation) {
-      const id = descriptionKey({ pack, skill, relativePath })
+      const id = descriptionKey({ pack, skill, relativePath, studioKey })
       descriptions.current.set(id, description)
       const group = listeners.current.get(id)
       if (group) flushSync(() => group.forEach((listener) => listener()))
@@ -359,7 +359,7 @@ function usePanelState() {
         try {
           const result = r.draft
             ? await request("packdeck.draft.read", { id: r.draft, file })
-            : await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+            : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
           set({ text: result.text ?? "", readerError: "" })
         } catch (error) {
           set({ text: "", readerError: (error as Error)?.message || String(error) })
@@ -367,7 +367,7 @@ function usePanelState() {
         }
       })
     },
-    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string) => {
+    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
       const resolvedRel = relativePath
         ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
         ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
@@ -376,7 +376,7 @@ function usePanelState() {
         return
       }
       set((s) => ({
-        reader: { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
+        reader: { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
         readerError: "",
         inspectorTab: tab,
         files: [],
@@ -385,12 +385,12 @@ function usePanelState() {
       }))
       void run(async () => {
         try {
-          const result = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}) })
+          const result = await request("packdeck.read", { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) })
           const files: string[] = result.files
           const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
           set({ files, file })
           if (file) {
-            const content = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), file })
+            const content = await request("packdeck.read", { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}), file })
             set({ text: content.text ?? "", readerError: "" })
           } else {
             set({ text: "", readerError: "" })
@@ -510,12 +510,12 @@ function usePanelState() {
       return result
     },
     // Improve and Fork copy a skill into a new thread; the original is never written.
-    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork", name?: string) => void run(async () => {
+    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork", name?: string, studioKey?: string) => void run(async () => {
       try {
-        const draft = await request("packdeck.draft.improve", { pack, skill, ...(relativePath ? { relativePath } : {}), mode, ...(name ? { name } : {}) })
+        const draft = await request("packdeck.draft.improve", { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode, ...(name ? { name } : {}) })
         set({ view: "studio", thread: draft.id, reader: null, copyFailed: null })
       } catch (error) {
-        set({ copyFailed: { pack, skill, ...(relativePath ? { relativePath } : {}), mode } })
+        set({ copyFailed: { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode } })
         throw error
       }
     }),
@@ -602,9 +602,9 @@ export function useKeepShown(field: "pack" | "selected", shown: string | undefin
 }
 
 // The description a Library row shows for a skill, once its read has answered.
-export function useDescription(pack: string, skill: string, relativePath?: string): string | undefined {
+export function useDescription(pack: string, skill: string, relativePath?: string, studioKey?: string): string | undefined {
   const { descriptions, subscribeDescriptions } = usePanel()
-  const id = descriptionKey({ pack, skill, relativePath })
+  const id = descriptionKey({ pack, skill, relativePath, studioKey })
   const subscribe = React.useCallback((listener: () => void) => subscribeDescriptions(id, listener), [subscribeDescriptions, id])
   return React.useSyncExternalStore(subscribe, () => descriptions.get(id))
 }

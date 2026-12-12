@@ -290,8 +290,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
-    "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
-      engine.read(pack, skill, file, relativePath),
+    "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
+      engine.read(pack, skill, file, relativePath, studioKey),
     "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
@@ -301,8 +301,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return draft;
     },
     // Improve and Fork start a thread on a copy of an existing skill, so the original is never written.
-    "packdeck.draft.improve": ({ pack, skill, relativePath, mode, name }: { pack: string; skill: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) => {
-      const draft = engine.stageImprove({ pack, skill, relativePath, mode, name });
+    "packdeck.draft.improve": ({ pack, skill, relativePath, studioKey, mode, name }: { pack: string; skill: string; relativePath?: string; studioKey?: string; mode: "improve" | "fork"; name?: string }) => {
+      const draft = engine.stageImprove({ pack, skill, relativePath, studioKey, mode, name });
       engine.threads.create(draft.id, "build", `${mode === "fork" ? "Fork" : "Improve"} ${skill}`);
       engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
       return draft;

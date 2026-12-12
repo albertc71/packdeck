@@ -219,14 +219,14 @@ export function Reader() {
             />}
             {r.draft || !viewOn(state.data, "studio") ? null : (
               <>
-                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve")}>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve", undefined, r.studioKey)}>
                   <SparklesIcon data-icon="inline-start" />Improve with AI
                 </Button>
-                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork")}>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork", undefined, r.studioKey)}>
                   Fork
                 </Button>
-                {state.copyFailed && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill && state.copyFailed.relativePath === (installedMatch?.relativePath ?? r.relativePath) ? (
-                  <form className="flex items-center gap-1.5" aria-label="Name the copy" onSubmit={(e) => { e.preventDefault(); const f = state.copyFailed!; actions.improve(f.pack, f.skill, f.relativePath, f.mode, copyName.trim()) }}>
+                {state.copyFailed && state.copyFailed.studioKey === r.studioKey && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill && state.copyFailed.relativePath === (installedMatch?.relativePath ?? r.relativePath) ? (
+                  <form className="flex items-center gap-1.5" aria-label="Name the copy" onSubmit={(e) => { e.preventDefault(); const f = state.copyFailed!; actions.improve(f.pack, f.skill, f.relativePath, f.mode, copyName.trim(), f.studioKey) }}>
                     <Input aria-label="Name for the copy" placeholder="a-new-name" className="h-8 w-40 text-xs" value={copyName} onChange={(e) => setCopyName(e.target.value)} />
                     <Button type="submit" size="sm" disabled={busy || !copyName.trim()}>Copy under this name</Button>
                   </form>
