@@ -1,0 +1,123 @@
+// One case of the Xvfb launcher's bounded check, run as root of a throwaway user, mount and network namespace whose /tmp
+// is an empty tmpfs: `case <layout of :0> <layout of :1> <launcher>` lays out stand-in X servers' names, runs the
+// launcher with this file's `probe` as its command, and prints what each step saw as JSON.
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const folder = "/tmp/.X11-unix";
+
+// The shared names a run could disturb: each socket folder entry with its inode, each lock file with its contents, and
+// each abstract X socket name in this network namespace.
+function names() {
+  const files = fs.existsSync(folder) ? fs.readdirSync(folder).sort().map((name) => `${name} ${fs.lstatSync(path.join(folder, name)).ino}`) : [];
+  const locks = fs.readdirSync("/tmp").filter((name) => /^\.X\d+-lock$/.test(name)).sort()
+    .map((name) => `${name} ${fs.readFileSync(path.join("/tmp", name), "utf8").trim()}`);
+  const abstract = [...new Set(fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)
+    .map((line) => line.trim().split(/\s+/)[7]).filter((name) => name?.startsWith(`@${folder}/`)))].sort();
+  return { files, locks, abstract };
+}
+
+function listen(address) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer((socket) => socket.destroy());
+    server.once("error", reject);
+    server.listen(address, () => resolve(server));
+  });
+}
+
+function lock(n) {
+  fs.writeFileSync(`/tmp/.X${n}-lock`, `${String(process.pid).padStart(10)}\n`);
+}
+
+// Each layout is what one kind of X server, or what it left behind, shows under a display number.
+const layouts = {
+  none: async () => {},
+  "lock file": async (n) => lock(n),
+  // Node removes a socket's file when its server closes, so a second name keeps the file, which then takes the first.
+  "stale socket file": async (n) => {
+    const server = await listen(`${folder}/X${n}`);
+    fs.linkSync(`${folder}/X${n}`, `${folder}/.keep${n}`);
+    await new Promise((resolve) => server.close(resolve));
+    fs.renameSync(`${folder}/.keep${n}`, `${folder}/X${n}`);
+  },
+  "socket file": async (n) => { await listen(`${folder}/X${n}`); },
+  "socket whose file was removed": async (n) => {
+    await listen(`${folder}/X${n}`);
+    fs.unlinkSync(`${folder}/X${n}`);
+  },
+  "abstract name": async (n) => { await listen(`\0${folder}/X${n}`); },
+  // A Wayland compositor's Xwayland, such as Hyprland's: a lock and two socket files, and no abstract name.
+  compositor: async (n) => {
+    await listen(`${folder}/X${n}_`);
+    await listen(`${folder}/X${n}`);
+    lock(n);
+  },
+  // An Xvfb or Xorg server: a lock, a socket file and an abstract name.
+  "X server": async (n) => {
+    await listen(`\0${folder}/X${n}`);
+    await listen(`${folder}/X${n}`);
+    lock(n);
+  },
+};
+
+// The X connection setup's first reply byte: 1 is success, 0 is refusal.
+function setup(socket, cookie) {
+  const name = Buffer.from(cookie ? "MIT-MAGIC-COOKIE-1" : "");
+  const data = cookie ?? Buffer.alloc(0);
+  const padded = (bytes) => Buffer.concat([bytes, Buffer.alloc((4 - (bytes.length % 4)) % 4)]);
+  const head = Buffer.alloc(12);
+  head.write("l", 0);
+  head.writeUInt16LE(11, 2);
+  head.writeUInt16LE(name.length, 6);
+  head.writeUInt16LE(data.length, 8);
+  return new Promise((resolve, reject) => {
+    const connection = net.createConnection(socket, () => connection.write(Buffer.concat([head, padded(name), padded(data)])));
+    connection.once("data", (reply) => { connection.destroy(); resolve(reply[0]); });
+    connection.once("error", reject);
+  });
+}
+
+// The cookie libxcb would send for a display given as a socket path, which it looks up as display 0 on this host.
+function cookieFor(file) {
+  const bytes = fs.readFileSync(file);
+  let at = 0;
+  const field = () => { const length = bytes.readUInt16BE(at); at += 2 + length; return bytes.subarray(at - length, at); };
+  while (at < bytes.length) {
+    const family = bytes.readUInt16BE(at);
+    at += 2;
+    const [address, number, name, data] = [field(), field(), field(), field()];
+    const host = family === 0xffff || (family === 256 && address.toString() === os.hostname());
+    if (host && ["", "0"].includes(number.toString()) && name.toString() === "MIT-MAGIC-COOKIE-1") return data;
+  }
+  return undefined;
+}
+
+const [mode, ...rest] = process.argv.slice(2);
+if (mode === "probe") {
+  const during = names();
+  const cookie = cookieFor(process.env.XAUTHORITY);
+  const display = process.env.DISPLAY;
+  // A display that cannot be reached reports why in place of a reply byte, so the names seen still reach the test.
+  const reply = (key) => setup(display, key).catch((error) => error.code ?? String(error));
+  const admitted = cookie ? await reply(cookie) : "no cookie for a socket path display";
+  const without = await reply();
+  console.log(JSON.stringify({ during, display, testDisplay: process.env.PACKDECK_TEST_DISPLAY, admitted, without }));
+} else if (mode === "case") {
+  const [first, second, launcher] = rest;
+  fs.mkdirSync(folder, { mode: 0o1777 });
+  await layouts[first](0);
+  await layouts[second](1);
+  const before = names();
+  const run = spawnSync("sh", [launcher, process.execPath, import.meta.filename, "probe"], { encoding: "utf8" });
+  const probe = run.status === 0 ? JSON.parse(run.stdout) : undefined;
+  // The launcher's Xvfb stops after the launcher exits; its socket name leaves /proc/net/unix once it has.
+  const own = probe ? ` ${probe.display.replace(/^.*\/tmp\//, "/tmp/")}` : undefined;
+  for (let waited = 0; own && waited < 10_000 && fs.readFileSync("/proc/net/unix", "utf8").split("\n").some((line) => line.endsWith(own)); waited += 50) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  console.log(JSON.stringify({ status: run.status, stderr: run.stderr, before, probe, after: names() }));
+  process.exit(0);
+}
