@@ -6,7 +6,7 @@ import { assertCommandsStopped } from "./command-records.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { HARNESSES } from "./harnesses.ts";
 import { pluginSlug } from "./paths.ts";
-import { checkWriteRoute, pluginExpectedDigest, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertUniqueNames, PackdeckError, profileSkills } from "./store.ts";
@@ -927,16 +927,27 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // The digest the generated plugin must have: the tree this transaction verified when Undo restores the generated
     // folder, and otherwise the recorded end of the set while the whole folder still matches it. A live scan alone could
     // be of a folder that changed since.
+    // When the generated folder was not restored it must still be what History recorded: it is read once, so the folder's
+    // digest and each plugin's come from the same bytes.
+    const unchangedRead = (() => {
+      let read: { whole: string; below: Map<string, string> } | undefined;
+      return () => read ??= (() => {
+        const whole = path.join(home, "generated");
+        const grok = entry.targets.filter((item) => item.grokCopy === true);
+        const parts = grok.map((item) => path.relative(whole, generatedFor(item)).split(path.sep));
+        const once = treeDigests(whole, parts);
+        return { whole: once.whole, below: new Map(grok.map((item, index) => [item.path, once.below[index]])) };
+      })();
+    })();
     const verifiedFor = (item: Saved): string => {
       const generated = generatedFor(item);
       const via = verifiedGenerated.find(({ root }) => path.relative(root, generated).split(path.sep)[0] !== "..");
       if (via) return pluginExpectedDigest(path.join(via.copy, path.relative(via.root, generated)));
-      // The generated folder was not restored, so it must still be what History recorded: the plugin is read, then the
-      // whole folder, then the plugin again, and a change between the reads shows in one of them.
       const whole = entry.targets.find((target) => target.path === path.join(home, "generated"));
-      const first = digest(generated);
-      if (whole && digest(whole.path) === whole.after && digest(generated) === first) return first;
-      throw new PackdeckError(`the generated plugin for ${item.path} could not be verified`);
+      const read = unchangedRead();
+      const digestOf = read.below.get(item.path);
+      if (!whole || read.whole !== whole.after || digestOf === undefined) throw new PackdeckError(`the generated plugin for ${item.path} could not be verified`);
+      return digestOf;
     };
     // What Undo installed for each Grok folder: the digest of the verified source and the identity of the staged folder,
     // which the replacement keeps, so ownership is recorded for that folder and no other.

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -55,7 +55,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
-import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { setPromptCopies } from "./prompts.ts";
@@ -108,7 +108,7 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
-  onWithdrawnRecovery(options.home, () => refreshAfterWithdrawal(options.home, options));
+  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file));
   const promptCopies = () => pluginEffects(options.home).prompts;
   const assertOn = (id: string, what: string) => {
     if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
@@ -136,6 +136,7 @@ export function openEngine(options: EngineOptions) {
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  const locked = lockedFor(options.home);
   const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
@@ -1191,34 +1192,33 @@ export function openEngine(options: EngineOptions) {
   };
   return {
     ...engine,
-    add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
-    scan: () => withWriteLock(options.home, () => engine.scan()),
-    createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
-    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
-    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => withWriteLock(options.home, () => engine.addManyToProfile(...args)),
-    setTags: (...args: Parameters<typeof engine.setTags>) => withWriteLock(options.home, () => engine.setTags(...args)),
-    batchTags: (...args: Parameters<typeof engine.batchTags>) => withWriteLock(options.home, () => engine.batchTags(...args)),
-    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
-    removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
-    on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
-    off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
-    allProfilesOff: () => withWriteLock(options.home, () => engine.allProfilesOff()),
-    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => withWriteLock(options.home, () => engine.packSwitch(...args)),
-    allPacksOff: () => withWriteLock(options.home, () => engine.allPacksOff()),
-    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
-    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => withWriteLock(options.home, () => engine.skillSwitchMany(...args)),
-    installed: (...args: Parameters<typeof engine.installed>) => withWriteLock(options.home, () => engine.installed(...args)),
-    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => withWriteLock(options.home, () => engine.toggleInstalledSkill(...args)),
-    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => withWriteLock(options.home, () => engine.toggleInstalledMany(...args)),
-    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => withWriteLock(options.home, () => engine.addCustomSkillRoot(...args)),
-    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
-    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
-    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
+    add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
+    scan: () => locked(() => engine.scan()),
+    createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => engine.addToProfile(...args)),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => engine.addManyToProfile(...args)),
+    setTags: (...args: Parameters<typeof engine.setTags>) => locked(() => engine.setTags(...args)),
+    batchTags: (...args: Parameters<typeof engine.batchTags>) => locked(() => engine.batchTags(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => locked(() => engine.removeFromProfile(...args)),
+    removePack: (...args: Parameters<typeof engine.removePack>) => locked(() => engine.removePack(...args)),
+    on: (...args: Parameters<typeof engine.on>) => locked(() => engine.on(...args)),
+    off: (...args: Parameters<typeof engine.off>) => locked(() => engine.off(...args)),
+    allProfilesOff: () => locked(() => engine.allProfilesOff()),
+    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => engine.packSwitch(...args)),
+    allPacksOff: () => locked(() => engine.allPacksOff()),
+    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => locked(() => engine.skillSwitch(...args)),
+    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => locked(() => engine.skillSwitchMany(...args)),
+    installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args)),
+    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => locked(() => engine.toggleInstalledSkill(...args)),
+    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => locked(() => engine.toggleInstalledMany(...args)),
+    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => locked(() => engine.addCustomSkillRoot(...args)),
+    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
+    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
+    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     restore: () => {
       let trouble: string | null = null;
-      takeRecoveryNotes();
-      const notices = withWriteLock(options.home, () => engine.restore(), undefined, (error) => { trouble = error instanceof Error ? error.message : String(error); });
-      return [...notices, ...recoveryNoticeLines(), ...(trouble === null ? [] : [`Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`])];
+      const notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
     },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
@@ -1232,13 +1232,13 @@ export function openEngine(options: EngineOptions) {
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
     plugins: {
       ...engine.plugins,
-      apply: (...args: Parameters<typeof engine.plugins.apply>) => withRecoveryNotes(() => withWriteLock(options.home, () => engine.plugins.apply(...args))),
-      undo: (...args: Parameters<typeof engine.plugins.undo>) => withRecoveryNotes(() => withWriteLock(options.home, () => engine.plugins.undo(...args))),
+      apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
+      undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
-      const result = withRecoveryNotes(() => withWriteLock(options.home, () => engine.denyPart(...args), undefined, (error) => { trouble = error instanceof Error ? error.message : String(error); }));
+      const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
   };
@@ -1248,17 +1248,25 @@ function record(write: () => unknown): void {
   try { write(); } catch { /* see engine.threads: a thread write never changes a step's result */ }
 }
 
-// What recovery finished but had to leave as it was, said beside the result of the operation that ran it. A refusal that keeps
-// the record pending is a different case and is reported where the operation can carry on past it.
-function recoveryNoticeLines(): string[] {
-  return takeRecoveryNotes().map((note) => `Packdeck finished an interrupted plugin write. ${note}`);
-}
-
-function withRecoveryNotes<R extends { effects: string[] }>(run: () => R): R {
-  takeRecoveryNotes();
-  const result = run();
-  const lines = recoveryNoticeLines();
-  return lines.length === 0 ? result : { ...result, effects: [...result.effects, ...lines] };
+// Runs an operation under the write lock and says beside its result what the recovery it ran left as it was: appended to
+// effects or notices when the result has them, to the message when the operation refuses, and otherwise kept for the next
+// operation that can say it. A recovery that could not finish is reported through onRecoveryTrouble instead.
+function lockedFor(home: string) {
+  return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void): T => {
+    let result: T;
+    try {
+      result = withWriteLock(home, run, undefined, onRecoveryTrouble);
+    } catch (error) {
+      const said = takeRecoveryNotes(home);
+      if (said.length > 0 && error instanceof Error) error.message = `${error.message}. After finishing an interrupted plugin write: ${said.join(". ")}`;
+      throw error;
+    }
+    const lines = peekRecoveryNotes(home).map((note) => `Packdeck finished an interrupted plugin write. ${note}`);
+    const carry = (result as { effects?: unknown })?.effects;
+    if (lines.length === 0 || !(Array.isArray(result) || Array.isArray(carry))) return result;
+    takeRecoveryNotes(home);
+    return Array.isArray(result) ? ([...result, ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
+  };
 }
 
 const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
