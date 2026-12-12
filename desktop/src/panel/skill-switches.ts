@@ -18,22 +18,23 @@ export type SwitchIndex = {
   // Packdeck wrote, which switching the skill on takes out, or by one it did not write, which stays.
   grokSettingsOff: (pack: string, name: string) => "off-packdeck" | "off-external" | undefined
   // Other skills whose saved switches hold this copy off, per agent: switching this copy on leaves those agents off.
-  offElsewhere: (pack: string, name: string, relativePath?: string) => SkillAgents[]
+  // cleared leaves out a saved switch the same action takes out for that agent.
+  offElsewhere: (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) => SkillAgents[]
   // Other skills this skill's library switch also reaches for the given agents, switching it on or off.
   reach: (pack: string, name: string, agents: HarnessId[], enabling: boolean) => Reached[]
 }
 
 // A skill a switch can reach: its pack, its name and path there, and for an installed folder the agents that read it.
 type Place = { packId: string; name: string; path: string; readers?: Set<HarnessId> }
-// The skill a saved switch names.
-type Holder = { packId: string; name: string }
+// The skill a saved switch names, and the path it was saved with, if any.
+export type Holder = { packId: string; name: string; path?: string }
 
 const identity = (packId: string, name: string) => JSON.stringify([packId, name])
 
 function addHolder(map: Map<string, Map<string, Holder>>, key: string, holder: Holder) {
   let holders = map.get(key)
   if (!holders) map.set(key, (holders = new Map()))
-  holders.set(identity(holder.packId, holder.name), holder)
+  holders.set(JSON.stringify([holder.packId, holder.name, holder.path ?? null]), holder)
 }
 
 // Each skill once, with the agents, and for a reached skill the copies, gathered for it.
@@ -106,7 +107,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     if (item.enabled) continue
     const library = !item.packId.startsWith("installed:")
     const key = identity(item.packId, item.name)
-    const holder = { packId: item.packId, name: item.name }
+    const holder = { packId: item.packId, name: item.name, ...(item.relativePath ? { path: item.relativePath } : {}) }
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
     const targets = item.harness ? [item.harness] : library ? LIBRARY_AGENTS : [...(settingsAgents.get(item.packId) ?? [])]
     if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
@@ -173,9 +174,9 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     return LIBRARY_AGENTS.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
   }
 
-  const offElsewhere = (pack: string, name: string, relativePath?: string) =>
+  const offElsewhere = (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) =>
     bySkill([...holders(pack, name, relativePath)].flatMap(([agent, holding]) =>
-      holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name)).map((skill) => ({ skill, agent }))),
+      holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name) && !cleared?.(holder, agent)).map((skill) => ({ skill, agent }))),
     ).map(({ packId, name, agents }) => ({ packId, name, agents }))
 
   const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean) => {
