@@ -1709,6 +1709,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   await page.keyboard.press("Control+f");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "skills-search");
   await page.keyboard.type("ub-mode");
+  await page.locator('#skills-search[aria-busy="false"]').waitFor();
   assert.equal(await page.locator(".skill-card").count(), 1);
   await page.getByRole("button", { name: "Turn off all skills" }).click();
   await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();

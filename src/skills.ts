@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import type { HarnessId, SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
@@ -27,10 +27,10 @@ export function discoverSkills(
     check?.();
     if (path.basename(file) !== "SKILL.md") continue;
     const directory = path.dirname(file);
-    const text = readHead(file, SKILL_MD_BYTES);
+    const matter = readFrontMatter(readHead(file, SKILL_MD_BYTES));
     const folderName = path.basename(directory);
-    const name = frontmatter(text, "name") ?? folderName;
-    const skillAuthor = frontmatter(text, "author") ?? author;
+    const name = frontMatterText(matter, "name") ?? folderName;
+    const skillAuthor = frontMatterText(matter, "author") ?? author;
     const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
@@ -143,7 +143,7 @@ export function frontmatter(text: string, key: string): string | null {
 function readHead(file: string, maxBytes: number): string {
   const handle = fs.openSync(file, "r");
   try {
-    const buffer = Buffer.alloc(maxBytes);
+    const buffer = Buffer.allocUnsafe(maxBytes);
     let length = 0;
     for (let read = -1; read !== 0 && length < maxBytes; length += read) read = fs.readSync(handle, buffer, length, maxBytes - length, null);
     return buffer.subarray(0, length).toString("utf8");
@@ -155,10 +155,10 @@ function readHead(file: string, maxBytes: number): string {
 function walk(root: string, followLinks = false, check?: () => void): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
-  const visit = (directory: string) => {
-    let real = directory;
+  const visit = (directory: string, knownReal?: string) => {
+    let real: string;
     try {
-      real = fs.realpathSync(directory);
+      real = knownReal ?? fs.realpathSync(directory);
     } catch {
       return;
     }
@@ -174,7 +174,7 @@ function walk(root: string, followLinks = false, check?: () => void): string[] {
       check?.();
       if (SKIP.has(entry.name)) continue;
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(full);
+      if (entry.isDirectory()) visit(full, path.join(real, entry.name));
       else if (entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: fs.Stats;

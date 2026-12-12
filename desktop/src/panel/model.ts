@@ -272,6 +272,8 @@ function yamlValue(first: string, rest: string[]): string {
 }
 
 export type CatalogSkill = {
+  searchText: string
+  signature: string
   key: string
   name: string
   packId: string
@@ -326,9 +328,19 @@ export function buildCatalogSkills(
   installed: InstalledSkill[],
   enabled: SwitchIndex,
   tagsMap: Record<string, string[]>,
+  labels: Record<string, string> = HARNESS_LABELS,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
+  function add(item: Omit<CatalogSkill, "signature" | "searchText">) {
+    // The row reads its own fields (including states), the installed path and the AI badge.
+    // Including pack.skills here would serialize all siblings for every copy.
+    const { pack, skill, installed, ...fields } = item
+    const signature = JSON.stringify([fields, pack.builtWithAi, installed?.relativePath, Boolean(installed), skill.studioKey, item.states.map((state) => labels[state.harness])])
+    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
+      .join(" ").toLowerCase()
+    out.push({ ...item, signature, searchText })
+  }
 
   for (const item of installed) {
     const pack = packMap.get(item.packId) ?? {
@@ -342,7 +354,7 @@ export function buildCatalogSkills(
     const isOn = toggleable.length > 0
       ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
       : item.states.some((s) => s.status === "on")
-    out.push({
+    add({
       key: item.key,
       name: item.name,
       packId: item.packId,
@@ -396,7 +408,7 @@ export function buildCatalogSkills(
           mode: "config",
         }
       })
-      out.push({
+      add({
         key,
         name: skill.name,
         packId: pack.id,
@@ -429,9 +441,12 @@ export function buildCatalogSkills(
 }
 
 export function fuzzyScore(query: string, target: string): number {
-  const q = query.trim().toLowerCase()
+  return fuzzyScoreLowercase(query.trim().toLowerCase(), target.toLowerCase())
+}
+
+// The palette normalizes the query once per ranking and both targets once per item.
+export function fuzzyScoreLowercase(q: string, t: string): number {
   if (!q) return 1
-  const t = target.toLowerCase()
   if (t === q) return 1000
   if (t.startsWith(q)) return 500 - (t.length - q.length)
   const idx = t.indexOf(q)
