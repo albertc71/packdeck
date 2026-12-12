@@ -3,17 +3,18 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { activeCopies, activeLine, apply, clashes, discoverTakeovers, grokSkillsOff, restore, stillActive, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { configHarnessesForRoot, defaultHomes, homesFromEnv, packDir, packFilesRoot, pathsOverlap, pluginSlug, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { harnessReports } from "./harnesses.ts";
-import { quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
+import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
+  parseSource,
   commandLimit,
   CommandStillRunning,
   PackdeckError,
@@ -44,7 +45,7 @@ import {
 import type { AgentId, ApplyReport, HarnessId, Homes, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { withWriteLock } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
-import { cancelImport, checkImport, confirmImport, inspectImport, listTree, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
@@ -53,6 +54,10 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
+import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
+import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { digest, type Target } from "./snapshot.ts";
+import { parseLink } from "./link-source.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { NetworkOptions } from "./net-guard.ts";
@@ -102,6 +107,21 @@ export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
   fileStep("set up the Packdeck folder", () => ensureHome(options.home));
+  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  const promptCopies = () => pluginEffects(options.home).prompts;
+  const assertOn = (id: string, what: string) => {
+    if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
+  };
+  // A link is read as the kind of source it is; a link that does not parse is left for the import to refuse in its own words.
+  const assertLinkSourceOn = (source: string) => {
+    let id: string;
+    try {
+      id = linkSourceId(parseLink(source));
+    } catch {
+      return;
+    }
+    assertOn(`link-source:${id}`, `Links from this kind of source`);
+  };
   let accounts: AccountStore | undefined;
   const accountStore = (): AccountStore => {
     if (!options.accountsHome) throw new PackdeckError("no Packdeck accounts folder is set");
@@ -115,6 +135,8 @@ export function openEngine(options: EngineOptions) {
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  const locked = lockedFor(options.home);
+  const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
     if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
@@ -131,8 +153,142 @@ export function openEngine(options: EngineOptions) {
     const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
+  // What a change set may name besides the built-in parts, read fresh for every check.
+  const pluginLibrary = (): Library => {
+    const quarantine = loadQuarantine(options.home);
+    const switches = loadSwitches(options.home);
+    return {
+      packs: loadPacks(options.home),
+      profiles: loadProfiles(options.home),
+      quarantined: new Set(quarantine.map((entry) => entry.packId)),
+      switched: new Set(switches.map((item) => item.packId)),
+      approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
+      withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
+      off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
+      draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
+      checkProfileSettings: profileSettingsChecker(options.home, options, switches),
+      checkQuarantine: (id) => quarantine.filter((entry) => entry.packId === id).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
+      packStamp: (id) => digest(packDir(options.home, id)),
+    };
+  };
+  const pluginTargets = (operations: Operation[], touchesSettings: boolean): Target[] => {
+    const targets = new Map<string, Target>();
+    const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
+    const agentFile = (file: string, agentSettings?: Target["agentSettings"]) => add(settingsPlace(file, options.allowRoots), { agentSettings });
+    const quarantine = loadQuarantine(options.home);
+    for (const op of operations) {
+      if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) add(path.join(options.home, "profiles.json"));
+      else if ((op.op === "add" || op.op === "remove") && op.id.startsWith("pack:")) {
+        const packId = op.id.slice("pack:".length);
+        add(packDir(options.home, packId), { pack: packId });
+        if (op.op === "add") add(path.join(options.home, "drafts", op.draft!));
+        else {
+          add(path.join(options.home, "approvals.json"), { undo: false });
+          for (const entry of quarantine.filter((item) => item.packId === packId)) {
+            add(path.join(options.home, "disabled", "manifest.json"));
+            add(entry.originalPath, { allowsLink: entry.isSymlink });
+            add(entry.quarantinePath);
+          }
+        }
+      }
+    }
+    if (touchesSettings) {
+      add(path.join(options.home, "state.json"), { journal: true });
+      add(path.join(options.home, "generated"), { consent: true });
+      add(path.join(options.home, "backups"), { backups: true });
+      for (const { file, agent } of profileSettingsFiles(options.homes)) agentFile(file, agent);
+      // Grok Build and Pi are written by the same profile changes, so their settings and Grok's published folders are
+      // part of the set: a late refusal puts them back, and Undo restores them.
+      // A path that is not a plain file is never written by an editor: one a switch needs is refused by Check, and one it
+      // does not need is left alone rather than blocking an ordinary profile change.
+      const written = (file: string) => {
+        const info = fs.lstatSync(file, { throwIfNoEntry: false });
+        return info === undefined || info.isFile();
+      };
+      if (written(grokConfigFile(options))) agentFile(grokConfigFile(options));
+      if (options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
+      const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
+      for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
+    }
+    return [...targets.values()];
+  };
+  const pluginHost = (): Host => ({
+    targets: pluginTargets,
+    profiles: () => loadProfiles(options.home),
+    createProfile: (name) => void engine.createProfile(name),
+    removeProfile: (name) => {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (!profile) throw new PackdeckError(`no profile ${name}`);
+      if (profile.on) throw new PackdeckError(`profile ${name} is on`);
+      saveProfiles(options.home, profiles.filter((item) => item !== profile));
+    },
+    addMember: (name, member) => engine.addToProfile(name, member.packId, member.skillName, member.relativePath).report,
+    // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
+    // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
+    removeMember: (name, packId, skillName) => {
+      const profiles = loadProfiles(options.home);
+      const profile = profiles.find((item) => item.name === name);
+      if (profile && !profile.on) {
+        const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+        if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+        profile.members.splice(index, 1);
+        saveProfiles(options.home, profiles);
+        return null;
+      }
+      return engine.removeFromProfile(name, packId, skillName).report;
+    },
+    switchProfile: (name, on) => setProfile(options, name, on),
+    restoreQuarantined: (packId, reviewed) => {
+      const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId);
+      if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots).stamp !== reviewed[i])) {
+        throw new PackdeckError("the checked quarantine restores changed; review the set again");
+      }
+      for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i]);
+    },
+    removePack: (packId) => engine.removePack(packId),
+    confirmDraft: (draftId) => {
+      const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
+      return saved.cleanupWarning ? [saved.cleanupWarning] : [];
+    },
+    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
+    grokCustody: (dest) => grokCustodyOf(options.home, dest),
+    undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
+    safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
+    confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
+    undoTrouble: (removed, restored, profiles) => {
+      for (const packId of removed) {
+        if (loadSwitches(options.home).some((item) => item.packId === packId)) return `${packId} has switches in agent settings made since; use Restore settings first`;
+        if (loadQuarantine(options.home).some((item) => item.packId === packId)) return `${packId} has a quarantined skill; put it back first`;
+        if (loadApprovals(options.home).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
+      }
+      const going = new Set(removed);
+      // When the set left profiles.json alone, today's profiles are the ones that stay.
+      const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
+      const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored]);
+      for (const profile of staying) {
+        const missing = profile.members.find((member) => !present.has(member.packId));
+        if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
+      }
+      return null;
+    },
+    notices: () => [
+      ...EFFECTS.slice(0, 3),
+      "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
+      ...stillActive(options.home, options.homes, loadApprovals(options.home)),
+    ],
+  });
   const engine = {
     add(source: string, skillFolders: string[] = []) {
+      if (!isBuiltinSource(source)) {
+        let local: string | null | undefined;
+        try {
+          local = parseSource(source).local;
+        } catch {
+          // Neither a repository nor a folder: the add refuses it in its own words.
+        }
+        if (local !== undefined) assertOn(`link-source:${local === null ? "github" : "folder"}`, "Links from this kind of source");
+      }
       if (isBuiltinSource(source)) {
         if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
         return addBuiltinPack(options.home, source);
@@ -140,16 +296,27 @@ export function openEngine(options: EngineOptions) {
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {
-      return stageMix(options.home, options.homes.skillRoots, name, profiles);
+      return shownDraft(stageMix(options.home, options.homes.skillRoots, name, profiles));
     },
     stageImport(source: string, started?: (id: string) => void, entry?: string) {
-      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) });
+      assertLinkSourceOn(source);
+      return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) }).then(shownDraft);
     },
     stageFolder(source: string, started?: (id: string) => void) {
-      return stageFolder(options.home, source, started);
+      assertOn("link-source:folder", "Local folders");
+      return shownDraft(stageFolder(options.home, source, started));
     },
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
-      return stageBuild(options.home, text, agents, kind, made);
+      const off = pluginEffects(options.home).off;
+      // A value that is not a list reaches stageBuild unchanged, which refuses it.
+      if (!Array.isArray(agents)) return stageBuild(options.home, text, agents, kind, made);
+      const named = agents;
+      const switchedOff = named.find((agent) => off.has(`agent:${agent}`));
+      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
+      // No agent named means every agent that is on.
+      const chosen = named.length === 0 ? ["claude", "codex", "antigravity", "grok"].filter((agent) => !off.has(`agent:${agent}`)) : named;
+      if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      return stageBuild(options.home, text, chosen, kind, made);
     },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
@@ -165,28 +332,36 @@ export function openEngine(options: EngineOptions) {
     },
     inspectDraft(id: string) {
       const kind = draftKind(options.home, id);
-      return kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      const draft = kind === "build" ? inspectBuild(options.home, id) : kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      return shownDraft(draft);
     },
     // A build draft's request is its build prompt; fix, revise and review ask for files back or findings about them.
     // Every one is returned whole, so the person sees each byte before copying it.
     draftRequest(id: string, text?: string, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" } = {}): unknown {
       const kind = draftKind(options.home, id);
+      const seal = <T extends { prompt: { text: string }; sha256: string }>(request: T) => {
+        const copies = promptCopies();
+        if (copies.send === undefined) return request;
+        const sendSystem = getPrompt("send", copies);
+        assertNoCredential(sendSystem.text, "your copy of the send prompt");
+        return { ...request, sendSystem, sha256: sha256(JSON.stringify([sendSystem.text, request.prompt.text])) };
+      };
       if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
       if (ask.revise) {
         if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review");
         if (kind !== "build") throw new PackdeckError("revise requests are for build drafts");
-        return reviseRequest(options.home, id, text ?? "");
+        return seal(reviseRequest(options.home, id, text ?? ""));
       }
       if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
       if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
-      if (ask.review) return reviewRequest(options.home, id, kind, ask.review);
+      if (ask.review) return seal(reviewRequest(options.home, id, kind, ask.review));
       if (ask.fix) {
         if (kind !== "build") throw new PackdeckError("fix requests are for build drafts");
-        return fixRequest(options.home, id);
+        return seal(fixRequest(options.home, id));
       }
       if (kind === "build") {
         if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
-        return buildRequest(options.home, id);
+        return seal(buildRequest(options.home, id));
       }
       if (text === undefined || text === "") throw new PackdeckError("request needs --text");
       if (text.length > 4096) throw new PackdeckError("request is too long");
@@ -204,17 +379,20 @@ export function openEngine(options: EngineOptions) {
         return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
       });
       // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
-      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }) : null;
-      return { request: text, choices, response: { selection: ["selection codes"] }, ...(prompt ? { prompt, sha256: sha256(prompt.text) } : {}) };
+      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
+      // A request built by finishRequest is screened there; this one is built here.
+      if (prompt) assertNoCredential(prompt.text, "the request");
+      const selection = { request: text, choices, response: { selection: ["selection codes"] } };
+      return prompt ? seal({ ...selection, prompt, sha256: sha256(prompt.text) }) : selection;
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
-      return checkDraft(id, review);
+      return shownDraft(checkDraft(id, review));
     },
     prompts(id?: string) {
-      return id ? getPrompt(id) : listPrompts();
+      return id ? getPrompt(id, promptCopies()) : listPrompts(promptCopies());
     },
     validateDraft(id: string, draft: unknown, made: DraftMaker = {}) {
-      return validateReply(id, draft, undefined, made);
+      return shownDraft(validateReply(id, draft, undefined, made));
     },
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
@@ -242,8 +420,9 @@ export function openEngine(options: EngineOptions) {
       if (kind === "build") return cancelBuild(options.home, id);
       return kind === "import" ? cancelImport(options.home, id) : cancelMix(options.home, id);
     },
-    routes(signal?: AbortSignal) {
-      return runner().routes(signal);
+    async routes(signal?: AbortSignal) {
+      const off = pluginEffects(options.home).off;
+      return (await runner().routes(signal)).map((route) => (off.has(`route:${route.route}`) ? { ...route, state: "off" as const, note: `Switched off in Plugins; switch route:${route.route} on to Send through it` } : route));
     },
     accounts() {
       return accountStore().list();
@@ -270,15 +449,18 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs.
     async send(id: string, input: { agent: string; sha256: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
+      // The dormant Antigravity route has no switch here, so the backend refuses it before anything is read.
+      const routeOf = ({ codex: "codex", grok: "grok", claude: "claude-code" } as Record<string, string>)[input.agent];
+      if (routeOf !== undefined) assertOn(`route:${routeOf}`, `Send through ${input.agent}`);
       const backend = runner().backend(input.agent);
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       const ask = { fix: input.fix, review: input.review };
       const shown = () => {
         const kind = draftKind(options.home, id);
-        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string };
+        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; sendSystem?: ReturnType<typeof getPrompt> };
         if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
-        return { kind, prompt: request.prompt };
+        return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send") };
       };
       // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
       // just before the call, after any wait for the sign-in. Making a build or import draft's request refuses it
@@ -289,10 +471,9 @@ export function openEngine(options: EngineOptions) {
         if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);
         return request;
       });
-      const { kind, prompt } = current();
+      const { kind, prompt, system } = current();
       // Each reply is held to its paste step's own size while it streams.
       const maxOutputBytes = input.review ? REVIEW_REPLY_LIMITS.replyBytes : kind === "build" ? FILES_REPLY_LIMITS.replyBytes : PASTED_DRAFT_BYTES;
-      const system = getPrompt("send");
       const controller = new AbortController();
       const forward = () => controller.abort();
       input.signal?.addEventListener("abort", forward, { once: true });
@@ -301,7 +482,12 @@ export function openEngine(options: EngineOptions) {
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => { current(); input.onStage?.("waiting"); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => {
+          // Switched off while the Send waited for a sign-in still stops it before anything is spent.
+          if (routeOf !== undefined) assertOn(`route:${routeOf}`, `Send through ${input.agent}`);
+          current();
+          input.onStage?.("waiting");
+        } });
       } catch (error) {
         if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -331,13 +517,13 @@ export function openEngine(options: EngineOptions) {
         return draftStep("check the draft", () => {
           applying();
           const send = record();
-          return { check: checkDraft(id, { kind: review, reply }, send), send };
+          return shownDraft({ check: checkDraft(id, { kind: review, reply }, send), send });
         });
       }
       return draftStep("validate the reply", () => {
         applying();
         const send = record();
-        return { draft: validateReply(id, reply, send, input.made), send };
+        return shownDraft({ draft: validateReply(id, reply, send, input.made), send });
       });
     },
     list() {
@@ -402,9 +588,11 @@ export function openEngine(options: EngineOptions) {
       if (loadSwitches(options.home).some((item) => item.packId === packId)) throw new PackdeckError(`restore settings before removing ${packId}`);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
-      const approvals = loadApprovals(options.home).filter((approval) => approval.packId !== packId);
-      saveApprovals(options.home, approvals);
-      removeTree(target);
+      const standing = loadApprovals(options.home);
+      const approvals = standing.filter((approval) => approval.packId !== packId);
+      if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
+      if (pluginWriteActive()) replacePluginPath(target);
+      else removeTree(target);
       return stillActive(options.home, options.homes, approvals);
     },
     on(name: string): ApplyReport {
@@ -802,6 +990,7 @@ export function openEngine(options: EngineOptions) {
         batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
         customSkillRoots: settings.customSkillRoots ?? [],
         agentDraftSave: settings.agentDraftSave ?? "app",
+        withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
       };
     },
     grokSkillsOff() {
@@ -820,6 +1009,11 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(options.home, { ...before, batchLibrarySwitch: next });
       return { batchLibrarySwitch: next };
+    },
+    setWithdrawBeforeRemoval(enabled: boolean): { withdrawBeforeRemoval: "on" | "off" } {
+      const next = enabled ? "on" : "off";
+      saveSettings(options.home, { ...loadSettings(options.home), withdrawBeforeRemoval: next });
+      return { withdrawBeforeRemoval: next };
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
@@ -933,11 +1127,37 @@ export function openEngine(options: EngineOptions) {
     denyPart(id: string): ApplyReport | { effects: string[] } {
       const approvals = loadApprovals(options.home);
       const found = approvals.find((approval) => approval.id === id);
-      if (!found) throw new PackdeckError(`no yes recorded for ${id}`);
+      if (!found) {
+        // A yes an interrupted write took out of the ledger is not there to deny, yet finishing that write would bring it
+        // back: deny keeps it from returning, for this one id only.
+        if (releasePluginRecovery(options.home, path.join(options.home, "approvals.json"), [id])) {
+          return { effects: [`${id} was taken out of the yes record by a write that was interrupted; Packdeck will not give it back when that write is finished`] };
+        }
+        throw new PackdeckError(`no yes recorded for ${id}`);
+      }
       return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
+    // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
+    plugins: {
+      list: () => listAll(options.home, pluginLibrary()),
+      check: (set: unknown) => checkChangeSet(parseChangeSet(set), loadPlugins(options.home).plugins, pluginLibrary()),
+      // What is switched off, without reading the library.
+      off: () => [...pluginEffects(options.home).off],
+      // digest, when given, is the one the person was shown; id, when given, is the History entry they pressed Undo on.
+      apply: (set: unknown, digest?: string) => {
+        const applied = applyChangeSet(options.home, pluginHost(), parseChangeSet(set), pluginLibrary(), digest);
+        return applied;
+      },
+      history: () => describeHistory(options.home),
+      undo: (id?: string) => {
+        const undone = undoNewest(options.home, pluginHost(), id);
+        return undone;
+      },
+    },
+    // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
+    recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map(recoveryLine),
     restore(): string[] {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
@@ -974,30 +1194,34 @@ export function openEngine(options: EngineOptions) {
   };
   return {
     ...engine,
-    add: (...args: Parameters<typeof engine.add>) => withWriteLock(options.home, () => engine.add(...args)),
-    scan: () => withWriteLock(options.home, () => engine.scan()),
-    createProfile: (...args: Parameters<typeof engine.createProfile>) => withWriteLock(options.home, () => engine.createProfile(...args)),
-    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => withWriteLock(options.home, () => engine.addToProfile(...args)),
-    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => withWriteLock(options.home, () => engine.addManyToProfile(...args)),
-    setTags: (...args: Parameters<typeof engine.setTags>) => withWriteLock(options.home, () => engine.setTags(...args)),
-    batchTags: (...args: Parameters<typeof engine.batchTags>) => withWriteLock(options.home, () => engine.batchTags(...args)),
-    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => withWriteLock(options.home, () => engine.removeFromProfile(...args)),
-    removePack: (...args: Parameters<typeof engine.removePack>) => withWriteLock(options.home, () => engine.removePack(...args)),
-    on: (...args: Parameters<typeof engine.on>) => withWriteLock(options.home, () => engine.on(...args)),
-    off: (...args: Parameters<typeof engine.off>) => withWriteLock(options.home, () => engine.off(...args)),
-    allProfilesOff: () => withWriteLock(options.home, () => engine.allProfilesOff()),
-    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => withWriteLock(options.home, () => engine.packSwitch(...args)),
-    allPacksOff: () => withWriteLock(options.home, () => engine.allPacksOff()),
-    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => withWriteLock(options.home, () => engine.skillSwitch(...args)),
-    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => withWriteLock(options.home, () => engine.skillSwitchMany(...args)),
-    installed: (...args: Parameters<typeof engine.installed>) => withWriteLock(options.home, () => engine.installed(...args)),
-    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => withWriteLock(options.home, () => engine.toggleInstalledSkill(...args)),
-    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => withWriteLock(options.home, () => engine.toggleInstalledMany(...args)),
-    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => withWriteLock(options.home, () => engine.addCustomSkillRoot(...args)),
-    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => withWriteLock(options.home, () => engine.removeCustomSkillRoot(...args)),
-    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => withWriteLock(options.home, () => engine.setSingleSkillSwitch(...args)),
-    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => withWriteLock(options.home, () => engine.setBatchLibrarySwitch(...args)),
-    restore: () => withWriteLock(options.home, () => engine.restore()),
+    add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
+    scan: () => locked(() => engine.scan()),
+    createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => engine.addToProfile(...args)),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => engine.addManyToProfile(...args)),
+    setTags: (...args: Parameters<typeof engine.setTags>) => locked(() => engine.setTags(...args)),
+    batchTags: (...args: Parameters<typeof engine.batchTags>) => locked(() => engine.batchTags(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => locked(() => engine.removeFromProfile(...args)),
+    removePack: (...args: Parameters<typeof engine.removePack>) => locked(() => engine.removePack(...args)),
+    on: (...args: Parameters<typeof engine.on>) => locked(() => engine.on(...args)),
+    off: (...args: Parameters<typeof engine.off>) => locked(() => engine.off(...args)),
+    allProfilesOff: () => locked(() => engine.allProfilesOff()),
+    packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => engine.packSwitch(...args)),
+    allPacksOff: () => locked(() => engine.allPacksOff()),
+    skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => locked(() => engine.skillSwitch(...args)),
+    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => locked(() => engine.skillSwitchMany(...args)),
+    installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args)),
+    toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => locked(() => engine.toggleInstalledSkill(...args)),
+    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => locked(() => engine.toggleInstalledMany(...args)),
+    addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => locked(() => engine.addCustomSkillRoot(...args)),
+    removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
+    setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
+    setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
+    restore: () => {
+      let trouble: string | null = null;
+      const notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
+    },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
     stageBuild: (...args: Parameters<typeof engine.stageBuild>) => draftStep("stage the build", () => engine.stageBuild(...args)),
@@ -1008,13 +1232,49 @@ export function openEngine(options: EngineOptions) {
     confirmDraft: (...args: Parameters<typeof engine.confirmDraft>) => draftStep("save the draft as a pack", () => engine.confirmDraft(...args)),
     cancelDraft: (...args: Parameters<typeof engine.cancelDraft>) => draftStep("cancel the draft", () => engine.cancelDraft(...args)),
     check: (...args: Parameters<typeof engine.check>) => draftStep("check the draft", () => engine.check(...args)),
+    plugins: {
+      ...engine.plugins,
+      apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
+      undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
+    },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => withWriteLock(options.home, () => engine.allowPart(...args)),
-    denyPart: (...args: Parameters<typeof engine.denyPart>) => withWriteLock(options.home, () => engine.denyPart(...args)),
+    denyPart: (...args: Parameters<typeof engine.denyPart>) => {
+      let trouble: string | null = null;
+      const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
+    },
   };
 }
 
 function record(write: () => unknown): void {
   try { write(); } catch { /* see engine.threads: a thread write never changes a step's result */ }
+}
+
+// Runs an operation under the write lock and says beside its result what the recovery it ran left as it was: appended to
+// effects or notices when the result has them, to the message when the operation refuses, and otherwise kept for the next
+// operation that can say it. A recovery that could not finish is reported through onRecoveryTrouble instead.
+// A kept location is a fact of its own, true whether or not the recovery that made it went on to finish.
+const kept = (note: string) => note.startsWith("Packdeck kept ");
+const recoveryLine = (note: string) => (kept(note) ? note : `Packdeck finished an interrupted plugin write. ${note}`);
+function lockedFor(home: string) {
+  return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void): T => {
+    let result: T;
+    try {
+      result = withWriteLock(home, run, undefined, onRecoveryTrouble);
+    } catch (error) {
+      const said = takeRecoveryNotes(home);
+      if (said.length > 0 && error instanceof Error) error.message = `${error.message}. ${said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`)).join(". ")}`;
+      throw error;
+    }
+    const lines = peekRecoveryNotes(home).map(recoveryLine);
+    // Notices ride only on a result made of lines, never on records such as a scan or an installed list; any other result
+    // leaves them for recoveryNotices, which each command reports itself.
+    const carry = (result as { effects?: unknown })?.effects;
+    const lineList = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string");
+    if (lines.length === 0 || !(lineList(result) || Array.isArray(carry))) return result;
+    takeRecoveryNotes(home);
+    return lineList(result) ? ([...(result as string[]), ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
+  };
 }
 
 const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";

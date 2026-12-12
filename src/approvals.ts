@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { releasePluginRecovery } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 
 // A person's yes to switch on one hook or tool server, bound to the hash of everything it runs from the pack. A yes
@@ -31,7 +32,11 @@ export function loadApprovals(home: string): Approval[] {
   return Array.isArray(parsed.approvals) ? (parsed.approvals as Approval[]) : [];
 }
 
-export function saveApprovals(home: string, approvals: Approval[]): void {
+// withdraw names the yeses this write takes back: by default those the ledger holds now and the new one lacks, and "all"
+// for Restore. It is recorded with any pending plugin recovery before the ledger changes.
+export function saveApprovals(home: string, approvals: Approval[], withdraw?: "all"): void {
+  const gone = withdraw ?? loadApprovals(home).filter((old) => !approvals.some((item) => item.id === old.id)).map((old) => old.id);
+  if (gone === "all" || gone.length > 0) releasePluginRecovery(home, file(home), gone);
   atomicWrite(file(home), JSON.stringify({ version: 1, approvals }, null, 2) + "\n");
 }
 

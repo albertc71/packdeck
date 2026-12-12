@@ -135,6 +135,7 @@ export function Settings() {
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
   const typedName = state.data?.agentDraftSave === "typed-name"
+  const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -172,6 +173,9 @@ export function Settings() {
             </Setting>
             <Setting title="Batch switch library skills" detail="Include skills from library packs when you enable or disable a selection in Skills.">
               <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }))} />
+            </Setting>
+            <Setting title="Take back a yes before removing a pack" detail="A set in Plugins refuses to remove a pack while a yes for its hooks or tool servers stands. Off, Apply takes the yes back as it removes the pack. Undo never gives a yes back.">
+              <PanelSwitch checked={withdrawFirst} label="Take back a yes before removing a pack" disabled={busy} onChange={() => void run(() => request("packdeck.setting.withdrawBeforeRemoval", { enabled: !withdrawFirst }))} />
             </Setting>
             <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
               <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }))} />

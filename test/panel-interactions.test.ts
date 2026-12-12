@@ -34,7 +34,8 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   }
   const pack = path.join(dir, 'matt'); fs.cpSync(path.join(fixtures, 'matt'), pack, { recursive: true });
   fs.copyFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), path.join(pack, 'skills', 'tdd', 'settings.json'));
-  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...engine(dir) }));
+  const service = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...engine(dir) });
+  const requests = createPanelRequests(service);
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
   const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
@@ -76,7 +77,7 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
   // browser does for a keypress; setting input.value directly would look like no change to React.
   const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
-    const proto = input instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+    const proto = input.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
@@ -94,7 +95,7 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
-  return { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
+  return { dir, service, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
 }
 
 function chooseFilter(doc: Document, label: string, value: string) {
@@ -182,7 +183,7 @@ test('sidebar groups collisions from multiple shared skills', async t => {
   const warnings = doc.querySelectorAll('#messages .warn');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].textContent!, /blast-radius/); assert.match(warnings[0].textContent!, /tdd/);
-  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 4);
+  assert.ok(button('Inspect Daily')); assert.equal(doc.querySelectorAll('#nav button').length, 5);
 });
 
 // The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
@@ -1907,4 +1908,207 @@ test('Settings says where to sign in for Claude Code and omits Antigravity', asy
   nav('profiles');
   nav('settings');
   await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
+});
+
+// Intent: Restore stays reachable (review of the plugin list: a failed History read must not hide the list or Restore).
+test('a History that cannot be read leaves the plugin list and a Restore entry on screen', async t => {
+  const { doc, nav, until } = await setup(t, (name, result) => {
+    if (name === 'packdeck.plugins.history') throw new Error('History is unreadable');
+    return result;
+  });
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  await until('History says why it is empty', () => /History is unreadable/.test(doc.querySelector('[data-testid=plugin-history]')!.textContent!));
+  const restore = [...doc.querySelectorAll('button')].filter(node => node.textContent?.trim() === 'Restore settings');
+  assert.ok(restore.length >= 1, 'a Restore settings button is on the Plugins view');
+});
+
+// Plugins: the view lists everything with its locked mark, stages a switch on a card the engine checked as a whole, applies
+// it in one step, shows it in History and takes it back with Undo (the plugin list's approved spec).
+test('the Plugins view stages a view off, applies it, hides it, and Undo brings it back', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  const lockedRow = doc.querySelector('[data-plugin="core:library"]')!;
+  assert.match(lockedRow.textContent!, /Locked/);
+  assert.equal(lockedRow.querySelector('button[role=switch]')!.hasAttribute('disabled'), true, 'a locked plugin cannot be switched');
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /Nothing is written until you press Apply/);
+
+  (doc.querySelector('[data-plugin="view:studio"] button[role=switch]') as HTMLButtonElement).click();
+  await until('the change card lists the step', () => /view:studio/.test(doc.querySelector('[data-testid=change-card]')!.textContent!) && !/Checking/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /applies in one step/);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0, 'staging writes nothing');
+
+  button('Apply').click();
+  await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  await until('History shows the set', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
+  assert.ok(doc.querySelector('#nav [data-focus-key="nav:plugins"]'), 'Plugins stays in the sidebar');
+
+  button('Undo').click();
+  await until('AI Studio is back', () => doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  await until('History is empty again', () => !doc.querySelector('[data-testid=plugin-history] [data-set]'));
+});
+
+test('a pasted set that touches a locked plugin shows its refusal and cannot be applied', async t => {
+  const { doc, button, nav, until, type, requests } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="view:studio"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'switch', id: 'view:studio', enabled: false }, { op: 'switch', id: 'core:library', enabled: false }] }));
+  button('Review set').click();
+  await until('the refusal is shown', () => doc.querySelector('[data-testid=change-card] [role=alert]'));
+  assert.match(doc.querySelector('[data-testid=change-card] [role=alert]')!.textContent!, /Operation 2: .*core:library.*locked/i);
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, /One refusal refuses the whole set/);
+  assert.equal(button('Apply').hasAttribute('disabled'), true);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
+  button('Discard').click();
+  await until('the card is empty', () => /Nothing is written until you press Apply/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
+});
+
+// The pack-removal decision requires the change card and History to disclose that Undo never reapproves a part.
+test('turning off withdrawal before removal discloses the Undo exception in the change card and History', async t => {
+  const { service, doc, button, nav, type, until } = await setup(t);
+  const pack = service.add(path.join(fixtures, 'toolkit'));
+  const hook = service.parts().find(part => 'label' in part && part.label === 'hook on PostToolUse matching Edit|Write');
+  assert.ok(hook && 'hash' in hook);
+  service.allowPart(hook.id, hook.hash);
+
+  nav('settings');
+  const settingLabel = 'Take back a yes before removing a pack';
+  await until('the removal setting is available', () => doc.querySelector(`button[aria-label="${settingLabel}"]`));
+  const setting = button(settingLabel);
+  assert.equal(setting.getAttribute('aria-checked'), 'true');
+  setting.click();
+  await until('Settings saves the switch off', () => setting.getAttribute('aria-checked') === 'false' && !setting.disabled);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector(`[data-plugin="pack:${pack.id}"]`));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'remove', id: `pack:${pack.id}` }] }));
+  button('Review set').click();
+  const disclosed = /Undo restores the pack, not the approval/;
+  await until('the change card is checked', () => [...doc.querySelectorAll<HTMLButtonElement>('[data-testid=change-card] button')].some(node => node.textContent === 'Apply' && !node.disabled));
+  assert.match(doc.querySelector('[data-testid=change-card]')!.textContent!, disclosed);
+  button('Apply').click();
+  await until('History records the removal', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
+  assert.match(doc.querySelector('[data-testid=plugin-history] [data-set]')!.textContent!, disclosed);
+});
+
+test('Settings switched off keeps Restore reachable, and the header names the view on screen', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:settings', enabled: false }] } });
+  button('Refresh').click();
+  await until('Settings leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:settings"]'));
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="core:journal"]'));
+  button('Restore settings').click();
+  await until('the confirmation is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Confirm restore'));
+  assert.equal(doc.querySelector('#top h1')!.textContent, 'Settings');
+  button('Cancel').click();
+  await until('Plugins is back', () => doc.querySelector('[data-plugin="core:journal"]'));
+  assert.equal(doc.querySelector('#top h1')!.textContent, 'Plugins');
+});
+
+test('Mix with AI and the command palette switched off are not offered', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:mix-with-ai', enabled: false }, { op: 'switch', id: 'view:command-palette', enabled: false }] } });
+  button('Refresh').click();
+  await until('the palette button leaves', () => !doc.querySelector('button[aria-label="Open command palette"]'));
+  nav('profiles');
+  await until('Profiles is drawn', () => doc.querySelector('#top h1')?.textContent === 'Profiles');
+  assert.ok(!doc.querySelector('[data-focus-key="mix-with-ai"]'), 'Profiles does not offer Mix with AI');
+  const shortcut = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+  doc.defaultView!.dispatchEvent(shortcut);
+  assert.equal(shortcut.defaultPrevented, false, 'the disabled palette does not handle its shortcut');
+  assert.ok(!doc.querySelector('.command-palette'), 'the shortcut does not open the palette');
+});
+
+// The plan: a view switched off is hidden. The add review opens in AI Studio, so no screen may offer it once AI Studio is off.
+test('AI Studio switched off takes the add buttons off the empty screens', async t => {
+  const { doc, button, nav, until, requests } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'remove', id: 'pack:matt' }, { op: 'remove', id: 'pack:pstack' }, { op: 'switch', id: 'view:studio', enabled: false }] } });
+  button('Refresh').click();
+  await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
+  const offered = () => [...doc.querySelectorAll('button')].map(node => node.textContent?.trim()).filter(text => text === 'Add link or folder' || text === 'Add pack');
+  nav('skills');
+  await until('the empty Skills screen is drawn', () => doc.body.textContent!.includes('No skills found'));
+  assert.deepEqual(offered(), [], 'Skills');
+  assert.match(doc.body.textContent!, /switch AI Studio on in Plugins to add a pack/);
+  nav('profiles');
+  await until('the empty profile is drawn', () => doc.body.textContent!.includes('No packs or skills in this profile yet.'));
+  assert.deepEqual(offered(), [], 'Profiles');
+  assert.match(doc.body.textContent!, /switch AI Studio on in Plugins to add a pack/);
+});
+
+// Turning an agent off must not leave Studio submitting that agent in a normal default build.
+test('AI Studio builds with its enabled agents when one agent is switched off', async t => {
+  const { service, doc, button, nav, until, type } = await setup(t);
+  service.plugins.apply({ operations: [{ op: 'switch', id: 'agent:claude', enabled: false }] });
+  button('Refresh').click();
+  await until('the desktop refreshed its plugin state', () => !button('Refresh').disabled);
+  nav('studio');
+  await until('the build composer is drawn', () => doc.querySelector('form[aria-label="New thread"]'));
+  assert.ok(!doc.querySelector('form [aria-label="Claude Code"]'), 'the disabled agent is not offered');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Write release notes from the git log');
+  button('Make request').click();
+  await until('the request card is drawn', () => doc.querySelector('[aria-label=Request] pre'));
+  const [draft] = service.threads.list();
+  assert.deepEqual(service.inspectDraft(draft.id).agents, ['codex', 'antigravity', 'grok']);
+});
+
+test('a pasted row that is no operation is refused before staging, and a prompt is edited rather than switched', async t => {
+  const { doc, button, nav, until, type } = await setup(t);
+  nav('plugins');
+  await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="prompt:send"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, '{"operations": [null]}');
+  button('Review set').click();
+  await until('the paste is refused', () => doc.querySelector('[data-testid=change-card] [role=alert]'));
+  assert.match(doc.querySelector('[data-testid=change-card] [role=alert]')!.textContent!, /not a change set/);
+  assert.equal([...doc.querySelectorAll('[data-testid=change-card] button')].some(node => node.textContent === 'Apply'), false);
+  const row = doc.querySelector('[data-plugin="prompt:send"]')!;
+  assert.equal(row.querySelector('button[role=switch]'), null);
+  (row.querySelector('button') as HTMLButtonElement).click();
+  await until('the copy box opens with the prompt in use', () => /BEGIN DATA/.test(doc.querySelector<HTMLTextAreaElement>('[data-plugin="prompt:send"] textarea')?.value ?? ''));
+});
+
+// Intent: what a background recovery says (the places Packdeck kept files it did not write) is not lost when an action's own
+// answer arrives after it: the panel's one notice line shows both, the action's first.
+test('a notice a background read adds while an action runs stays beside the action\'s own answer', async t => {
+  const { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until } = await setup(t);
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
+  const kept = 'Packdeck kept /x/.plugin-kept-1, which holds files it did not write, and left it alone.';
+  // The recovery the action itself ran leaves its own notice, which the panel reads when the action ends.
+  const own = 'Packdeck kept /y/.plugin-kept-2, which holds files it did not write, and left it alone.';
+  dom.window.packdeckNotes = () => [own];
+  // The background read of the open thread's draft answers only once the action below is running.
+  let answer!: () => void;
+  const gate = new Promise<void>(resolve => { answer = resolve; });
+  let reads = 0;
+  dom.window.packdeckRequestWithNotes = async (name: keyof typeof requests, input: never) => {
+    if (reads++ === 0) await gate;
+    return { ok: true, value: requests[name](input), notes: reads === 1 ? [kept] : [] };
+  };
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick();
+  nav('studio');
+  row('A skill that writes release notes from the git log').click();
+  await until('the open thread asked for its draft', () => reads === 1);
+  nav('profiles'); row('Daily').click();
+  button('New profile').click();
+  type(doc.querySelector<HTMLInputElement>('#input-name')!, 'Review');
+  const release = holdSnapshot();
+  button('Create').click(); await tick();
+  answer();
+  await until('the background notice shows while the action runs', () => doc.querySelector('#messages')?.textContent?.includes('.plugin-kept-1'));
+  release();
+  await until('the action finished', () => doc.querySelector('#app[aria-busy=false]'));
+  for (let i = 0; i < 5; i++) await tick();
+  const shown = doc.querySelector('#messages')?.textContent ?? '';
+  assert.ok(shown.includes('.plugin-kept-2') && shown.includes('.plugin-kept-1'), shown);
+  assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });

@@ -78,7 +78,7 @@ function refuse(record: string): never {
   throw new PackdeckError(`An agent command an earlier Packdeck started may still be running, so Packdeck stopped before reading or changing settings. Try again once it has stopped; if it has, delete ${record}`);
 }
 
-export function assertCommandsStopped(home: string): void {
+export function assertCommandsStopped(home: string, { readOnly = false } = {}): void {
   const folder = recordsFolder(home);
   let names: string[];
   try {
@@ -101,9 +101,9 @@ export function assertCommandsStopped(home: string): void {
         continue;
       }
       assertRecordOnly(record);
-      record = claimed(record);
+      if (!readOnly) record = claimed(record);
       if (process.platform === "win32" ? jobRunning(record) : groupRunning(record)) refuse(record);
-      removeCommandRecord(record);
+      if (!readOnly) removeCommandRecord(record);
     } catch (error) {
       if (error instanceof PackdeckError) throw error;
       refuse(record);
