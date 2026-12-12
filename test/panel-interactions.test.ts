@@ -2056,3 +2056,41 @@ test('a pasted row that is no operation is refused before staging, and a prompt 
   (row.querySelector('button') as HTMLButtonElement).click();
   await until('the copy box opens with the prompt in use', () => /BEGIN DATA/.test(doc.querySelector<HTMLTextAreaElement>('[data-plugin="prompt:send"] textarea')?.value ?? ''));
 });
+
+// Intent: what a background recovery says (the places Packdeck kept files it did not write) is not lost when an action's own
+// answer arrives after it: the panel's one notice line shows both, the action's first.
+test('a notice a background read adds while an action runs stays beside the action\'s own answer', async t => {
+  const { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until } = await setup(t);
+  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
+  openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
+  const kept = 'Packdeck kept /x/.plugin-kept-1, which holds files it did not write, and left it alone.';
+  // The recovery the action itself ran leaves its own notice, which the panel reads when the action ends.
+  const own = 'Packdeck kept /y/.plugin-kept-2, which holds files it did not write, and left it alone.';
+  dom.window.packdeckNotes = () => [own];
+  // The background read of the open thread's draft answers only once the action below is running.
+  let answer!: () => void;
+  const gate = new Promise<void>(resolve => { answer = resolve; });
+  let reads = 0;
+  dom.window.packdeckRequestWithNotes = async (name: keyof typeof requests, input: never) => {
+    if (reads++ === 0) await gate;
+    return { ok: true, value: requests[name](input), notes: reads === 1 ? [kept] : [] };
+  };
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  button('Refresh').click(); await tick();
+  nav('studio');
+  row('A skill that writes release notes from the git log').click();
+  await until('the open thread asked for its draft', () => reads === 1);
+  nav('profiles'); row('Daily').click();
+  button('New profile').click();
+  type(doc.querySelector<HTMLInputElement>('#input-name')!, 'Review');
+  const release = holdSnapshot();
+  button('Create').click(); await tick();
+  answer();
+  await until('the background notice shows while the action runs', () => doc.querySelector('#messages')?.textContent?.includes('.plugin-kept-1'));
+  release();
+  await until('the action finished', () => doc.querySelector('#app[aria-busy=false]'));
+  for (let i = 0; i < 5; i++) await tick();
+  const shown = doc.querySelector('#messages')?.textContent ?? '';
+  assert.ok(shown.includes('.plugin-kept-2') && shown.includes('.plugin-kept-1'), shown);
+  assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
+});

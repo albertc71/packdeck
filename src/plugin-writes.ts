@@ -606,18 +606,17 @@ function withholdWhole(step: Step, pending: Pending, record: () => void, plugins
   fs.renameSync(step.file, retired);
 }
 
-// Removes only what the strip moved into the storage it recorded, then the storage itself if nothing else is in it; an entry or
-// folder Packdeck cannot vouch for stays where it is.
-// Said when the tree is set aside, so a recovery that then refuses still tells where the files are.
-const announced = new Set<string>();
+// Said when something is set aside, so a recovery that then refuses still tells where the files are.
 function announceKept(step: Step): void {
   if (step.kept) announce(step.kept, step.file);
 }
+// A place already in the notes waiting to be read is not said twice; one whose notice was read is said again by a later run that
+// finds it still recorded, since that notice may have been lost with the process that said it.
 function announce(place: string, near = place): void {
-  if (announced.has(place)) return;
-  announced.add(place);
   const home = fs.realpathSync.native(path.dirname(path.resolve(near) === path.resolve(place) ? place : near));
-  recoveryNotes.set(home, [...(recoveryNotes.get(home) ?? []), `Packdeck kept ${place}, which holds files it did not write, and left it alone.`]);
+  const line = `Packdeck kept ${place}, which holds files it did not write, and left it alone.`;
+  const waiting = recoveryNotes.get(home) ?? [];
+  if (!waiting.includes(line)) recoveryNotes.set(home, [...waiting, line]);
 }
 
 // The yeses taken back that the record names, whether by the step that withdrew them or by a standalone withdrawal.
@@ -630,6 +629,8 @@ function withdrawnIds(pending: Pending): string[] | "all" {
   return [...ids];
 }
 
+// Removes only what the strip moved into the storage it recorded, then the storage itself if nothing else is in it; an entry or
+// folder Packdeck cannot vouch for stays where it is.
 function retireStrip(step: Step, pending: Pending, record: () => void): void {
   const aside = `${step.backup}.strip`;
   if (!step.strip || !step.strip.aside || !stat(aside)) return;
@@ -656,6 +657,17 @@ function retireStrip(step: Step, pending: Pending, record: () => void): void {
   announce(place, step.file);
 }
 
+// The places the record says were kept aside beside this step's folder, said again by a run that did not move them: the first
+// run's notice was lost with its process, or a stop fell after the move and before it was said. A place that is not there yet,
+// or holds nothing, is not named; the step that makes it names it.
+function announceRecorded(step: Step, pending: Pending): void {
+  for (const place of pending.keptAside ?? []) {
+    if (!samePath(path.dirname(place), path.dirname(step.file))) continue;
+    const found = stat(place);
+    if (found && (!found.isDirectory() || fs.readdirSync(place).length > 0)) announce(place, step.file);
+  }
+}
+
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
   const kept = hold ? refreshers.get(home) : undefined;
   const managed = kept?.managed;
@@ -666,6 +678,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     const ordinary = /^\.plugin-backup-[0-9a-f-]{36}$/.test(path.basename(step.backup)) && [home, path.dirname(step.file)].some((root) => samePath(path.dirname(step.backup), root));
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
+    announceRecorded(step, pending);
     const holding = pending.phase === "writing" && kept !== undefined;
     // Whole-tree: a step on a folder that holds the generated plugins, which an earlier step of the set replaced as one tree.
     const wholeTree = holding && inside(step.file, kept!.plugins);
