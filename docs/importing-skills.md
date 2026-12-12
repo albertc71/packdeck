@@ -136,7 +136,7 @@ A skills index's file list may not spell one folder two ways.
 
 When the time limit and cancelling are checked:
 
-- before each hostname is looked up, so an import cancelled before its first download sends no name to a resolver;
+- before each hostname is looked up, so an import cancelled in its start callback sends no name to a resolver; a lookup already under way when the cancel arrives is not recalled;
 - while archives are decompressed, a chunk at a time;
 - file by file while names are checked, files are written and hashed, and skills and plugin manifests are found; a cancel from another command is seen there even while that work runs without a pause;
 - a Git source is measured before anything is checked out.
