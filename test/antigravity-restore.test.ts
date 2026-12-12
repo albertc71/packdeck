@@ -64,7 +64,8 @@ for (const recorded of [true, false]) for (const outcome of ["original", "replac
       const prior = state();
       const book = prior.files[file];
       const held = book.entries.filter(({ pointer }) => pointer !== "json:plugins/pd-other");
-      // The manifest is only read for a known install. The route can fail before any ownership lookup.
+      // The audit reads unrecorded manifests too, but the ownership check only reads known installs.
+      // Block the route to make that check inconclusive even without an install record.
       const block = denyInspection(t, copy, recorded ? "manifest" : "route");
       for (let i = 0; i < attempts; i++) {
         const notices = open().restore();
@@ -96,6 +97,22 @@ for (const recorded of [true, false]) for (const outcome of ["original", "replac
   });
 }
 
+// Ordinary Restore still returns the entire native setting (test/packdeck.test.ts), including fields the switch removed.
+test("a first Restore puts back a native plugin note even if enabled was already switched back", (t) => {
+  const original = { enabled: true, note: "kept" };
+  const { engine, file, settings } = library(t, JSON.stringify({ plugins: { pstack: original } }));
+  const pack = engine.add(fileURLToPath(new URL("fixtures/pstack/", import.meta.url)));
+  engine.addToProfile("Work", pack.id, "blast-radius");
+  engine.setSingleSkillSwitch(true);
+  engine.on("Work");
+  const changed = settings();
+  assert.deepEqual(changed.plugins.pstack, { enabled: false });
+  changed.plugins.pstack.enabled = true;
+  fs.writeFileSync(file, JSON.stringify(changed));
+  engine.restore();
+  assert.deepEqual(settings().plugins.pstack, original);
+});
+
 // docs/plugins.md: Undo leaves deferred settings and their backups for Restore, not for overwriting a later edit.
 test("Restore retries a setting held by Undo and leaves a later edit alone", (t) => {
   for (const edited of [false, true]) {
@@ -108,7 +125,7 @@ test("Restore retries a setting held by Undo and leaves a later edit alone", (t)
     const held = state().files[file];
     assert.ok(held.backup);
     open().restore();
-    assert.deepEqual(state().files[file], held);
+    assert.deepEqual(state().files[file], { ...held, entries: [{ ...held.entries[0], restoreIfUnchanged: true }] });
     assert.equal(fs.readFileSync(held.backup, "utf8"), original);
     assert.deepEqual(settings().plugins["pd-work"], { enabled: true });
     block.mock.restore();
