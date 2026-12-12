@@ -736,6 +736,19 @@ test("finishing an interrupted write's ledger survives a stop after its recovery
   third.state.stopAtLastSave = false;
   recoverPluginWrites(third.home);
   assert.deepEqual(loadApprovals(third.home).map((item) => item.id), [], "both withdrawn yeses stay off");
+  t.mock.restoreAll();
+  // Restore takes every yes back even when the merged ledger it finds is valid JSON with no list of yeses.
+  const fourth = interrupted();
+  assert.equal(releasePluginRecovery(fourth.home, fourth.ledger, ["a"]), true);
+  fourth.state.blocked = false;
+  fourth.state.stopAtLastSave = true;
+  assert.throws(() => recoverPluginWrites(fourth.home), /stopped/);
+  fs.writeFileSync(fourth.ledger, '{"version":1,"approvals":"none"}\n');
+  assert.doesNotThrow(() => saveApprovals(fourth.home, [], "all"));
+  fourth.state.stopAtLastSave = false;
+  recoverPluginWrites(fourth.home);
+  assert.deepEqual(loadApprovals(fourth.home), [], "Restore's withdrawal holds");
+  assert.equal(fs.existsSync(path.join(fourth.home, ".plugin-write.json")), false);
 });
 
 // Intent: the same rule through Parts deny and Restore, the entry points a person uses.

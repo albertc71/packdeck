@@ -1757,23 +1757,47 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     });
 }
 
-// After a rollback finished with yeses withdrawn meanwhile, the generated plugins and the Grok Build folders it put back
-// are made to hold only what the yeses now standing permit, before the recovery record is cleared. It runs inside the
-// recovery's own recorded write and touches only a plugin whose own parts record shows Packdeck wrote it, and a Grok Build
-// folder Packdeck still holds custody of; anything else is left as it is and named in what it returns.
-export function refreshAfterWithdrawal(home: string, options: ApplyOptions): string[] {
-  const unverified = new Set<string>();
-  const left = refreshUndoPlugins(home, home, true, unverified).filter((effect) => effect.startsWith("Packdeck left "));
+// Whether a path is a plugin output an agent may load: a generated plugin's folder, or a folder in Grok Build's plugins.
+export function pluginOutput(home: string, options: ApplyOptions, file: string): boolean {
+  const place = path.resolve(file);
+  if (path.dirname(place) === path.join(home, "generated", "marketplace", "plugins")) return true;
+  const grok = grokPluginsFolder(options);
+  return !("refusal" in grok) && path.dirname(place) === grok.folder;
+}
+
+// After a rollback finished with yeses withdrawn meanwhile, the plugin outputs it did not put back are made again from the
+// yeses that stand, and the rest are checked, before the recovery record is cleared. It runs inside the recovery's own
+// recorded write. A generated plugin that was not withheld is touched only when its published record names that very folder
+// with the contents the record lists, and a Grok Build folder is copied only from a generated plugin that pass positively
+// built or verified, with the contents it saw; anything else is left as it is and named in what it returns.
+export function refreshAfterWithdrawal(home: string, options: ApplyOptions, withheld: string[] = []): string[] {
+  const plugins = path.join(home, "generated", "marketplace", "plugins");
+  const profiles = loadProfiles(home);
+  const left: string[] = [];
+  const inventory: Inventory = new Map();
+  for (const file of withheld) {
+    if (path.dirname(path.resolve(file)) !== plugins) continue;
+    const profile = profiles.find((item) => pluginSlug(item.name) === path.basename(file));
+    if (profile) writeProfilePlugin(home, profile, loadPacks(home), loadApprovals(home), inventory);
+  }
+  const verified = new Map<string, string>();
+  left.push(...refreshUndoPlugins(home, home, true, verified).filter((effect) => effect.startsWith("Packdeck left ")));
   if (!fs.existsSync(options.homes.grok)) return left;
   const state = loadState(home);
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`];
-  for (const profile of loadProfiles(home)) {
+  const gone = new Set(withheld.map((file) => path.resolve(file)));
+  for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
-    // A folder is copied only from a generated plugin this pass checked or rebuilt from the yeses that stand.
-    if (!profile.on || unverified.has(slug) || !pathExists(path.join(checked.folder, slug))) continue;
-    const refused = publishGrokPlugin(home, options, state, slug, changes);
+    const dest = path.join(checked.folder, slug);
+    if (!profile.on || !(pathExists(dest) || gone.has(dest))) continue;
+    const hash = verified.get(slug);
+    if (hash === undefined) {
+      left.push(`Packdeck left the Grok Build folder for ${slug} as it is: its generated plugin was not verified as Packdeck's`);
+      continue;
+    }
+    const refused = publishGrokPlugin(home, options, state, slug, changes, hash);
     if (refused) left.push(refused);
   }
   if (changes.changed) saveState(home, state);
@@ -1782,7 +1806,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions): str
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set.
-export function refreshUndoPlugins(home: string, output: string, managedOnly = false, left?: Set<string>): string[] {
+export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
   const check = plainUnder(output);
@@ -1812,28 +1836,34 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
-    let wrote = false;
     if (record && record !== "unreadable") {
       try {
         const { parts } = JSON.parse(record.toString("utf8")) as { parts?: { id: string; hash: string }[] };
-        wrote = Array.isArray(parts);
         recorded = Array.isArray(parts) && parts.every((part) => standing.has(`${part.id}\0${part.hash}`));
       } catch { recorded = false; }
     }
     // A parts list only describes payload; the folder is Packdeck's when it is the one its published record names, with the
     // contents that record lists.
-    if (managedOnly && !(wrote && publishedAsWritten(output, slot.name, folder, check))) {
+    if (managedOnly && !publishedAsWritten(output, slot.name, folder, check)) {
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
-      left?.add(slot.name);
       continue;
     }
-    if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) continue;
+    // The contents this pass checked or wrote, which a Grok Build copy must still match when it is made.
+    const verify = () => {
+      const hash = wholeCopyHash(folder);
+      if (hash !== null) verified?.set(slot.name, hash);
+    };
+    if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
+      verify();
+      continue;
+    }
     if (!profile) {
       replacePluginPath(folder);
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
       effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output));
+      verify();
     }
   }
   return effects;
@@ -2714,9 +2744,10 @@ function copyTreeInto(from: string, to: string): void {
 
 // null when the plugin is published and owned; otherwise the reason Packdeck published nothing. Only a folder a record
 // made when Packdeck published it still matches is replaced: one a person put there, even with the same bytes, stays.
-function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges): string | null {
+function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges, expectedHash?: string): string | null {
   const source = path.join(home, "generated", "marketplace", "plugins", slug);
   const sourceHash = wholeCopyHash(source);
+  if (expectedHash !== undefined && sourceHash !== expectedHash) return `Packdeck did not publish ${slug} for Grok Build: its generated plugin changed after it was verified`;
   if (sourceHash === null) return `Packdeck did not publish ${slug} for Grok Build: its generated plugin could not be read whole, or holds a link`;
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return `Packdeck did not publish ${slug} for Grok Build: ${checked.refusal}`;
