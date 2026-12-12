@@ -127,6 +127,19 @@ async function ready(child) {
   assert.equal(data, 'PDL1');
 }
 
+function request(generation, module = guest(), payload = input) {
+  const header = Buffer.alloc(29);
+  header.write('PDW1');
+  header[4] = 1;
+  header[21] = generation;
+  const frame = bytes => {
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(bytes.length);
+    return Buffer.concat([size, bytes]);
+  };
+  return Buffer.concat([frame(module), frame(Buffer.concat([header, payload]))]);
+}
+
 if (linux) {
   test('Native policy independently denies personal files, sockets, child creation and extra descriptors', t => {
     const scratch = mkdtempSync(join(tmpdir(), 'canaries-'));
@@ -167,20 +180,6 @@ if (linux) {
     const result = spawnSync('python3', [file, worker]);
     assert.equal(result.status, 0, String(result.stderr));
   });
-
-  function request(generation) {
-    const module = guest();
-    const header = Buffer.alloc(29);
-    header.write('PDW1');
-    header[4] = 1;
-    header[21] = generation;
-    const frame = bytes => {
-      const size = Buffer.alloc(4);
-      size.writeUInt32LE(bytes.length);
-      return Buffer.concat([size, bytes]);
-    };
-    return Buffer.concat([frame(module), frame(Buffer.concat([header, input]))]);
-  }
 
   test('Reject generation zero at the native receiver', t => {
     const result = spawnSync(worker, [String(process.pid)], { ...native(t), input: request(0) });
@@ -234,5 +233,27 @@ if (process.platform === 'win32') {
     child.stdout.destroy();
     assert.deepEqual(await exit, [73, null]);
     assert.ok(performance.now() - disconnected < 1500);
+  });
+
+  test('Windows broker enforces the deadline while a large reply remains undrained', async () => {
+    const hash = createHash('sha256').update(readFileSync(worker)).digest('hex');
+    const child = spawn(worker, [String(process.pid), hash], { env: {}, timeout: 4500, windowsHide: true });
+    const exit = once(child, 'exit');
+    try {
+      await ready(child);
+      const payload = Buffer.from(JSON.stringify({ rows: ['x'.repeat(240 * 1024)] }));
+      // Leave the reader open after one chunk. The rest exceeds the Windows
+      // pipe quota even after Node buffers another chunk in the paused stream.
+      let received = 0;
+      child.stdout.once('data', chunk => {
+        received = chunk.length;
+        child.stdout.pause();
+      });
+      const start = performance.now();
+      child.stdin.end(request(1, guest({ memory: [0, 4] }), payload));
+      assert.deepEqual(await exit, [74, null]);
+      assert.ok(received > 0 && received < payload.length);
+      assert.ok(performance.now() - start < 3000, 'broker exceeded the native deadline plus exit allowance');
+    } finally { child.stdout.destroy(); }
   });
 }

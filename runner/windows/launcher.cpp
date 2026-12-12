@@ -28,6 +28,13 @@ static bool connected(HANDLE pipe) {
         status.Information == sizeof(info) && info.state == connectedState;
 }
 
+// A synchronous pipe query can queue behind the child's blocked write. Only
+// this broker thread touches the pipe after resume, never the deadline waiter.
+static DWORD WINAPI watchReader(void *pipe) {
+    while (connected(pipe)) Sleep(10);
+    return 73;
+}
+
 static bool restricted(HANDLE token, PSID expected) {
     DWORD size, flag;
     for (auto kind : {TokenIsAppContainer, TokenIsLessPrivilegedAppContainer}) {
@@ -149,17 +156,21 @@ int wmain(int argc, wchar_t** argv) {
     if (image(child.hProcess, loaded, actual) == INVALID_HANDLE_VALUE || memcmp(&original, &actual, sizeof(actual)) ||
         !OpenProcessToken(child.hProcess, TOKEN_QUERY, &token) || !restricted(token, sid) ||
         !IsProcessInJob(child.hProcess, job, &member) || !member || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT ||
-        !connected(pipes[1]) || ResumeThread(child.hThread) != 1) return 70;
-    HANDLE watch[] = {parent, child.hProcess};
-    while (GetTickCount64() < deadline) {
-        DWORD result = WaitForMultipleObjects(2, watch, FALSE, 10);
-        if (result == WAIT_OBJECT_0 + 1) {
-            DWORD code;
-            if (!GetExitCodeProcess(child.hProcess, &code)) return 70;
-            return code == 0 ? 0 : 72;
-        }
-        if (result != WAIT_TIMEOUT) return 70;
-        if (!connected(pipes[1])) return 73;
+        !connected(pipes[1])) return 70;
+    HANDLE reader = CreateThread(nullptr, 0, watchReader, pipes[1], 0, nullptr);
+    if (!reader || GetTickCount64() >= deadline || ResumeThread(child.hThread) != 1) return 70;
+    HANDLE watch[] = {parent, reader, child.hProcess};
+    ULONGLONG now = GetTickCount64();
+    DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+    DWORD result = WaitForMultipleObjects(ARRAYSIZE(watch), watch, FALSE, remaining);
+    if (result != WAIT_OBJECT_0 + 2 || GetTickCount64() >= deadline) {
+        DWORD reason = result == WAIT_TIMEOUT || GetTickCount64() >= deadline ? 74 :
+                       result == WAIT_OBJECT_0 + 1 ? 73 : 70;
+        // Cancel a pending write before process teardown waits for the observer.
+        TerminateJobObject(job, reason);
+        return reason;
     }
-    return 70;
+    DWORD code;
+    if (!GetExitCodeProcess(child.hProcess, &code)) return 70;
+    return code == 0 ? 0 : 72;
 }
