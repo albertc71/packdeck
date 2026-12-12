@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <userenv.h>
+#include <winternl.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <objbase.h>
@@ -11,6 +12,21 @@
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
 extern "C" int packdeck_stdio();
+
+// GetNamedPipeHandleState reports modes, not whether the reader is still
+// present. FilePipeLocalInformation is a native query, absent from Win32.
+static bool connected(HANDLE pipe) {
+    struct PipeLocalInformation {
+        ULONG type, configuration, maximum, current, inboundQuota, readable;
+        ULONG outboundQuota, writable, state, end;
+    } info{};
+    constexpr ULONG pipeLocalInformation = 24, connectedState = 3;
+    using Query = NTSTATUS (NTAPI *)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+    static auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
+    IO_STATUS_BLOCK status{};
+    return query && query(pipe, &status, &info, sizeof(info), pipeLocalInformation) == 0 &&
+        status.Information == sizeof(info) && info.state == connectedState;
+}
 
 static bool restricted(HANDLE token, PSID expected) {
     DWORD size, flag;
@@ -133,7 +149,7 @@ int wmain(int argc, wchar_t** argv) {
     if (image(child.hProcess, loaded, actual) == INVALID_HANDLE_VALUE || memcmp(&original, &actual, sizeof(actual)) ||
         !OpenProcessToken(child.hProcess, TOKEN_QUERY, &token) || !restricted(token, sid) ||
         !IsProcessInJob(child.hProcess, job, &member) || !member || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT ||
-        ResumeThread(child.hThread) != 1) return 70;
+        !connected(pipes[1]) || ResumeThread(child.hThread) != 1) return 70;
     HANDLE watch[] = {parent, child.hProcess};
     while (GetTickCount64() < deadline) {
         DWORD result = WaitForMultipleObjects(2, watch, FALSE, 10);
@@ -142,8 +158,8 @@ int wmain(int argc, wchar_t** argv) {
             if (!GetExitCodeProcess(child.hProcess, &code)) return 70;
             return code == 0 ? 0 : 72;
         }
-        DWORD state;
-        if (result != WAIT_TIMEOUT || !GetNamedPipeHandleStateW(pipes[1], &state, nullptr, nullptr, nullptr, nullptr, 0)) return 70;
+        if (result != WAIT_TIMEOUT) return 70;
+        if (!connected(pipes[1])) return 73;
     }
     return 70;
 }
