@@ -177,7 +177,7 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
   return root;
 }
 
-async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
+async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop): Promise<App> {
   const stops = launched.get(root);
   if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
   // Fail before Electron can fall through to an installed program if the fixture is missing or shadowed.
@@ -187,7 +187,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   fs.accessSync(path.join(bin, windows ? "claude.exe" : "claude"), fs.constants.X_OK);
   assert.equal(findAgy(env)?.command, path.join(bin, windows ? "agy.exe" : "agy"));
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
-  const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
+  const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [appFolder];
   const port = await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
@@ -680,6 +680,124 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
   terminate(app.process, app.main);
   await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
+});
+
+// Quit behaviour: the first reads answer before the lookup does, so a person can quit while the shell still runs.
+test("quitting before the login shell answers stops the shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  fs.writeFileSync(path.join(root, "stall-shell"), "");
+  const app = await launch(root, env);
+  const shell = recordedPid(root, "shell.pid");
+  assert.equal(alive(shell), true, "the shell was still starting when the app was asked to quit");
+  await quit(t, app);
+  await until("the login shell to end", Date.now() + 3000, () => !alive(shell));
+});
+
+// A copy of the built app whose panel files a test may delay or break.
+function appCopy(root: string): string {
+  const folder = path.join(root, "app");
+  fs.cpSync(path.join(desktop, "dist"), path.join(folder, "dist"), { recursive: true });
+  fs.copyFileSync(path.join(desktop, "package.json"), path.join(folder, "package.json"));
+  return folder;
+}
+
+function panelChunk(folder: string, name: string): string {
+  const panel = path.join(folder, "dist", "panel");
+  const found = fs.readdirSync(panel).filter((file) => file.startsWith(`${name}-`) && file.endsWith(".js"));
+  assert.equal(found.length, 1, `one built file for ${name}`);
+  return path.join(panel, found[0]);
+}
+
+// Holds a built panel file at its first import until the test releases it.
+function holdChunk(file: string, name: string): void {
+  fs.writeFileSync(file, `await new Promise((resolve) => { window.release_${name} = resolve; });\n${fs.readFileSync(file, "utf8")}\nwindow.loaded_${name} = true;\n`);
+}
+
+// Returns once the released file has run and the panel has had two frames to draw what it brought.
+async function releaseChunk(page: Page, name: string): Promise<void> {
+  await page.evaluate((name) => (window as any)[`release_${name}`](), name);
+  await page.waitForFunction((name) => `loaded_${name}` in window, name);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+// Loading on first open must not move the keys a person types: they stay in the palette while its results load.
+test("keys typed while the palette's results load stay in the palette, and Escape closes only it", { skip: packaged && "delays a built file of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  holdChunk(panelChunk(folder, "command-palette"), "palette");
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await page.locator(".inspector-drawer").waitFor();
+
+  const search = page.getByLabel("Command palette search");
+  await page.keyboard.press("Control+k");
+  await page.keyboard.press("Escape");
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+  assert.equal(await page.locator(".inspector-drawer").count(), 1, "Escape closed only the palette");
+
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("By Harness");
+  assert.equal(await page.getByRole("listbox", { name: "Command palette results" }).count(), 0, "the results were still loading");
+  assert.equal(await search.inputValue(), "By Harness");
+  await page.waitForFunction(() => "release_palette" in window);
+  await releaseChunk(page, "palette");
+  await page.getByRole("option", { name: /Switch to By Harness/ }).waitFor();
+  await page.keyboard.press("Enter");
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+});
+
+// Escape dismissed the inspector at once before it loaded on first open, and must still.
+test("Escape dismisses the inspector while its file is still loading", { skip: packaged && "holds a built file of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  const reader = panelChunk(folder, "reader");
+  holdChunk(reader, "reader");
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  const inspect = page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first();
+
+  await inspect.click();
+  await idle(page);
+  await page.waitForFunction(() => "release_reader" in window);
+  await page.keyboard.press("Escape");
+  await releaseChunk(page, "reader");
+  assert.equal(await page.locator(".inspector-drawer").count(), 0, "a dismissed inspector does not open once it loads");
+  await inspect.click();
+  await page.locator(".inspector-drawer").waitFor();
+});
+
+// A screen loaded on first open can fail to load; the panel must say so and stay usable.
+test("a screen whose file cannot load says so and leaves the panel usable", { skip: packaged && "breaks built files of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  for (const name of ["reader", "command-palette", "settings"]) fs.rmSync(panelChunk(folder, name));
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  const said = async () => {
+    await page.locator("#messages .error").filter({ hasText: "Packdeck could not load this screen" }).waitFor();
+    await page.getByRole("button", { name: "Dismiss error" }).click();
+  };
+
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await said();
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+
+  await page.keyboard.press("Control+k");
+  await said();
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+
+  await tab(page, "Settings");
+  await said();
+  await tab(page, "Installed");
+  await page.locator(".skill-card").first().waitFor();
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
@@ -1502,8 +1620,8 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
   assert.equal(await page.getByRole("switch", { name: "Toggle ub-mode" }).getAttribute("aria-checked"), "true");
   await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
-  await idle(page);
-  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  // The first open loads the reader's own file, which waiting for the engine's requests does not cover.
+  await page.locator(".inspector-drawer").waitFor();
   await page.getByRole("tab", { name: "Raw" }).click();
   await page.getByRole("tab", { name: "Files" }).click();
   await page.getByRole("tab", { name: "Agents & Security" }).click();
@@ -1549,7 +1667,8 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await idle(page);
   assert.ok(await page.locator(".inspector-drawer").isVisible());
   await page.keyboard.press("Control+k");
-  assert.ok(await page.locator(".command-palette").isVisible());
+  // The dialog opens at once; its results load on first open.
+  await page.locator(".command-palette").waitFor();
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
   assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");
@@ -1565,10 +1684,12 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
 
   // Ctrl+K Command Palette
   await page.keyboard.press("Control+k");
-  assert.ok(await page.locator(".command-palette").isVisible());
+  const options = page.locator('.command-palette [role="option"]');
+  await options.first().waitFor();
   await shot(page, "skills-hub-command-palette");
   // Arrow keys must bring results beyond the first screen into view.
   await page.keyboard.press("ArrowUp");
+  assert.equal(await options.last().getAttribute("aria-selected"), "true", "ArrowUp from the first result selects the last");
   const highlighted = page.locator('.command-palette [aria-selected="true"]');
   assert.ok(await highlighted.evaluate(node => {
     const list = node.parentElement!.getBoundingClientRect();
