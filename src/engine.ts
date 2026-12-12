@@ -288,9 +288,12 @@ export function openEngine(options: EngineOptions) {
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
-      // Settings can register an empty custom folder after a copied pack was removed.
-      for (const packId of restored) {
-        if (!packId.startsWith("installed:")) checkImportSlot(options.home, packId, reservedRoots);
+      // A legacy copy can have an installed: ID. Its whole folder comes back, not just
+      // inventory metadata, so check the encoded name against today's reservations.
+      for (const [packId, target] of restored) {
+        if (path.resolve(target) === path.resolve(packDir(options.home, packId))) {
+          checkImportSlot(options.home, path.basename(target), reservedRoots, "locked");
+        }
       }
       for (const packId of removed) {
         if (loadSwitches(options.home).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
@@ -300,7 +303,7 @@ export function openEngine(options: EngineOptions) {
       const going = new Set(removed);
       // When the set left profiles.json alone, today's profiles are the ones that stay.
       const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
-      const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored]);
+      const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored.keys()]);
       for (const profile of staying) {
         const missing = profile.members.find((member) => !present.has(member.packId));
         if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
@@ -341,7 +344,7 @@ export function openEngine(options: EngineOptions) {
       }
       const parsed = parseSource(source);
       assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
-      checkImportSlot(options.home, parsed.id, reservedRoots);
+      checkImportSlot(options.home, parsed.id, reservedRoots, "locked");
       return addPackAtomic(options.home, source, skillFolders);
     },
     stageMix(name: string, profiles: string[]) {

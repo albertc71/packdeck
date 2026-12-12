@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkedLogo, image } from "../src/agent-logo.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { newCommandRecord } from "../src/command-records.ts";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { onWithdrawnRecovery, recoverPluginWrites, releasePluginRecovery, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
@@ -2109,7 +2110,31 @@ test("Agent custom folder conflicts leave Settings, imports and the panel usable
   assert.equal(panel["packdeck.snapshot"]().packs[0].id, pack.id);
 });
 
-// A missing folder must lose access but keep its inventory name, including every alias on this volume.
+// A saved copy can predate the installed: namespace. Undo must check the folder, not reject the old ID.
+test("Agent Undo checks a legacy copy against a later custom folder and allows retry", (t) => {
+  const { engine, dir, home } = scratch(t);
+  const source = path.join(dir, "installed--custom-team");
+  const team = path.join(dir, "team");
+  fs.mkdirSync(team);
+  fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+  const pack = engine.add(source);
+  const id = "installed:custom-team";
+  const slot = path.join(home, "library", pack.id);
+  fs.writeFileSync(path.join(slot, "pack.json"), JSON.stringify({ ...pack, id, author: "already on this computer", skills: pack.skills.map((skill) => ({ ...skill, packId: id })) }));
+  const original = tree(slot);
+  const removed = engine.plugins.apply({ operations: [{ op: "remove", id: `pack:${id}` }] });
+  engine.addCustomSkillRoot(team);
+  const saved = tree(dir, true);
+  refusal(() => engine.plugins.undo(removed.id), /conflicts/);
+  assert.deepEqual(tree(dir, true), saved);
+  assert.deepEqual(createPanelRequests(engine)["packdeck.snapshot"]().packs, []);
+  engine.removeCustomSkillRoot("custom-team");
+  engine.plugins.undo(removed.id);
+  assert.equal(createPanelRequests(engine)["packdeck.snapshot"]().packs[0].id, id);
+  assert.deepEqual(tree(slot), original);
+});
+
+// A missing folder must lose access but keep its inventory name, including every alias in the library.
 test("Agent reservations survive missing folders and match the library's spelling rules in either order", (t) => {
   for (const spelling of ["installed--agent-deepseek-0", "Installed--Agent-DeepSeek-0"]) {
     const { engine, dir, home } = scratch(t);
@@ -2121,11 +2146,37 @@ test("Agent reservations survive missing folders and match the library's spellin
     engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
     const pack = { op: "add", id: `pack:${spelling}`, draft: draft.id };
     const [agent] = addAgent(agentManifest).operations;
-    const conflict = spelling === spelling.toLowerCase() || fs.existsSync(path.join(home, "LIBRARY"));
+    const library = path.join(home, "library");
+    const conflict = spelling === spelling.toLowerCase() || !caseSensitive(library);
+    const existing = path.join(library, "Books");
+    fs.mkdirSync(existing);
+    const before = fs.statSync(library, { bigint: true }).ctimeNs;
+    const look = t.mock.method(fs, "lstatSync");
     for (const operations of [[agent, pack], [pack, agent]]) {
       const checked = engine.plugins.check({ operations });
       assert.equal(checked.ok, !conflict);
       if (conflict) assert.match(checked.refusals[0].text, /conflicts/);
+    }
+    look.mock.restore();
+    assert.equal(fs.statSync(library, { bigint: true }).ctimeNs, before, "Review cannot create probe files");
+    assert.ok(!look.mock.calls.some(({ arguments: [file] }) => file === path.join(home, "LIBRARY")), "a sibling in the parent cannot establish the library's naming rules");
+    fs.rmdirSync(existing);
+    if (spelling !== spelling.toLowerCase()) {
+      for (const operations of [[agent, pack], [pack, agent]]) {
+        const empty = fs.statSync(library, { bigint: true }).ctimeNs;
+        const reviewed = engine.plugins.check({ operations });
+        assert.match(reviewed.note ?? "", /differ only by case/);
+        assert.equal(fs.statSync(library, { bigint: true }).ctimeNs, empty);
+        const original = tree(dir, true);
+        if (conflict) refusal(() => engine.plugins.apply({ operations }, reviewed.digest), /conflicts/);
+        else {
+          const added = engine.plugins.apply({ operations }, reviewed.digest);
+          assert.equal(engine.list().packs[0].id, spelling);
+          engine.plugins.undo(added.id);
+        }
+        assert.deepEqual(tree(dir, true), original);
+        assert.deepEqual(fs.readdirSync(library), []);
+      }
     }
     engine.plugins.apply({ operations: [agent] });
     fs.renameSync(folder, `${folder}-moved`);
@@ -2133,9 +2184,11 @@ test("Agent reservations survive missing folders and match the library's spellin
     if (conflict) {
       refusal(() => engine.add(source), /conflicts/);
       refusal(() => engine.confirmDraft(draft.id), /conflicts/);
+      fs.mkdirSync(existing);
       for (const operations of [[pack], [...removeAgent.operations, pack]]) {
         assert.match(engine.plugins.check({ operations }).refusals[0].text, /conflicts/);
       }
+      fs.rmdirSync(existing);
     } else {
       engine.confirmDraft(draft.id);
       engine.removePack(spelling);

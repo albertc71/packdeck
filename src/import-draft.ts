@@ -1183,7 +1183,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
-  checkImportSlot(home, valid.packId, roots);
+  checkImportSlot(home, valid.packId, roots, "locked");
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
