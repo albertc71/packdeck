@@ -6,7 +6,7 @@ import { build } from "esbuild";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
-const shared = { bundle: true, platform: "node", target: "node22", external: ["electron"], logLevel: "warning" };
+const shared = { bundle: true, nodePaths: [path.join(root, "node_modules")], platform: "node", target: "node22", external: ["electron"], logLevel: "warning" };
 
 // Builds a design system page: its TSX with esbuild into <name>.js, and src/ui/styles/globals.css
 // with the Tailwind CLI into ui.css, beside the Geist files that stylesheet loads from ./fonts.
