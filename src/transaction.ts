@@ -175,7 +175,7 @@ export async function withWriteLockYielding<T>(home: string, operation: () => Pr
   }
 }
 
-function preparedWrite(file: string, contents: string) {
+function preparedWrite(file: string, contents: string | Buffer) {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   const refuse = (error: unknown): never => {
     try {
@@ -197,7 +197,7 @@ function preparedWrite(file: string, contents: string) {
 }
 
 // Confirm after preparing the new contents; a refusal leaves the published file as it was.
-export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
+export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void): void {
   const write = preparedWrite(file, contents);
   try { confirm?.(); write.publish(); } catch (error) { write.refuse(error); }
 }

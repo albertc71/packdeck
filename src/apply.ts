@@ -36,12 +36,23 @@ export interface ApplyOptions {
   runner?: CommandRunner;
 }
 
+// Missing Agent files must block publication, not deactivation. Only filter the working copy:
+// once the source is repaired the saved profile must still name the same members.
+function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
+  const members = profile.members.filter((member) => {
+    const pack = packs.find((item) => item.id === member.packId);
+    return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
+  });
+  return { ...profile, members };
+}
+
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   const names = new Map<string, string[]>();
   for (const profile of profiles.filter((item) => item.on)) {
-    for (const skill of profileSkills(profile, packs)) {
+    for (const skill of profileSkills(availableMembers(profile, packs), packs)) {
       if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
@@ -178,7 +189,7 @@ export function apply(
       grok.notices.push(`Packdeck could not remove a Grok Build plugin folder it set aside: ${errorMessage(settleError)}`);
     }
   }
-  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...EFFECTS, ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
+  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...profileAgents.filter((spec) => active(options.homes, spec)).map(reloadLine), ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
   const audit = (final = false) => report.effects.push(...stillActive(home, options.homes,
     final ? loadApprovals(home) : approvals, final ? undefined : inventory, final ? loadProfiles(home) : profiles));
   const { runner } = options;
@@ -1019,6 +1030,7 @@ const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home)): string[] {
+  if (!profile.on) profile = availableMembers(profile, packs);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -3317,53 +3329,13 @@ function writeAgentSettings(
   grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
   const selectedCodex = selectedSwitches && new Set(routeSwitches(selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
 
-  edit(claudeSettings, (text, place) => {
-    let next = rememberClaudeMarketplace(state, place, text, marketplace);
-    for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
-    }
-    for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
-    for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
-    return next;
-  });
-
-  const codexPlace = edit(codex, (text, place) => {
-    let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
-    for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
-      next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
-    }
-    for (const { skillMd, enabled } of routed.codex) {
-      try {
-        next = enabled ? restoreCodexSkillConfig(state, place, next, skillMd) : rememberSkillsConfig(state, place, next, skillMd, false);
-      } catch (error) {
-        // An unrelated action need not end because an older switch's setting can no longer be identified.
-        if (!(error instanceof CodexSkillConfigError) || selectedCodex?.has(skillMd)) throw error;
-        notices.push(unverifiedCodexSkill(skillMd, error));
-      }
-    }
-    return next;
-  }, (place) => assertCodexCopiesOwned(options, state, place, profiles));
-
-  const changed: string[] = [];
-  edit(gemini, (text, place) => {
-    let next = text.trim() === "" ? "{}\n" : text;
-    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-      const slug = id.split("@")[0];
-      if (!mayChange(slug)) continue;
-      changed.push(slug);
-      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
-    }
-    return next;
-  }, (place) => confirmAntigravity(path.dirname(place), state, changed));
-
-  if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
-    edit(geminiSkills, (text, place) => {
-      let next = text.trim() === "" ? "{}\n" : text;
-      next = rememberJsonArray(state, place, next, [], "exclude", routed.antigravity.off, routed.antigravity.on);
-      for (const folder of routed.antigravity.on) {
-        const book = state.files[place];
-        if (book) {
-          book.entries = book.entries.filter((entry) => !(entry.pointer === `jarray:exclude/${folder}` && entry.before === "absent"));
+  let codexPlace = "";
+  const editors: Record<NonNullable<HarnessSpec["settings"]>["home"], (file: string) => void> = {
+    claude: (file) => {
+      edit(file, (text, place) => {
+        let next = rememberClaudeMarketplace(state, place, text, marketplace);
+        for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
+          next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
         }
         for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
         for (const name of routed.claude.on) next = restoreClaudeOverride(state, place, next, name);
@@ -3377,10 +3349,12 @@ function writeAgentSettings(
           next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
         }
         for (const { skillMd, enabled } of routed.codex) {
-          if (!enabled) {
-            next = rememberSkillsConfig(state, place, next, skillMd, false);
-          } else {
-            next = restoreCodexSkillConfig(state, place, next, skillMd);
+          try {
+            next = enabled ? restoreCodexSkillConfig(state, place, next, skillMd) : rememberSkillsConfig(state, place, next, skillMd, false);
+          } catch (error) {
+            // An unrelated action need not end because an older switch's setting can no longer be identified.
+            if (!(error instanceof CodexSkillConfigError) || selectedCodex?.has(skillMd)) throw error;
+            notices.push(unverifiedCodexSkill(skillMd, error));
           }
         }
         return next;
@@ -4488,7 +4462,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
   for (const sw of switches) {
     const pack = packsById.get(sw.packId);
     if (isSavedCopy(pack, sw.name)) continue;
-    const allowed = configHarnessesForRoot(sw.packId);
+    const allowed = configHarnessesForRoot(sw.packId).filter((id) => !homes.inactiveAgents?.includes(id));
     const library = !sw.packId.startsWith("installed:");
     const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
     const records = (pack?.skills ?? []).filter((item) => item.name === sw.name && (!sw.relativePath || item.relativePath === sw.relativePath));

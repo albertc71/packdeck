@@ -231,9 +231,10 @@ export function openEngine(options: EngineOptions) {
     });
   };
   const findSkill = (packId: string, name: string, relativePath?: string, studioKey?: string): SkillRecord => {
-    const pack = loadPack(options.home, packId);
+    const requested = (item: SkillRecord) => item.name === name && (!relativePath || item.relativePath === relativePath);
+    const pack = loadPack(options.home, packId, requested);
     if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
-    const matches = addressed(pack).filter((item) => item.name === name && (!relativePath || item.relativePath === relativePath)
+    const matches = addressed(pack).filter((item) => requested(item)
       && (studioKey === undefined || item.studioKey === studioKey));
     if (!matches.length) throw new PackdeckError(`no skill ${name} in ${packId}`);
     if (matches.length > 1) throw new PackdeckError(`more than one skill ${name} in ${packId}; choose a folder`);
@@ -432,6 +433,7 @@ export function openEngine(options: EngineOptions) {
     const packs = loadPacks(options.home);
     const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
+      homes: baseHomes, held: quarantine,
       packs,
       profiles: loadProfiles(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
@@ -564,6 +566,23 @@ export function openEngine(options: EngineOptions) {
       ...stillActive(options.home, options.homes, loadApprovals(options.home)),
     ],
   });
+  const libraryReaders = () => {
+    const readers = configHarnessesForRoot("library");
+    const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
+    if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
+    return { active, paused: readers.filter((id) => !active.includes(id)) };
+  };
+  // A blanket exclusion belongs to paused readers too. Split it before replacing only active switches.
+  const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
+    const { active, paused } = libraryReaders();
+    const remaining = loadSwitches(options.home).flatMap((item) => {
+      if (!replace(item)) return [item];
+      if (item.harness) return paused.includes(item.harness) ? [item] : [];
+      return paused.map((harness) => ({ ...item, harness }));
+    });
+    const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
+    return applySwitches(packs, remaining, targeted);
+  };
   const assertSendRoute = (agent: string) => {
     const route = ({ codex: "codex", grok: "grok", claude: "claude-code" } as Record<string, string>)[agent];
     if (route !== undefined) assertOn(`route:${route}`, `Send through ${agent}`);
@@ -1052,6 +1071,8 @@ export function openEngine(options: EngineOptions) {
       const switches = loadSwitches(options.home);
       const ownSwitches = switches.filter((item) => item.packId === packId);
       if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`);
+      const inventory = packStorage(options.home, pack) === "inventory";
+      checkPackSlot(options.home, packId, inventory);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
       if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
@@ -1101,7 +1122,7 @@ export function openEngine(options: EngineOptions) {
       const changed = pack.skills
         .filter((s) => enabled || !s.system)
         .map((s) => ({ name: s.name, packId, enabled }));
-      return applySwitches(packs, remaining, changed);
+      return switchLibrary(packs, (item) => item.packId === packId, changed);
     },
     allPacksOff(): ApplyReport {
       const packs = loadPacks(options.home);
@@ -1121,7 +1142,7 @@ export function openEngine(options: EngineOptions) {
       if (libraryOff.length === 0) {
         return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
       }
-      const libraryReport = applySwitches(packs, remaining, libraryOff);
+      const libraryReport = switchLibrary(packs, (item) => libraryPackIds.has(item.packId), libraryOff);
       if (!installedReport) return libraryReport;
       return {
         clashes: libraryReport.clashes,
@@ -1169,9 +1190,8 @@ export function openEngine(options: EngineOptions) {
         : null;
       if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
-      const remaining = loadSwitches(options.home).filter((item) => item.name !== name || !libraryPackIds.has(item.packId));
-      const selected = [...libraryPackIds].map((id) => ({ name, packId: id, enabled }));
-      const report = applySwitches(packs, remaining, selected);
+      const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
+        [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
       if (!installedReport) return report;
       return {
         clashes: report.clashes,

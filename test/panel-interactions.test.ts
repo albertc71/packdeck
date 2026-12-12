@@ -2220,6 +2220,97 @@ test('a notice a background read adds while an action runs stays beside the acti
   assert.ok(shown.indexOf('.plugin-kept-2') < shown.indexOf('.plugin-kept-1'), shown);
 });
 
+// The Agent manifest preview must precede Apply; both the skill source and its switch use the saved Agent identity.
+test('Agent manifest preview and skill cards show the selected name and image', async t => {
+  const { dir, doc, button, nav, until, type, service } = await setup(t, undefined, (dir) => ({
+    homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] },
+  }));
+  fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(dir, '.deepseek/skills/tdd'), { recursive: true });
+  const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
+  const manifest = { id: 'deepseek', name: 'DeepSeek Harness', skills: [{ path: '~/.deepseek/skills', switch: 'quarantine' }], reload: 'open a fresh session', logo };
+  nav('plugins');
+  await until('the list is drawn', () => doc.querySelector('[data-plugin="agent:claude"]'));
+  button('Paste a change set').click();
+  await until('the paste box opens', () => doc.querySelector('textarea[aria-label="Change set"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Change set"]')!, JSON.stringify({ operations: [{ op: 'add', id: 'agent:deepseek', manifest }] }));
+  button('Review set').click();
+  await until('the preview shows the discovered skill', () => doc.querySelector('[data-testid=change-card] ul li')?.textContent === 'tdd');
+  assert.equal(doc.querySelector('[data-testid=change-card] img')?.getAttribute('src'), logo);
+  assert.equal(service.harnesses().some(({ id }) => id === 'deepseek'), false);
+  button('Apply').click();
+  await until('the Agent is in Plugins', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
+  nav('installed');
+  await until('the skill cards are drawn', () => doc.querySelector('.skill-card'));
+  const control = doc.querySelector('button[aria-label^="Toggle tdd for DeepSeek Harness:"]');
+  assert.ok(control);
+  assert.equal(control.querySelector('img')?.getAttribute('src'), logo);
+  const source = control.closest('.skill-card')?.querySelector('[title="DeepSeek Harness"]');
+  assert.equal(source?.textContent, 'DeepSeek Harness');
+  assert.equal(source?.querySelector('img')?.getAttribute('src'), logo);
+  nav('plugins');
+  await until('the saved Agent can be removed', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
+  button('Remove DeepSeek Harness').click();
+  await until('the removal preview is ready', () => doc.querySelector('[data-testid=change-card] li')?.textContent?.includes('keep its files'));
+  button('Apply').click();
+  await until('the Agent is no longer listed', () => !doc.querySelector('[data-plugin="agent:deepseek"]'));
+  assert.equal(doc.querySelector('[role=complementary]')?.textContent?.includes('DeepSeek Harness'), false);
+  assert.ok(fs.existsSync(path.join(dir, '.deepseek/skills/tdd/SKILL.md')));
+});
+
+// A shared folder's surviving reader supplies both the source identity and the working Library switch.
+test('Agent shared-folder identity follows the reader after Grok is removed', async t => {
+  const { dir, service, doc, nav, until, button } = await setup(t, undefined, (dir) => ({
+    homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'grok', path: path.join(dir, 'grok/skills'), harnesses: ['grok'], configHarnesses: ['grok'] }] },
+  }));
+  const skills = path.join(dir, 'grok/skills');
+  fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
+  const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
+  const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
+  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
+  button('Refresh').click();
+  await until('the surviving Agent is active', () => doc.querySelector('[data-sidebar=footer] [title="Orbit"]'));
+  nav('installed');
+  const control = 'button[aria-label^="Toggle tdd for Orbit:"]';
+  await until('the shared skill is drawn', () => doc.querySelector(control));
+  const card = doc.querySelector(control)!.closest('.skill-card')!;
+  assert.equal(card.querySelector('[title="Orbit"] img')?.getAttribute('src'), logo);
+  nav('library');
+  await until('the surviving reader labels the folder', () => doc.querySelector('[data-focus-key="pack:installed:grok"]'));
+  const row = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:grok"]')!;
+  assert.equal(row.querySelector('b')?.textContent, 'Orbit');
+  row.click();
+  await until('the shared skill is available', () => doc.querySelector('.detail [aria-label="Switch tdd"]'));
+  doc.querySelector<HTMLButtonElement>('.detail [aria-label="Switch tdd"]')!.click();
+  await until('the switch has finished', () => doc.querySelector('#app[aria-busy=false]') && (!fs.existsSync(path.join(skills, 'tdd')) || doc.querySelector('#messages .error')));
+  assert.equal(fs.existsSync(path.join(skills, 'tdd')), false);
+});
+
+// Grok and Kimi still share this folder after Claude leaves. The switch must name their source row.
+test('Agent switch explanations use the live shared-folder name on cards, in Library and in the inspector', async t => {
+  const { service, doc, button, row, nav, tick, until } = await setup(t, undefined, (dir) => {
+    const skills = path.join(dir, 'claude/skills');
+    fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
+    return { homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'claude', path: skills, harnesses: ['claude', 'grok', 'kimi'], configHarnesses: ['claude', 'grok'] }] } };
+  });
+  service.plugins.apply({ operations: [{ op: 'remove', id: 'agent:claude' }] });
+  service.toggleInstalledSkill({ packId: 'installed:claude', relativePath: 'tdd', harness: 'grok', enabled: false });
+  button('Refresh').click();
+  nav('installed');
+  const detail = '.skill-card[data-skill-key="matt:skills/tdd"] [title^="Off by the switch of"]';
+  await until('the shared switch is listed', () => doc.querySelector(detail));
+  const explanation = doc.querySelector(detail)!.getAttribute('title')!;
+  nav('library'); row('matt').click(); await tick();
+  const title = doc.querySelector('[data-focus-key="pack:installed:claude"] b')!.textContent!;
+  assert.equal(title, 'Shared agents');
+  assert.ok(explanation.includes(`tdd in ${title}:`), explanation);
+  assert.ok(doc.querySelector('.detail [title^="Off by the switch of"]')!.getAttribute('title')!.includes(`tdd in ${title} for Grok`));
+  button('tdd').click(); await tick();
+  button('Agents & Security').click();
+  assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`Grok stays off while ${title} switches tdd off`));
+});
+
 test('checked draft Revise, Fix and review Sends can be cancelled after navigating away', async t => {
   let active: { id: string; reply: Promise<unknown> } | undefined;
   const { doc, dir, requests, button, nav, until, type, sendButtons } = await studioWith(t, (name, result, input) => {
