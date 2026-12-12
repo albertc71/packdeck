@@ -122,12 +122,14 @@ for (const mode of ["waits", "leaves", "ignores"] as const) test(`stopping Packd
   const { env, homes, settings } = slowCodex(root, mode);
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
   const exited = once(packdeck, "exit");
-  await started(settings);
+  const writer = Number(await started(settings));
   packdeck.kill("SIGINT");
   await exited;
-  await new Promise((resolve) => setTimeout(resolve, mode === "ignores" ? 9000 : 5000));
+  await until(() => !alive(writer), "the settings writer stopped");
   assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after Packdeck stopped");
-  assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the command's record went once it stopped");
+  const records = path.join(homes.packdeck, "commands");
+  await until(() => fs.readdirSync(records).length === 0, "the watcher removed the command record");
+  assert.deepEqual(fs.readdirSync(records), [], "the command's record went once it stopped");
 });
 
 // A Packdeck stopped outright, with no chance to stop its command, leaves the command's record. Until that command
@@ -475,6 +477,17 @@ test("a Windows command whose Packdeck was stopped before its launcher let it ru
   assert.deepEqual(fs.readdirSync(records), []);
 });
 
+// The command and its watcher are Packdeck's two children. Only the watcher can still touch the record after
+// the writer exits, so a check that the record survived must wait for the watcher too.
+function watcherPid(packdeck: ChildProcess, record: string): number {
+  const leader = Number(fs.readFileSync(path.join(record, "group"), "utf8"));
+  const children = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" })
+    .trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number))
+    .filter(([pid, parent]) => parent === packdeck.pid && pid !== leader);
+  assert.equal(children.length, 1, "the command has a watcher");
+  return children[0][0];
+}
+
 // When Packdeck is stopped outright, its watcher stops the command and removes the record only if the record holds
 // nothing but the group it published.
 test("a command record holding a file Packdeck did not write outlasts its command", { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
@@ -486,19 +499,13 @@ test("a command record holding a file Packdeck did not write outlasts its comman
   const writer = Number(await started(settings));
   const records = path.join(homes.packdeck, "commands");
   const record = path.join(records, fs.readdirSync(records)[0]);
+  const watcher = watcherPid(packdeck, record);
   fs.writeFileSync(path.join(record, "notes.txt"), "keep");
   packdeck.kill("SIGKILL");
   await exited;
-  for (const deadline = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 100))) {
-    try {
-      process.kill(writer, 0);
-    } catch {
-      break;
-    }
-    assert.ok(Date.now() < deadline, "the watcher stopped the command");
-  }
-  // The watcher checks every 0.2 seconds; it would have removed the record well within this time.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
+  await until(() => !alive(writer), "the watcher stopped the command");
+  assert.equal(fs.existsSync(settings), false, "the writer stopped before its late write");
+  await until(() => !alive(watcher), "the watcher finished checking the record");
   assert.deepEqual(fs.readdirSync(record).sort(), ["group", "notes.txt", "origin"]);
   assert.throws(() => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore(), /did not write/);
 });

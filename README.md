@@ -204,6 +204,8 @@ See [AI routes and Send](#ai-routes-and-send).
 
 The repository's `npm test` includes tests of the desktop panel that build it, so run `npm install` in `desktop` as well as in this folder before running it.
 
+`npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change it.
+
 ## Commands
 
 `--json` prints the same result as JSON.

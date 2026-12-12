@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
+import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Endpoints } from "../src/sign-in.ts";
 
@@ -14,6 +15,22 @@ export interface Seen {
 }
 
 export type Answer = (seen: Seen, response: ServerResponse) => void | Promise<void>;
+
+// Advance only when a poll timer fires. A cancelled sleep must still be cancellable with clearTimeout.
+export function grokPollClock(t: TestContext, delays = [1000]) {
+  const realTimer = globalThis.setTimeout;
+  let wall = Date.now();
+  const clock = { now: () => wall, waits: [] as number[], lateBy: 0 };
+  const timer = t.mock.method(globalThis, "setTimeout", ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms === undefined || !delays.includes(ms)) return realTimer(callback, ms, ...args);
+    clock.waits.push(ms);
+    return realTimer(() => {
+      wall += ms + clock.lateBy;
+      callback(...args);
+    }, 0);
+  }) as typeof setTimeout);
+  return { clock, restore: () => timer.mock.restore() };
+}
 
 // A local stand-in for auth.openai.com, chatgpt.com, auth.x.ai and api.x.ai that answers each path with the
 // handler a test gives it and keeps every request it saw, so a test can read what Packdeck sent.
