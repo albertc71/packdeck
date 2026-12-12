@@ -18,6 +18,8 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 // nothing, when a step could not happen in that order.
 async function run(order: readonly Event[]): Promise<boolean> {
   const at = () => order.join(", ");
+  // Collected rather than thrown where they happen, since createRequests catches what a fork or a post throws.
+  const broken: string[] = [];
   let resolveEnv!: (env: NodeJS.ProcessEnv) => void;
   const env = new Promise<NodeJS.ProcessEnv>((resolve) => { resolveEnv = resolve; });
   let lookedUp = false;
@@ -35,11 +37,11 @@ async function run(order: readonly Event[]): Promise<boolean> {
         queue: [] as EngineRequest[],
         handle: createWorker(own, pathReady, () => {
           const path = own.PATH;
-          const programs = () => assert.equal(path, LOGIN, `a program would run on the short PATH after: ${at()}`);
+          const programs = () => { if (path !== LOGIN) broken.push("a program would run on the short PATH"); };
           return { "packdeck.snapshot": () => null, "packdeck.read": programs, "packdeck.routes": programs, "packdeck.stop-ai": programs };
         }),
         postMessage(message: EngineRequest) {
-          if ("name" in message && message.name === "packdeck.routes") assert.equal(quitting, false, `a routes check started after the quit: ${at()}`);
+          if ("name" in message && message.name === "packdeck.routes" && quitting) broken.push("a routes check started after the quit");
           child.queue.push(message);
         },
         kill: () => true,
@@ -47,7 +49,7 @@ async function run(order: readonly Event[]): Promise<boolean> {
       return (engine = child);
     },
     // Each answer reaches its asker a few microtasks after the request is settled, all before the next macrotask.
-    quit: () => setImmediate(() => assert.equal(answered, asked, `quit while a request was unanswered: ${at()}`)),
+    quit: () => setImmediate(() => { if (answered !== asked) broken.push("quit while a request was unanswered"); }),
     stopFailed: () => {},
   });
 
@@ -98,7 +100,9 @@ async function run(order: readonly Event[]): Promise<boolean> {
   if (!lookedUp) resolveEnv({ PATH: LOGIN });
   await tick();
   while (await deliver());
+  await tick();
   assert.equal(answered, asked, `a request was never answered: ${at()}`);
+  assert.deepEqual(broken, [], `after: ${at()}`);
   return true;
 }
 
