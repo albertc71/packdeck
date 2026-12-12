@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { indexSkillSwitches } from "../desktop/src/panel/skill-switches.ts";
+import { indexSkillSwitches, LIBRARY_AGENTS } from "../desktop/src/panel/skill-switches.ts";
 import type { InstalledSkill, HarnessSkillStateKind } from "../desktop/src/panel/model.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { packDir } from "../src/paths.ts";
-import { savePack } from "../src/store.ts";
+import { loadPack, savePack } from "../src/store.ts";
 
 function library(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reads-"));
@@ -85,4 +85,109 @@ test("switch lookups preserve installed overrides, duplicate names and global sw
   assert.equal(enabled("other", "one"), true);
   assert.equal(enabled("other", "two"), false);
   assert.equal(enabled("other", "unknown"), true);
+});
+
+// Rule: reading a skill by its pack id returns a pack saved in the library under that id - the one in the folder
+// Packdeck saves that id in whenever that folder holds it - never a pack saved under another id or reached through a
+// link, and it finds one whenever the library holds a plain folder with a pack saved under that id.
+test("every arrangement of two packs' folders, renamed copies and links up to the bound: a pack read returns only a pack saved under its id", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pack-reads-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ids = ["owner/repo", "installed:codex"];
+  const queries = [...ids, "local-a", "", ".", "..", "a\\b", "installed--codex", "owner__repo"];
+  const ownFolder = ["none", "saved", "other-pack", "linked-folder", "linked-file"] as const;
+  const renamedCopy = ["none", "saved", "linked-folder"] as const;
+  let made = 0;
+  function saved(id: string, marker: string): string {
+    const staging = path.join(root, `staging-${made++}`);
+    savePack(staging, { id, source: marker, author: "fixture", skills: [], branch: null, defaultBranch: null, commit: null, installedPluginNames: [] });
+    return packDir(staging, id);
+  }
+  let cases = 0;
+  for (const linkedLibrary of [false, true])
+    for (const own0 of ownFolder) for (const own1 of ownFolder)
+      for (const copy0 of renamedCopy) for (const copy1 of renamedCopy) {
+        const place = path.join(root, `case-${cases++}`);
+        const home = path.join(place, "packdeck");
+        const outside = path.join(place, "outside");
+        const library = linkedLibrary ? path.join(outside, "library") : path.join(home, "library");
+        fs.mkdirSync(outside, { recursive: true });
+        fs.mkdirSync(home, { recursive: true });
+        fs.mkdirSync(library, { recursive: true });
+        if (linkedLibrary) fs.symlinkSync(library, path.join(home, "library"), "junction");
+        // Plain folders holding a plain pack.json, by folder name: the saved id and the marker naming that copy.
+        const plain = new Map<string, { id: string; marker: string }>();
+        const arrangement = [[own0, copy0], [own1, copy1]] as const;
+        arrangement.forEach(([own, copy], index) => {
+          const id = ids[index]!, name = path.basename(packDir(home, id));
+          if (own === "saved" || own === "other-pack") {
+            const holds = own === "saved" ? id : ids[1 - index]!;
+            fs.renameSync(saved(holds, `own-${index}`), path.join(library, name));
+            plain.set(name, { id: holds, marker: `own-${index}` });
+          } else if (own === "linked-folder") {
+            fs.renameSync(saved(id, `own-${index}`), path.join(outside, name));
+            fs.symlinkSync(path.join(outside, name), path.join(library, name), "junction");
+          } else if (own === "linked-file") {
+            const file = path.join(outside, `${name}.json`);
+            fs.mkdirSync(path.join(library, name));
+            fs.renameSync(path.join(saved(id, `own-${index}`), "pack.json"), file);
+            fs.symlinkSync(file, path.join(library, name, "pack.json"), "file");
+          }
+          const renamed = `renamed-${index}`;
+          if (copy === "saved") {
+            fs.renameSync(saved(id, `copy-${index}`), path.join(library, renamed));
+            plain.set(renamed, { id, marker: `copy-${index}` });
+          } else if (copy === "linked-folder") {
+            fs.renameSync(saved(id, `copy-${index}`), path.join(outside, renamed));
+            fs.symlinkSync(path.join(outside, renamed), path.join(library, renamed), "junction");
+          }
+        });
+        const arranged = `library ${linkedLibrary ? "linked" : "plain"}, ${arrangement.map(([own, copy], index) => `${ids[index]}: own ${own}, renamed ${copy}`).join("; ")}`;
+        for (const query of queries) {
+          const found = loadPack(home, query);
+          const allowed = linkedLibrary ? [] : [...plain.values()].filter(({ id }) => id === query).map(({ marker }) => marker);
+          const own = linkedLibrary ? undefined : plain.get(path.basename(packDir(home, query)));
+          const expected = own?.id === query ? [own.marker] : allowed;
+          const message = `${arranged}; read ${JSON.stringify(query)} returned ${found ? `${found.id} (${found.source})` : "nothing"}`;
+          if (expected.length === 0) assert.equal(found, undefined, message);
+          else {
+            assert.equal(found?.id, query, message);
+            assert.ok(expected.includes(String(found?.source)), `${message}; expected one of ${expected.join(", ")}`);
+          }
+        }
+      }
+  assert.equal(cases, 2 * ownFolder.length ** 2 * renamedCopy.length ** 2);
+});
+
+// Rule: a library skill switched off for some agents shows off for each of those agents and on for every other agent,
+// unless the whole skill is switched off, and its main switch shows on while any agent still has it on.
+test("every combination of per-agent and whole-skill switches: a library skill shows off only where it was switched off", () => {
+  const packId = "example-team/everyday-skills", name = "plan-first";
+  const perAgent = [undefined, false, true] as const;
+  let cases = 0;
+  for (let combination = 0; combination < perAgent.length ** LIBRARY_AGENTS.length; combination++)
+    for (const whole of [undefined, false, true])
+      for (const wholeFirst of [true, false]) {
+        cases++;
+        const states = LIBRARY_AGENTS.map((_, index) => perAgent[Math.floor(combination / perAgent.length ** index) % perAgent.length]);
+        const agentSwitches = LIBRARY_AGENTS.flatMap((harness, index) =>
+          states[index] === undefined ? [] : [{ packId, name, enabled: states[index]!, harness }]);
+        const wholeSwitch = whole === undefined ? [] : [{ packId, name, enabled: whole }];
+        const enabled = indexSkillSwitches({
+          packs: [], profiles: [], clashes: [], installed: [],
+          switches: [
+            { packId: "example-labs/review-kit", name, enabled: false, harness: "claude" },
+            { packId, name: "tidy-up", enabled: false },
+            ...(wholeFirst ? [...wholeSwitch, ...agentSwitches] : [...agentSwitches, ...wholeSwitch]),
+          ],
+        });
+        const offFor = LIBRARY_AGENTS.filter((_, index) => states[index] === false);
+        const message = `whole ${whole}, switched off for ${offFor.join(", ") || "no agent"}, whole switch ${wholeFirst ? "first" : "last"}`;
+        for (const harness of LIBRARY_AGENTS)
+          assert.equal(enabled(packId, name, harness), whole !== false && !offFor.includes(harness), `${message}: ${harness}`);
+        assert.equal(enabled(packId, name), whole !== false && offFor.length < LIBRARY_AGENTS.length, `${message}: main switch`);
+        assert.equal(enabled("example-labs/review-kit", name, "codex"), true, message);
+        assert.equal(enabled(packId, "tidy-up"), false, message);
+      }
+  assert.equal(cases, 3 ** LIBRARY_AGENTS.length * 3 * 2);
 });
