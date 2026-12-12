@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
-import { discoverSkills } from "./skills.ts";
+import { discoverSkills, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -152,10 +152,12 @@ function packText(pack: PackRecord): string {
   return JSON.stringify(pack, null, 2) + "\n";
 }
 
-// Whether file is a plain file already holding contents; a link is not, so saving still replaces it.
-function savedAs(file: string, contents: string): boolean {
+// Whether the library already holds pack as savePack would write it. As in loadPacks, nothing reached through a
+// link is read.
+function alreadySaved(home: string, pack: PackRecord): boolean {
+  const file = path.join(packDir(home, pack.id), "pack.json");
   try {
-    return fs.lstatSync(file).isFile() && fs.readFileSync(file, "utf8") === contents;
+    return routeLeaf(file, libraryRoot(home))?.isFile() === true && fs.readFileSync(file, "utf8") === packText(pack);
   } catch {
     return false;
   }
@@ -708,6 +710,9 @@ export function retireInventory(home: string, id: string): void {
   if (fs.existsSync(file)) replacePluginPath(file);
 }
 
+// Every snapshot reads each installed SKILL.md again, and parsing one costs more than reading it.
+let lastParsed: ParsedMatter = new Map();
+
 export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   ensureHome(home);
   const profiles = loadProfiles(home);
@@ -721,17 +726,20 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
     }
   }
   const found: SkillRecord[] = [];
-  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine));
+  const parsed = { last: lastParsed, next: new Map() as ParsedMatter };
+  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine, parsed));
+  lastParsed = parsed.next;
   return found;
 }
 
-export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[]): SkillRecord[] {
+export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], parsed?: DiscoverOptions["parsed"]): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
   const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
+    parsed,
   });
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const quarantinedForRoot: SkillRecord[] = quarantine
@@ -753,9 +761,9 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
-export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home)): SkillRecord[] {
+export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), parsed?: DiscoverOptions["parsed"]): SkillRecord[] {
   const packId = `installed:${root.id}`;
-  const skills = rootSkills(root, quarantine);
+  const skills = rootSkills(root, quarantine, parsed);
   const retire = skills.length === 0 && !referenced.has(packId);
   // A retired built-in slot can still hold the user's source, without any metadata to remove.
   if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
@@ -778,7 +786,7 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
   };
   if (pluginWriteActive()) ensurePluginDirectory(packDir(home, packId));
   // Every snapshot scans, so an unchanged record is left as it is.
-  if (!savedAs(path.join(packDir(home, packId), "pack.json"), packText(pack))) savePack(home, pack);
+  if (!alreadySaved(home, pack)) savePack(home, pack);
   return skills;
 }
 

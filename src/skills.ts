@@ -6,14 +6,16 @@ import type { HarnessId, SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
-// Parsed front matter of installed skills by file, reused only while the text read is identical: every snapshot
-// reads each installed SKILL.md again, and parsing it costs more than reading it.
-const installedMatter = new Map<string, { text: string; matter: FrontMatter }>();
+// Front matter as parsed from each SKILL.md, by file, with the text it came from.
+export type ParsedMatter = Map<string, { text: string; matter: FrontMatter }>;
 
 export interface DiscoverOptions {
   rootId?: string;
   systemRoot?: boolean;
   harnesses?: HarnessId[];
+  // What last holds is reused only for identical text. Each file read is put in next, so a caller that keeps next
+  // alone holds nothing for a file that is gone.
+  parsed?: { last: ParsedMatter; next: ParsedMatter };
 }
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
@@ -32,9 +34,9 @@ export function discoverSkills(
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
     const text = readHead(file, SKILL_MD_BYTES);
-    const known = options?.rootId ? installedMatter.get(file) : undefined;
+    const known = options?.parsed?.last.get(file);
     const matter = known?.text === text ? known.matter : readFrontMatter(text);
-    if (options?.rootId) installedMatter.set(file, { text, matter });
+    options?.parsed?.next.set(file, { text, matter });
     const folderName = path.basename(directory);
     const name = frontMatterText(matter, "name") ?? folderName;
     const skillAuthor = frontMatterText(matter, "author") ?? author;
