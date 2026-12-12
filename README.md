@@ -160,6 +160,10 @@ A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `setti
 
 A library skill's switch, and a batch that includes it, reach every copy with that name in its pack: when a pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that are not selected. Each agent's state follows how that agent switches skills: Claude Code and Grok Build by skill name, so a skill switched off for them is off for every skill with that name; Codex by each copy's `SKILL.md`; Antigravity by folder name.
 
+Because of that, a library skill's switch can also reach skills in other packs: Claude Code and Grok Build every skill with the same name, and Antigravity every skill in a folder with the same name. The switch then shows **Also in 1 other pack** (or however many), its label and the inspector name those packs and agents, and the batch toolbar says so before Enable or Disable. When another pack's switch holds a skill off for an agent, the inspector says that switching it on here leaves that agent off, and the batch toolbar says so before Enable.
+
+Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. The skill then shows **Grok kept on** instead of off, and its main switch shows what you asked for.
+
 The app can add and remove packs, scan existing skills, toggle installed skills per harness, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
 
 Before removing a pack:
