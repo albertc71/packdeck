@@ -1,3 +1,4 @@
+import { localViews } from "./local-views.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,6 +54,7 @@ function saveZoomFactor(zoomFactor: number): void {
 let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
+const local = localViews(app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner"));
 
 // A window opened from the macOS Finder or a Linux menu gets a minimal PATH,
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
@@ -140,7 +142,9 @@ function createWindow(): void {
       applyZoom(1);
     }
   });
-  window.on("closed", () => { window = null; });
+  window.webContents.on("did-start-navigation", local.close);
+  window.webContents.on("render-process-gone", local.close);
+  window.on("closed", () => { local.close(); window = null; });
   void window.loadURL(panelUrl);
 }
 
@@ -158,6 +162,11 @@ else {
     ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) =>
       isFromPanel(event) ? requests.request(name, input) : { ok: false, message: "Unknown sender" },
     );
+    ipcMain.handle("packdeck:local-view", async (event, action: string, value: string) => {
+      if (!isFromPanel(event)) return { error: "Unknown sender" };
+      try { return { value: await local.request(action, value) }; }
+      catch (error) { return { error: (error as Error).message }; }
+    });
     ipcMain.handle("packdeck:zoom-get", (event) => (isFromPanel(event) ? currentZoom : 1));
     ipcMain.handle("packdeck:zoom-set", (event, action: unknown) => {
       if (!isFromPanel(event)) return currentZoom;

@@ -2,7 +2,30 @@
 
 Packdeck keeps one list of what it is made of. Each entry is a plugin with an id (`kind:name`), a kind, where it came from, whether it is on, its settings and whether it is locked. Parts of Packdeck are changed by applying a set of operations to this list, never by editing a file by hand.
 
-Code plugins remain off. Ordinary packs cannot start the [isolated WebAssembly worker](plugin-worker.md).
+## Local code views
+
+Only the Linux x64 desktop with the [verified worker](plugin-worker.md) can run these. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code.
+
+1. In **Plugins → Local code views**, enter the absolute path of a plain local folder and press **Add view**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
+2. Press **Review**. Check the source, version, ID, library, requested data and full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the view or approve a hook, server, Send, draft or settings edit.
+3. Choose **Open view** to run once. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
+4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit open. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
+
+The CLI uses the same library. `packdeck plugins list --kind view` includes local views. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant or run command exists.
+
+### Package and data contract
+
+Use exactly two plain files with no links: `view.wasm` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)) and `manifest.json` (at most 4096 bytes). Use compact UTF-8 JSON in this exact order with no trailing newline:
+
+```json
+{"schema":1,"id":"code:profile-groups","version":"1.0.0","point":"view","permissions":["skills:status"],"destination":"library"}
+```
+
+Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local views. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, on Open.
+
+Input is a compact JSON object such as `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions. No routes, link parsers or harness changes in this contract.
+
+Treat `.code-views` as private local state, not a portable backup. Approvals are separate from `plugins.json`, History, Undo and hook approvals. A missing, damaged, replaced or mismatched installation or permission cannot inherit a built-in default. A changed digest or scope needs a new review. This assumes a trusted desktop, OS and user account; it does not defend against someone controlling the account, its debugger or the entire disk.
 
 ## The list
 
@@ -74,6 +97,8 @@ Undo is all or nothing. It is refused, and writes nothing, when:
 
 ```
 packdeck plugins [list] [--kind <kind>]
+packdeck plugins inspect <code:id>
+packdeck plugins deny <code:id>
 packdeck plugins on <id>
 packdeck plugins off <id>
 packdeck plugins check <file>
@@ -82,8 +107,8 @@ packdeck plugins history
 packdeck plugins undo
 ```
 
-`on` and `off` apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
 
 ## What this does not change
 
-Restore, the blocking checks, the typed yes for hooks and tool servers, the Save rule for drafts and the import safeguards work as before, and none of them can be switched off here.
+Restore first withdraws local code permissions. If that fails, Packdeck still attempts settings repair and reports the withdrawal failure. The blocking checks, the typed yes for hooks and tool servers, the Save rule for drafts and the import safeguards work as before, and none of them can be switched off here.
