@@ -59,11 +59,11 @@ function node(file: string): string | null {
   if (!info || info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; to?: string }[]; keptAside?: string[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
+type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
-let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void> } | undefined;
+let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void>; recovering?: true } | undefined;
 export const pluginWriteActive = () => current !== undefined;
 
 export function afterPluginCommit(key: string, run: () => void): boolean {
@@ -219,6 +219,9 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   step.phase = "applied";
   save(current.home, current.pending);
   for (const [root, tree] of updates) current.expected.set(root, tree);
+  // A folder outside every checked tree that the recovery's own rebuild replaced: History follows it from the digest this write
+  // checked to the digest it wrote, and only while the folder still holds exactly that.
+  if (current.recovering && updates.size === 0 && !current.pending.rebound?.some((item) => item.file === file)) (current.pending.rebound ??= []).push({ file, from: old, to: next });
 }
 
 type Ledger = { version?: number; approvals?: { id: string }[] };
@@ -612,7 +615,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
       // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
       if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, kept!.unsafe, record);
       restore(step, record);
-      if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from });
+      if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from, base: step.strip.to });
       withdrew = true;
     } else if (holding && managed && !step.retain && managed(step.file)) {
       // A plugin output is not put back while a yes has been withdrawn since it was written: it stays off the live path
@@ -659,7 +662,7 @@ function applyRevoked(home: string, pending: Pending): void {
 // History keeps the end state of each set; the tree recovery put back and rebuilt is that state again, so the entry follows it.
 // Only a tree whose end state was recorded after the rebuild, from the digest the verified saved copy had, is rebound.
 function rebindHistory(home: string, pending: Pending): void {
-  for (const item of pending.rebound ?? []) if (item.to !== undefined && item.to !== item.from) rebound?.(home, item.file, item.from, item.to);
+  for (const item of pending.rebound ?? []) if (item.to !== undefined && item.to !== item.from && writeDigest(item.file) === item.to) rebound?.(home, item.file, item.from, item.to);
 }
 
 // A rollback that finished a write whose yeses were withdrawn leaves the record in place until the plugins it put back
@@ -686,11 +689,22 @@ export function recoverPluginWrites(home: string): boolean {
   save(home, pending);
   applyRevoked(home, pending);
   const afterCommit = new Map<string, () => void>();
-  current = { home, pending, expected: new Map(), afterCommit };
+  current = { home, pending, expected: new Map(), afterCommit, recovering: true };
+  // The put-back tree is the checked starting point of the rebuild only while it is exactly the saved copy less the stripped
+  // plugins; any other state is not adopted, so History is not rebound to it.
+  for (const item of pending.rebound ?? []) {
+    if (item.base === undefined) continue;
+    const tree = readTree(item.file);
+    if (treeDigest(tree) === item.base) current.expected.set(path.resolve(item.file), tree);
+    else delete item.base;
+  }
   let notes: string[] = [];
   try {
     notes = refresh(pending.withheld ?? []);
-    for (const item of pending.rebound ?? []) item.to = writeDigest(item.file);
+    for (const item of pending.rebound ?? []) {
+      const tree = item.base === undefined ? undefined : current.expected.get(path.resolve(item.file));
+      if (tree !== undefined) item.to = treeDigest(tree);
+    }
     // The flag stays on the record a rollback would save until the committed one is durable.
     const { refresh: _owed, withheld: _held, revoked: _revoked, ...done } = pending;
     save(home, { ...done, phase: "committed" });

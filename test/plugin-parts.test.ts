@@ -8359,3 +8359,36 @@ test("recovery of a whole generated tree keeps an edited saved plugin that lists
   const place = path.join(homes.packdeck, "plugin-history", kept[0]!);
   assert.equal(fs.readFileSync(path.join(place, "my-note.txt"), "utf8"), "mine\n");
 });
+
+// Intent: History follows only a generated tree whose rebuild Packdeck checked ("derive rebound values from checked writes, not
+// a rescan"): a file someone adds between the saved tree being put back and the rebuild is not adopted as what Undo expects, so
+// Undo of that set refuses and leaves the file.
+test("Undo refuses after a recovery when a file was added to the put-back tree before its rebuild", (t) => {
+  const ctx = withRunner(t, () => {});
+  const { homes, engine, notes } = ctx;
+  const id = notes().id;
+  engine.allowPart(id, notes().hash);
+  const first = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  const generated = path.join(homes.packdeck, "generated");
+  const history = path.join(homes.packdeck, "plugin-history.json");
+  const rename = fs.renameSync;
+  const block = { retire: true, history: true, edit: false };
+  const outside = path.join(generated, "marketplace", "outside.txt");
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (block.history && String(to) === history) throw new Error("could not save History");
+    if (block.retire && String(from) === generated && /\.discard$/.test(String(to))) throw new Error("could not put back the generated tree");
+    rename(from, to);
+    if (block.edit && String(to) === generated && /plugin-history/.test(String(from))) fs.writeFileSync(outside, "mine\n");
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] }), /could not save History/);
+  engine.denyPart(id);
+  block.retire = false;
+  block.history = false;
+  block.edit = true;
+  engine.createProfile("Other");
+  t.mock.restoreAll();
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false, "the recovery finished");
+  assert.equal(fs.readFileSync(outside, "utf8"), "mine\n");
+  assert.throws(() => engine.plugins.undo(first.id), /changed|outside|no longer/);
+  assert.equal(fs.readFileSync(outside, "utf8"), "mine\n", "the file is still there");
+});
