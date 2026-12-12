@@ -473,13 +473,14 @@ export function describePack(
   check?: () => void,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
+  const scope = commit || subpath ? { sourceSubpath: subpath ?? "" } : {};
   if (folders.length > 0) {
     const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
-    return { id, source, ...(subpath ? { sourceSubpath: subpath } : {}), author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
+    return { id, source, ...scope, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
   const discovered = discoverSkills(directory, id, fallback, false, check);
   const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);
-  return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
+  return { id, source, ...scope, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }
 
 function authorsFromSkills(

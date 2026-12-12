@@ -298,7 +298,16 @@ export function openEngine(options: EngineOptions) {
       }
       return found;
     };
-    return { tags, quarantine, locals, resolve };
+    const forSharing = (key: string) => {
+      const skill = resolve(key);
+      if (!skill?.boundary || !key.startsWith("installed:")) return skill;
+      // A held skill has lost its enclosing declarations. Keep it in the local audit,
+      // but never turn the remaining files into a standalone attachment or draft.
+      if (quarantine.has(key)) throw new AskRequestChanged("restore the quarantined skill before sharing it");
+      const held = [...quarantine.values()].filter((entry) => key.startsWith(`${entry.packId}:`)).map((entry) => entry.originalPath);
+      return { ...skill, sourceRoot: { root: skill.boundary, standalone: false, held } };
+    };
+    return { tags, quarantine, locals, resolve, forSharing };
   };
   const organizerSkills = async (pause: () => Promise<void>) => {
     const index = catalog();
@@ -324,7 +333,7 @@ export function openEngine(options: EngineOptions) {
   };
   const requestFrom = async (files: ReturnType<typeof transcripts>, input: ConverseInput, signal?: AbortSignal) => {
     const pause = inventoryPause(signal);
-    const attached = input.attachment === undefined ? undefined : catalog().resolve(input.attachment);
+    const attached = input.attachment === undefined ? undefined : catalog().forSharing(input.attachment);
     if (input.attachment !== undefined && !attached?.boundary) throw new AskRequestChanged("the attached skill is no longer in the library; choose it again");
     const attachment = attached?.boundary ? { directory: attached.directory, boundary: attached.boundary, sourceRoot: attached.sourceRoot } : undefined;
     const codexSkillIsOn = input.library ? codexSkillAvailability(options) : () => false;
@@ -610,7 +619,7 @@ export function openEngine(options: EngineOptions) {
       if (installed && input.studioKey !== undefined) throw new PackdeckError("choose the installed skill again");
       const selected = installed ? undefined : findSkill(input.pack, input.skill, input.relativePath, input.studioKey);
       const key = selected?.studioKey ?? `${input.pack}:${input.relativePath ?? selected?.relativePath ?? input.skill}`;
-      const found = installed || selected ? catalog().resolve(key) : undefined;
+      const found = catalog().forSharing(key);
       if (!found?.boundary) throw new PackdeckError("a copy must carry every file of the skill; choose a plain skill folder again");
       return stageImprove(options.home, { directory: found.directory, boundary: found.boundary, sourceRoot: found.sourceRoot, name: input.skill, pack: input.pack }, input.mode, input.name);
     },
