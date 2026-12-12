@@ -94,6 +94,17 @@ test("the built-in registry holds the core of four and every part kind", () => {
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);
 });
 
+// Intent: the disabled Antigravity route refuses a Send before anything is read, a saved Off row included (the standing
+// rule that Packdeck never reaches Antigravity).
+test("a Send to Antigravity is refused before Packdeck reads anything", async (t) => {
+  const { home, engine } = scratch(t);
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, PLUGINS_FILE), JSON.stringify({ version: 1, plugins: [{ id: "route:antigravity", kind: "route", origin: "built in", enabled: false, settings: {}, locked: false }] }));
+  const read = t.mock.method(fs, "readFileSync");
+  await assert.rejects(engine.send("no-such-draft", { agent: "antigravity", sha256: "0".repeat(64) }), /Antigravity route is disabled/);
+  assert.deepEqual(read.mock.calls.map((call) => String(call.arguments[0])), []);
+});
+
 // Intent: "the 9 blockers ... your yes" stay out of reach: a hand-edited plugins.json cannot unlock them.
 test("a plugins.json that switches off a locked record is read with it on", (t) => {
   const { home, engine } = scratch(t);
