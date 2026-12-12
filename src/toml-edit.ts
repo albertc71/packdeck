@@ -80,6 +80,11 @@ export function tomlStringArrayItems(text: string, section: string, key: string)
   return parseStringArray(raw).map(({ value, spelling }) => ({ value, literal: spelling.startsWith("'") }));
 }
 
+// The string items of an array value as assignmentValue gives it; none for "absent" or a value that is not an array.
+export function tomlArrayValueItems(raw: string): string[] {
+  return raw.startsWith("[") ? parseStringArray(raw).map(({ value }) => value) : [];
+}
+
 export function tomlKeyExists(text: string, section: string, key: string): boolean {
   return assignmentValue(text, `[${section}]`, key) !== "absent";
 }
