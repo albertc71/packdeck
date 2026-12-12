@@ -3,6 +3,16 @@
 # connections, and admits only clients holding this run's cookie. The command never starts unless that display is up.
 set -eu
 
+# Xvfb's supervision below needs GNU timeout; others, such as BusyBox's, treat a duration of 0 as a deadline and stop
+# their command through a separate watcher that signals its saved process ID.
+case "$(timeout --version 2>/dev/null)" in
+  *"GNU coreutils"*) ;;
+  *)
+    echo "This command needs the timeout from GNU coreutils." >&2
+    exit 1
+    ;;
+esac
+
 # Without DRM devices, probing NVIDIA's EGL vendor can abort Xvfb during GLX startup.
 glx=""
 if [ ! -d /dev/dri ]; then
@@ -29,11 +39,14 @@ cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 printf 'add :0 . %s\n' "$cookie" | xauth -q -f "$dir/server" source -
 mkfifo "$dir/ready"
 # Xvfb runs under timeout, the only process that signals or reaps it, so this script never signals a process ID that
-# could by then belong to another process. The kernel sends timeout SIGTERM when this shell exits, however it exits;
-# timeout passes it on and sends SIGKILL 5 s later if Xvfb is still running. Its duration of 0 sets no limit of its own.
-# shellcheck disable=SC2086
-setpriv --pdeathsig TERM timeout -k 5 0 Xvfb -displayfd 3 -auth "$dir/server" -nolisten tcp -screen 0 1600x1000x24 $glx \
-  3>"$dir/ready" 2>"$dir/xvfb.log" &
+# could by then belong to another process. The kernel sends SIGTERM when this shell exits, however it exits; timeout
+# passes it on and sends SIGKILL 5 s later if Xvfb is still running. Its duration of 0 sets no limit of its own.
+# That signal is armed before the readiness FIFO is opened, which blocks until the reader below opens it, and the
+# shell that opens it first checks this launcher is still its parent, so a launcher that ends first strands no writer.
+# shellcheck disable=SC2016,SC2086
+setpriv --pdeathsig TERM sh -c '[ "$PPID" = "$1" ] || exit 1; ready=$2; shift 2; exec timeout -k 5 0 "$@" 3>"$ready"' \
+  sh "$$" "$dir/ready" Xvfb -displayfd 3 -auth "$dir/server" -nolisten tcp -screen 0 1600x1000x24 $glx \
+  2>"$dir/xvfb.log" &
 # Xvfb writes its display number once it accepts connections; one that has not within 30 s is stopped unused.
 display=$(timeout 30 head -n 1 "$dir/ready") || :
 case "$display" in
