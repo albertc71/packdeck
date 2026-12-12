@@ -325,8 +325,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const [reply, setReply] = React.useState("")
   const sendable = Boolean(message.ask && message.sendable?.length)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
-  // The split button names the route the newest Send took, which its thread keeps after the draft is gone, else the
-  // first ready one.
+  // A retired last route requires an explicit new choice rather than selecting a replacement.
   const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route
   const offered = sendRoutes(message, state.routes, lastRoute)
   const menu = sendMenu(message, state.routes, lastRoute)
@@ -354,9 +353,9 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
           {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
           {offered.length && !sending ? (
             <ButtonGroup aria-label="Send">
-              <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button>
+              {lastRoute !== "antigravity" ? <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button> : null}
               <DropdownMenu>
-                <DropdownMenuTrigger render={<Button size="sm" aria-label="Other ways to send" className="px-1.5" />}><ChevronDownIcon /></DropdownMenuTrigger>
+                <DropdownMenuTrigger render={<Button size="sm" aria-label={lastRoute === "antigravity" ? "Choose a Send route" : "Other ways to send"} className="px-1.5" />}>{lastRoute === "antigravity" ? "Choose a Send route" : <ChevronDownIcon />}</DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-64">
                   {menu.map((r) => (
                     <DropdownMenuItem key={r.agent} disabled={r.status !== "ready"} onClick={() => send(r)} className="flex-col items-start gap-0">
