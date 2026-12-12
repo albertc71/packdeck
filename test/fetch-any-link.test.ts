@@ -819,7 +819,7 @@ test("refuses a Git source over the size limit before checking anything out", as
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   // Zeros compress to almost nothing, so only the tree's listed sizes show the 101 MB file.
-  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)));
+  const repo = localGithubFixture(dir, (folder) => fs.writeFileSync(path.join(folder, "skills", "tdd", "large.bin"), Buffer.alloc(101 * 1024 * 1024)), undefined, undefined, { keepCompression: true });
   await assert.rejects(stageLocalGithub(env, repo), /10,000-file or 100 MB limit/);
   const { commands } = gitTrace(dir);
   assert.ok(commands.includes("fetch"));
