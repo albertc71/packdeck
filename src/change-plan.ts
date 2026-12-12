@@ -12,7 +12,8 @@ import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
 
-// lineChars bounds one plugin's line, so a long pack description cannot crowd the list out of the reply limit.
+// Caps on what one request lists: at most this many plugins, each line cut to lineChars, so a long pack description
+// or a large library cannot grow the request without bound.
 export const CHANGE_PLAN_LIMITS = { plugins: 400, lineChars: 300 };
 
 export interface ChangePlanRequest {
