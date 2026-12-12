@@ -11,7 +11,6 @@ export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
 export function sendableAgents(purpose: SendPurpose): AgentId[] {
-  if (purpose.prompt === "revise") return [];
   return AGENTS.filter((agent) => agent !== "antigravity");
 }
 
@@ -40,7 +39,7 @@ export interface SendSpec {
   signal?: AbortSignal;
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
-  beforeCall?: () => void;
+  beforeCall?: (signal: AbortSignal) => void | Promise<void>;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -112,8 +111,7 @@ export function createRunner(options: RunnerOptions) {
         };
       });
     },
-    // Refuses an agent without a ready route before anything is read or sent; the Claude Code route is checked
-    // when its Send starts, before anything is sent.
+    // Refuse missing routes early, but verify the sign-in inside the Send's limits so Cancel can reach that check.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError("--agent needs codex, grok or claude");
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
@@ -126,7 +124,8 @@ export function createRunner(options: RunnerOptions) {
             const reply = await withLimits(spec, async (signal) => {
               const claude = await claudeState(program, signal);
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
-              spec.beforeCall?.();
+              await spec.beforeCall?.(signal);
+              signal.throwIfAborted();
               return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
             });
             return { route: "claude-code", ...reply };
@@ -135,7 +134,7 @@ export function createRunner(options: RunnerOptions) {
       }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
       const store = options.accounts();
-      if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
+      if (!store || !store.hasAccountFile(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
       return {
         route: agent,
         send: (spec) => callRoute(store, agent, spec, endpoints, options.now),
@@ -176,7 +175,8 @@ async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec,
   const model = spec.model ?? DEFAULT_MODELS[route];
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
   const account = await freshAccount(store, route, { endpoints, signal, now });
-  spec.beforeCall?.();
+  await spec.beforeCall?.(signal);
+  signal.throwIfAborted();
   const headers: Record<string, string> = {
     authorization: `Bearer ${account.access}`,
     accept: "text/event-stream",

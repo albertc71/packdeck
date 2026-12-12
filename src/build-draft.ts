@@ -5,12 +5,14 @@ import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
-import { describeTree, directory, keptPartKinds, listTree, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
-import { packDir } from "./paths.ts";
+import { describeTree, directory, keptPartKinds, listTree, studioOwnership, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { lineDiff, type DiffRow } from "./line-diff.ts";
+import { packDir, routeLeaf, sameEntry } from "./paths.ts";
 import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
+import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
@@ -19,6 +21,8 @@ export type BuildKind = "skill" | "plugin";
 
 export const BUILT_SOURCE = "built with AI";
 export const BUILT_AUTHOR = "Built with AI";
+const COPY_SOURCE = "local copy";
+const COPY_AUTHOR = "Local copy";
 export const REQUEST_CHARS = 4096;
 
 export interface BuildPreview extends ImportDraft {
@@ -46,11 +50,29 @@ export interface BuildDraft {
   // apart from an agent even inside a terminal. It never goes back to false, so files an agent wrote are always saved
   // by a person.
   agentMade?: boolean;
+  // Set when the draft is a copy of an existing skill that Improve or Fork started from: the original's files as
+  // they were copied, so the diff always compares against what the person improved, even if the original changes.
+  improvedFrom?: ImprovedFrom;
+}
+
+export interface ImprovedFrom {
+  mode: "improve" | "fork";
+  name: string;
+  pack: string;
+  // Each file of the original, by path inside its skill folder.
+  files: Record<string, string>;
+  initialHash?: string;
+  // The last reply to change the preview away from the local copy. Reviews and identical replies leave it alone.
+  contentReply?: { prompt: string; version: number; send?: AiSend; requestSha256?: string };
 }
 
 // Who started a step: agent true when it may have come from an agent, as every step through the packdeck command may.
 export interface DraftMaker {
   agent?: boolean;
+  // A revise reply must be marked "fix": true, so it can only rewrite the skill files the request showed and never
+  // replace the name or a plugin's unseen parts through the whole-build path.
+  marked?: boolean;
+  reviewedRevise?: { sha256: string; version: number };
 }
 
 // Saving an agent-made build draft needs a person: the desktop app's Save, or, when the app's Settings allow it, a
@@ -71,6 +93,7 @@ export function agentMadeRefusal(mode: "app" | "typed-name"): string {
 }
 
 export type BuiltWithAi = NonNullable<PackRecord["builtWithAi"]>;
+type AiSend = NonNullable<BuiltWithAi["aiSends"]>[number];
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -131,6 +154,113 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
   fileStep("make the draft folder", () => fs.mkdirSync(directory(home, id), { recursive: true }));
   save(home, draft);
   return draft;
+}
+
+// Improve and Fork copy an existing skill into a build draft under a new name, so the original is never written:
+// the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
+// a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
+export function stageImprove(home: string, source: { directory: string; boundary?: string; sourceRoot?: import("./import-draft.ts").StudioSource; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
+  if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
+  const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
+  if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
+  if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
+  const { shared, omitted } = copyFiles(source.directory, source.boundary ?? source.directory, source.sourceRoot);
+  if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  const skillMd = shared.find((file) => file.path === "SKILL.md");
+  if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top");
+  const description = frontmatter(skillMd.text, "description");
+  const block = frontmatterBlock(skillMd.text);
+  if (!block || description === null || frontmatter(skillMd.text, "name") === null) throw new PackdeckError("SKILL.md needs front matter with a name and a description");
+  const renamed = block.replace(/^name[ \t]*:.*$/m, `name: ${name}`) + skillMd.text.slice(block.length);
+  if (frontmatter(renamed, "name") !== name) throw new PackdeckError("SKILL.md's name could not be renamed for the copy");
+  const label = `${mode === "fork" ? "Fork" : "Improve"} ${source.name}`;
+  const draft = stageBuild(home, label, [], "skill");
+  try {
+    save(home, { ...draft, improvedFrom: { mode, name: source.name, pack: source.pack, files: Object.fromEntries(shared.map((file) => [file.path, file.text])) } });
+    const files = shared.map((file) => ({ path: `${name}/${file.path}`, text: file.path === "SKILL.md" ? renamed : file.text }));
+    return validateBuild(home, draft.id, { name, description: description.slice(0, 1024), files });
+  } catch (error) {
+    try { cancelBuild(home, draft.id); } catch { /* the draft's own expiry removes it */ }
+    throw error;
+  }
+}
+
+// A copy replaces the whole skill on revision. Refuse incomplete inventories instead of silently dropping files.
+function copyFiles(root: string, boundary: string, source?: import("./import-draft.ts").StudioSource) {
+  const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed");
+  const observed = new Map<string, fs.BigIntStats>();
+  const files: string[] = [];
+  let bytes = 0, entries = 0;
+  const visit = (folder: string, depth: number, owner: ReturnType<typeof studioOwnership>) => {
+    const before = routeLeaf(folder, boundary);
+    if (!before?.isDirectory() || depth > 32) throw rejected;
+    observed.set(folder, before);
+    const dir = fs.opendirSync(folder);
+    try {
+      if (!sameEntry(before, routeLeaf(folder, boundary))) throw rejected;
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (entry.name === ".git") continue;
+        if (++entries > 512 || entry.name.includes("\\")) throw rejected;
+        const full = path.join(folder, entry.name);
+        if (entry.isSymbolicLink()) throw rejected;
+        if (!owner.owns(full, entry.isDirectory())) continue;
+        if (entry.isDirectory()) { visit(full, depth + 1, owner); continue; }
+        const seen = routeLeaf(full, boundary);
+        if (!seen?.isFile() || seen.nlink !== 1n || seen.size > FILES_REPLY_LIMITS.fileBytes || files.length >= FILES_REPLY_LIMITS.files) throw rejected;
+        bytes += Number(seen.size);
+        if (bytes > FILES_REPLY_LIMITS.totalBytes) throw rejected;
+        observed.set(full, seen);
+        files.push(path.relative(root, full).split(path.sep).join("/"));
+      }
+    } finally { dir.closeSync(); }
+  };
+  try {
+    const owner = studioOwnership(root, boundary, source);
+    visit(root, 0, owner);
+    const result = shareFiles(root, files, { boundary, observed, owner });
+    owner.verify();
+    for (const [file, seen] of observed) if (!sameEntry(seen, routeLeaf(file, boundary))) throw rejected;
+    return result;
+  } catch { throw rejected; }
+}
+
+export type ImproveDiff = {
+  name: string;
+  // The preview this comparison describes; Save is offered only while it is the preview on screen.
+  hash: string;
+  from: { name: string; pack: string; mode: "improve" | "fork" };
+  files: Array<{
+    path: string; status: "same" | "changed" | "added" | "removed"; rows: DiffRow[] | null;
+    // The file differs, yet no line does: only its line endings or final line break changed.
+    endingsOnly?: boolean;
+    // For a file too long to compare line by line: both sides whole, so no change is out of sight.
+    sides?: { before: string; after: string };
+  }>;
+};
+
+// The copy compared with the original it was made from, file by file. A file the copy dropped shows as removed, and
+// one it added as added; rows is null for a file too long to compare line by line.
+export function improveDiff(home: string, id: string, hash?: string): ImproveDiff {
+  const draft = readCurrent(home, id);
+  if (!draft.improvedFrom) throw new PackdeckError("this draft is not a copy of a skill");
+  const preview = currentPreview(home, draft);
+  if (hash !== undefined && hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; compare it again");
+  const root = filesOf(home, preview);
+  const prefix = `${preview.name}/`;
+  const after = new Map(listTree(root).filter((file) => file.startsWith(prefix)).map((file) => [file.slice(prefix.length), fs.readFileSync(path.join(root, ...file.split("/")), "utf8")]));
+  const before = new Map(Object.entries(draft.improvedFrom.files));
+  const files = [...new Set([...before.keys(), ...after.keys()])].sort().map((file) => {
+    const left = before.get(file);
+    const right = after.get(file);
+    const status = left === undefined ? "added" : right === undefined ? "removed" : left === right ? "same" : "changed";
+    const rows = status === "same" ? [] : lineDiff(left ?? "", right ?? "");
+    return {
+      path: file, status: status as ImproveDiff["files"][number]["status"], rows,
+      ...(status === "changed" && rows !== null && rows.every((row) => row.kind === "same") ? { endingsOnly: true } : {}),
+      ...(rows === null ? { sides: { before: left ?? "", after: right ?? "" } } : {}),
+    };
+  });
+  return { name: preview.name, hash: preview.hash, from: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode }, files };
 }
 
 export function inspectBuild(home: string, id: string): BuildDraft {
@@ -313,6 +443,7 @@ function sentPrompt(send: unknown): { id: string; version: number } | null {
 export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
+  if (made.marked === true && reply.fix !== true) throw new PackdeckError('invalid reply: a revise reply must be marked "fix": true and keep the skill\'s name');
   checkReply(reply, draft.buildKind);
   const packId = builtPackId(reply.name);
   if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name");
@@ -360,7 +491,9 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
     }
     const listed = written.map((name) => ({ path: name, bytes: fs.statSync(path.join(files, ...name.split("/"))).size }));
-    result = { ...draft, prompts, preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
+    const improvedFrom = copyAttribution(draft, preview.hash, reply, made, send);
+    if (improvedFrom && !improvedFrom.contentReply) Object.assign(preview, { source: COPY_SOURCE, author: COPY_AUTHOR });
+    result = { ...draft, prompts, ...(improvedFrom ? { improvedFrom } : {}), preview: { ...preview, name: reply.name, description: reply.description, files: listed }, rounds: draft.rounds + 1, ...withSend(draft, send), ...(draft.agentMade === true || made.agent === true ? { agentMade: true } : {}) };
     save(home, result);
     saved = true;
   } finally {
@@ -432,6 +565,35 @@ export function reviewFilesOfBuild(home: string, id: string) {
   return { draft, preview, ...shareFiles(files, shareable) };
 }
 
+function aiSend(item: unknown): AiSend | undefined {
+  const send = item as { route?: string; model?: string; request?: { sha256?: string }; replySha256?: string } | undefined;
+  if (typeof send?.route !== "string" || typeof send.request?.sha256 !== "string" || typeof send.replySha256 !== "string") return undefined;
+  return { route: send.route, ...(typeof send.model === "string" ? { model: send.model } : {}), requestSha256: send.request.sha256, replySha256: send.replySha256 };
+}
+
+function copyAttribution(draft: BuildDraft, hash: string, reply: FilesReply, made: DraftMaker, sent: unknown): ImprovedFrom | undefined {
+  if (!draft.improvedFrom) return undefined;
+  const { contentReply, ...copy } = draft.improvedFrom;
+  if (!draft.preview) return { ...copy, initialHash: hash };
+  if (copy.initialHash === hash) return copy;
+  if (draft.preview.hash === hash) return draft.improvedFrom;
+  const send = aiSend(sent);
+  const sentPrompt = (sent as { request?: { prompt?: { id: string; version: number } } } | undefined)?.request?.prompt;
+  const prompt = sentPrompt?.id ?? (made.marked ? "revise" : reply.fix ? "fix-findings" : promptFor(draft.buildKind));
+  const version = sentPrompt?.version ?? made.reviewedRevise?.version ?? draft.prompts[prompt] ?? getPrompt(prompt).version;
+  return { ...copy, contentReply: { prompt, version, ...(send ? { send } : made.reviewedRevise ? { requestSha256: made.reviewedRevise.sha256 } : {}) } };
+}
+
+function replyProvenance(draft: BuildDraft): Pick<BuiltWithAi, "aiSends" | "localCopy" | "requestSha256"> {
+  if (draft.improvedFrom) {
+    const reply = draft.improvedFrom.contentReply;
+    if (!reply) return { localCopy: true };
+    return reply.send ? { aiSends: [reply.send] } : reply.requestSha256 ? { requestSha256: reply.requestSha256 } : {};
+  }
+  const sends = (draft.sends ?? []).map(aiSend).filter((send): send is AiSend => send !== undefined);
+  return sends.length ? { aiSends: sends } : {};
+}
+
 export function confirmBuild(home: string, id: string, confirmation: PersonConfirmation = {}): PackRecord & { builtWithAi: BuiltWithAi } {
   const draft = readCurrent(home, id);
   // The preview comes first, so a draft with nothing validated yet says so to everyone, a person included.
@@ -448,15 +610,19 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const sourceFiles = filesOf(home, preview);
   const target = packDir(home, preview.packId);
   const prompt = getPrompt(promptFor(draft.buildKind), pluginEffects(home).prompts);
+  const provenance = replyProvenance(draft);
+  const reply = draft.improvedFrom?.contentReply;
   const builtWithAi: BuiltWithAi = {
     kind: draft.buildKind,
     agents: draft.agents,
     description: preview.description,
-    prompt: prompt.id,
-    promptVersion: draft.prompts[prompt.id] ?? prompt.version,
+    prompt: reply?.prompt ?? prompt.id,
+    promptVersion: reply?.version ?? draft.prompts[prompt.id] ?? prompt.version,
     rounds: draft.rounds,
     built: new Date().toISOString(),
-    ...(draft.agentMade === true ? { agentMade: true } : {}),
+    ...(draft.agentMade === true && !provenance.localCopy ? { agentMade: true } : {}),
+    ...provenance,
+    ...(draft.improvedFrom ? { improvedFrom: { name: draft.improvedFrom.name, pack: draft.improvedFrom.pack, mode: draft.improvedFrom.mode } } : {}),
   };
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   let pack: PackRecord & { builtWithAi: BuiltWithAi };
@@ -471,13 +637,14 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
       fs.writeFileSync(target, fs.readFileSync(path.join(sourceFiles, ...relative.split("/"))), { flag: "wx" });
     }
     assertChecked(output, preview.hash);
-    const described = describePack(output, preview.packId, BUILT_SOURCE, BUILT_AUTHOR, null, null, null, [], null);
+    const described = describePack(output, preview.packId, provenance.localCopy ? COPY_SOURCE : BUILT_SOURCE, provenance.localCopy ? COPY_AUTHOR : BUILT_AUTHOR, null, null, null, [], null);
     const files = path.join(target, "files");
     pack = {
       ...described,
       skills: described.skills.map((skill) => ({ ...skill, directory: path.join(files, path.relative(output, skill.directory)) })),
       // A plugin without skills joins profiles whole when it brings parts; a bare manifest stays in the library.
       libraryOnly: described.skills.length === 0 && keptPartKinds(home, preview).length === 0,
+      ...(draft.improvedFrom ? { disabledOnSave: described.skills.map((skill) => skill.name) } : {}),
       builtWithAi,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
