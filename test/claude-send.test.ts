@@ -85,7 +85,8 @@ async function claudeRun<T>(t: import("node:test").TestContext, record: string, 
 // Panel requests own their abort controllers, so the test's timeout must reach them through Stop.
 function stopPanelOnTimeout(t: import("node:test").TestContext, requests: ReturnType<typeof createPanelRequests>) {
   t.after(async () => {
-    if (t.signal.aborted) await requests["packdeck.stop-ai"]();
+    // A previous panel can repeat its expected unconfirmed stop. A rejected hook would skip the active panel's cleanup.
+    if (t.signal.aborted) await Promise.allSettled([requests["packdeck.stop-ai"]()]);
   });
 }
 
