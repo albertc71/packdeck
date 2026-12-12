@@ -12,7 +12,7 @@ Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases
 
 | Skills hub | Profiles |
 | --- | --- |
-| ![The Skills hub listing installed skills and pack skills as cards, each with a switch per agent](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
+| ![The Skills hub showing four filters, skill cards and per-agent status](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
 | **Inspector drawer** | **Ctrl+K command palette** |
 | ![The Inspector drawer showing a skill file rendered beside the Skills hub](docs/media/screenshot-inspector.png) | ![The command palette searching for review across skills, profiles and actions](docs/media/screenshot-command-palette.png) |
 | **Skills hub, dark theme** | |
@@ -150,7 +150,9 @@ Its window has:
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
 - Quick Profile Pills;
-- a Ctrl+K Command Palette.
+- a command palette for finding skills, packs, profiles and actions with Ctrl+K.
+
+Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
 
 A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `settings.json`), controls whether batch Enable/Disable also switches library-pack skills.
 
@@ -166,7 +168,7 @@ Before removing a pack:
 AI Studio does three things:
 
 - builds a skill or plugin with AI;
-- reviews a link or local folder (Add from link); a local folder is a full path or one starting with `~` for your home folder;
+- reviews a link or local folder (**Add link or folder**); a local folder is a full path or one starting with `~` for your home folder;
 - mixes a profile (Mix with AI, beside New profile).
 
 Each is a thread. A thread:
