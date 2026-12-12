@@ -175,7 +175,7 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   assert.ok(fs.existsSync(path.join(homes.grok, "plugins", "pd-daily-mix", ".claude-plugin", "plugin.json")));
   assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-parked")), false);
   assert.match(calls.join("\n"), /claude plugin enable pd-matt-pocock@packdeck/);
-  assert.match(calls.join("\n"), /agy plugin enable pd-daily-mix/);
+  assert.doesNotMatch(calls.join("\n"), /agy plugin/);
   assert.doesNotMatch(calls.join("\n"), /grok plugin/);
 });
 
@@ -689,7 +689,7 @@ test("turning single-skill-switch off restores the installed plugin's original s
   assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\r?\n(?![ \t]*enabled[ \t]*=)/);
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
   assert.match(calls.join("\n"), /claude plugin enable pstack@cursor-plugins/);
-  assert.match(calls.join("\n"), /agy plugin enable pstack/);
+  assert.doesNotMatch(calls.join("\n"), /agy plugin/);
 });
 
 // An installed Antigravity plugin has its own folder; a profile that takes it over still switches its setting, and
@@ -709,7 +709,7 @@ test("an installed Antigravity plugin with its folder present is switched and re
   engine.on("Daily mix");
   engine.setSingleSkillSwitch(true);
   assert.equal(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack.enabled, false);
-  assert.match(calls.join("\n"), /agy plugin disable pstack/);
+  assert.doesNotMatch(calls.join("\n"), /agy plugin/);
   engine.restore();
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
 });

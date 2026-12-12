@@ -1,7 +1,7 @@
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 5;
+export const COMPATIBILITY_VERSION = 6;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -63,13 +63,12 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
 // person's yes to each. Language servers are listed but left alone.
 export const PACKDECK_SWITCHES: PartKind[] = ["skills", "commands", "agents", "hooks", "mcpServers"];
 
-// What Packdeck writes into a profile's plugin for each agent, as each agent was seen loading it. Codex gets its own
-// hooks file, for the events it names, and its own tool server file, and Antigravity its own hooks.json, only for the events and tools it names, and
-// its own mcp_config.json. Grok Build gets the same plugin Claude Code reads, published to its own plugins folder.
+// Which agents receive a profile plugin. Antigravity-compatible files remain in the generated plugin, but Packdeck
+// does not publish that plugin to Antigravity. Grok Build receives the Claude Code plugin in its own folder.
 export const PACKDECK_WRITES_FOR: Record<AgentId, PartKind[]> = {
   claude: ["skills", "commands", "agents", "hooks", "mcpServers"],
   codex: ["skills", "commands", "hooks", "mcpServers"],
-  antigravity: ["skills", "commands", "agents", "hooks", "mcpServers"],
+  antigravity: [],
   grok: ["skills", "agents", "hooks", "mcpServers"],
 };
 
@@ -81,7 +80,6 @@ export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", st
     kind,
     AGENTS.filter(({ id }) => PACKDECK_WRITES_FOR[id].includes(KIND_PART[kind])).map(({ id, label }) =>
       RULES[id][KIND_PART[kind]].support === "as-skill" ? `${label} as a skill`
-      : id === "antigravity" && kind === "hook" ? `${label} for the events and tools it names`
       : id === "codex" && kind === "hook" ? `${label} for the events it names, once you also trust the hook in Codex`
       : label,
     ),

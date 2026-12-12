@@ -53,7 +53,6 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
-import { antigravityLogin, antigravitySignedIn, findAgy, type AgyProgram } from "./antigravity.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { NetworkOptions } from "./net-guard.ts";
@@ -64,8 +63,6 @@ export interface EngineOptions extends ApplyOptions {
   // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
   accountsHome?: string;
   endpoints?: Endpoints;
-  // The installed Antigravity program; without it the Antigravity route is off.
-  agy?: () => AgyProgram | null;
   // The installed Claude Code a Send runs; without it the Claude Code route is off.
   claude?: ClaudeProgram;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
@@ -113,7 +110,7 @@ export function openEngine(options: EngineOptions) {
   };
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
-  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, agy: options.agy, claude: options.claude });
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -255,30 +252,18 @@ export function openEngine(options: EngineOptions) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
-      if (!isRoute(route)) throw new PackdeckError("account connect needs codex, grok or antigravity");
+      if (route === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
       const store = accountStore();
       store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
       return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
     },
-    // Antigravity keeps its own sign-in, one for the whole user; Packdeck only asks the program whether it is
-    // signed in, and runs the program's own Google sign-in when it is not.
-    async connectAntigravity(signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
-      const program = options.agy?.() ?? null;
-      if (!program) throw new PackdeckError("the installed Antigravity program (agy) was not found; install Antigravity first");
-      if (signal.aborted) throw new PackdeckError("sign-in cancelled");
-      const folder = accountStore().antigravityFolder();
-      if (await antigravitySignedIn(program, folder, { signal })) return { connected: "antigravity", alreadySignedIn: true };
-      await antigravityLogin(program, folder, signal);
-      if (!(await antigravitySignedIn(program, folder, { signal }))) throw new PackdeckError("Antigravity is still not signed in");
-      return { connected: "antigravity", alreadySignedIn: false };
+    async connectAntigravity(_signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
+      throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
     },
-    // Whether the installed Antigravity program is found and signed in, asked as connectAntigravity asks it, without
-    // starting its sign-in. Only the desktop app's Settings asks; the signal stops the check.
-    async antigravityStatus(signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
-      const program = options.agy?.() ?? null;
-      if (!program) return { found: false, signedIn: null };
-      return { found: true, signedIn: await antigravitySignedIn(program, accountStore().antigravityFolder(), { signal }) };
+    async antigravityStatus(_signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
+      throw new PackdeckError("Antigravity status is disabled in Packdeck");
     },
     // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
@@ -316,7 +301,7 @@ export function openEngine(options: EngineOptions) {
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, purpose: { prompt: prompt.id, draft: kind }, beforeCall: () => { current(); input.onStage?.("waiting"); } });
+        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => { current(); input.onStage?.("waiting"); } });
       } catch (error) {
         if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
         throw error;
@@ -1096,7 +1081,6 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
   return {
     home: homes.packdeck,
     accountsHome: accountsHomeFromEnv(env),
-    agy: () => findAgy(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
     homes,
@@ -1106,7 +1090,6 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    agyOpensCheckedHome: !agyElsewhere(env),
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
   };
@@ -1549,10 +1532,6 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
-function agyElsewhere(env: NodeJS.ProcessEnv): boolean {
-  return env.PACKDECK_GEMINI_HOME !== undefined && path.resolve(env.PACKDECK_GEMINI_HOME) !== path.resolve(defaultHomes(os.homedir()).gemini);
-}
-
 export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   const homeEnv = (override: string, native: string, home: string) =>
     env[override] ? { ...env, [native]: path.resolve(home) } : env;
@@ -1562,13 +1541,10 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   ]);
   // The folder each agent's command writes its settings in.
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
-  // agy reads no setting for its home and keeps the one under the account's home folder, so when Packdeck looks at
-  // another Antigravity home, agy would change copies Packdeck neither checks nor records; it is not run then.
-  const elsewhere = agyElsewhere(env);
   return {
     run(command: string, args: string[], home?: string): Result {
-      if (command === "agy" && elsewhere) {
-        return { code: 1, stdout: "", stderr: `Packdeck did not run agy ${args.join(" ")}: agy changes the Antigravity home under your home folder, while PACKDECK_GEMINI_HOME points Packdeck at ${path.resolve(env.PACKDECK_GEMINI_HOME!)}, so Packdeck could not check what it did` };
+      if (command === "agy") {
+        return { code: 1, stdout: "", stderr: "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active" };
       }
       const run = process.platform === "win32" ? runInJob : runInGroup;
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
