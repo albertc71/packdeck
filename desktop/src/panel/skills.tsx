@@ -26,7 +26,6 @@ import { Toggle } from "@/components/ui/toggle"
 import { Library } from "./library"
 import {
   agentList,
-  buildCatalogSkills,
   grokOnly,
   count,
   packSwitchState,
@@ -35,12 +34,13 @@ import {
   type HarnessId,
   type HarnessSkillState,
 } from "./model"
-import { useDescription, usePanel, viewOn } from "./panel-state"
+import { useDescription, usePanel, viewOn, type Panel } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
+import { movesSharedFolder, useVirtualRows } from "./virtual"
 
-function QuickProfileBar() {
+const QuickProfileBar = React.memo(function QuickProfileBar() {
   const { state, profiles, clashes, actions } = usePanel()
   const busy = state.busy
   const anyProfileOn = profiles.some((p) => p.on)
@@ -91,10 +91,16 @@ function QuickProfileBar() {
       )}
     </div>
   )
-}
+})
 
 export function Skills() {
-  const { state, set, packs, installed, enabled, actions } = usePanel()
+  const { state, set, packs, installed, enabled, actions, installedSearch } = usePanel()
+  const [search, updateSearch] = React.useState(() => installedSearch.current)
+  const setSearch = React.useCallback((value: string) => {
+    installedSearch.current = value
+    updateSearch(value)
+  }, [installedSearch])
+  const deferred = React.useDeferredValue(search)
   const busy = state.busy
   const all = state.skillsMode === "all"
   const anyPackOn = React.useMemo(() => packs.some((p) => packSwitchState(p, installed, enabled).onCount > 0), [packs, installed, enabled])
@@ -159,8 +165,9 @@ export function Skills() {
             className="text-[13px]"
             placeholder={all ? "Search skills, agents, packs or tags" : "Search packs and skills"}
             aria-label={all ? "Search skills" : "Search packs and skills"}
-            value={all ? state.installedSearch : state.search}
-            onChange={(e) => set(all ? { installedSearch: e.target.value } : { search: e.target.value })}
+            value={all ? search : state.search}
+            aria-busy={all && search !== deferred}
+            onChange={(e) => all ? setSearch(e.target.value) : set({ search: e.target.value })}
           />
         </InputGroup>
         <Button
@@ -174,7 +181,7 @@ export function Skills() {
           Turn off all skills
         </Button>
       </div>
-      {all ? <AllSkills /> : (
+      {all ? <AllSkills search={deferred} setSearch={setSearch} /> : (
         <div className="flex min-h-48 flex-1">
           <Library />
         </div>
@@ -183,41 +190,11 @@ export function Skills() {
   )
 }
 
-function AllSkills() {
-  const { state, set, packs, installed, tags, enabled, wantMany, generation, actions } = usePanel()
-  const busy = state.busy
-  const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
-  const { filtered, active, clear } = useSkillFilters(catalog)
-  React.useLayoutEffect(() => {
-    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
-    return () => wantMany([])
-  }, [filtered, generation, wantMany])
-
-  const selected = new Set(state.selectedKeys)
-  const grid = state.skillsLayout === "grid"
-  const Skill = grid ? SkillCard : SkillCompactRow
-  const results = filtered.map((item) => (
-    <Skill
-      key={item.skill.studioKey ?? item.key}
-      item={item}
-      selected={selected.has(item.key)}
-      busy={busy}
-      onSelectToggle={() => set((s) => ({
-        selectedKeys: s.selectedKeys.includes(item.key)
-          ? s.selectedKeys.filter((k) => k !== item.key)
-          : [...s.selectedKeys, item.key],
-      }))}
-      onInspect={(tab = "rendered") => actions.openReader(item.packId, item.name, item.relativePath, tab, item.key, item.skill.studioKey)}
-      onToggleMaster={(nextEnabled) => {
-        if (item.installed) actions.toggleInstalled(item.packId, item.installed.relativePath, nextEnabled)
-        else actions.toggleSkill(item.packId, item.name, item.relativePath)
-      }}
-      onToggleHarness={(harness, nextEnabled) => {
-        if (item.installed) actions.toggleInstalled(item.packId, item.installed.relativePath, nextEnabled, harness)
-      }}
-    />
-  ))
-
+const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
+  const { state, set, getCatalog, wantMany, generation, actions, latestActions, labels } = usePanel()
+  const catalog = getCatalog()
+  const { filtered, active, clear, filters } = useSkillFilters(catalog, search, setSearch)
+  const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
@@ -230,23 +207,93 @@ function AllSkills() {
         </div>
       </div>
       {selected.size > 0 ? <BatchToolbar selected={selected} catalog={catalog} filtered={filtered} /> : null}
-      <div className="skill-results min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3.5">
+      <SkillResults
+        catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
+        readerKey={state.reader?.key} busy={state.busy && !state.reader}
+        set={set} latestActions={latestActions} labels={labels} wantMany={wantMany} generation={generation}
+      >
         {!filtered.length ? (
           <div className="flex flex-col items-center justify-center gap-2 py-6">
             <span className="font-medium">{active ? "No skills match your search or filters." : "No skills in these packs."}</span>
-            {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.scan} disabled={busy}>Re-scan</Button>}
+            {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.scan} disabled={state.busy}>Re-scan</Button>}
           </div>
-        ) : grid ? (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,285px),1fr))] gap-3">{results}</div>
-        ) : (
-          <Card size="sm" className="py-0">
-            <Table><TableBody>{results}</TableBody></Table>
-          </Card>
-        )}
-      </div>
+        ) : null}
+      </SkillResults>
     </>
   )
+})
+
+type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" | "generation"> & {
+  catalog: CatalogSkill[]
+  items: CatalogSkill[]
+  filters: string
+  selected: Set<string>
+  grid: boolean
+  readerKey?: string
+  busy: boolean
+  children: React.ReactNode
 }
+
+const SkillResults = React.memo(function SkillResults({
+  catalog, items, filters, selected, grid, readerKey, busy, set, latestActions, labels, wantMany, generation, children,
+}: ResultsProps) {
+  // The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes.
+  const { ref, measure, rows, count, columns, height, stride, total } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
+  React.useLayoutEffect(() => {
+    const mounted = rows.flatMap((row) => items.slice(row * columns, (row + 1) * columns))
+    wantMany(mounted.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
+    return () => wantMany([])
+  }, [rows, columns, items, generation, wantMany])
+
+  const skill = (item: CatalogSkill, rowIndex?: number) => (
+    <SkillRow key={item.skill.studioKey ?? item.key} item={item} labels={labels} rowIndex={rowIndex} selected={selected.has(item.key)}
+      busy={busy} set={set} latestActions={latestActions} />
+  )
+  const body: React.ReactNode[] = []
+  if (!grid) {
+    // Pins can leave several gaps. Keep the keyed rows as siblings as each gap opens and closes.
+    let next = 0
+    const spaceTo = (row: number) => {
+      if (row > next) body.push(
+        <tr key={`gap-${next}`} aria-hidden="true"><td colSpan={4} className="p-0" style={{ height: (row - next) * height }} /></tr>
+      )
+    }
+    for (const row of rows) {
+      spaceTo(row)
+      body.push(skill(items[row], row + 1))
+      next = row + 1
+    }
+    spaceTo(count)
+  }
+
+  return (
+    <div ref={ref} onScroll={measure} className="skill-results min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3.5 [overflow-anchor:none]">
+      {!items.length ? children : grid ? (
+        <div role="table" aria-rowcount={count} className="relative" style={{ height: total }}>
+          {rows.map((row) => (
+            <div key={row} role="row" aria-rowindex={row + 1}
+              className="absolute inset-x-0 grid grid-cols-[repeat(auto-fill,minmax(min(100%,285px),1fr))] grid-rows-1 gap-3"
+              style={{ top: row * stride, height }}>
+              {items.slice(row * columns, (row + 1) * columns).map((item) => skill(item))}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <Card size="sm" className="min-w-[480px] py-0">
+          <Table aria-rowcount={count} style={{ tableLayout: "fixed", "--skill-height": `${height}px` } as React.CSSProperties}>
+            <colgroup>
+              <col style={{ width: 40 }} />
+              <col style={{ width: "calc(60% - 156px)" }} />
+              <col style={{ width: "40%" }} />
+              <col style={{ width: 116 }} />
+            </colgroup>
+            <TableBody>{body}</TableBody>
+          </Table>
+        </Card>
+      )}
+    </div>
+  )
+})
 
 function BatchToolbar({
   selected,
@@ -432,44 +479,54 @@ function BatchToolbar({
   )
 }
 
-type SkillProps = {
+type SkillProps = Pick<Panel, "set" | "latestActions" | "labels"> & {
   item: CatalogSkill
   selected: boolean
   busy: boolean
-  onSelectToggle: () => void
-  onInspect: (tab?: "rendered" | "tags" | "agents") => void
-  onToggleMaster: (enabled: boolean) => void
-  onToggleHarness: (harness: HarnessId, enabled: boolean) => void
+  rowIndex?: number
 }
 
-function SkillSelection({ item, selected, busy, onSelectToggle }: SkillProps) {
+const SkillRow = React.memo(function SkillRow(props: SkillProps) {
+  return props.rowIndex === undefined
+    ? <div role="cell" className="min-h-0 min-w-0"><SkillCard {...props} /></div>
+    : <SkillCompactRow {...props} />
+}, (a, b) => a.item.signature === b.item.signature && a.rowIndex === b.rowIndex && a.selected === b.selected &&
+  a.busy === b.busy && a.latestActions === b.latestActions && a.set === b.set && a.labels === b.labels)
+
+function SkillSelection({ item, selected, busy, set }: SkillProps) {
   return (
     <Checkbox
       checked={selected}
       aria-label={`Select ${item.name}`}
       title="Select for batch actions"
       disabled={busy}
-      onCheckedChange={onSelectToggle}
+      data-focus-key={`skill-select:${item.key}`}
+      onCheckedChange={() => set((s) => ({
+        selectedKeys: s.selectedKeys.includes(item.key)
+          ? s.selectedKeys.filter((k) => k !== item.key)
+          : [...s.selectedKeys, item.key],
+      }))}
       className="data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand"
     />
   )
 }
 
-function SkillTitle({ item, busy, onInspect }: SkillProps) {
+function SkillTitle({ item, busy, latestActions }: SkillProps) {
   return (
     <button
       type="button"
       data-focus-key={`skill-inspect:${item.key}`}
       disabled={busy}
-      onClick={() => onInspect("rendered")}
-      className="min-w-0 rounded-sm text-left text-sm font-semibold text-foreground hover:text-brand-foreground hover:underline focus-visible:outline-brand [overflow-wrap:anywhere]"
+      title={item.name}
+      onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "rendered", item.key, item.skill.studioKey)}
+      className="line-clamp-2 min-w-0 rounded-sm text-left text-sm font-semibold text-foreground hover:text-brand-foreground hover:underline focus-visible:outline-brand [overflow-wrap:anywhere]"
     >
       {item.name}
     </button>
   )
 }
 
-function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
+function SkillSwitch({ item, busy, latestActions }: SkillProps) {
   const toggleable = item.states.filter((s) => s.canToggle)
   const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
   const partial = on > 0 && on < toggleable.length
@@ -480,9 +537,13 @@ function SkillSwitch({ item, busy, onToggleMaster }: SkillProps) {
       </span>
       <PanelSwitch
         checked={item.isOn}
+        focusKey={`skill-switch:${item.key}`}
         label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}`}
         disabled={busy || !item.canToggle}
-        onChange={() => onToggleMaster(!item.isOn)}
+        onChange={() => {
+          if (item.installed) latestActions.current.toggleInstalled(item.packId, item.installed.relativePath, !item.isOn)
+          else latestActions.current.toggleSkill(item.packId, item.name, item.relativePath)
+        }}
       />
     </div>
   )
@@ -505,21 +566,35 @@ function SkillSource({ item }: { item: CatalogSkill }) {
 }
 
 function SkillTags({ item }: { item: CatalogSkill }) {
-  return item.tags.map((tag) => (
-    <Badge key={tag} title={tag} variant="outline" className={`max-w-full px-1.5 text-[11px] ${tagBadgeClass(tag)}`}>
-      <span className="truncate">{tag}</span>
-    </Badge>
-  ))
+  if (!item.tags.length) return null
+  return (
+    <div title={item.tags.join(", ")} className="flex max-w-full gap-1 overflow-hidden">
+      {item.tags.map((tag) => (
+        <Badge key={tag} variant="outline" className={`max-w-full px-1.5 text-[11px] ${tagBadgeClass(tag)}`}>
+          <span className="truncate">{tag}</span>
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
+function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boolean }) {
+  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
+  if (compact) return description ? <div title={description} className="mt-0.5 line-clamp-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
+  return (
+    <p title={description || item.compactPath} className="line-clamp-2 min-h-9 text-[13px] leading-[18px] text-sidebar-foreground [overflow-wrap:anywhere]">
+      {description || item.compactPath}
+    </p>
+  )
 }
 
 function SkillCard(props: SkillProps) {
-  const { item, selected, busy, onInspect } = props
-  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
+  const { item, selected, busy, latestActions } = props
   return (
     <Card
       size="sm"
       data-skill-key={item.key}
-      className={`skill-card gap-1.5 p-3.5 ${selected ? "bg-brand-soft ring-2 ring-brand-border" : ""}`}
+      className={`skill-card h-full gap-1.5 overflow-auto p-3.5 *:shrink-0 ${selected ? "bg-brand-soft ring-2 ring-brand-border" : ""}`}
     >
       <div className="flex items-center gap-2">
         <SkillSelection {...props} />
@@ -534,16 +609,15 @@ function SkillCard(props: SkillProps) {
           size="xs"
           aria-label={`Tag ${item.name}`}
           disabled={busy}
-          onClick={() => onInspect("tags")}
+          data-focus-key={`skill-tags:${item.key}`}
+          onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
           className="ml-auto px-1 text-muted-foreground"
         >
           <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
         </Button>
       </div>
-      <p title={description || item.compactPath} className="line-clamp-2 min-h-9 text-[13px] leading-[18px] text-sidebar-foreground [overflow-wrap:anywhere]">
-        {description || item.compactPath}
-      </p>
-      {item.tags.length ? <div className="flex flex-wrap gap-1"><SkillTags item={item} /></div> : null}
+      <SkillDescription item={item} />
+      <SkillTags item={item} />
       <div className="mt-auto border-t pt-2">
         <AgentBadges {...props} />
       </div>
@@ -552,29 +626,26 @@ function SkillCard(props: SkillProps) {
 }
 
 function SkillCompactRow(props: SkillProps) {
-  const { item, selected } = props
-  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
+  const { item, selected, rowIndex } = props
   return (
-    <TableRow data-skill-key={item.key} className={selected ? "bg-brand-soft hover:bg-brand-soft" : ""}>
-      <TableCell className="w-px px-3"><SkillSelection {...props} /></TableCell>
+    <TableRow data-skill-key={item.key} aria-rowindex={rowIndex} style={{ height: "var(--skill-height)" }} className={selected ? "bg-brand-soft hover:bg-brand-soft" : ""}>
+      <TableCell className="px-3"><SkillSelection {...props} /></TableCell>
       <TableCell className="whitespace-normal">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <SkillTitle {...props} />
-          <SkillSource item={item} />
-          <SkillTags item={item} />
+        <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SkillTitle {...props} />
+            <SkillSource item={item} />
+            <SkillTags item={item} />
+          </div>
+          <SkillDescription item={item} compact />
         </div>
-        {description ? <div title={description} className="mt-0.5 line-clamp-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null}
       </TableCell>
-      <TableCell className="w-[40%] whitespace-normal">
-        <AgentBadges {...props} />
+      <TableCell className="whitespace-normal">
+        <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto"><AgentBadges {...props} /></div>
       </TableCell>
-      <TableCell className="w-px px-3"><SkillSwitch {...props} /></TableCell>
+      <TableCell className="px-3"><SkillSwitch {...props} /></TableCell>
     </TableRow>
   )
-}
-
-function movesSharedFolder(state: HarnessSkillState) {
-  return state.status === "on" && state.mode === "quarantine" && state.detail?.startsWith("Moves shared folder")
 }
 
 // Disabling moves a shared folder away and enabling moves a quarantined one back, for every agent that reads it.
@@ -582,8 +653,7 @@ function switchesSharedFolder(state: HarnessSkillState) {
   return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 }
 
-function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
-  const { labels } = usePanel()
+function AgentBadges({ item, busy, latestActions, labels }: SkillProps) {
   return (
     <div className="flex flex-wrap items-center gap-1">
       {item.states.map((state) => {
@@ -621,7 +691,10 @@ function AgentBadges({ item, busy, onToggleHarness }: SkillProps) {
             aria-label={`Toggle ${item.name} for ${name}: currently ${text}${shared ? `. ${state.detail}` : ""}`}
             aria-pressed={on}
             disabled={busy}
-            onClick={() => onToggleHarness(state.harness, !on)}
+            data-focus-key={`skill-agent:${state.harness}:${item.key}`}
+            onClick={() => {
+              if (item.installed) latestActions.current.toggleInstalled(item.packId, item.installed.relativePath, !on, state.harness)
+            }}
             className={`max-w-full gap-1 rounded-md px-1.5 text-[11px] ${style}`}
           >
             {shared ? <TriangleAlertIcon /> : null}<HarnessIcon harness={state.harness} className="size-3" />

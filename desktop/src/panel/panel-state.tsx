@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { frontMatter, grokOnly, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, frontMatter, grokOnly, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -39,7 +39,6 @@ export type State = {
   target: string
   search: string
   filter: Filter
-  installedSearch: string
   installedHarness: string
   installedStatus: InstalledStatusFilter
   skillsSource: SkillsSourceFilter
@@ -126,7 +125,7 @@ export type SignIn = {
 const initial: State = {
   data: null, view: "profiles", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
   selected: "", pack: "", target: "", search: "", filter: "all",
-  installedSearch: "", installedHarness: "all", installedStatus: "all",
+  installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
@@ -147,6 +146,8 @@ function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionReq
 
 function usePanelState() {
   const [state, setState] = React.useState(initial)
+  // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
+  const installedSearch = React.useRef("")
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
@@ -204,31 +205,45 @@ function usePanelState() {
   const forgetDescriptions = React.useCallback(() => {
     descriptions.current.clear()
     const next = ++reader.current.generation
-    flushSync(() => setGeneration(next))
+    flushSync(() => {
+      setGeneration(next)
+      for (const group of listeners.current.values()) group.forEach((listener) => listener())
+    })
   }, [])
 
   // A button that a request disables loses keyboard focus; once the request ends, focus goes back to it, or to the
   // control that replaced it (the same data-focus-key).
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
-  const run = React.useCallback(async (action: () => unknown) => {
+  const readerTrigger = React.useRef<typeof focus.current>(null)
+  const run = React.useCallback(async (action: () => unknown, reading?: Partial<State>) => {
     if (busy.current) return
     busy.current = true
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    set({ busy: true, error: "", notice: "" })
+    set({ ...reading, busy: true, error: "", notice: "" })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false }
     try {
-      const result = report(await action(), state.data?.agents)
-      done.notice = result.notice
-      if (result.reload.length) done.reload = result.reload
-      done.data = await request("packdeck.snapshot")
-      const selected = ({ id }: { id: string }) => id === state.installedHarness
-      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
-      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
-      done.drafts = await request("packdeck.draft.list")
+      const value = await action()
+      // Reading a file cannot change the catalog. Refreshing it here also rebuilds the list behind the dialog.
+      if (reading) {
+        done.text = typeof value === "string" ? value : ""
+      } else {
+        const result = report(value, state.data?.agents)
+        done.notice = result.notice
+        if (result.reload.length) done.reload = result.reload
+        done.data = await request("packdeck.snapshot")
+        const selected = ({ id }: { id: string }) => id === state.installedHarness
+        const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+        if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
+        done.drafts = await request("packdeck.draft.list")
+      }
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
+      if (reading) {
+        done.readerError = done.error
+        done.text = ""
+      }
     } finally {
       // What an interrupted plugin write's recovery left alone shows beside the answer of the action that ran it.
       const said = window.packdeckNotes?.() ?? []
@@ -316,7 +331,9 @@ function usePanelState() {
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
   const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
-  const labels = React.useMemo(() => Object.fromEntries([...HARNESSES, ...agents].map((agent) => [agent.id, agent.short])), [agents])
+  // Rows take the labels as a property, so they keep one identity until an agent's name changes.
+  const named = JSON.stringify(agents.map((agent) => [agent.id, agent.short]))
+  const labels = React.useMemo<Record<string, string>>(() => Object.fromEntries([...HARNESSES.map((agent) => [agent.id, agent.short]), ...JSON.parse(named)]), [named])
   const packs = React.useMemo(() => (state.data?.packs ?? []).map((pack) => {
     const id = harnessIconKeyFromPackId(pack.id, agents)
     const agent = id && agents.find((agent) => agent.id === id)
@@ -331,7 +348,15 @@ function usePanelState() {
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
   const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
+  const getCatalog = React.useMemo(() => {
+    let catalog: CatalogSkill[] | undefined
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels)
+  }, [packs, installed, enabled, tags, labels])
   const clashes = state.data?.clashes ?? []
+
+  // Commit the opening and final text with the two busy changes, so neither needs its own panel flush.
+  const read = (start: Partial<State>, load: () => Promise<string | undefined>) =>
+    void run(load, { ...start, text: null, readerError: "" })
 
   const actions = {
     go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false, focusConnections: false }),
@@ -388,20 +413,18 @@ function usePanelState() {
     }),
     readFile: (file: string) => {
       const r = state.reader!
-      set({ file, text: null, readerError: "" })
-      void run(async () => {
-        try {
-          const result = r.draft
-            ? await request("packdeck.draft.read", { id: r.draft, file })
-            : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
-          set({ text: result.text ?? "", readerError: "" })
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      read({ file }, async () => {
+        const result = r.draft
+          ? await request("packdeck.draft.read", { id: r.draft, file })
+          : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+        return result.text
       })
     },
     openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
+      if (busy.current) return
+      const trigger = document.activeElement
+      readerTrigger.current = skillKey && trigger && trigger.closest("[data-skill-key]")?.getAttribute("data-skill-key") === skillKey
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
       const resolvedRel = relativePath
         ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
         ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
@@ -409,47 +432,34 @@ function usePanelState() {
         set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to open a skill" })
         return
       }
-      set((s) => ({
-        reader: { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
-        readerError: "",
-        inspectorTab: tab,
-        files: [],
-        file: "",
-        text: null,
-      }))
-      void run(async () => {
-        try {
-          const result = await request("packdeck.read", { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) })
-          const files: string[] = result.files
-          const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-          set({ files, file })
-          if (file) {
-            const content = await request("packdeck.read", { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}), file })
-            set({ text: content.text ?? "", readerError: "" })
-          } else {
-            set({ text: "", readerError: "" })
-          }
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      const source = { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) }
+      read({
+        reader: { ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
+        inspectorTab: tab, files: [], file: "",
+      }, async () => {
+        const { files } = await request("packdeck.read", source) as { files: string[] }
+        const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
+        set({ files, file })
+        return file ? (await request("packdeck.read", { ...source, file })).text : ""
       })
     },
     openDraftFiles: (id: string, title: string) => {
-      set((s) => ({ reader: { pack: "", skill: title, draft: id, from: s.view }, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null }))
-      void run(async () => {
-        try {
-          const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
-          const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
-          set({ files, file })
-          set({ text: file ? (await request("packdeck.draft.read", { id, file })).text ?? "" : "", readerError: "" })
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      read({
+        reader: { pack: "", skill: title, draft: id, from: state.view },
+        inspectorTab: "rendered", files: [], file: "",
+      }, async () => {
+        const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
+        const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
+        set({ files, file })
+        return file ? (await request("packdeck.draft.read", { id, file })).text : ""
       })
     },
-    closeReader: () => set({ reader: null }),
+    closeReader: () => {
+      // A close during a read disables the trigger until run settles. Use the same restoration path as a switch.
+      if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
+      readerTrigger.current = null
+      set({ reader: null })
+    },
     // AI Studio opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
@@ -665,19 +675,30 @@ function usePanelState() {
     restore: () => void run(() => request("packdeck.restore")),
   }
 
+  // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
+  const latestActions = React.useRef(actions)
+  React.useLayoutEffect(() => { latestActions.current = actions })
+  const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
-    state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
+    state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
     agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 
 export type Panel = ReturnType<typeof usePanelState>
 const PanelContext = React.createContext<Panel | null>(null)
+const DescriptionContext = React.createContext<Panel["descriptionStore"] | null>(null)
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
   React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
-  return <PanelContext.Provider value={panel}><AgentContext.Provider value={panel.agents}>{children}</AgentContext.Provider></PanelContext.Provider>
+  return (
+    <PanelContext.Provider value={panel}>
+      <AgentContext.Provider value={panel.agents}>
+        <DescriptionContext.Provider value={panel.descriptionStore}>{children}</DescriptionContext.Provider>
+      </AgentContext.Provider>
+    </PanelContext.Provider>
+  )
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
 // hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing
@@ -691,7 +712,7 @@ export function useKeepShown(field: "pack" | "selected", shown: string | undefin
 
 // The description a Library row shows for a skill, once its read has answered.
 export function useDescription(pack: string, skill: string, relativePath?: string, studioKey?: string): string | undefined {
-  const { descriptions, subscribeDescriptions } = usePanel()
+  const { descriptions, subscribeDescriptions } = React.useContext(DescriptionContext)!
   const id = descriptionKey({ pack, skill, relativePath, studioKey })
   const subscribe = React.useCallback((listener: () => void) => subscribeDescriptions(id, listener), [subscribeDescriptions, id])
   return React.useSyncExternalStore(subscribe, () => descriptions.get(id))

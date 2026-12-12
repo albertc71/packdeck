@@ -50,6 +50,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
     rel: skill.relativePath ?? path.basename(skill.directory),
     dir: normalizePath(skill.directory),
   }));
+  const directories = normalized.map(({ dir }) => dir).sort();
   for (const parent of normalized) {
     if (parent.rel === ".") {
       parents.add(skillKey(parent.skill.packId, parent.rel));
@@ -57,7 +58,15 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
     }
     if (parent.skill.isSymlink) continue;
     const prefix = parent.dir.endsWith(path.sep) ? parent.dir : parent.dir + path.sep;
-    if (normalized.some((child) => child.dir !== parent.dir && child.dir.startsWith(prefix))) {
+    // Search for "a/" itself. Siblings like "a-b" can sort between "a" and its first child.
+    // A filesystem root already ends in the separator, so skip equal directories there too.
+    let low = 0, high = directories.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (directories[mid] < prefix || directories[mid] === parent.dir) low = mid + 1;
+      else high = mid;
+    }
+    if (directories[low]?.startsWith(prefix)) {
       parents.add(skillKey(parent.skill.packId, parent.rel));
     }
   }
