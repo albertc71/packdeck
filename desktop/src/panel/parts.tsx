@@ -18,10 +18,20 @@ export function Cap({ children, className = "" }: { children: React.ReactNode; c
   return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
+export const builtLabel = (built: { localCopy?: boolean }) => built.localCopy ? "Local copy" : "Built with AI"
+
+export function builtTitle(built: NonNullable<Pack["builtWithAi"]>): string {
+  if (built.localCopy) return "Copied locally by Packdeck without AI changes"
+  const last = built.improvedFrom ? built.aiSends?.[0] : undefined
+  const prompt = `Written using Packdeck's ${built.prompt} prompt, version ${built.promptVersion}`
+  if (last) return `${prompt} · ${last.route}${last.model ? ` · ${last.model}` : ""} · Request SHA-256 ${last.requestSha256}`
+  return built.requestSha256 ? `${prompt} · Pasted reply · Request SHA-256 ${built.requestSha256}` : prompt
+}
+
 export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
-  if (pack.builtWithAi) return <Badge variant="brand">Built with AI</Badge>
+  if (pack.builtWithAi) return <Badge variant="brand" title={builtTitle(pack.builtWithAi)}>{builtLabel(pack.builtWithAi)}</Badge>
   if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }

@@ -12,7 +12,7 @@ export type ThreadKind = "build" | "import" | "mix";
 export type ThreadMessage =
   // ask is what the request was made with, so a Send can render it again for its sha256; sendable names the agents
   // a Send may take it to. A request kept before Send existed has neither and is copied only.
-  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]; ask?: RequestAsk; sendable?: string[] }
+  | { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; revision?: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]; ask?: RequestAsk; sendable?: string[] }
   | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
   // route is set on the event that notes a Send whose reply was checked: the route it went through.
   | { role: "event"; at: number; text: string; route?: string };
@@ -43,14 +43,23 @@ export interface DraftSummary {
   // saved, cancelled, failed and expired once the draft is gone.
   status: "staging" | "cancelling" | "failed" | "waiting" | "ready" | "blocked" | "saved" | "cancelled" | "expired";
   route: string;
-  // When the draft's last Send replied, or null when none did; the newest across the list names the route used last.
+  // When the draft's last Send replied, or null when none did.
   sentAt: number | null;
+  routeUses: RouteUse[];
   expires: number | null;
   createdAt: number;
   updatedAt: number;
   blockers: number;
   warnings: number;
   thread: boolean;
+}
+
+type RouteUse = { route: string; at: number };
+
+function latestByRoute(uses: Iterable<RouteUse>): RouteUse[] {
+  const latest = new Map<string, number>();
+  for (const { route, at } of uses) if (at > (latest.get(route) ?? -Infinity)) latest.set(route, at);
+  return [...latest].map(([route, at]) => ({ route, at }));
 }
 
 const ID = /^[0-9a-f-]{36}$/;
@@ -95,7 +104,7 @@ export function addMessage(home: string, id: string, message: NewMessage): void 
   const thread = readThread(home, id);
   if (!thread) return;
   const last = [...thread.messages].reverse().find((item) => item.role === "request");
-  if (message.role === "request" && last?.role === "request" && last.sha256 === message.sha256 && thread.messages.at(-1) === last) return;
+  if (message.role === "request" && last?.role === "request" && last.sha256 === message.sha256 && last.revision === (message as { revision?: string }).revision && thread.messages.at(-1) === last) return;
   thread.messages.push({ ...message, at: Date.now() } as ThreadMessage);
   thread.updatedAt = Date.now();
   save(home, thread);
@@ -125,7 +134,7 @@ function firstLine(text: string): string {
 function draftSummary(home: string, id: string): Omit<DraftSummary, "thread"> | null {
   const folder = path.join(home, "drafts", id);
   const file = path.join(home, "drafts", `${id}.json`);
-  const base = { id, route: "Copy and paste", sentAt: null, blockers: 0, warnings: 0 };
+  const base = { id, route: "Copy and paste", sentAt: null, routeUses: [] as RouteUse[], blockers: 0, warnings: 0 };
   if (fs.existsSync(path.join(folder, "running"))) {
     const stat = fs.statSync(folder);
     const status = !runningAlive(folder) ? "failed" : fs.existsSync(path.join(folder, "cancel")) ? "cancelling" : "staging";
@@ -148,6 +157,7 @@ function draftSummary(home: string, id: string): Omit<DraftSummary, "thread"> | 
     title,
     route: typeof sends.at(-1)?.route === "string" ? sends.at(-1).route : base.route,
     sentAt: typeof sends.at(-1)?.sentAt === "number" ? sends.at(-1).sentAt : null,
+    routeUses: latestByRoute(sends.flatMap((send) => typeof send?.route === "string" && Number.isFinite(send.sentAt) ? [{ route: send.route, at: send.sentAt }] : [])),
     status: expired ? "expired" : waiting ? "waiting" : checks?.blocked ? "blocked" : "ready",
     expires: typeof draft.expires === "number" ? draft.expires : null,
     createdAt: typeof draft.expires === "number" ? draft.expires - DRAFT_LIFETIME_MS : stat.mtimeMs,
@@ -157,10 +167,8 @@ function draftSummary(home: string, id: string): Omit<DraftSummary, "thread"> | 
   };
 }
 
-// The last Send a thread noted as checked, which outlives its draft.
-function lastSend(thread: Thread | null): { route: string; at: number } | null {
-  const event = thread?.messages.findLast((m) => m.role === "event" && typeof m.route === "string");
-  return event?.role === "event" && event.route ? { route: event.route, at: event.at } : null;
+function threadSends(thread: Thread | null): RouteUse[] {
+  return thread?.messages.flatMap((m) => m.role === "event" && m.route ? [{ route: m.route, at: m.at }] : []) ?? [];
 }
 
 // Every draft on disk, whichever route staged it, beside every kept thread, newest first.
@@ -179,12 +187,13 @@ export function listDrafts(home: string): DraftSummary[] {
     const thread = readThread(home, id);
     const draft = draftSummary(home, id);
     if (!draft && !thread) continue;
-    const sent = lastSend(thread);
+    const events = threadSends(thread);
     if (draft) {
-      list.push({ ...draft, title: thread?.title || draft.title, createdAt: thread?.createdAt ?? draft.createdAt, updatedAt: Math.max(draft.updatedAt, thread?.updatedAt ?? 0), thread: thread !== null });
+      list.push({ ...draft, routeUses: latestByRoute([...draft.routeUses, ...events]), title: thread?.title || draft.title, createdAt: thread?.createdAt ?? draft.createdAt, updatedAt: Math.max(draft.updatedAt, thread?.updatedAt ?? 0), thread: thread !== null });
       continue;
     }
-    list.push({ id, kind: thread!.kind, title: thread!.title, status: thread!.closed?.how ?? "expired", route: sent?.route ?? "Copy and paste", sentAt: sent?.at ?? null, expires: null, createdAt: thread!.createdAt, updatedAt: thread!.updatedAt, blockers: 0, warnings: 0, thread: true });
+    const sent = events.at(-1);
+    list.push({ id, kind: thread!.kind, title: thread!.title, status: thread!.closed?.how ?? "expired", route: sent?.route ?? "Copy and paste", sentAt: sent?.at ?? null, routeUses: latestByRoute(events), expires: null, createdAt: thread!.createdAt, updatedAt: thread!.updatedAt, blockers: 0, warnings: 0, thread: true });
   }
   return list.sort((a, b) => b.updatedAt - a.updatedAt);
 }
