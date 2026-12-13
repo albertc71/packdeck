@@ -205,7 +205,10 @@ function ConfirmOff() {
   const cancel = () => set({ confirmOff: null })
   const confirm = () => {
     cancel()
-    void run(() => request(skills ? "packdeck.pack.allOff" : "packdeck.profile.allOff"))
+    void run(
+      () => request(skills ? "packdeck.pack.allOff" : "packdeck.profile.allOff"),
+      skills ? "Turning off all skills" : "Turning off all profiles",
+    )
   }
   return (
     <Dialog open onOpenChange={(open) => { if (!open) cancel() }}>
