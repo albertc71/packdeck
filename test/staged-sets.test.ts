@@ -45,7 +45,7 @@ function scratch(t: import("node:test").TestContext) {
     const walk = (dir: string) => {
       for (const entry of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
         const file = path.join(dir, entry.name);
-        if (file === stagedDir(home) || file === path.join(root, "work") || entry.name === "write.lock") continue;
+        if (file === stagedDir(home) || file === path.join(root, "work") || entry.name === ".write-lock") continue;
         if (entry.isDirectory()) walk(file);
         else out[path.relative(root, file)] = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
       }
@@ -230,9 +230,18 @@ test("stage refuses an oversized file or a full card before it reads the set or 
   await assert.rejects(engine.stagedSets.stage({ name: "logo.json", text: JSON.stringify(logo) }), { message: /^20 staged sets already wait in Packdeck.s Plugins view/ });
   assert.deepEqual(looked, [], "no logo link was looked up");
   assert.equal(listStaged(home).length, STAGED_LIMITS.waiting);
-  // The person mark is asked for before the staged set is even looked up, so a call without it takes no lock.
-  assert.throws(() => engine.stagedSets.decide({ id: "00000000-0000-4000-8000-000000000000", decision: "apply", digest: "0".repeat(64) }), { message: "a staged set is applied only by the person's Apply in Packdeck's Plugins view" });
-  assert.equal(fs.existsSync(path.join(home, "write.lock")), false);
+  // The person mark is asked for before the write lock is taken: while another live process holds the lock, a call
+  // without the mark is still refused for the mark, and one with it finds the library busy.
+  const lock = path.join(home, ".write-lock");
+  fs.mkdirSync(lock);
+  try {
+    fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.ppid }));
+    const id = listStaged(home)[0].id;
+    assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest: "0".repeat(64) }), { message: "a staged set is applied only by the person's Apply in Packdeck's Plugins view" });
+    assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest: "0".repeat(64), person: true }), /^Error: Packdeck is writing this library; try again/);
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
 });
 
 test("a staged record is read only from a plain file whose every field is as Packdeck writes it", (t) => {
@@ -302,7 +311,7 @@ test("bounded: only the person's Apply on a waiting staged set, or Undo of what 
       const walk = (dir: string) => {
         for (const entry of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
           const file = path.join(dir, entry.name);
-          if (file === stagedDir(home) || entry.name === "write.lock") continue;
+          if (file === stagedDir(home) || entry.name === ".write-lock") continue;
           if (entry.isDirectory()) walk(file);
           else out[path.relative(root, file)] = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
         }
