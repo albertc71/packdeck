@@ -215,6 +215,8 @@ The repository's `npm test` includes tests of the desktop panel that build it, s
 
 `npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change it. This limit counts files: on Linux and macOS, independent commands in the timeout tests can wait out their deadlines together.
 
+On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces when `Xvfb`, `xauth`, `setpriv`, `unshare` and GNU `timeout` 9.5 or later are installed and unprivileged user namespaces are allowed, and skips that check otherwise.
+
 ## Commands
 
 `--json` prints the same result as JSON.
