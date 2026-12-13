@@ -1962,6 +1962,65 @@ test('a pasted set that touches a locked plugin shows its refusal and cannot be 
   await until('the card is empty', () => /Nothing is written until you press Apply/.test(doc.querySelector('[data-testid=change-card]')!.textContent!));
 });
 
+// A set the person's own coding agent staged with packdeck plugins stage waits on the Plugins view's change card. Its
+// Apply sends the digest of the check on screen, so a set whose check changed after it was drawn changes nothing; the
+// card then shows the check as it reads now, and a set the check now refuses offers no Apply.
+test('a staged set waits on the Plugins change card, and its Apply applies only the check on screen', async t => {
+  const { service, dir, doc, nav, until, requests, dom } = await setup(t);
+  const members = () => JSON.parse(fs.readFileSync(path.join(dir, 'packdeck', 'profiles.json'), 'utf8')).find((profile: { name: string }) => profile.name === 'Daily').members.map((member: { skillName: string }) => member.skillName);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  const staged = await service.stagedSets.stage({ name: 'set.json', text: JSON.stringify({ title: 'Daily with tdd', operations: [{ op: 'add-member', profile: 'profile:Daily', pack: 'pack:matt', skill: 'tdd' }] }) });
+  nav('plugins');
+  const card = () => doc.querySelector(`[data-staged="${staged.id}"]`);
+  const press = (text: string) => { const found = [...card()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.trim() === text); assert.ok(found, `Button ${text} exists on the card`); return found; };
+  await until('the staged set is ready to apply', () => card() && !press('Apply').disabled);
+  assert.equal(card()!.getAttribute('aria-label'), 'Staged set Daily with tdd');
+  assert.match(card()!.textContent!, /Waiting for you/);
+  assert.match(card()!.textContent!, /Staged by your coding agent/);
+  assert.deepEqual([...card()!.querySelectorAll('[aria-label=Operations] li')].map(node => node.textContent), ['Add pack:matt/tdd to profile:Daily']);
+  assert.equal(card()!.querySelector('[aria-label="Staged file"]')!.textContent, staged.file);
+  assert.deepEqual(members(), []);
+
+  // The profile changes after the card was drawn, so the check on screen is no longer what Apply would do.
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'grill-with-docs' });
+  const apply = press('Apply');
+  // After the refusal, Apply is pressed again the moment it is switched on, as a quick second click would be. By then
+  // it must carry the check of the profile as it reads now, so that press applies the set.
+  let refusal: string | null = null;
+  const watch = new dom.window.MutationObserver(() => {
+    const shown = doc.querySelector('#messages .error');
+    if (refusal === null && shown && !apply.disabled) { refusal = shown.textContent; apply.click(); }
+  });
+  watch.observe(apply, { attributes: true, attributeFilter: ['disabled'] });
+  t.after(() => watch.disconnect());
+  apply.click();
+  await until('the set is applied by the press that followed the refusal', () => /Applied/.test(card()?.textContent ?? '') && !press('Undo').disabled);
+  watch.disconnect();
+  assert.match(refusal ?? '', /differs from what was shown, so nothing changed/);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 1, 'the refused press applied nothing');
+  assert.deepEqual(members(), ['grill-with-docs', 'tdd']);
+  press('Undo').click();
+  await until('the set is undone', () => /Applied, then undone/.test(card()?.textContent ?? ''));
+  assert.deepEqual(members(), ['grill-with-docs']);
+  press('Close').click();
+  await until('the card is gone', () => !card());
+
+  // A set the check refuses now, after a pack it names was removed, shows the refusal and offers no Apply.
+  const later = await service.stagedSets.stage({ name: 'later.json', text: JSON.stringify({ operations: [{ op: 'add-member', profile: 'profile:Daily', pack: 'pack:pstack' }] }) });
+  const refused = () => doc.querySelector(`[data-staged="${later.id}"]`);
+  dom.window.dispatchEvent(new dom.window.Event('focus'));
+  await until('the second staged set shows when the window is focused again', () => refused() && [...refused()!.querySelectorAll<HTMLButtonElement>('button')].some(node => node.textContent === 'Apply' && !node.disabled));
+  requests['packdeck.pack.remove']({ pack: 'pstack' });
+  dom.window.dispatchEvent(new dom.window.Event('focus'));
+  await until('the refusal shows', () => refused()?.querySelector('[aria-label=Checks] [role=alert]'));
+  assert.match(refused()!.querySelector('[aria-label=Checks] [role=alert]')!.textContent!, /pack:pstack/);
+  assert.equal([...refused()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Apply')!.disabled, true);
+  [...refused()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Discard')!.click();
+  await until('Discard drops it', () => !refused());
+  assert.deepEqual(service.stagedSets.list(), []);
+  assert.deepEqual(members(), ['grill-with-docs']);
+});
+
 // The pack-removal decision requires the change card and History to disclose that Undo never reapproves a part.
 test('turning off withdrawal before removal discloses the Undo exception in the change card and History', async t => {
   const { service, doc, button, nav, type, until } = await setup(t);

@@ -294,6 +294,7 @@ packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
 packdeck plugins check|apply <file>
+packdeck plugins stage <file>
 packdeck plugins history
 packdeck plugins undo
 packdeck parts [<profile>]
@@ -439,7 +440,12 @@ The reply is one JSON object with a `name`, a `description` and `files`: at most
 
 ## Build with your own agent
 
-Packdeck ships a built-in pack, `builtin:packdeck-tools`, with one skill, `packdeck-build`. It lets your own Claude Code or Codex, on your own AI subscription, build a skill or plugin as a Packdeck build draft. Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
+Packdeck ships a built-in pack, `builtin:packdeck-tools`, with two skills for your own Claude Code or Codex, on your own AI subscription:
+
+- `packdeck-build` builds a skill or plugin as a Packdeck build draft;
+- `packdeck-change` turns what you ask for into a change set and stages it for you to apply in the desktop app, as [Change Packdeck from your agent](#change-packdeck-from-your-agent) describes.
+
+Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
 
 ```text
 packdeck add builtin:packdeck-tools
@@ -448,14 +454,14 @@ packdeck profile add "Agent tools" --pack builtin:packdeck-tools
 packdeck on "Agent tools"
 ```
 
-The pack is then on like any other profile's, and Claude Code and Codex load `packdeck-build` once they reload. Packdeck does not deliver it to Antigravity.
+The pack is then on like any other profile's, and Claude Code and Codex load both skills once they reload. Packdeck does not deliver them to Antigravity.
 
 - Adding it again leaves an up-to-date copy alone and replaces a copy an older Packdeck added; turn its profile off and on to load the new text.
-- Grok Build gets the skill through a switched-on profile that holds it, like Claude Code does.
+- Grok Build gets the skills through a switched-on profile that holds them, like Claude Code does.
 
 ### What the agent does
 
-Ask your agent for a skill or plugin and it follows the skill:
+Ask your agent for a skill or plugin and it follows `packdeck-build`:
 
 1. it runs `packdeck stage build`;
 2. it reads the built-in build prompt with `packdeck request`;
@@ -463,7 +469,7 @@ Ask your agent for a skill or plugin and it follows the skill:
 4. it runs `packdeck validate <draft-id> --folder <folder>` and `packdeck check`;
 5. it fixes the findings and tells you the draft is ready for you to review.
 
-The skill covers building only:
+`packdeck-build` covers building only:
 
 - The only Packdeck commands it runs are `stage build`, `request`, `validate`, `check` and `inspect`.
 - It tells the agent never to run any other, so it never adds, stages, confirms, sends or cancels anything else, switches profiles or packs, or reviews skills from a link or a download.
@@ -508,6 +514,23 @@ A saved agent-made pack records `agentMade` under `builtWithAi`.
 Engine callers pass `{ person: true }`, and optionally the preview `hash` the person saw, to confirm one. A caller that asked for a typed name also passes `via: "typed-name"`, which counts only while the switch is on.
 
 This mark keeps an agent from saving its own draft as one of its ordinary steps; it is not a sandbox. A program that runs as you, an agent among them, can change your files, Packdeck's `settings.json` included. With the switch on, an agent that runs commands inside a terminal could type the name.
+
+### Change Packdeck from your agent
+
+Ask your agent to switch something on or off, or to put a skill in a profile or take it out, and it follows `packdeck-change`:
+
+1. it reads the list with `packdeck plugins list --json` and the library with `packdeck list --json`;
+2. it writes a [change set](docs/plugins.md#change-sets) file with only what you asked for;
+3. it runs `packdeck plugins stage <file>`, and fixes and stages again when Packdeck refuses the set;
+4. it tells you the set's steps and that nothing has changed yet.
+
+Staging checks the set as Apply would and keeps it, marked as made by your coding agent, on the change card in the desktop app's Plugins view. A set that touches the locked core, or that the check refuses for any other reason, is not kept. Until you press Apply on its card, nothing else changes. Discard drops it, Undo on its card takes back the applied set while it is the newest in History, and a set nobody applies is dropped after a day.
+
+- Only the desktop app's Apply applies a staged set. No `packdeck` command applies one, because your agent could run that command too.
+- Apply applies the set as its card shows it; if the check reads differently by then, nothing changes and the card shows the new check.
+- `packdeck-change` runs only `plugins list`, `list`, `plugins check` and `plugins stage`, and tells the agent never to apply, switch, undo, restore, add or remove anything itself.
+
+Like the agent-made mark on build drafts, this keeps your agent from applying its own change as one of its ordinary steps; it is not a sandbox. A program that runs as you can still run `packdeck plugins apply` or change Packdeck's files.
 
 ## Plugins
 

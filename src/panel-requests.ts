@@ -271,6 +271,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.history": () => engine.plugins.history(),
     "packdeck.plugins.undo": ({ id }: { id?: string } = {}) => engine.plugins.undo(id),
     "packdeck.plugins.prompt": ({ id }: { id: string }) => engine.prompts(id),
+    // Sets a coding agent staged with packdeck plugins stage. Only this Apply, the person's in the app, applies one.
+    "packdeck.plugins.staged": () => engine.stagedSets.list(),
+    "packdeck.plugins.staged.check": ({ id }: { id: string }) => {
+      try { return engine.stagedSets.check({ id }); }
+      catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
+    },
+    "packdeck.plugins.staged.decide": ({ id, decision, digest }: { id: string; decision: "apply" | "discard"; digest?: string }) => engine.stagedSets.decide({ id, decision, digest, person: true }),
+    "packdeck.plugins.staged.undo": ({ id }: { id: string }) => engine.stagedSets.undo({ id }),
+    "packdeck.plugins.staged.close": ({ id }: { id: string }) => engine.stagedSets.close({ id }),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
     "packdeck.scan": () => engine.scan(),
     "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>
