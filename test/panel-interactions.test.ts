@@ -3102,6 +3102,98 @@ test('late reader error after navigation and late fingerprint reply after Hide a
   }
 });
 
+// Intent: approved plan (clearer screens) — overlapping idle inspector opens keep readerRefreshing
+// locked until the latest refresh settles, closing clears it, and a write starting during load skips
+// the superseded idle snapshot refresh.
+test('idle inspector refresh sequence handles overlapping opens, close, and mid-load writes', async t => {
+  const readGates = new Map<string, Array<() => void>>();
+  const releaseSkill = (skill: string) => {
+    for (const release of readGates.get(skill)?.splice(0) ?? []) release();
+    readGates.delete(skill);
+  };
+  let gateReads = false;
+  let gateSnap = false;
+  const releaseSnaps: Array<() => void> = [];
+  let gateScan = false;
+  let releaseScan: (() => void) | undefined;
+  let snapCount = 0;
+  const { doc, button, nav, tick, until } = await setup(t, async (name, result, input) => {
+    if (gateReads && name === 'packdeck.read' && input?.file && (input.skill === 'tdd' || input.skill === 'grill-with-docs')) {
+      await new Promise<void>(resolve => {
+        const list = readGates.get(input.skill) ?? [];
+        list.push(resolve);
+        readGates.set(input.skill, list);
+      });
+    }
+    if (name === 'packdeck.snapshot') {
+      snapCount++;
+      if (gateSnap) {
+        await new Promise<void>(resolve => { releaseSnaps.push(resolve); });
+      }
+    }
+    if (gateScan && name === 'packdeck.scan') {
+      await new Promise<void>(resolve => { releaseScan = resolve; });
+    }
+    return result;
+  });
+
+  try {
+    nav('installed');
+    // Let background descriptions settle before gating reads.
+    for (let i = 0; i < 6; i++) await tick();
+    const inspectOf = (skill: string) => [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')]
+      .find(node => node.textContent?.trim() === skill)!;
+
+    // 1. Two overlapping idle opens: first load settling must not unlock the second open's refresh.
+    gateReads = true;
+    gateSnap = true;
+    inspectOf('tdd').click();
+    await until('tdd read started', () => (readGates.get('tdd')?.length ?? 0) > 0, 2000);
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    // Closing the reader immediately clears readerRefreshing (app is not stuck busy).
+    assert.equal(doc.querySelector('#app')!.getAttribute('aria-busy'), 'false', 'closing reader clears readerRefreshing');
+
+    inspectOf('grill-with-docs').click();
+    await until('grill-with-docs read started', () => (readGates.get('grill-with-docs')?.length ?? 0) > 0, 2000);
+    assert.equal(doc.querySelector('#app')!.getAttribute('aria-busy'), 'true', 'second idle open sets aria-busy');
+
+    // Resolve superseded tdd read while grill-with-docs is still loading; aria-busy must stay true.
+    releaseSkill('tdd');
+    for (let i = 0; i < 4; i++) await tick();
+    assert.equal(doc.querySelector('#app')!.getAttribute('aria-busy'), 'true', 'superseded load does not clear newer readerRefreshing');
+
+    // Finish grill-with-docs load and its idle snapshot refresh.
+    releaseSkill('grill-with-docs');
+    await until('grill-with-docs snapshot started', () => releaseSnaps.length > 0, 2000);
+    gateSnap = false;
+    for (const release of releaseSnaps.splice(0)) release();
+    await until('grill-with-docs refresh settles', () => doc.querySelector('#app[aria-busy=false]'), 2000);
+
+    // 2. Starting a write while an idle openReader load is in flight skips the idle snapshot IPC.
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    snapCount = 0;
+    inspectOf('tdd').click();
+    await until('second tdd read started', () => (readGates.get('tdd')?.length ?? 0) > 0, 2000);
+    gateScan = true;
+    button('Refresh').click();
+    await until('Refresh scan in flight', () => Boolean(releaseScan), 2000);
+    releaseSkill('tdd');
+    for (let i = 0; i < 4; i++) await tick();
+    assert.equal(snapCount, 0, 'superseded idle openReader dispatches no snapshot after a write starts');
+    gateScan = false;
+    releaseScan!();
+    releaseScan = undefined;
+    await until('Refresh finishes cleanly', () => doc.querySelector('#app[aria-busy=false]'), 2000);
+  } finally {
+    gateReads = false;
+    gateSnap = false;
+    gateScan = false;
+    for (const key of [...readGates.keys()]) releaseSkill(key);
+    for (const release of releaseSnaps.splice(0)) release();
+    releaseScan?.();
+  }
+});
+
 // Intent: approved plan (clearer screens) — one Refresh button replaces Scan skills and the
 // unlabeled refresh icon, rescans agent skill folders, and keeps the current screen.
 test('single Refresh button replaces Scan skills and rescans agent skill folders', async t => {

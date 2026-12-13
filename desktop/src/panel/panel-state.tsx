@@ -160,12 +160,17 @@ function usePanelState() {
   // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
   const installedSearch = React.useRef("")
   const readSeq = React.useRef(0)
+  const refreshSeq = React.useRef(0)
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
   const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => {
     const next = typeof patch === "function" ? patch(s) : patch
-    if ("reader" in next && next.reader === null && s.reader !== null) readSeq.current++
+    if ("reader" in next && next.reader === null && s.reader !== null) {
+      readSeq.current++
+      refreshSeq.current++
+      return { ...s, ...next, readerRefreshing: false }
+    }
     return { ...s, ...next }
   })), [])
   // keep changes state without flushSync, which React refuses inside a layout effect; the change is drawn before paint.
@@ -236,6 +241,7 @@ function usePanelState() {
     if (busy.current) return
     busy.current = true
     writeEpoch.current++
+    refreshSeq.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
     set({ busy: true, activity, readerRefreshing: false, error: "", notice: "" })
@@ -266,16 +272,17 @@ function usePanelState() {
   }, [set, state.data])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
-  // if a write starts meanwhile, writeEpoch drops the stale refresh.
+  // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
   const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string }>, refreshWhenIdle = false) => {
     const seq = ++readSeq.current
     const shouldRefresh = refreshWhenIdle && !busy.current
+    const rSeq = shouldRefresh ? ++refreshSeq.current : refreshSeq.current
     const epoch = writeEpoch.current
     set({ ...start, text: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
     void load().then(
       async (result) => {
         if (readSeq.current !== seq) {
-          if (shouldRefresh && writeEpoch.current === epoch) set({ readerRefreshing: false })
+          if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
           return
         }
         set({
@@ -285,19 +292,21 @@ function usePanelState() {
           readerError: "",
         })
         if (!shouldRefresh) return
+        if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
         try {
           const data = await request("packdeck.snapshot")
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           const drafts = await request("packdeck.draft.list")
-          if (busy.current || writeEpoch.current !== epoch) return
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           set({ data, drafts, readerRefreshing: false })
         } catch (error) {
-          if (busy.current || writeEpoch.current !== epoch) return
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           set({ error: (error as Error)?.message || String(error), readerRefreshing: false })
         }
       },
       (error) => {
         if (readSeq.current !== seq) {
-          if (shouldRefresh && writeEpoch.current === epoch) set({ readerRefreshing: false })
+          if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
           return
         }
         const message = (error as Error)?.message || String(error)
@@ -305,7 +314,7 @@ function usePanelState() {
           error: message,
           readerError: message,
           text: "",
-          ...(shouldRefresh ? { readerRefreshing: false } : {}),
+          ...(shouldRefresh && refreshSeq.current === rSeq ? { readerRefreshing: false } : {}),
         })
       },
     )
