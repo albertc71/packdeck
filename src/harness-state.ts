@@ -50,6 +50,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
     rel: skill.relativePath ?? path.basename(skill.directory),
     dir: normalizePath(skill.directory),
   }));
+  const directories = normalized.map(({ dir }) => dir).sort();
   for (const parent of normalized) {
     if (parent.rel === ".") {
       parents.add(skillKey(parent.skill.packId, parent.rel));
@@ -57,7 +58,15 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
     }
     if (parent.skill.isSymlink) continue;
     const prefix = parent.dir.endsWith(path.sep) ? parent.dir : parent.dir + path.sep;
-    if (normalized.some((child) => child.dir !== parent.dir && child.dir.startsWith(prefix))) {
+    // Search for "a/" itself. Siblings like "a-b" can sort between "a" and its first child.
+    // A filesystem root already ends in the separator, so skip equal directories there too.
+    let low = 0, high = directories.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (directories[mid] < prefix || directories[mid] === parent.dir) low = mid + 1;
+      else high = mid;
+    }
+    if (directories[low]?.startsWith(prefix)) {
       parents.add(skillKey(parent.skill.packId, parent.rel));
     }
   }
@@ -70,6 +79,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const codexText = paused.has("codex") ? "" : readIf(path.join(homes.codex, "config.toml"));
   const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"));
   const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"));
+  const codexHasArrayTables = codexText.includes("[[");
   const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "");
   const switches = loadSwitches(home);
   const quarantine = loadQuarantine(home);
@@ -104,6 +114,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
         hasNested,
         claudeOverrides,
         codexText,
+        codexHasArrayTables,
         geminiExcludes,
         grokDisabled,
         piExcluded,
@@ -139,6 +150,7 @@ function evaluateHarnessState(ctx: {
   hasNested: boolean;
   claudeOverrides: Record<string, unknown>;
   codexText: string;
+  codexHasArrayTables: boolean;
   geminiExcludes: string[];
   grokDisabled: { disabled: Set<string>; ignored: Set<string> };
   piExcluded: Set<string>;
@@ -189,14 +201,17 @@ function evaluateHarnessState(ctx: {
   }
 
   if (harness === "codex" && usesConfig) {
-    const skillMd = path.join(skill.directory, "SKILL.md");
-    const candidates = [skillMd];
-    try {
-      const real = fs.realpathSync(skillMd);
-      if (real !== skillMd) candidates.push(real);
-    } catch {}
     let codexVal = "absent";
     try {
+      const skillMd = path.join(skill.directory, "SKILL.md");
+      const candidates = [skillMd];
+      // Resolving a real path costs a filesystem walk. Only an entry in an array table can name one.
+      if (ctx.codexHasArrayTables) {
+        try {
+          const real = fs.realpathSync(skillMd);
+          if (real !== skillMd) candidates.push(real);
+        } catch {}
+      }
       for (const candidate of candidates) {
         const v = skillsConfigValue(ctx.codexText, candidate);
         if (v !== "absent") {

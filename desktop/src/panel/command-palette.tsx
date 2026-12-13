@@ -17,8 +17,8 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentList, buildCatalogSkills, count, fuzzyScore, packTitle } from "./model"
-import { usePanel, viewOn } from "./panel-state"
+import { agentList, count, fuzzyScoreLowercase, packTitle, type Snapshot } from "./model"
+import { usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
   id: string
@@ -34,17 +34,18 @@ export type PaletteResultsProps = {
   id: string
   query: string
   activeIndex: number
-  setActiveIndex: React.Dispatch<React.SetStateAction<number>>
+  highlighted: React.RefObject<number>
+  select: (index: number) => void
+  input: React.RefObject<HTMLInputElement | null>
   // The dialog's input holds the focus and hands its keys here, and names the highlighted result it is told.
   keys: React.RefObject<((event: React.KeyboardEvent<HTMLInputElement>) => void) | null>
   onActive: (id: string | undefined) => void
 }
 
-export function PaletteResults({ id: resultsId, query, activeIndex, setActiveIndex, keys, onActive }: PaletteResultsProps) {
-  const { state, set, profiles, packs, installed, tags, enabled, actions } = usePanel()
+// Kept for each snapshot, so opening the palette again does not index a large library again.
+const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
 
-  const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
-  const list = React.useRef<HTMLUListElement>(null)
+function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
   const close = () => set({ paletteOpen: false })
 
   const allItems: PaletteItem[] = [
@@ -55,7 +56,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Re-scan .claude, .codex, .agents, .gemini, .grok, .cursor, .pi, and custom folders",
       badge: "Action",
       icon: <ScanLineIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.scan() },
+      run: () => { close(); latestActions.current.scan() },
     },
     {
       id: "action:all-off",
@@ -64,7 +65,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Disable all toggleable skills across library packs and installed folders",
       badge: "Action",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.allPacksOff() },
+      run: () => { close(); latestActions.current.allPacksOff() },
     },
     {
       id: "action:all-profiles-off",
@@ -73,7 +74,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Turn off all active profiles",
       badge: "Action",
       icon: <LayersIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.allProfilesOff() },
+      run: () => { close(); latestActions.current.allProfilesOff() },
     },
     {
       id: "action:new-profile",
@@ -82,7 +83,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Group skills to switch them on together",
       badge: "Action",
       icon: <PlusIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.startCreate() },
+      run: () => { close(); latestActions.current.startCreate() },
     },
     {
       id: "action:ai-ask",
@@ -91,7 +92,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Preview a question with your skill list or an attached skill",
       badge: "AI Studio",
       icon: <SparklesIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.studio("ask") },
+      run: () => { close(); latestActions.current.studio("ask") },
     },
     {
       id: "action:ai-build-skill",
@@ -100,7 +101,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Describe a skill; send the request to a connected AI, or copy it and paste the reply back",
       badge: "AI Studio",
       icon: <SparklesIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.studio("build-skill") },
+      run: () => { close(); latestActions.current.studio("build-skill") },
     },
     {
       id: "action:ai-build-plugin",
@@ -109,7 +110,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Describe a plugin; send the request to a connected AI, or copy it and paste the reply back",
       badge: "AI Studio",
       icon: <SparklesIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.studio("build-plugin") },
+      run: () => { close(); latestActions.current.studio("build-plugin") },
     },
     {
       id: "action:add-from-link",
@@ -118,7 +119,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Review a GitHub link, archive link or local folder before it joins the Library",
       badge: "AI Studio",
       icon: <LinkIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.startAdd() },
+      run: () => { close(); latestActions.current.startAdd() },
     },
     {
       id: "action:ai-mix",
@@ -127,7 +128,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Make a new profile from the members of others",
       badge: "AI Studio",
       icon: <ShuffleIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.studio("mix") },
+      run: () => { close(); latestActions.current.studio("mix") },
     },
     {
       id: "action:refresh",
@@ -136,7 +137,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Reload snapshot and skill descriptions",
       badge: "Action",
       icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.refresh() },
+      run: () => { close(); latestActions.current.refresh() },
     },
     {
       id: "action:connections",
@@ -163,7 +164,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Switch parts of Packdeck on or off and undo the change",
       badge: "View",
       icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.go("plugins") },
+      run: () => { close(); latestActions.current.go("plugins") },
     },
     {
       id: "action:view-all",
@@ -172,7 +173,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Open the flat cross-agent Skills grid and list",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.go("skills", "all") },
+      run: () => { close(); latestActions.current.go("skills", "all") },
     },
     {
       id: "action:view-packs",
@@ -181,7 +182,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: "Browse skills grouped by harness folder and library pack",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.go("skills", "packs") },
+      run: () => { close(); latestActions.current.go("skills", "packs") },
     },
   ]
 
@@ -193,7 +194,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       subtitle: `Profile · currently ${p.on ? "on" : "off"} · click to ${p.on ? "turn off" : "turn on"}`,
       badge: p.on ? "Profile · On" : "Profile · Off",
       icon: <LayersIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.toggleProfile(p.name, !p.on) },
+      run: () => { close(); latestActions.current.toggleProfile(p.name, !p.on) },
     })
   }
 
@@ -212,7 +213,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
     })
   }
 
-  for (const skill of catalog) {
+  for (const skill of getCatalog()) {
     allItems.push({
       id: `skill:${skill.skill.studioKey ?? skill.key}`,
       kind: "skill",
@@ -223,7 +224,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key, skill.skill.studioKey) },
+      run: () => { close(); latestActions.current.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key, skill.skill.studioKey) },
     })
   }
 
@@ -235,38 +236,80 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
     : id.startsWith("action:view-") || id.startsWith("pack:") ? ["skills"]
     : id.startsWith("skill:") ? ["inspector"]
     : []
-  const offered = allItems.filter((item) => needs(item.id).every((view) => viewOn(state.data, view)))
+  const offered = allItems.filter((item) => needs(item.id).every((view) => viewOn(data, view)))
 
-  const q = query.trim()
-  const results = !q
-    ? offered.slice(0, 20)
-    : offered
+  return offered.map((item) => ({
+    ...item,
+    lowerTitle: item.title.toLowerCase(),
+    lowerText: `${item.title} ${item.subtitle}`.toLowerCase(),
+  }))
+}
+
+function rank(allItems: ReturnType<typeof buildItems>, query: string) {
+  const q = query.trim().toLowerCase()
+  return !q
+    ? allItems.slice(0, 20)
+    : allItems
       .map((item) => ({
         item,
-        score: Math.max(fuzzyScore(q, item.title) * 2, fuzzyScore(q, `${item.title} ${item.subtitle}`)),
+        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText)),
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
       .slice(0, 25)
       .map((entry) => entry.item)
+}
 
+export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
+  const { state, set, profiles, packs, getCatalog, latestActions } = usePanel()
+  const data = state.data
+  const items = React.useMemo(() => {
+    let found = data ? built.get(data) : undefined
+    if (!found) {
+      found = buildItems({ data, set, profiles, packs, getCatalog, latestActions })
+      if (data) built.set(data, found)
+    }
+    return found
+  }, [data, set, profiles, packs, getCatalog, latestActions])
+  const list = React.useRef<HTMLUListElement>(null)
+  const deferred = React.useDeferredValue(query)
+  const results = React.useMemo(() => rank(items, deferred), [items, deferred])
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
 
   React.useLayoutEffect(() => {
     list.current?.children[clampedIndex]?.scrollIntoView?.({ block: "nearest" })
-  }, [clampedIndex, query])
+  }, [clampedIndex, results])
+
+  const options = React.useMemo(() => results.length ? results.map((item, idx) => (
+    <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
+      <button
+        type="button"
+        tabIndex={-1}
+        onMouseMove={() => { if (input.current?.value === deferred) select(idx) }}
+        onClick={() => { if (input.current?.value === deferred) item.run() }}
+        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
+      >
+        {item.icon}
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-semibold">{item.title}</div>
+          <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
+        </div>
+        {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+      </button>
+    </li>
+  )) : (
+    <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
+  ), [results, resultsId, clampedIndex, deferred, input, select])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i + 1) % results.length : 0))
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault()
-      setActiveIndex((i) => (results.length ? (i - 1 + results.length) % results.length : 0))
-    } else if (event.key === "Enter" && results[clampedIndex]) {
-      event.preventDefault()
-      results[clampedIndex].run()
-    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return
+    event.preventDefault()
+    const typed = event.currentTarget.value
+    const current = typed === deferred ? results : rank(items, typed)
+    const index = highlighted.current < current.length ? highlighted.current : 0
+    if (event.key === "Enter") return current[index]?.run()
+    const step = event.key === "ArrowDown" ? 1 : -1
+    select(current.length ? (index + step + current.length) % current.length : 0)
   }
 
   React.useLayoutEffect(() => {
@@ -275,27 +318,8 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
   })
 
   return (
-    <ul ref={list} id={resultsId} role="listbox" aria-label="Command palette results" className="m-0 max-h-[min(360px,62vh)] list-none overflow-auto scroll-py-1.5 p-1.5">
-      {results.length ? results.map((item, idx) => (
-        <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
-          <button
-            type="button"
-            tabIndex={-1}
-            onMouseMove={() => setActiveIndex(idx)}
-            onClick={item.run}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
-          >
-            {item.icon}
-            <div className="min-w-0 flex-1">
-              <div className="truncate font-semibold">{item.title}</div>
-              <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
-            </div>
-            {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
-          </button>
-        </li>
-      )) : (
-        <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
-      )}
+    <ul ref={list} id={resultsId} role="listbox" aria-busy={query !== deferred} aria-label="Command palette results" className="m-0 max-h-[min(360px,62vh)] list-none overflow-auto scroll-py-1.5 p-1.5">
+      {options}
     </ul>
   )
 }

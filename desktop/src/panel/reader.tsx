@@ -110,6 +110,9 @@ export function Reader() {
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
+  const showTags = Boolean(r && state.inspectorTab === "tags")
+  const allLibraryTags = React.useMemo(() => showTags
+    ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : [], [showTags, tags])
   // Each showing of a file in the inspector is a visit of its own. A Copy result belongs to the visit it was made on, and
   // only the latest Copy shows one: a write that finishes after the person left the file, even if they came back to it,
   // or after a later Copy started, shows nothing.
@@ -141,7 +144,6 @@ export function Reader() {
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
-  const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
   const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
