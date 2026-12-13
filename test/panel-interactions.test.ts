@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { JSDOM } from 'jsdom';
@@ -22,13 +23,16 @@ const fixtures = path.join(root, 'test', 'fixtures');
 const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
 process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
 execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
+// Share the compiled bundle, not the window or its React state, across panel launches.
+const panelScript = new Script(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'), { filename: 'panel.js' });
+const panelHtml = fs.readFileSync(path.join(panel, 'panel.html'), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 // A check that an element is gone compares presence, assert.ok(!element), never the element itself: a failing
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
 function panelWindow(t: import('node:test').TestContext) {
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  const dom = new JSDOM(panelHtml, { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
   if (!dom.window.requestAnimationFrame) {
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
     dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
@@ -59,12 +63,13 @@ function panelWindow(t: import('node:test').TestContext) {
       pending.add(call);
       return call.finally(() => pending.delete(call));
     };
-    dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+    panelScript.runInContext(dom.getInternalVMContext());
   };
   return { dir, dom, mount };
 }
 
-async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+type Answer = (name: string, result: any, input: any) => any;
+async function setup(t: import('node:test').TestContext, answer: Answer = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
   // Node runs after hooks in registration order. Release test holds before panelWindow drains
   // the bridge, even when an assertion prevented the normal release or Cancel click.
   let releaseSnapshot: (() => void) | undefined;
@@ -1091,34 +1096,55 @@ test('description reads follow the Library and never show a reply from before Re
   const steps = ['R', 'F', 'E', 'S', 'P'];
   const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
   assert.equal(orders.length, 125);
+  let observe: Answer | undefined;
+  const { doc, button, nav, row, tick, holdSnapshot, type } = await setup(t, (name, result, input) => observe ? observe(name, result, input) : result);
+  const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
+  const onScreen = () => {
+    const pack = doc.querySelector('.detail h2')?.textContent;
+    return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
+  };
+  nav('library');
+  // Never reuse a reply label: one leaking across orders must fail, too.
+  let nextRead = 0;
   for (const order of orders) {
     await t.test(order, async t => {
-      let epoch = 0, ready = false;
-      const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
+      let epoch = 0;
+      let release: (() => void) | undefined;
+      const epochOf = new Map<number, number>(), waiting: Array<() => void> = [], broken: string[] = [];
       // Answering one read can immediately start the next. Stop intercepting before releasing.
-      const finishReads = () => { ready = false; for (const resume of waiting.splice(0)) resume(); };
-      t.after(finishReads);
-      let doc!: Document;
-      const onScreen = () => {
-        const pack = doc.querySelector('.detail h2')?.textContent;
-        return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
+      const finishReads = () => { observe = undefined; for (const resume of waiting.splice(0)) resume(); };
+      t.after(async () => {
+        release?.();
+        finishReads();
+        await settle();
+      });
+      // Refresh with no rows so the cache empties without starting a read.
+      // Showing matt again must start a real read just before the Refresh
+      // under test, as opening Library in a fresh window does.
+      const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
+      if (search.value) type(search, '');
+      row('matt').click();
+      type(search, 'no matching pack');
+      button('Refresh').click(); await settle();
+      let opening = 0;
+      observe = (name, result, input) => {
+        if (name === 'packdeck.read' && input.file === 'SKILL.md') opening++;
+        return result;
       };
-      const panel = await setup(t, (name, result, input) => {
-        if (!ready || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+      type(search, '');
+      assert.equal(opening, 1, 'a description read starts before Refresh');
+      assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+      assert.equal(search.value, '');
+      observe = (name, result, input) => {
+        if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
         if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
         if (!onScreen().has(`${input.pack}/${input.skill}`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
-        const n = epochOf.push(epoch) - 1;
+        const n = nextRead++;
+        epochOf.set(n, epoch);
         return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
-      });
-      doc = panel.doc;
-      const { button, nav, row, tick, holdSnapshot, type } = panel;
-      const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
-      nav('library');
-      row('matt').click();
-      ready = true;
+      };
       button('Refresh').click(); await settle();
       assert.equal(waiting.length, 1, 'a description read is in flight');
-      let release: (() => void) | undefined;
       for (const step of order) {
         if (step === 'R') waiting.shift()?.();
         if (step === 'F' && !button('Refresh').disabled) { release = holdSnapshot(); button('Refresh').click(); epoch++; }
@@ -1128,10 +1154,12 @@ test('description reads follow the Library and never show a reply from before Re
         await settle();
         for (const node of doc.querySelectorAll('.detail td .sub')) {
           const n = Number(node.textContent!.match(/^read-(\d+)$/)?.[1] ?? NaN);
-          if (epochOf[n] !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
+          if (epochOf.get(n) !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
         }
       }
-      release?.(); finishReads(); await settle();
+      release?.(); release = undefined;
+      finishReads();
+      await settle();
       assert.deepEqual(broken, []);
     });
   }
