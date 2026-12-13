@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -127,6 +127,12 @@ export function TopBar() {
           <ScanLineIcon /><span className="max-[1120px]:hidden">Scan skills</span>
         </Button>
         <IconButton label="Refresh" variant="ghost" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
+        {viewOn(state.data, "ask-packdeck") ? (
+          <Button variant={state.askDock && state.data?.askPanel !== "studio" ? "secondary" : "ghost"} size="sm" aria-label="Ask Packdeck" title="Ask Packdeck (Ctrl+J)"
+            aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
+            <MessageSquareIcon /><span className="max-[1120px]:hidden">Ask Packdeck</span>
+          </Button>
+        ) : null}
         {view !== "studio" && viewOn(state.data, "studio") ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />

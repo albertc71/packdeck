@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { request } from "./model"
@@ -142,6 +143,7 @@ export function Settings() {
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
   const typedName = state.data?.agentDraftSave === "typed-name"
   const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
+  const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -164,6 +166,12 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
+            <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in AI Studio.">
+              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place })) }}>
+                <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
+                <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
+              </NativeSelect>
+            </Setting>
             <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
               <Button variant="outline" size="sm" aria-label="Zoom out" disabled={busy || !window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
               <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={busy || !window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>

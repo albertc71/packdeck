@@ -11,7 +11,7 @@ import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
-import { Cap, Note, PanelSwitch } from "./parts"
+import { AgentStepDetail, Cap, Note, PanelSwitch } from "./parts"
 
 type Plugin = { manifest?: { reload: string }; logo?: string; id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
 type Operation = { op: string; id?: string; enabled?: boolean; key?: string; value?: string | null; [more: string]: unknown }
@@ -240,20 +240,9 @@ export function Plugins() {
                   <ol className="flex list-decimal flex-col gap-1 pl-4 text-xs">
                     {checked.steps.map(({ text, agent }, i) => <li key={i} className="[overflow-wrap:anywhere]">
                       {text}
-                      {agent && (agent.folders || agent.writeLogo && !agent.roots) ? (
-                        <div className="mt-2 flex flex-col gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <AgentImage name={agent.record.name} logo={agent.logo} className="size-7" />
-                            <PickLogo name={agent.record.name} disabled={state.busy} choose={(logo) => chooseLogo(agent.record.id, logo)} />
-                          </div>
-                          {agent.folders?.map(({ kind, path }) => <div key={path}>
-                            <b className="font-semibold">{kind}</b>
-                            <div className="font-mono text-[11px] text-muted-foreground">{path}</div>
-                          </div>)}
-                          {agent.folders ? <span className="text-muted-foreground">Skill switches move folders to quarantine. Reload: {agent.record.manifest?.reload}</span> : null}
-                          {agent.skills?.length ? <ul className="list-disc pl-4">{agent.skills.map((skill) => <li key={skill.folder} title={skill.folder}>{skill.name}</li>)}</ul> : null}
-                        </div>
-                      ) : null}
+                      {agent ? <AgentStepDetail agent={agent}>
+                        <PickLogo name={agent.record.name} disabled={state.busy} choose={(logo) => chooseLogo(agent.record.id, logo)} />
+                      </AgentStepDetail> : null}
                     </li>)}
                   </ol>
                   {checked.refusals.map((item) => (

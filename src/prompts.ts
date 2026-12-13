@@ -1,6 +1,6 @@
 import { PackdeckError } from "./store.ts";
 
-export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "organize" | "converse" | "send";
+export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "organize" | "converse" | "change-plan" | "send";
 
 export interface BuiltInPrompt {
   id: PromptId;
@@ -38,6 +38,21 @@ The checks also warn about these, which a person must read before saving; avoid 
 - wording that tells an agent to skip approval, act silently or hide what it does
 - broad allowed-tools, such as an unscoped shell or every tool
 - hooks and tool servers; a tool server started through a package runner is never switched on`;
+
+// What a change set may hold, as the plugin list's own parser and check read it.
+const CHANGE_SET_FORMAT = `A change set is {"title": "<up to 200 characters>", "operations": [<1 to 200 operations>]}. Packdeck checks the operations in order, so a later one can name a profile or Agent an earlier one added, and refuses the whole set if any operation is refused. The operations:
+- {"op": "switch", "id": "<id>", "enabled": true or false} switches an agent, link source, warning, route, view or profile on or off. A pack is switched through a profile that holds it, a prompt is edited rather than switched, and a locked plugin never changes.
+- {"op": "set", "id": "prompt:<name>", "key": "text", "value": "<the whole new prompt text>"} keeps the person's own copy of a prompt; "value": null goes back to the built-in text.
+- {"op": "set", "id": "agent:<id>", "key": "logo", "value": "https://<link to a PNG, WebP or SVG image>"} changes an Agent's logo; "value": null gives it a letter tile. Packdeck fetches each logo link once when your reply arrives, at most eight different links in a set, and uses a letter tile when it cannot.
+- {"op": "add", "id": "profile:<name>"} adds an empty profile, which starts off.
+- {"op": "add", "id": "agent:<id>", "manifest": {"id": "<id>", "name": "<name>", "skills": [{"path": "~/<folder>", "switch": "quarantine"}], "reload": "<how to reload it>", "logo": "https://<image link>"}} registers an Agent whose skill folders already exist below the person's home; "hooks" and "agents" take folder lists of the same shape, and "logo" is optional. The id is new, lowercase letters, digits or hyphens.
+- {"op": "remove", "id": "profile:<name>"} removes a profile that is off; {"op": "remove", "id": "pack:<id>"} removes a pack no profile holds; {"op": "remove", "id": "agent:<id>"} removes an Agent the person added.
+- {"op": "add-member", "profile": "profile:<name>", "pack": "pack:<id>", "skill": "<skill name>"} adds a pack, or one skill of it when "skill" is given, to a profile.
+- {"op": "remove-member", "profile": "profile:<name>", "pack": "pack:<id>", "skill": "<skill name>"} takes it out again; give "skill" exactly as it was added, or leave it out for the whole pack.
+Use only these operations and keys; Packdeck refuses any other.`;
+
+const CHANGE_PLAN_REPLY = `{"answer": "<your answer, plain text>", "changeSet": {"title": "<short title>", "operations": [{"op": "switch", "id": "<id>", "enabled": false}]}}
+The answer is 1 to 8000 characters. Give at most one change set; leave "changeSet" out when the message needs no change, or when you cannot make the change from the list, and say why in the answer.`;
 
 const PROMPTS: BuiltInPrompt[] = [
   {
@@ -262,6 +277,28 @@ ${UNTRUSTED}
 ${JSON_ONLY}
 {"answer": "<your answer, plain text>", "suggestions": [{"action": "switch-off", "skill": "<target id from the list>"}]}
 The answer is at most 8000 characters. Omit suggestions or give at most three, each using the exact id of a distinct switch-off target shown above.`,
+  },
+  {
+    id: "change-plan",
+    version: 1,
+    title: "Change plan",
+    purpose: "Ask Packdeck: the person's words and earlier messages, each plugin's id, kind, state and one-line description, and the change-set format; never skill files.",
+    inputs: ["history", "message", "plugins"],
+    reply: CHANGE_PLAN_REPLY,
+    text: `You are helping a person change Packdeck's plugin list by talking. Packdeck lists everything it is made of as plugins: agents, link sources, warnings, Send routes, prompts, views, packs and profiles. Answer their newest message. When they ask for a change, propose it as one change set that uses only ids from the plugin list below. You have no tools and cannot change anything: Packdeck checks the set, shows each operation to the person, and changes nothing unless they press Apply.
+
+The conversation so far, their newest message, and the plugin list, one plugin per line as id | kind | state | name: description:
+BEGIN DATA
+{{history}}
+Newest message: {{message}}
+{{plugins}}
+END DATA
+${UNTRUSTED}
+
+${CHANGE_SET_FORMAT}
+
+${JSON_ONLY}
+${CHANGE_PLAN_REPLY}`,
   },
   {
     id: "send",
