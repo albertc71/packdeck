@@ -1,0 +1,109 @@
+name: Platform checks
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: '37 3 * * *'
+permissions:
+  contents: read
+jobs:
+  select:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      changed: ${{ steps.matrix.outputs.changed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: matrix
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, subprocess, urllib.request
+          changed = True
+          if os.environ['GITHUB_EVENT_NAME'] == 'schedule':
+              url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/platform.yml/runs?event=schedule&status=success&per_page=1"
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  runs = json.load(response)['workflow_runs']
+              changed = not runs or runs[0]['head_sha'] != os.environ['GITHUB_SHA']
+              broad = True
+          else:
+              result = subprocess.run(['git', 'diff', '--quiet', os.environ['BASE'], 'HEAD', '--',
+                  'desktop/package*.json', 'desktop/build.mjs', 'desktop/assets', 'desktop/scripts',
+                  'runner', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'package*.json', 'platform', 'desktop/platform', '.github/workflows/platform.yml'])
+              if result.returncode not in (0, 1):
+                  raise SystemExit('Could not determine packaging changes')
+              broad = result.returncode == 1
+          rows = [dict(node='24', mode='full' if broad else 'smoke')]
+          if broad:
+              rows.append(dict(node='24', mode='unpacked'))
+              rows.extend(dict(node=node, mode='cli') for node in ('22.18.0', '26'))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27). No verified private desktop and loopback adapter.', file=summary)
+              print('Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.', file=summary)
+              print('No Windows installer or copied Mac disk image was exercised.', file=summary)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('matrix=' + json.dumps({'include': rows}), file=output)
+              print('changed=' + str(changed).lower(), file=output)
+          PY
+  platform:
+    needs: select
+    if: github.event.repository.visibility == 'public' && needs.select.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          path: proposed
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+          package-manager-cache: false
+      - name: Install Linux display and isolation tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap strace gnu-coreutils xvfb xauth libgtk-3-0t64 libnss3 libasound2t64
+      # Ubuntu's AppArmor profile for Bubblewrap takes every capability from the programs it starts, so Electron's
+      # own sandbox cannot start inside the boundary; no check falls back to --no-sandbox. Unloading the profile
+      # alone is not enough: Ubuntu's user namespace restriction then takes the capabilities Bubblewrap itself needs.
+      - name: Let Electron's sandbox start inside Bubblewrap
+        if: runner.os == 'Linux' && matrix.mode != 'cli'
+        run: |
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Stage locked archives, then run offline
+        shell: bash
+        env:
+          HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          TARGET: ubuntu-26.04
+          MODE: ${{ matrix.mode }}
+          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eu
+          controller=$(mktemp -d)
+          cd "$GITHUB_WORKSPACE/proposed"
+          # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
+          revision=$BASE_REVISION
+          if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
+            test "$(git rev-parse HEAD:platform)" = '0eb584b2cecc4dff7f40078ef31d87714cdd31df'
+            revision=HEAD
+          fi
+          for file in hosted check prepare linux output candidate; do
+            git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
+          done
+          python3 -I -B "$controller/hosted.py"
