@@ -8,6 +8,7 @@ import type { PrivateFiles } from "./accounts.ts";
 import { AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, safePathLabel, shareSkillFiles, visible, withoutLocalPaths } from "./draft-requests.ts";
 import { renderPrompt, type PromptCopies } from "./prompts.ts";
 import { parseReplyText } from "./replies.ts";
+import type { ChangeSet } from "./plugins.ts";
 import { PackdeckError } from "./store.ts";
 import type { HarnessId } from "./types.ts";
 
@@ -21,6 +22,18 @@ export interface ConversationMessage {
   request?: { sha256: string; promptVersion: number };
   route?: string;
   suggestions?: ConverseSuggestion[];
+  // For an Ask Packdeck answer: the reply exactly as it arrived, and the change set it held, if any.
+  reply?: string;
+  plan?: PlanRecord;
+}
+
+// A change set an answer held. checked is what the plugin list's check said when the reply arrived; Apply checks the
+// set again against what the person was shown. history names the History entry Apply made, for Undo.
+export interface PlanRecord {
+  set: ChangeSet;
+  checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean };
+  decision?: "applied" | "discarded" | "undone" | "unconfirmed";
+  history?: string;
 }
 
 export type ConverseTarget = { id: string; name: string; key: string; harness: HarnessId; location?: string };
@@ -35,6 +48,8 @@ export interface Conversation {
   updatedAt: number;
   // How many of the first messages the person told it to forget: they stay on screen but leave every later request.
   leftOut?: number;
+  // "plan" for a conversation Ask Packdeck started; Ask's own conversations have no kind. Each keeps to its own panel.
+  kind?: "plan";
   messages: ConversationMessage[];
 }
 
@@ -88,8 +103,8 @@ async function allConversations(files: PrivateFiles, signal?: AbortSignal): Prom
   return (await files.read(undefined, signal)).map(({ text }) => parsed(text)).filter((item): item is Conversation => item !== null);
 }
 
-export async function listConversations(files: PrivateFiles, signal?: AbortSignal): Promise<Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt"> & { messages: number }>> {
-  return (await allConversations(files, signal)).map(({ id, title, createdAt, updatedAt, messages }) => ({ id, title, createdAt, updatedAt, messages: messages.length })).sort((a, b) => b.updatedAt - a.updatedAt);
+export async function listConversations(files: PrivateFiles, signal?: AbortSignal): Promise<Array<Pick<Conversation, "id" | "title" | "createdAt" | "updatedAt" | "kind"> & { messages: number }>> {
+  return (await allConversations(files, signal)).map(({ id, title, createdAt, updatedAt, kind, messages }) => ({ id, title, createdAt, updatedAt, ...(kind ? { kind } : {}), messages: messages.length })).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function conversationRouteUses(files: PrivateFiles): Promise<Array<{ route: string; at: number }>> {
@@ -113,7 +128,7 @@ export function forgetConversation(files: PrivateFiles, id: string): Promise<{ f
   return files.locked(undefined, async () => {
     const found = await readConversation(files, id);
     if (!found) throw new PackdeckError("no such conversation");
-    await write(files, { ...found, leftOut: found.messages.length });
+    await saveConversation(files, { ...found, leftOut: found.messages.length });
     return { forgotten: true };
   });
 }
@@ -127,7 +142,7 @@ export function deleteConversation(files: PrivateFiles, id: string): Promise<{ d
   });
 }
 
-function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSignal): Promise<void> {
+export function saveConversation(files: PrivateFiles, conversation: Conversation, signal?: AbortSignal): Promise<void> {
   const routeUses: RouteTimes = {};
   for (const route of ASK_ROUTES) {
     for (const message of conversation.messages) {
@@ -136,8 +151,8 @@ function write(files: PrivateFiles, conversation: Conversation, signal?: AbortSi
   }
   // Put bounded routing metadata and its transcript in the same atomic write, so Delete removes both together.
   const header = `{"routeUses":${JSON.stringify(routeUses)},`.padEnd(ROUTE_HEADER_BYTES - 1);
-  const { v, id, title, createdAt, updatedAt, leftOut, messages } = conversation;
-  return files.write(fileName(id), `${header}\n${JSON.stringify({ v, id, title, createdAt, updatedAt, leftOut, messages }).slice(1)}`, signal);
+  const { v, id, title, createdAt, updatedAt, leftOut, kind, messages } = conversation;
+  return files.write(fileName(id), `${header}\n${JSON.stringify({ v, id, title, createdAt, updatedAt, leftOut, kind, messages }).slice(1)}`, signal);
 }
 
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
@@ -149,6 +164,7 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   if (id === null) await files.read([], signal);
   const kept = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !kept) throw new AskRequestChanged("no such conversation; open another conversation or start a new one");
+  if (kept?.kind === "plan") throw new AskRequestChanged("this conversation belongs to Ask Packdeck; open it there or start a new one");
   const available = kept ? kept.messages.slice(kept.leftOut ?? 0) : [];
   const earlier = available.slice(-CONVERSATION_LIMITS.keptMessages);
   const clean = (value: string) => {
@@ -224,13 +240,14 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
   const now = Date.now();
   let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
+  if (found?.kind === "plan") throw new PackdeckError("this conversation belongs to Ask Packdeck");
   if (!found) {
     await requireConversationSpace(files, signal);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
   }
   const messages = [...found.messages, { role: "you" as const, at: now, text: question.trim() }, { role: "ai" as const, at: now, text: answer.text, request: { sha256: sent.sha256, promptVersion: sent.promptVersion }, ...(sent.route ? { route: sent.route } : {}), ...(answer.suggestions.length ? { suggestions: answer.suggestions } : {}) }];
   const next: Conversation = { ...found, updatedAt: now, messages };
-  await write(files, next, signal);
+  await saveConversation(files, next, signal);
   return next;
 }
 
@@ -244,14 +261,14 @@ export async function decideSuggestion<T>(files: PrivateFiles, input: { conversa
   const record = (choice: NonNullable<ConverseSuggestion["decision"]>): Conversation => ({ ...found, messages: found.messages.map((m) => m === message ? { ...m, suggestions: m.suggestions?.map((s) => s === target ? { ...s, decision: choice } : s) } : m) });
   const conversation = record(decision);
   if (decision === "keep") {
-    await write(files, conversation);
+    await saveConversation(files, conversation);
     return { conversation };
   }
   const apply = prepare(target);
   // The settings file and transcript cannot commit together. Record the choice before changing settings so an
   // interrupted or unrecorded outcome never puts the same action back on the screen as a new choice.
   const started = record("unconfirmed");
-  await write(files, started);
+  await saveConversation(files, started);
   let applied: T;
   try {
     applied = apply();
@@ -259,7 +276,7 @@ export async function decideSuggestion<T>(files: PrivateFiles, input: { conversa
     return { conversation: started, warning: `Packdeck could not confirm the switch. Check the skill in Skills. ${error instanceof Error ? error.message : String(error)}` };
   }
   try {
-    await write(files, conversation);
+    await saveConversation(files, conversation);
     return { conversation, applied };
   } catch {
     return { conversation, applied, warning: "Packdeck switched the skill off but could not record the result in this conversation." };

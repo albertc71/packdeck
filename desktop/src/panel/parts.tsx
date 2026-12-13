@@ -1,6 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
+import { AgentImage } from "@/components/harness-icons"
 import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -12,6 +13,27 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { agentList, count, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
+
+// What the plugin list's check found for an Agent step: its picture, each folder it reads, how to reload it and the
+// skills found there. Both change cards show it, so Apply never binds folders or skills the person did not see.
+export type AgentStep = { record: { name: string; manifest?: { reload: string } }; roots?: string[]; logo?: string; writeLogo?: boolean; folders?: { kind: string; path: string }[]; skills?: Array<{ name: string; folder: string }> }
+export function AgentStepDetail({ agent, children }: { agent: AgentStep; children?: React.ReactNode }) {
+  if (!agent.folders && !(agent.writeLogo && !agent.roots)) return null
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <AgentImage name={agent.record.name} logo={agent.logo} className="size-7" />
+        {children}
+      </div>
+      {agent.folders?.map(({ kind, path }) => <div key={path}>
+        <b className="font-semibold">{kind}</b>
+        <div className="font-mono text-[11px] text-muted-foreground">{path}</div>
+      </div>)}
+      {agent.folders ? <span className="text-muted-foreground">Skill switches move folders to quarantine. Reload: {agent.record.manifest?.reload}</span> : null}
+      {agent.skills?.length ? <ul className="list-disc pl-4">{agent.skills.map((skill) => <li key={skill.folder} title={skill.folder}>{skill.name}</li>)}</ul> : null}
+    </div>
+  )
+}
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {

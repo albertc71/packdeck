@@ -82,9 +82,11 @@ export function checkedLogo(value?: string | null): string | undefined {
   return decoded?.split(";", 1)[0] === value.split(";", 1)[0] ? decoded : undefined;
 }
 
-export async function fetchLogo(link: string, network?: NetworkOptions): Promise<string | null> {
+// The caller's signal, such as a cancelled Send's, ends the fetch at once, as the 10 s limit does.
+export async function fetchLogo(link: string, network?: NetworkOptions, signal?: AbortSignal): Promise<string | null> {
+  const limit = AbortSignal.timeout(10000);
   try {
-    return image((await fetchPublic(link, network, { maxBytes: LOGO_LIMIT, signal: AbortSignal.timeout(10000) })).bytes) ?? null;
+    return image((await fetchPublic(link, network, { maxBytes: LOGO_LIMIT, signal: signal ? AbortSignal.any([signal, limit]) : limit })).bytes) ?? null;
   } catch { return null; }
 }
 

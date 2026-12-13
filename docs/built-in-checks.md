@@ -115,6 +115,7 @@ It also records whether each kind runs code. An import draft counts the kinds Sa
 - revise
 - organize library
 - ask
+- change plan, the request of Ask Packdeck
 - security review
 - compatibility review
 - mix

@@ -199,7 +199,8 @@ Its window has:
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
 - Quick Profile Pills;
-- a command palette for finding skills, packs, profiles and actions with Ctrl+K.
+- a command palette for finding skills, packs, profiles and actions with Ctrl+K;
+- [Ask Packdeck](#ask-packdeck), opened with Ctrl+J or the top bar's Ask Packdeck button, docked beside every view or, with Settings' **Talk panel** set to **Thread in AI Studio**, as a thread there.
 
 Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
 
@@ -220,7 +221,7 @@ Before removing a pack:
 
 ### AI Studio
 
-AI Studio includes [Ask](#ask), a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer) for reviewing duplicates, drift and suggested tags. From the Inspector, [Improve and Fork](#improve-fork-and-the-library-organizer) start a copy without changing the original.
+AI Studio includes [Ask](#ask), a private conversation, [Ask Packdeck](#ask-packdeck) when Settings puts it there, and the [Library Organizer](#improve-fork-and-the-library-organizer) for reviewing duplicates, drift and suggested tags. From the Inspector, [Improve and Fork](#improve-fork-and-the-library-organizer) start a copy without changing the original.
 
 These actions start draft threads:
 
@@ -598,10 +599,19 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
 | AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | AI Studio's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Ask Packdeck's request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 
 ### Ask
 
 Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, unless you untick it, a list of your skills (each name, tags and a short description, with paths and credentials screened out); a Send or a pasted reply keeps the question and the answer on this computer until you press Delete conversation, in a folder only your account can open, beside the sign-ins in Packdeck's accounts folder and never in the library. If that folder is a link or other accounts can open it, Ask reads, writes and deletes nothing and says why. Forget history keeps the thread but leaves what was said so far out of every later request. **Attach a skill** includes readable text files from one selected skill for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck requires a fresh preview. Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. Ask does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes; **Keep as is** dismisses the suggestion. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
+
+### Ask Packdeck
+
+Ask Packdeck changes the [plugin list](#plugins) by talking. Ctrl+J (Command+J on macOS) or the top bar's **Ask Packdeck** button opens it docked beside every view, and closes it again; in a window 1100 px wide or less it floats over the right of the view instead; with Settings' **Talk panel** set to **Thread in AI Studio**, it opens as a thread in AI Studio instead. Its conversations are kept with Ask's, in the same private folder, and each lists only its own.
+
+Each message is a request you read whole before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format; it holds no skill file, and local paths are screened out and possible credentials refused as in Ask. The reply is an answer in plain text and at most one change set, within 64 KB; any other reply is refused and nothing is kept.
+
+The change set shows on a change card under the answer: each step of the plugin list's check, with an Agent's folders and the skills found there, and the raw reply folded. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside; a refused set names the reason for each refused operation, offers no Apply and changes nothing. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History. Packdeck makes one call with no tools, so the AI never changes anything itself: only your press does. A set may add or remove an [Agent](docs/plugins.md#adding-an-agent) too. Packdeck fetches a logo link in a reply once, when the reply arrives, with the same checks as the Plugins view, and keeps the image with the answer; the card shows it, and a link it could not fetch shows as a letter tile. Later checks and Apply use that kept image and never reach the link again.
 
 ### Improve, Fork and the Library Organizer
 
