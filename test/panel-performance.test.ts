@@ -1172,7 +1172,9 @@ test("a seven-agent folder reserves space for every switch and the shared warnin
     const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
       : results.querySelector("table")!.style.getPropertyValue("--skill-height");
     const before = height();
-    assert.ok(parseFloat(before) >= (grid ? 200 : 120));
+    // A warning icon widens four of the seven switches, so the list's 177px agent column needs six 24px lines of them
+    // with 4px between, inside the row's 18px of padding.
+    assert.ok(parseFloat(before) >= (grid ? 200 : 6 * 24 + 5 * 4 + 18));
     chooseFilter(doc, "Filter by source", "local");
     assert.ok(!shared.isConnected);
     assert.equal(height(), before);
