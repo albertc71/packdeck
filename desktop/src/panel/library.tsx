@@ -13,12 +13,11 @@ import { agentList, count, grokOnly, inProfile, installedPackInfo, packSearchHay
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
-import { LIBRARY_AGENTS } from "./skill-switches"
 
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
   const hasOverride = React.useCallback((pack: string, skill: Skill) =>
-    LIBRARY_AGENTS.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath)), [enabled])
+    enabled.agents.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath)), [enabled])
   const counts = React.useMemo(() => ({
     github: packs.filter((p) => p.commit).length,
     installed: packs.filter((p) => p.id.startsWith("installed:")).length,
@@ -176,12 +175,12 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const inside = inProfile(target, p.id, s.name)
                 const taken = !inside && memberNames.has(s.name)
                 const library = !p.id.startsWith("installed:")
-                const offFor = library ? LIBRARY_AGENTS.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath)) : []
+                const offFor = library ? enabled.agents.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath)) : []
                 const kept = library ? enabled.kept(p.id, s.name) : []
                 const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
                 const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
                 const isOn = enabled(p.id, s.name, undefined, s.relativePath)
-                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, LIBRARY_AGENTS, !isOn) : []
+                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
                   ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
                   grokSettings === "off-external" ? "Grok's own settings, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in Grok's settings, which switching it on here takes out" : "",
