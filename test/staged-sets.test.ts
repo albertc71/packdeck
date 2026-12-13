@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +21,7 @@ const cli = path.join(here, "..", "src", "cli.ts");
 const DAILY_SET = { title: "Daily with tdd, no Grok Build Send", operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }, { op: "switch", id: "route:grok", enabled: false }] };
 
 // Scratch Packdeck and agent homes that the real command line and the engine share, a library pack and a profile.
+// The engine's network asks nothing of the computer's: every lookup is recorded in looked and fails.
 function scratch(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -30,7 +31,8 @@ function scratch(t: import("node:test").TestContext) {
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
   assert.equal(run("add", path.join(here, "fixtures", "matt")).status, 0);
   assert.equal(run("profile", "create", "Daily").status, 0);
-  const engine = engineFromEnv(env);
+  const looked: string[] = [];
+  const engine = engineFromEnv(env, { lookup: async (host) => { looked.push(host); throw new Error("no network in tests"); } });
   const write = (name: string, value: unknown) => {
     const file = path.join(root, "work", name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -52,7 +54,7 @@ function scratch(t: import("node:test").TestContext) {
     return out;
   };
   const panel = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => any>;
-  return { root, home, env, run, engine, write, hashes, panel };
+  return { root, home, env, run, engine, write, hashes, panel, looked };
 }
 
 const plugin = (engine: ReturnType<typeof engineFromEnv>, id: string) => engine.plugins.list().find((item) => item.id === id);
@@ -130,18 +132,20 @@ test("only the app's Apply applies a staged set: no command, no call without the
   // Apply needs the digest of the check that was shown.
   await assert.rejects(async () => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply" }), /Apply needs the digest of the check that was shown/);
   // No plugins command reaches a staged set by its id.
-  for (const args of [["plugins", "apply", id], ["plugins", "on", id], ["plugins", "stage", id]]) assert.notEqual(run(...args).status, 0, args.join(" "));
+  for (const args of [["plugins", "apply", id], ["plugins", "on", id], ["plugins", "off", id], ["plugins", "stage", id]]) assert.notEqual(run(...args).status, 0, args.join(" "));
   assert.deepEqual(hashes(), before);
   assert.equal(readStaged(home, id).decision, undefined);
 
-  // The list changed after the card's check: Apply refuses, nothing changes, and the set waits again.
-  engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  // The Daily profile changed after the card's check: Apply with the digest the card showed refuses, nothing changes,
+  // and the set waits again.
+  engine.addToProfile("Daily", "matt", "grill-with-docs");
   const changed = hashes();
-  await assert.rejects(async () => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: "0".repeat(64) }), /differs from what was shown, so nothing changed/);
+  assert.notEqual(panel["packdeck.plugins.staged.check"]({ id }).digest, shown.digest);
+  await assert.rejects(async () => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: shown.digest }), /differs from what was shown, so nothing changed/);
   assert.deepEqual(hashes(), changed);
   assert.equal(readStaged(home, id).decision, undefined);
-  engine.plugins.undo();
-  assert.deepEqual(hashes(), before);
+  engine.removeFromProfile("Daily", "matt", "grill-with-docs");
+  assert.deepEqual(members(home), []);
 
   // The app's Apply, with the check it showed.
   const applied = panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: panel["packdeck.plugins.staged.check"]({ id }).digest });
@@ -213,4 +217,57 @@ test("a staged set expires a day after it was staged, and at most twenty wait at
   assert.ok(stage(at).id);
   // A file larger than the card shows is refused.
   assert.throws(() => stageSet(home, { name: "big.json", file: "x".repeat(STAGED_LIMITS.fileBytes + 1), set: parseChangeSet(DAILY_SET), checked }, at), /a staged change set file is at most 64 KB/);
+});
+
+test("stage refuses an oversized file or a full card before it reads the set or fetches a logo, and Apply without the person mark before the write lock", async (t) => {
+  const { home, engine, looked } = scratch(t);
+  const logo = { operations: [{ op: "set", id: "agent:helper", key: "logo", value: "https://logos.example/helper.png" }] };
+  const big = JSON.stringify(logo) + " ".repeat(STAGED_LIMITS.fileBytes);
+  await assert.rejects(engine.stagedSets.stage({ name: "big.json", text: big }), { message: "a staged change set file is at most 64 KB" });
+  await assert.rejects(engine.stagedSets.stage({ name: "big.json", text: "not json" + " ".repeat(STAGED_LIMITS.fileBytes) }), { message: "a staged change set file is at most 64 KB" });
+  const checked = engine.plugins.check(DAILY_SET);
+  for (let i = 0; i < STAGED_LIMITS.waiting; i++) stageSet(home, { name: "set.json", file: "{}", set: parseChangeSet(DAILY_SET), checked });
+  await assert.rejects(engine.stagedSets.stage({ name: "logo.json", text: JSON.stringify(logo) }), { message: /^20 staged sets already wait in Packdeck.s Plugins view/ });
+  assert.deepEqual(looked, [], "no logo link was looked up");
+  assert.equal(listStaged(home).length, STAGED_LIMITS.waiting);
+  // The person mark is asked for before the staged set is even looked up, so a call without it takes no lock.
+  assert.throws(() => engine.stagedSets.decide({ id: "00000000-0000-4000-8000-000000000000", decision: "apply", digest: "0".repeat(64) }), { message: "a staged set is applied only by the person's Apply in Packdeck's Plugins view" });
+  assert.equal(fs.existsSync(path.join(home, "write.lock")), false);
+});
+
+test("a staged record is read only from a plain file whose every field is as Packdeck writes it", (t) => {
+  const { root, home, engine } = scratch(t);
+  const at = Date.parse("2026-12-01T09:00:00Z");
+  const good = stageSet(home, { name: "set.json", file: "{}", set: parseChangeSet(DAILY_SET), checked: engine.plugins.check(DAILY_SET) }, at);
+  const plant = (changes: Record<string, unknown>) => {
+    const id = crypto.randomUUID();
+    fs.writeFileSync(path.join(stagedDir(home), `${id}.json`), JSON.stringify({ ...good, id, ...changes }));
+    return id;
+  };
+  const planted = [
+    plant({ decision: "applied", decidedAt: "soon", history: "h" }),
+    plant({ decision: "applied" }),
+    plant({ decidedAt: "2026-12-01T10:00:00Z" }),
+    plant({ decision: "applied", decidedAt: "2026-12-01T10:00:00Z", history: 7 }),
+    plant({ checked: { ok: true } }),
+    plant({ checked: { ...good.checked, steps: [{ text: "x" }] } }),
+    plant({ checked: { ...good.checked, refusals: [{ n: "1", text: "x" }] } }),
+    plant({ checked: { ...good.checked, note: 3 } }),
+  ];
+  assert.equal(planted.length, 8);
+  // A record outside the folder, reached through a link, and a folder named like a record.
+  const outside = path.join(root, "outside.json");
+  const linked = crypto.randomUUID();
+  fs.writeFileSync(outside, JSON.stringify({ ...good, id: linked }));
+  fs.symlinkSync(outside, path.join(stagedDir(home), `${linked}.json`));
+  const folder = path.join(stagedDir(home), `${crypto.randomUUID()}.json`);
+  fs.mkdirSync(folder);
+  assert.deepEqual(listStaged(home, at).map((item) => item.id), [good.id]);
+  for (const id of [...planted, linked]) assert.throws(() => readStaged(home, id, at), /no such staged set/);
+
+  // Past every lifetime the unreadable records go, while the link, what it points to and the folder stay untouched.
+  assert.deepEqual(listStaged(home, Date.now() + 2 * STAGED_LIMITS.lifetimeMs), []);
+  assert.deepEqual(fs.readdirSync(stagedDir(home)).sort(), [`${linked}.json`, path.basename(folder)].sort());
+  assert.equal(JSON.parse(fs.readFileSync(outside, "utf8")).id, linked);
+  assert.ok(fs.statSync(folder).isDirectory());
 });

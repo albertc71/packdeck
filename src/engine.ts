@@ -69,7 +69,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
-import { closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
+import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
@@ -1852,6 +1852,7 @@ export function openEngine(options: EngineOptions) {
     // hold it for the whole step, so two presses never apply one set twice.
     stagedSets: {
       async stage(file: { name: string; text: string }) {
+        assertStageRoom(options.home, file.text);
         let value: unknown;
         try { value = JSON.parse(file.text); }
         catch { throw new PackdeckError("the change set file is not valid JSON"); }
@@ -1866,6 +1867,7 @@ export function openEngine(options: EngineOptions) {
         return checkChangeSet(readStaged(options.home, input.id).set, loadPlugins(options.home).plugins, pluginLibrary());
       },
       decide(input: { id: string; decision: "apply" | "discard"; digest?: string; person?: boolean }) {
+        assertPersonApply(input);
         if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
         return locked(() => decideStaged(options.home, input, (set) => {
           try { return applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest); }

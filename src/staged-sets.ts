@@ -45,12 +45,27 @@ function recordPath(home: string, id: unknown): string {
   return path.join(stagedDir(home), `${id}.json`);
 }
 
+const isTime = (value: unknown): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value));
+
+// The kept check as checkedRecord writes it, so the card can draw it.
+function isChecked(value: unknown): value is StagedSet["checked"] {
+  if (!value || typeof value !== "object") return false;
+  const checked = value as Partial<StagedSet["checked"]>;
+  return typeof checked.ok === "boolean" && typeof checked.touchesSettings === "boolean"
+    && Array.isArray(checked.steps) && checked.steps.every((step) => typeof step === "string")
+    && Array.isArray(checked.refusals) && checked.refusals.every((item) => !!item && typeof item === "object" && Number.isInteger(item.n) && typeof item.text === "string")
+    && (checked.note === undefined || typeof checked.note === "string");
+}
+
 function asRecord(value: unknown): StagedSet | null {
   if (!value || typeof value !== "object") return null;
   const item = value as Partial<StagedSet>;
-  if (item.v !== 1 || typeof item.id !== "string" || !ID.test(item.id) || typeof item.at !== "string" || Number.isNaN(Date.parse(item.at))) return null;
-  if (item.agentMade !== true || typeof item.name !== "string" || typeof item.file !== "string" || !item.checked || typeof item.checked !== "object") return null;
+  if (item.v !== 1 || typeof item.id !== "string" || !ID.test(item.id) || !isTime(item.at)) return null;
+  if (item.agentMade !== true || typeof item.name !== "string" || typeof item.file !== "string" || !isChecked(item.checked)) return null;
   if (item.decision !== undefined && !["applied", "undone", "unconfirmed"].includes(item.decision)) return null;
+  // A decided record has its time, which its lifetime counts from; an applied one names its History entry.
+  if (item.decision !== undefined ? !isTime(item.decidedAt) : item.decidedAt !== undefined) return null;
+  if (item.history !== undefined && typeof item.history !== "string") return null;
   try {
     // The set is read through the list's own parser, so a hand-edited record cannot hold what a staged file could not.
     return { ...(item as StagedSet), set: parseChangeSet(item.set) };
@@ -69,7 +84,8 @@ function save(home: string, record: StagedSet): void {
 }
 
 // Every staged set still in its lifetime, newest first. Expired records, and files this version cannot read once they
-// are as old, are removed here, so an expired set is never shown or applied.
+// are as old, are removed here, so an expired set is never shown or applied. Only plain files count: a link or a
+// folder in the staged sets' folder is neither read, followed nor removed.
 export function listStaged(home: string, now = Date.now()): StagedSet[] {
   let names: string[];
   try { names = fs.readdirSync(stagedDir(home)); }
@@ -81,9 +97,11 @@ export function listStaged(home: string, now = Date.now()): StagedSet[] {
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
     const file = path.join(stagedDir(home), name);
+    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!entry?.isFile()) continue;
     let record: StagedSet | null = null;
     try { record = asRecord(JSON.parse(fs.readFileSync(file, "utf8"))); } catch { /* read as unreadable below */ }
-    const changed = record ? lastChange(record) : fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? now;
+    const changed = record ? lastChange(record) : entry.mtimeMs;
     if (now - changed > STAGED_LIMITS.lifetimeMs) {
       fs.rmSync(file, { force: true });
       continue;
@@ -100,13 +118,24 @@ export function readStaged(home: string, id: unknown, now = Date.now()): StagedS
   return found;
 }
 
+// Refuses a file over the size limit, or a stage beyond the waiting limit, before the file is read as a set or any
+// logo link in it is fetched; stageSet asks again just before it saves.
+export function assertStageRoom(home: string, file: string, now = Date.now()): void {
+  if (Buffer.byteLength(file, "utf8") > STAGED_LIMITS.fileBytes) throw new PackdeckError(`a staged change set file is at most ${STAGED_LIMITS.fileBytes / 1024} KB`);
+  const waiting = listStaged(home, now).filter((record) => record.decision === undefined).length;
+  if (waiting >= STAGED_LIMITS.waiting) throw new PackdeckError(`${waiting} staged sets already wait in Packdeck's Plugins view; the person applies or discards one there before another is staged`);
+}
+
+// Only the app's Apply carries the person mark; anything else is refused before Packdeck takes its write lock.
+export function assertPersonApply(input: { decision: unknown; person?: unknown }): void {
+  if (input.decision === "apply" && input.person !== true) throw new PackdeckError("a staged set is applied only by the person's Apply in Packdeck's Plugins view");
+}
+
 // Keeps a set whose check passed. A refused set keeps nothing, so the agent reads the refusal and stages a fixed file.
 export function stageSet(home: string, input: { name: string; file: string; set: ChangeSet; checked: Checked }, now = Date.now()): StagedSet {
   const { name, file, set, checked } = input;
-  if (Buffer.byteLength(file, "utf8") > STAGED_LIMITS.fileBytes) throw new PackdeckError(`a staged change set file is at most ${STAGED_LIMITS.fileBytes / 1024} KB`);
+  assertStageRoom(home, file, now);
   if (!checked.ok) throw new PackdeckError(`the set is refused, so nothing was staged: ${checked.refusals.map((item) => `${item.n ? `operation ${item.n}: ` : ""}${item.text}`).join("; ")}`);
-  const waiting = listStaged(home, now).filter((record) => record.decision === undefined).length;
-  if (waiting >= STAGED_LIMITS.waiting) throw new PackdeckError(`${waiting} staged sets already wait in Packdeck's Plugins view; the person applies or discards one there before another is staged`);
   const record: StagedSet = { v: 1, id: randomUUID(), at: new Date(now).toISOString(), agentMade: true, name: path.basename(name), file, set, checked: checkedRecord(checked) };
   save(home, record);
   return record;
@@ -123,7 +152,7 @@ export function decideStaged(home: string, input: { id: unknown; decision: unkno
     fs.rmSync(recordPath(home, found.id), { force: true });
     return {};
   }
-  if (input.person !== true) throw new PackdeckError("a staged set is applied only by the person's Apply in Packdeck's Plugins view");
+  assertPersonApply(input);
   const started: StagedSet = { ...found, decision: "unconfirmed", decidedAt: new Date(now).toISOString() };
   save(home, started);
   let applied: Applied;
