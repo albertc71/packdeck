@@ -34,6 +34,10 @@ Each Send that is applied is recorded on the draft under `sends`, in the same wr
 
 A pasted reply adds no record.
 
+## Watching a reply as it is written
+
+In the desktop app, a Send shows the reply as the route writes it, as plain text, and the AI's thinking when the route sends it (Claude Code does). Settings, AI Studio, Live reply chooses where: under its request in the thread (the default), or in a Live tab in the sidebar. This is for watching only: the reply that is checked, kept and applied is the one the route returns when it finishes, and nothing leaves your computer that did not before. A Send that is cancelled or stops before the route finished its reply keeps the text written so far on its thread, marked as a partial reply never checked. A complete reply that fails the checks is kept as refused, with the reason, as before. The `packdeck send` command prints no live text.
+
 ## Connecting accounts
 
 ### Codex
@@ -95,10 +99,10 @@ For Claude Code, Packdeck runs the `claude` program on your computer once per Se
 It runs this with the request on standard input, in a new empty folder it removes afterwards, with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`:
 
 ```text
-claude -p --output-format json --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence --model <model> --system-prompt <Send prompt>
+claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence --model <model> --system-prompt <Send prompt>
 ```
 
-So the model has no tools; your Claude Code settings, hooks, tool servers, `CLAUDE.md` files and Packdeck's profile plugins do not load; and no session is saved.
+So the model has no tools; your Claude Code settings, hooks, tool servers, `CLAUDE.md` files and Packdeck's profile plugins do not load; and no session is saved. The stream-json output lets the desktop app show the reply as it is written; only the final result line is the reply that is checked.
 
 ### Variables Packdeck removes
 
@@ -113,7 +117,7 @@ So a Send never answers on an API key, a cloud provider or another home's sign-i
 
 The route is ready only when both hold:
 
-1. `claude --help` lists every flag a Send passes, such as `--tools`.
+1. `claude --help` lists every flag a Send passes, such as `--tools` and `--include-partial-messages`.
 2. `claude --setting-sources "" --strict-mcp-config auth status --json` ends without error and reports a Claude plan sign-in with Anthropic named as the provider.
 
 Asked that way, the sign-in check does not load your settings either, so an API key helper or cloud provider set there cannot make it answer for a sign-in the Send would not use.

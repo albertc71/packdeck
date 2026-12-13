@@ -145,6 +145,37 @@ test("a Codex Send posts exactly the shown request with the Send prompt, no tool
   }]);
 });
 
+// Intent: PACK-163, the reply shows while it is written: each text delta the stream sends reaches onText in order.
+test("a Codex Send passes each text delta of its stream on in order, and the checked reply is the same text", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /backend-api/codex/responses": stream("codex-mix-reply.sse") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "codex");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const seen: Array<[string, string]> = [];
+  await engine.send(mix.id, { agent: "codex", sha256: shown.sha256!, text: "Only testing skills", onText: (text, kind) => seen.push([kind, text]) });
+  assert.ok(seen.length > 1, "the reply arrives in more than one piece");
+  assert.ok(seen.every(([kind]) => kind === "reply"));
+  assert.equal(seen.map(([, text]) => text).join(""), '{"selection":["S1"],"name":"Testing mix"}');
+});
+
+test("a Grok Send passes each text delta of its stream on in order, and the checked reply is the same text", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({ "POST /v1/responses": stream("grok-mix-reply.sse") });
+  t.after(provider.close);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome, endpoints: provider.endpoints });
+  connected(accountsHome, homes.packdeck, "grok");
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const seen: Array<[string, string]> = [];
+  await engine.send(mix.id, { agent: "grok", sha256: shown.sha256!, text: "Only testing skills", model: "grok-4.6", onText: (text, kind) => seen.push([kind, text]) });
+  assert.ok(seen.length > 1, "the reply arrives in more than one piece");
+  assert.ok(seen.every(([kind]) => kind === "reply"), "Grok sends no thinking");
+  assert.equal(seen.map(([, text]) => text).join(""), '{"selection": ["S1"]}');
+});
+
 test("a Grok Send posts to the xAI Responses call with the Send prompt as its system message and an output cap", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const provider = await providerStandIn({ "POST /v1/responses": stream("grok-mix-reply.sse") });

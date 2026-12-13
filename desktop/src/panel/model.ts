@@ -62,6 +62,7 @@ export type Snapshot = {
   withdrawBeforeRemoval?: "on" | "off"
   // Where Ask Packdeck opens: docked beside every view, the default, or as a thread in AI Studio.
   askPanel?: "dock" | "studio"
+  liveReply?: "thread" | "tab"
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
   grokSkillsOff?: Array<{ name: string; packdeck: boolean }>

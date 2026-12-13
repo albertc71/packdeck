@@ -13,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PackdeckError } from "./store.ts";
+import type { OnText } from "./types.ts";
 import { renameRetrying } from "./accounts.ts";
 
 export interface AgyProgram {
@@ -411,6 +412,7 @@ export interface AntigravitySpec {
   maxOutputBytes: number;
   signal: AbortSignal;
   beforeCall?: (signal: AbortSignal) => void | Promise<void>;
+  onText?: OnText;
 }
 
 export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
@@ -479,6 +481,10 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
             return;
           }
           text += update.content.text;
+          spec.onText?.(update.content.text, "reply");
+        }
+        if (update.sessionUpdate === "agent_thought_chunk" && isRecord(update.content) && update.content.type === "text" && typeof update.content.text === "string") {
+          spec.onText?.(update.content.text, "thinking");
         }
       },
       { lineChars, totalChars: lineChars * SEND_LINES, refuse: fail, stop: stop.signal },

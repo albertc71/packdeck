@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/sidebar"
 
 import { count, OPEN_DRAFT, shortStep } from "./model"
+import { draftSending } from "./live-reply"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap } from "./parts"
 
@@ -26,6 +27,7 @@ const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
+  const running = draftSending(state)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
@@ -34,6 +36,7 @@ export function PanelSidebar() {
     ["skills", "Skills", LibraryIcon, totalSkills],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
+    ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, running.length || ""] as [View, string, React.ComponentType, number | ""]] : []),
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
@@ -67,12 +70,15 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    onClick={() => actions.go(id)}
+                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>
+                    {id === "studio" && state.data?.liveReply !== "tab" && running.length ? <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">Sending</span> : null}
                     <span className="count ml-auto text-xs font-normal tabular-nums group-data-[collapsible=icon]:hidden">{n}</span>
                   </SidebarMenuButton>
+                  {/* The icon rail has no room beside the icon, so the mark sits over the button's corner. */}
+                  {id === "studio" && state.data?.liveReply !== "tab" && running.length ? <i role="img" aria-label="Sending" className="pointer-events-none absolute top-0.5 right-0.5 hidden size-2 rounded-full bg-primary group-data-[collapsible=icon]:block" /> : null}
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>
@@ -105,6 +111,7 @@ export function TopBar() {
     profiles: "Profiles",
     skills: "Skills",
     studio: "AI Studio",
+    live: "Live",
     settings: "Settings",
     plugins: "Plugins",
   }[view]
@@ -112,6 +119,7 @@ export function TopBar() {
     profiles: "Turn on multiple profiles to combine their skills.",
     skills: `${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`,
     studio: "Build skills, review packs or mix profiles.",
+    live: "Replies as the AI writes them",
     settings: "Manage agents, connections and preferences.",
     plugins: "Everything in Packdeck, on or off, changed in sets you can undo.",
   }[view]
