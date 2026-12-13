@@ -213,7 +213,7 @@ packdeck plugins history
 packdeck plugins undo
 ```
 
-For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. `stage` keeps a set that passes the check for the desktop app's Apply, as [Staged sets](#staged-sets) describes, and exits with 1 when it is refused. Change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. `stage` keeps a set that passes the check for the desktop app's Apply, as [Staged sets](#staged-sets) describes, and exits with 1 when it is refused; the file it stages holds at most 64 KB. Other change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
 
 ## What this does not change
 
