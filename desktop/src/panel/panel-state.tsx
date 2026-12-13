@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, HARNESS_LABELS, packTitle, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, packTitle, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -146,15 +146,11 @@ function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionReq
   return JSON.stringify([pack, skill, relativePath, studioKey])
 }
 
-const PROFILE_AGENTS: Array<[string, string]> = [
-  ["agent:claude", "Claude Code"],
-  ["agent:codex", "Codex"],
-  ["agent:grok", "Grok Build"],
-]
-
-export function profileSwitchLabel(name: string, nextEnabled: boolean, data: Snapshot | null) {
+function profileSwitchLabel(name: string, nextEnabled: boolean, data: Snapshot | null) {
   const off = new Set(data?.pluginsOff ?? [])
-  const agents = PROFILE_AGENTS.filter(([id]) => !off.has(id)).map(([, label]) => label)
+  const agents = HARNESSES
+    .filter((h) => h.profile !== "none" && h.profile !== "installed-settings" && !off.has(`agent:${h.id}`))
+    .map((h) => h.display)
   const list = agents.length > 1 ? `${agents.slice(0, -1).join(", ")} and ${agents.at(-1)}` : agents[0] ?? ""
   return `Switching ${name} ${nextEnabled ? "on" : "off"}${list ? ` for ${list}` : ""}`
 }
@@ -163,10 +159,15 @@ function usePanelState() {
   const [state, setState] = React.useState(initial)
   // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
   const installedSearch = React.useRef("")
+  const readSeq = React.useRef(0)
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
-  const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => ({ ...s, ...(typeof patch === "function" ? patch(s) : patch) }))), [])
+  const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => {
+    const next = typeof patch === "function" ? patch(s) : patch
+    if ("reader" in next && next.reader === null && s.reader !== null) readSeq.current++
+    return { ...s, ...next }
+  })), [])
   // keep changes state without flushSync, which React refuses inside a layout effect; the change is drawn before paint.
   const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
@@ -174,9 +175,9 @@ function usePanelState() {
   // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel keeps at
   // most one SKILL.md read in flight, only for the current pack's rows (or filtered skills in All Skills), and starts
   // none while a foreground request runs, so background reads never queue ahead of what a person asked for; leaving
-  // Refresh, Scan and Add can change a pack's files: Refresh and Scan forget descriptions when they start, and Add
-  // forgets them once it succeeds, before its new snapshot is applied. A reply to a read started before that is
-  // dropped. A failed read shows nothing.
+  // a pack or changing filters replaces the waiting list, so earlier reads stop. Refresh, Scan and Add can change a
+  // pack's files: Refresh and Scan forget descriptions when they start, and Add forgets them once it succeeds, before
+  // its new snapshot is applied. A reply to a read started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).
   const descriptions = React.useRef(new Map<string, string>())
   const listeners = React.useRef(new Map<string, Set<() => void>>())
@@ -230,7 +231,6 @@ function usePanelState() {
   // control that replaced it (the same data-focus-key).
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
   const readerTrigger = React.useRef<typeof focus.current>(null)
-  const readSeq = React.useRef(0)
   const writeEpoch = React.useRef(0)
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
@@ -247,9 +247,6 @@ function usePanelState() {
       done.notice = result.notice
       if (result.reload.length) done.reload = result.reload
       done.data = await request("packdeck.snapshot")
-      const selected = ({ id }: { id: string }) => id === state.installedHarness
-      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
-      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -259,9 +256,14 @@ function usePanelState() {
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
-      set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
+      set((s) => {
+        const selected = ({ id }: { id: string }) => id === s.installedHarness
+        const removed = s.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+        const resetHarness = done.data && (removed || done.data.pluginsOff?.includes(`agent:${s.installedHarness}`))
+        return { ...done, ...(resetHarness ? { installedHarness: "all" } : {}), notice: joinNotices(done.notice, s.notice) }
+      })
     }
-  }, [set, state.data, state.installedHarness])
+  }, [set, state.data])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // if a write starts meanwhile, writeEpoch drops the stale refresh.
@@ -457,7 +459,7 @@ function usePanelState() {
     toggleInstalled: (pack: string, path: string, nextEnabled: boolean, harness?: HarnessId | "all") => {
       const match = installed.find((item) => item.packId === pack && item.relativePath === path)
       const what = match?.name ?? path
-      const forAgent = harness && harness !== "all" ? ` for ${HARNESS_LABELS[harness]}` : ""
+      const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
       void run(
         () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
         `Switching ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
@@ -693,7 +695,7 @@ function usePanelState() {
         set({ copyFailed: { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode } })
         throw error
       }
-    }),
+    }, mode === "fork" ? `Forking ${skill}` : `Improving ${skill} with AI`),
     cancelSend: (id: string) => {
       const sending = state.sending[id]
       if (!sending) return

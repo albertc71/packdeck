@@ -156,6 +156,14 @@ export function Settings() {
     void window.packdeckZoom?.set(action).then((factor) => setZoom(factor))
   }
   const zoomPct = Math.round(zoom * 100)
+  const fingerprintSeq = React.useRef(0)
+  const [fingerprintBusy, setFingerprintBusy] = React.useState(false)
+  React.useEffect(() => {
+    if (!busy) return
+    fingerprintSeq.current++
+    setFingerprintBusy(false)
+  }, [busy])
+  React.useEffect(() => () => { fingerprintSeq.current++ }, [])
   const restore = React.useRef<HTMLElement>(null)
   React.useLayoutEffect(() => {
     if (state.confirmRestore) restore.current?.scrollIntoView?.({ block: "nearest" })
@@ -167,7 +175,7 @@ export function Settings() {
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in AI Studio.">
-              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place })) }}>
+              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place }), "Saving setting") }}>
                 <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
                 <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
               </NativeSelect>
@@ -264,17 +272,34 @@ export function Settings() {
               <Button
                 variant="outline"
                 size="sm"
-                aria-label={state.fingerprints ? "Hide skill fingerprints" : "Inspect skill fingerprints"}
+                aria-label={state.fingerprints || fingerprintBusy ? "Hide skill fingerprints" : "Inspect skill fingerprints"}
                 data-focus-key="fingerprints"
+                disabled={!(state.fingerprints || fingerprintBusy) && busy}
                 onClick={() => {
-                  if (state.fingerprints) { set({ fingerprints: null }); return }
+                  if (state.fingerprints || fingerprintBusy) {
+                    fingerprintSeq.current++
+                    setFingerprintBusy(false)
+                    set({ fingerprints: null })
+                    return
+                  }
+                  if (busy) return
+                  const seq = ++fingerprintSeq.current
+                  setFingerprintBusy(true)
                   void request("packdeck.fingerprint").then(
-                    (fingerprints) => set({ fingerprints }),
-                    (error) => set({ error: message(error) }),
+                    (fingerprints) => {
+                      if (fingerprintSeq.current !== seq) return
+                      setFingerprintBusy(false)
+                      set({ fingerprints })
+                    },
+                    (error) => {
+                      if (fingerprintSeq.current !== seq) return
+                      setFingerprintBusy(false)
+                      set({ error: message(error) })
+                    },
                   )
                 }}
               >
-                {state.fingerprints ? "Hide" : "Inspect"}
+                {state.fingerprints || fingerprintBusy ? "Hide" : "Inspect"}
               </Button>
             </Setting>
             {state.fingerprints ? (

@@ -27,12 +27,12 @@ export function Ask() {
   React.useEffect(() => { if (!sending) void refreshAsk() }, [refreshAsk])
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
 
-  const open = (id: string | null) => void run(async () => updateAsk({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", attachment: "", pasted: "" }))
+  const open = (id: string | null) => void run(async () => updateAsk({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", attachment: "", pasted: "" }), "Opening conversation")
   const input = { conversation: current?.id ?? null, text, library, attachment: attachment || undefined }
   const show = () => void run(async () => {
     updateAsk({ shown: null, pasted: "" })
     updateAsk({ shown: await request("packdeck.ask.request", input) })
-  })
+  }, "Preparing question request")
   const copy = async () => {
     try { await navigator.clipboard.writeText(asked!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -45,17 +45,17 @@ export function Ask() {
       throw new Error(result.message)
     }
     await actions.keepAsk(result)
-  })
+  }, "Saving AI reply")
   // Forget leaves the history out of later requests and keeps the thread; the request on screen was built with that
   // history, so it is dropped and shown again. Delete removes the thread.
-  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshAsk() })
-  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk(); await actions.refreshSendHistory() })
+  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshAsk() }, "Forgetting conversation history")
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" }); await refreshAsk(); await actions.refreshSendHistory() }, "Deleting conversation")
 
   const choose = (conversation: string, message: number, suggestion: string, decision: "switch-off" | "keep") => void run(async () => {
     const result = await request("packdeck.ask.suggestion", { conversation, message, suggestion, decision })
     updateAsk({ current: result.conversation, shown: null, pasted: "" })
     return { effects: [...(result.applied?.effects ?? []), ...[result.warning, result.applied?.cleanupWarning].filter(Boolean)] }
-  })
+  }, decision === "switch-off" ? "Applying skill suggestion" : "Keeping skill on")
 
   return (
     <section aria-label="Ask" className="flex flex-col gap-3">
