@@ -252,6 +252,8 @@ export interface PackdeckSettings {
   // Whether a change set refuses to remove a pack whose yes for hooks or tool servers still stands. "on", the default,
   // is not written; "off" lets Apply take the yes back as it removes the pack.
   withdrawBeforeRemoval?: "off" | "on";
+  // Where Ask Packdeck opens: "dock", the default, is not written; "studio" opens it as a thread in AI Studio.
+  askPanel?: "dock" | "studio";
 }
 
 export function loadSettings(home: string): PackdeckSettings {
@@ -265,6 +267,7 @@ export function loadSettings(home: string): PackdeckSettings {
     ...(customSkillRoots?.length ? { customSkillRoots } : {}),
     agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
+    askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
   };
 }
 
@@ -275,6 +278,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
     ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
+    ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
 }
