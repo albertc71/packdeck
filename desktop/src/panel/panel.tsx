@@ -2,23 +2,133 @@
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
+import { SearchIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
+import { Input } from "@/components/ui/input"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
-import { CommandPalette } from "./command-palette"
+import type { PaletteResultsProps } from "./command-palette"
 import { request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel, shownView } from "./panel-state"
+import { PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
-import { Reader } from "./reader"
-import { Settings } from "./settings"
 import { PanelSidebar, TopBar } from "./shell"
-import { Studio } from "./ai-studio"
 import { Skills } from "./skills"
+
+declare const INLINE_PANEL: boolean
+
+// React 19 can delay revealing a suspended screen even after its module has loaded.
+// A screen whose file cannot load says so and applies `failed`, so nothing stays open unseen.
+function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P>>, failed: Partial<PanelState> = {}, Pending?: React.ComponentType) {
+  let loaded: React.ComponentType<P> | undefined
+  async function get() {
+    loaded ??= await load()
+    return loaded
+  }
+  // The classic script already contains every screen. Its callers can open a form and use it in the same event.
+  if (INLINE_PANEL) void get()
+  return function Screen({ open = true, ...props }: { open?: boolean } & P) {
+    const { set } = usePanel()
+    const [Component, setComponent] = React.useState(() => loaded)
+    React.useEffect(() => {
+      if (open && !Component) get().then(
+        (screen) => setComponent(() => screen),
+        () => set({ ...failed, error: "Packdeck could not load this screen. Restart Packdeck and try again." }),
+      )
+    }, [open, Component, set])
+    if (Component) return <Component {...(props as unknown as P)} />
+    return open && Pending ? <Pending /> : null
+  }
+}
+
+// The reader's dialog answers Escape itself once loaded. Until then this does, unless a newer dialog took the key.
+function ReaderPending() {
+  const { actions } = usePanel()
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) actions.closeReader() }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [actions])
+  return null
+}
+
+const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
+const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
+const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
+// Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
+const PaletteResults = React.memo(onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false }))
+
+// The dialog and its input are part of the first script, so the keys typed while the results load stay in the palette.
+function PaletteDialog() {
+  const { set } = usePanel()
+  const [query, setQuery] = React.useState("")
+  const [activeIndex, setActiveIndex] = React.useState(0)
+  const [active, setActive] = React.useState<string>()
+  const keys = React.useRef<PaletteResultsProps["keys"]["current"]>(null)
+  const resultsId = React.useId()
+
+  return (
+    <Dialog open onOpenChange={(open) => set({ paletteOpen: open })}>
+      <DialogContent
+        showCloseButton={false}
+        aria-label="Command palette"
+        className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"
+      >
+        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <div className="flex items-center gap-2 border-b px-3 py-2.5">
+          <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
+          <Input
+            autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={resultsId}
+            aria-activedescendant={active}
+            aria-label="Command palette search"
+            placeholder="Search skills, packs, profiles or actions…"
+            className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setActiveIndex(0) }}
+            onKeyDown={(e) => keys.current?.(e)}
+          />
+          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
+        </div>
+        <PaletteResults id={resultsId} query={query} activeIndex={activeIndex} setActiveIndex={setActiveIndex} keys={keys} onActive={setActive} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function CommandPalette() {
+  const { state, set } = usePanel()
+  const on = viewOn(state.data, "command-palette")
+
+  React.useEffect(() => {
+    if (!on) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
+        const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
+        if (search) {
+          event.preventDefault()
+          search.focus()
+          search.select()
+        }
+      }
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault()
+        set((s) => ({ paletteOpen: !s.paletteOpen }))
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
+
+  return state.paletteOpen && on ? <PaletteDialog /> : null
+}
 
 // A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
 const NARROW = "(max-width: 900px)"
@@ -106,7 +216,7 @@ function Panel() {
             <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
           ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "plugins" ? <Plugins /> : <Settings />}
         </main>
-        <Reader />
+        <Reader open={!!state.reader} />
         <CommandPalette />
         {state.confirmOff ? <ConfirmOff /> : null}
         <ZoomHud />
