@@ -297,6 +297,17 @@ async function idle(page: Page): Promise<void> {
   await page.waitForFunction(() => document.querySelector("#app")?.getAttribute("aria-busy") === "false");
 }
 
+// A theme or window-width change fades colours and slides the sidebar's width, so a picture taken before those
+// transitions end shows the view half-drawn. Two frames pass first, so the change's transitions have started and are
+// listed. Only transitions are awaited: a spinner's endless rotation never finishes.
+async function settled(page: Page): Promise<void> {
+  await idle(page);
+  await page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.all(document.getAnimations().filter((animation) => animation instanceof CSSTransition).map((animation) => animation.finished.catch(() => undefined)));
+  });
+}
+
 async function errorText(page: Page): Promise<string> {
   await idle(page);
   return (await page.locator("#messages .error").innerText()).trim();
@@ -2041,6 +2052,7 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
       for (const width of [1040, 760]) {
         await page.emulateMedia({ colorScheme: theme });
         await page.setViewportSize({ width, height: 760 });
+        await settled(page);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} ${theme} ${width} does not scroll sideways`);
         await shot(page, `${name}-${theme}-${width}`);
       }
