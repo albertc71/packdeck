@@ -1,3 +1,4 @@
+import { savedCopyEnabled } from "../../../src/copy-switches.ts"
 import type { HarnessId, Pack, Skill, Snapshot } from "./model"
 import { HARNESSES } from "../../../src/harness-registry.ts"
 
@@ -75,6 +76,7 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
 export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<string, Pack>): SwitchIndex {
   const active = LIBRARY_AGENTS.filter((id) => !data?.pluginsOff?.includes(`agent:${id}`))
+  const copiesOff = new Set(data?.packs?.flatMap((p) => (p.disabledOnSave ?? []).map((name) => identity(p.id, name))))
   const installed = new Map<string, Map<string, boolean>>()
   for (const item of data?.installed ?? []) {
     if (!item.packId.startsWith("installed:")) continue
@@ -109,7 +111,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
   // An installed folder the snapshot no longer lists shows off while a switch for all its agents is saved off.
   const installedOff = new Map<string, Array<string | undefined>>()
   for (const item of data?.switches ?? []) {
-    if (item.enabled) continue
+    if (item.enabled || copiesOff.has(identity(item.packId, item.name))) continue
     const library = !item.packId.startsWith("installed:")
     const key = identity(item.packId, item.name)
     const holder = { packId: item.packId, name: item.name, ...(item.relativePath ? { path: item.relativePath } : {}) }
@@ -168,6 +170,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
+    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : active).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
     if (pack.startsWith("installed:"))
@@ -186,6 +189,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     ).map(({ packId, name, agents }) => ({ packId, pack: packs?.get(packId), name, agents }))
 
   const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean, skip?: (packId: string, path: string) => boolean) => {
+    if (copiesOff.has(identity(pack, name))) return []
     const matched = copies.get(identity(pack, name)) ?? []
     const folders = new Set(matched.length ? matched.map(folderOf) : [name])
     // A library Grok switch the engine holds writes nothing switched off, and switched on takes out only Packdeck's entry.

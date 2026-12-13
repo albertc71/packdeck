@@ -7,6 +7,7 @@ export interface SkillRecord {
   directory: string;
   rootId?: string;
   relativePath?: string;
+  studioKey?: string;
   folderName?: string;
   isSymlink?: boolean;
   symlinkTarget?: string;
@@ -17,6 +18,8 @@ export interface SkillRecord {
 export interface PackRecord {
   manifestHome?: string;
   id: string;
+  // Repository-relative source selected by the import, before individual skill choices.
+  sourceSubpath?: string;
   source: string;
   author: string;
   commit: string | null;
@@ -25,10 +28,12 @@ export interface PackRecord {
   skills: SkillRecord[];
   installedPluginNames: string[];
   libraryOnly?: boolean;
+  // These skills default to off; their switches govern publication rather than editing harness overrides.
+  disabledOnSave?: string[];
   // Set only by scanInstalled, for skills registered where they already are on this computer. Packdeck alone
   // writes pack.json, so a source cannot claim it.
   origin?: "installed";
-  // Set only when a build draft is confirmed: the pack's files were written by an AI from Packdeck's build prompt.
+  // Attribution kept when a build, Improve or Fork draft is saved.
   builtWithAi?: {
     kind: "skill" | "plugin";
     agents: AgentId[];
@@ -39,6 +44,15 @@ export interface PackRecord {
     built: string;
     // The person's own agent wrote the files through the packdeck command, and a person saved them.
     agentMade?: boolean;
+    // One entry per Send whose reply the saved files came from: the route, the model and the digests of the request
+    // and the reply.
+    aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>;
+    // For a pasted Revise reply that wrote the saved copy, Packdeck knows the reviewed request, not the route.
+    requestSha256?: string;
+    // True when the saved files match the local copy Packdeck prepared before any AI changes.
+    localCopy?: boolean;
+    // Set when the pack is a copy of another skill that Improve or Fork started from.
+    improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" };
   };
   version?: string;
   provenance?: string;

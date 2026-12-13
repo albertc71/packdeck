@@ -5,5 +5,5 @@
 export function startsProgram(name: string, input: unknown): boolean {
   if (name === "packdeck.routes" || name === "packdeck.draft.import") return true;
   const agent = (input as { agent?: unknown } | null | undefined)?.agent;
-  return name === "packdeck.send" && agent === "claude";
+  return (name === "packdeck.send" || name === "packdeck.ask.send" || name === "packdeck.organize.send") && agent === "claude";
 }
