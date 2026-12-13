@@ -1963,8 +1963,8 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
 });
 
-// Intent: PACK-311 review, Ask Sends share state.sending under non-draft keys and must not appear as broken Draft rows
-// in the Live tab or show draft Sending indicators on AI Studio.
+// Intent: Ask Sends share state.sending under non-draft keys and must not appear as broken Draft rows in the Live tab
+// or show draft Sending indicators on AI Studio.
 test('a running Ask Send stays out of the Live tab and draft Sending indicators', async t => {
   const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
   nav('settings');
