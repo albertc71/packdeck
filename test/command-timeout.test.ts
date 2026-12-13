@@ -13,6 +13,7 @@ import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
+import { standInPath, watcherTools } from "./agent-env.ts";
 
 const windows = process.platform === "win32";
 
@@ -47,17 +48,17 @@ function slowCodex(
   } else {
     fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\n${program}${mode === "waits" ? "" : " </dev/null >/dev/null 2>&1 &"}\n`, { mode: 0o755 });
   }
-  const system = windows ? [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")] : ["/usr/bin", "/bin"];
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
   if (windows) {
     // Windows environments usually spell it Path, ahead of a PATH a caller adds. Node gives a child PATH, which
     // sorts first, so a codex.exe on Path, standing in for an installed Codex, must not be the one that runs.
     const installed = path.join(root, "installed");
     fs.mkdirSync(installed);
-    fs.copyFileSync(path.join(system[0], "whoami.exe"), path.join(installed, "codex.exe"));
+    fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(installed, "codex.exe"));
     env.Path = installed;
   }
-  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex, PACKDECK_COMMAND_TIMEOUT_MS: String(timeLimit) });
+  const search = standInPath(tools, ...watcherTools);
+  Object.assign(env, { PATH: search, NoDefaultCurrentDirectoryInExePath: "1", CODEX_HOME: homes.codex, PACKDECK_COMMAND_TIMEOUT_MS: String(timeLimit) });
   return { env, homes, settings };
 }
 
@@ -527,7 +528,6 @@ fs.cpSync(path.join(${JSON.stringify(homes.packdeck)}, "generated", "marketplace
 fs.writeFileSync(path.join(root, "codex.ready"), "");
 setTimeout(() => {}, 60000);
 `);
-  for (const file of fs.readdirSync(tools)) fs.rmSync(path.join(tools, file));
   if (windows) fs.writeFileSync(path.join(tools, "codex.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
   else fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
