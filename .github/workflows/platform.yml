@@ -75,6 +75,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap strace gnu-coreutils xvfb xauth libgtk-3-0t64 libnss3 libasound2t64
+      - name: Install private display and session bus test tools
+        if: runner.os == 'Linux' && matrix.mode != 'cli'
+        run: sudo apt-get install -y --no-install-recommends mount iproute2 gvfs
       # Ubuntu's AppArmor profile for Bubblewrap takes every capability from the programs it starts, so Electron's
       # own sandbox cannot start inside the boundary; no check falls back to --no-sandbox. Unloading the profile
       # alone is not enough: Ubuntu's user namespace restriction then takes the capabilities Bubblewrap itself needs.
@@ -99,11 +102,18 @@ jobs:
           cd "$GITHUB_WORKSPACE/proposed"
           # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
+          bootstrap=0eb584b2cecc4dff7f40078ef31d87714cdd31df
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = '0eb584b2cecc4dff7f40078ef31d87714cdd31df'
+            test "$(git rev-parse HEAD:platform)" = "$bootstrap"
             revision=HEAD
           fi
           for file in hosted check prepare linux output candidate; do
             git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
           done
+          # While the original controller is the base, supply only the new desktop tools and summary labels.
+          # No proposed Python runs outside the sandbox.
+          if [ "$MODE" != cli ] && [ "$(git rev-parse "$revision:platform")" = "$bootstrap" ]; then
+            printf '\nTOOLS.extend(["mount", "ss"])\n' >> "$controller/linux.py"
+            printf '\nREASONS.update(["source-only", "windows-or-mac"])\n' >> "$controller/output.py"
+          fi
           python3 -I -B "$controller/hosted.py"
