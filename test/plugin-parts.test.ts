@@ -20,6 +20,7 @@ import { loadProfiles, loadState, saveState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
+import { standInPath, useStandInPath } from "./agent-env.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -3048,20 +3049,14 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
-  // A stand-in agy first on PATH, so the real one is never reached either way. Elsewhere it leaves a marker if it is
-  // started; Packdeck starts only .com and .exe programs on Windows, so there it is a copy of a system program whose
-  // answer is not Packdeck's refusal.
+  // On Windows the launcher requires an executable, so the stand-in answers differently from Packdeck's refusal.
+  // On POSIX the script also leaves a marker if it starts.
   const bin = path.join(root, "bin");
   const marker = path.join(root, "agy-ran");
   fs.mkdirSync(bin);
   if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(bin, "agy.exe"));
   else fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
-  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  const saved = process.env[key];
-  process.env[key] = `${bin}${path.delimiter}${saved ?? ""}`;
-  t.after(() => {
-    process.env[key] = saved;
-  });
+  useStandInPath(t, bin);
   const result = commandRunner({ ...process.env, PACKDECK_GEMINI_HOME: homes.gemini }, homes).run("agy", ["plugin", "install", path.join(root, "plugin")]);
   assert.equal(fs.existsSync(marker), false, "agy was not started");
   assert.equal(result.code, 1);
@@ -6809,28 +6804,28 @@ test("codex plugin add runs in the Codex home whose settings were written, thoug
   for (const folder of [first, second]) fs.mkdirSync(folder);
   fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
   fs.symlinkSync(first, homes.codex, "junction");
-  // Stand-ins for the agents on a PATH of their own, so no installed agent or real agent home is used: codex writes
-  // the CODEX_HOME it was started with; claude and agy do nothing.
+  // Only Codex needs a child process. A claude.cmd would not contain Claude lookup on Windows:
+  // the launcher takes .cmd only for Codex and would keep looking for a Claude executable.
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const marker = path.join(root, "codex-home.txt");
   if (process.platform === "win32") {
     fs.writeFileSync(path.join(tools, "codex.cmd"), `@echo %CODEX_HOME%>"${marker}"\r\n`);
-    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, `${agent}.cmd`), "@exit /b 0\r\n");
   } else {
-    fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\nprintf %s "$CODEX_HOME" > '${marker}'\n`, { mode: 0o755 });
-    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, agent), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(tools, "codex"), '#!/bin/sh\nprintf %s "$CODEX_HOME" > "$HOME/codex-home.txt"\n', { mode: 0o755 });
   }
-  const system = process.platform === "win32" ? [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")] : ["/usr/bin", "/bin"];
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH" && !key.toUpperCase().startsWith("PACKDECK_")));
-  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex });
+  Object.assign(env, { HOME: root, USERPROFILE: root, PATH: standInPath(tools), NoDefaultCurrentDirectoryInExePath: "1", CODEX_HOME: homes.codex });
+  const codex = commandRunner(env, homes);
   let moved = false;
   const engine = openEngine({
     home: homes.packdeck,
     homes,
     allowRoots: [root],
     registerWithCli: true,
-    runner: commandRunner(env, homes),
+    runner: {
+      run: (agent, args, home) => agent === "codex" ? codex.run(agent, args, home) : success,
+    },
     beforeWrite: (file) => {
       // Codex's settings are written by now; its home's link is pointed at another folder before codex runs.
       if (moved || path.basename(file) !== "config.json") return;
