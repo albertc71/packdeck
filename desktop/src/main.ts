@@ -54,7 +54,8 @@ function saveZoomFactor(zoomFactor: number): void {
 let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
-const local = localViews(app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner"));
+const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
+const local = localViews(runner);
 
 // A window opened from the macOS Finder or a Linux menu gets a minimal PATH,
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
@@ -82,7 +83,7 @@ const workerEnv = new Promise<NodeJS.ProcessEnv>((resolve) => {
 
 const requests = createRequests({
   env: workerEnv,
-  fork: (env, pathReady) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), pathReady ? ["--path-ready"] : [], { serviceName: "Packdeck engine", env }) as EngineProcess,
+  fork: (env, pathReady) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), pathReady ? [runner, "--path-ready"] : [runner], { serviceName: "Packdeck engine", env }) as EngineProcess,
   quit: () => app.quit(),
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
 });
