@@ -462,13 +462,14 @@ function usePanelState() {
     },
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
-    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute) => {
+    // With code, a route plugin chose the backend and model; the engine takes its destination in place of the agent.
+    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
       const { send, stopPolling } = beginSend(id, route)
       const done: Partial<State> = {}
       let checked = false
       try {
         const { text, fix, revise, review } = message.ask ?? {}
-        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
+        await request("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
         done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
         checked = true
       } catch (error) {
