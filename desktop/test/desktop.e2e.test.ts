@@ -837,12 +837,12 @@ test("keys typed while the palette's results load stay in the palette, and Escap
   assert.equal(await page.locator(".inspector-drawer").count(), 1, "Escape closed only the palette");
 
   await page.keyboard.press("Control+k");
-  await page.keyboard.type("By Harness");
+  await page.keyboard.type("By agent");
   assert.equal(await page.getByRole("listbox", { name: "Command palette results" }).count(), 0, "the results were still loading");
-  assert.equal(await search.inputValue(), "By Harness");
+  assert.equal(await search.inputValue(), "By agent");
   await page.waitForFunction(() => "release_palette" in window);
   await releaseChunk(page, "palette");
-  await page.getByRole("option", { name: /Switch to By Harness/ }).waitFor();
+  await page.getByRole("option", { name: /Switch to By agent/ }).waitFor();
   await page.keyboard.press("Enter");
   await page.locator(".command-palette").waitFor({ state: "detached" });
 });
@@ -1679,7 +1679,7 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   }
   const app = await launch(root, env);
   const { page } = app;
-  await click(page, "Scan installed agent skills");
+  await click(page, "Refresh");
   await tab(page, "Installed");
   await idle(page);
   await page.setViewportSize({ width: 720, height: 700 });
