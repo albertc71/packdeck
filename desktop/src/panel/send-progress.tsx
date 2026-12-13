@@ -1,0 +1,39 @@
+// What a Send shows while it runs and in its menu; shared by AI Studio's request card and the Library Organizer.
+import * as React from "react"
+
+import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
+
+import type { Sending } from "./panel-state"
+import type { MenuRoute } from "./send-rule"
+
+// A Send menu row's state: ready routes name their model, and the last one used says so; the rest say why they
+// cannot be picked.
+export function menuState(r: MenuRoute): string {
+  if (r.status === "off") return "Off: see AI connections in Settings"
+  if (r.status === "not offered") return "Not offered for this request"
+  return [r.last ? "Ready, used last" : "Ready", r.model ?? `${r.label} chooses the model`].join(" · ")
+}
+
+const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
+  starting: "Checking the route and sign-in",
+  waiting: "Request sent, waiting for the reply",
+  checking: "Checking the reply as a pasted one would be",
+}
+
+// A running Send: where it went, the model, how long it has run and the stage the engine reports.
+export function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
+  const [now, setNow] = React.useState(Date.now())
+  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
+  const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
+  return (
+    <div role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
+      <Spinner className="size-4" />
+      <span className="min-w-0 flex-1">
+        <b className="font-semibold">{`Sending to ${sending.label}`}</b>
+        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
+      </span>
+      <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
+    </div>
+  )
+}
