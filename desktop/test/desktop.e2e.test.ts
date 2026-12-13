@@ -653,7 +653,7 @@ journey("the window loads only the panel's own files and refuses navigation", { 
 
 // GTK's start-up loads GIO's gvfs module, which signs in to the session bus and waits for its answer with no time limit.
 // A stopped session bus holds a launch there with the same signs as launches of these tests that never opened their
-// debugging port, whose error named nothing they waited on.
+// debugging port.
 const gvfsModule = ["/usr/lib/gio/modules", "/usr/lib64/gio/modules", "/usr/lib/x86_64-linux-gnu/gio/modules", "/usr/lib/aarch64-linux-gnu/gio/modules"]
   .some((folder) => fs.existsSync(path.join(folder, "libgvfsdbus.so")));
 test("a launch that stalls before its debugging port opens names what Electron's main thread waits on", { skip: process.platform !== "linux" ? "the report reads Linux's /proc" : !gvfsModule && "needs GIO's gvfs module, whose session bus sign-in the test stalls", timeout: 120_000 }, async (t) => {
@@ -672,7 +672,8 @@ test("a launch that stalls before its debugging port opens names what Electron's
   t.diagnostic(stalled.message);
   const lines = stalled.message.split("\n");
   assert.match(lines[0], /^Desktop app did not open its debugging port within \d+\.\d s$/);
-  assert.ok(lines.some((line) => line.startsWith("- Its main thread waits in poll with no time limit on descriptor ") && line.includes(`, a Unix socket connected to ${address}`)), "the report names the stand-in bus as the main thread's wait");
+  // glibc's poll() is the poll system call on x86-64 and ppoll on arm64, which has no poll call.
+  assert.ok(lines.some((line) => /^- Its main thread waits in p?poll with no time limit on descriptor \d+, /.test(line) && line.includes(`, a Unix socket connected to ${address}`)), "the report names the stand-in bus as the main thread's wait");
   assert.ok(lines.some((line) => /^- Its child processes: .*\bzygote\b/.test(line)), "the report lists the zygotes Electron had started");
   assert.ok(lines.includes(`- The session bus at ${address} did not answer a sign-in within 2 s`), "the report says the bus did not answer");
   // Once the bus closes, GTK's start-up goes on and the app opens: the wait the report named was what held it.

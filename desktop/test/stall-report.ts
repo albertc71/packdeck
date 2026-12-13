@@ -1,6 +1,6 @@
-// What a desktop app that never opened its debugging port is waiting on, for the error a desktop test throws: such
-// launches left only "did not open its debugging port" behind. The report reads Linux's /proc, where a test may read the
-// threads and memory of the Electron it started, and is empty on other systems.
+// What a desktop app that never opened its debugging port is waiting on, for the error a desktop test throws. The report
+// reads Linux's /proc, where a test may read the threads and memory of the Electron it started, and is empty on other
+// systems.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
