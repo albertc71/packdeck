@@ -32,13 +32,18 @@ export type InstalledSkill = {
 }
 export type CustomSkillRoot = { id: string; path: string }
 
-export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
-// builtWithAi is set only when Packdeck saved a build draft: an AI wrote the pack's files from Packdeck's build prompt.
+export type Skill = { studioKey?: string; name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
   agent?: AgentIdentity
   sourceHarness?: HarnessIconKey
-  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[]
-  builtWithAi?: { kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string }
+  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
+  builtWithAi?: {
+    kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string
+    localCopy?: boolean
+    improvedFrom?: { name: string; pack: string; mode: "improve" | "fork" }
+    aiSends?: Array<{ route: string; model?: string; requestSha256: string; replySha256: string }>
+    requestSha256?: string
+  }
 }
 export type Member = { packId: string; skillName?: string; relativePath?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
@@ -71,6 +76,7 @@ export type DraftSummary = {
   status: "staging" | "cancelling" | "failed" | "waiting" | "ready" | "blocked" | "saved" | "cancelled" | "expired"
   route: string
   sentAt: number | null
+  routeUses?: { route: string; at: number }[]
   expires: number | null
   createdAt: number
   updatedAt: number

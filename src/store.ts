@@ -5,7 +5,7 @@ import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
 import type { Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -172,7 +172,7 @@ export function loadSwitches(home: string): SkillSwitch[] {
 }
 
 export function saveSwitches(home: string, switches: SkillSwitch[]): void {
-  fs.writeFileSync(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
+  atomicWrite(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
 }
 
 export function normalizeTags(tags: readonly string[]): string[] {
@@ -203,7 +203,7 @@ export function loadTags(home: string): Record<string, string[]> {
   return out;
 }
 
-export function saveTags(home: string, tags: Record<string, string[]>): void {
+function tagsText(tags: Record<string, string[]>): string {
   const clean: Record<string, string[]> = {};
   for (const key of Object.keys(tags).sort()) {
     const k = key.trim();
@@ -211,7 +211,15 @@ export function saveTags(home: string, tags: Record<string, string[]>): void {
     const normalized = normalizeTags(tags[key] ?? []);
     if (normalized.length > 0) clean[k] = normalized;
   }
-  atomicWrite(path.join(home, "tags.json"), JSON.stringify(clean, null, 2) + "\n");
+  return JSON.stringify(clean, null, 2) + "\n";
+}
+
+export function saveTags(home: string, tags: Record<string, string[]>): void {
+  atomicWrite(path.join(home, "tags.json"), tagsText(tags));
+}
+
+export function saveTagsYielding(home: string, tags: Record<string, string[]>, confirm: () => void, settle: () => Promise<void>): Promise<void> {
+  return atomicWriteYielding(path.join(home, "tags.json"), tagsText(tags), confirm, settle);
 }
 
 export function loadState(home: string): StateFile {
@@ -465,13 +473,14 @@ export function describePack(
   check?: () => void,
 ): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
+  const scope = commit || subpath ? { sourceSubpath: subpath ?? "" } : {};
   if (folders.length > 0) {
     const { author, pluginNames } = authorFromFolders(directory, fallback, folders, check);
-    return { id, source, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
+    return { id, source, ...scope, author, commit, branch, defaultBranch, skills: readNamedSkillFolders(directory, id, author, folders, check), installedPluginNames: pluginNames };
   }
   const discovered = discoverSkills(directory, id, fallback, false, check);
   const { author, pluginNames, skills } = authorsFromSkills(directory, fallback, discovered, check);
-  return { id, source, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
+  return { id, source, ...scope, author, commit, branch, defaultBranch, skills, installedPluginNames: pluginNames };
 }
 
 function authorsFromSkills(
