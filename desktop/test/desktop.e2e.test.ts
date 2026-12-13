@@ -3,6 +3,7 @@
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import { offlineArgs } from "../platform/offline.ts";
 import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
+import { stallReport } from "./stall-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -138,20 +139,36 @@ function loginShell(root: string): NodeJS.ProcessEnv {
   return { SHELL: shell };
 }
 
-async function debuggerAddress(child: ChildProcess, port: number): Promise<string> {
+// A launch whose app did not open its debugging port, with what the app was waiting on. opened waits for the same app
+// to open its port after all, for up to the time given.
+class StalledLaunch extends Error {
+  readonly opened: (waitMs: number) => Promise<string>;
+  constructor(message: string, opened: (waitMs: number) => Promise<string>) { super(message); this.opened = opened; }
+}
+
+async function stalled(child: ChildProcess, port: number, env: NodeJS.ProcessEnv, startedAt: number): Promise<StalledLaunch> {
+  const waited = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const report = await stallReport(child.pid!, port, env).catch((error: Error) => `What it was waiting on could not be read: ${error.message}`);
+  return new StalledLaunch(`Desktop app did not open its debugging port within ${waited} s${report ? `\n${report}` : ""}`, (waitMs) => debuggerAddress(child, port, env, waitMs));
+}
+
+// Starts watching for the address before its first wait, so a caller that releases a stalled app after calling it
+// cannot miss the address the app then prints.
+async function debuggerAddress(child: ChildProcess, port: number, env: NodeJS.ProcessEnv, waitMs: number): Promise<string> {
+  const startedAt = Date.now();
   if (port !== 0) {
     const endpoint = `http://127.0.0.1:${port}`;
     for (let tries = 0; ; tries++) {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
       if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) return endpoint;
-      if (tries === 300) throw new Error("Desktop app did not open its debugging port");
+      if (tries >= waitMs / 100) throw await stalled(child, port, env, startedAt);
       await delay(100);
     }
   }
   // Concurrent windows cannot reserve a port by probing it and then closing it. Use the
   // address Electron bound, as in the gallery, and keep draining stderr after startup.
   return new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error("Desktop app did not open its debugging port")), 30_000);
+    const timer = setTimeout(() => stalled(child, port, env, startedAt).then(finish), waitMs);
     const exited = () => finish(new Error(`Desktop app exited ${exitOf(child)}`));
     let pending = "";
     const read = (chunk: Buffer) => {
@@ -213,7 +230,8 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
   return root;
 }
 
-async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop): Promise<App> {
+// waitMs is how long the launch waits for the app's debugging port before it reports the app as stalled.
+async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop, waitMs = 30_000): Promise<App> {
   const stops = launched.get(root);
   if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
   // Fail before Electron can fall through to an installed program if the fixture is missing or shadowed.
@@ -241,7 +259,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop)
     await browser?.close().catch(() => undefined);
     return stop();
   });
-  browser = await chromium.connectOverCDP(await debuggerAddress(child, port));
+  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, env, waitMs));
   const named = await browserPid(browser);
   if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
   main = named;
@@ -631,6 +649,36 @@ journey("the window loads only the panel's own files and refuses navigation", { 
   assert.ok(inner, "the inner frame loaded");
   assert.equal(await inner.evaluate(() => typeof (window as any).packdeckRequest), "undefined");
   assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
+});
+
+// GTK's start-up loads GIO's gvfs module, which signs in to the session bus and waits for its answer with no time limit.
+// A stopped session bus holds a launch there with the same signs as launches of these tests that never opened their
+// debugging port, whose error named nothing they waited on.
+const gvfsModule = ["/usr/lib/gio/modules", "/usr/lib64/gio/modules", "/usr/lib/x86_64-linux-gnu/gio/modules", "/usr/lib/aarch64-linux-gnu/gio/modules"]
+  .some((folder) => fs.existsSync(path.join(folder, "libgvfsdbus.so")));
+test("a launch that stalls before its debugging port opens names what Electron's main thread waits on", { skip: process.platform !== "linux" ? "the report reads Linux's /proc" : !gvfsModule && "needs GIO's gvfs module, whose session bus sign-in the test stalls", timeout: 120_000 }, async (t) => {
+  // A session bus that accepts connections and never answers, as a stopped bus does. Its release is registered before
+  // the folder's cleanup, so it runs first even when the test fails, and the app the cleanup stops is not left waiting.
+  const connections = new Set<net.Socket>();
+  const bus = net.createServer((connection) => connections.add(connection));
+  const release = () => { for (const connection of connections) connection.destroy(); bus.close(); };
+  t.after(release);
+  const root = scratchRoot(t);
+  const address = path.join(root, "session-bus");
+  bus.listen(address);
+  await once(bus, "listening");
+  const stalled = await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }, desktop, 5_000).then(() => undefined, (error: unknown) => error);
+  assert.ok(stalled instanceof StalledLaunch, `the launch stalled: ${stalled}`);
+  t.diagnostic(stalled.message);
+  const lines = stalled.message.split("\n");
+  assert.match(lines[0], /^Desktop app did not open its debugging port within \d+\.\d s$/);
+  assert.ok(lines.some((line) => line.startsWith("- Its main thread waits in poll with no time limit on descriptor ") && line.includes(`, a Unix socket connected to ${address}`)), "the report names the stand-in bus as the main thread's wait");
+  assert.ok(lines.some((line) => /^- Its child processes: .*\bzygote\b/.test(line)), "the report lists the zygotes Electron had started");
+  assert.ok(lines.includes(`- The session bus at ${address} did not answer a sign-in within 2 s`), "the report says the bus did not answer");
+  // Once the bus closes, GTK's start-up goes on and the app opens: the wait the report named was what held it.
+  const opened = stalled.opened(60_000);
+  release();
+  await opened;
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
