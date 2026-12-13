@@ -7,5 +7,5 @@ export function startsProgram(name: string, input: unknown): boolean {
   const { agent, route } = (input ?? {}) as { agent?: unknown; route?: unknown };
   // A code route may choose Claude Code, which its Send's input does not name.
   return (name === "packdeck.send" && (agent === "claude" || route !== undefined))
-    || ((name === "packdeck.ask.send" || name === "packdeck.organize.send") && agent === "claude");
+    || ((name === "packdeck.ask.send" || name === "packdeck.plan.send" || name === "packdeck.organize.send") && agent === "claude");
 }

@@ -87,12 +87,12 @@ test("a revise reply writes a file only inside a skill folder the request showed
 // PACK-233: Antigravity is excluded even when stale route data says it is ready; the other routes retain their rules.
 // Bound: every built-in prompt, draft kind, route state and last route (or none).
 test("Send excludes Antigravity for every request and route state", () => {
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize"];
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize", "change-plan"];
   const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
   const states = ["ready", "off", "not set up"];
   let cases = 0;
   for (const prompt of prompts) {
-    for (const draft of ["build", "import", "mix", "converse", "organize"]) {
+    for (const draft of ["build", "import", "mix", "converse", "organize", "change-plan"]) {
       const current = sendableAgents({ prompt, draft });
       assert.ok(!current.includes("antigravity"));
       const sendable = [...current, "antigravity"];
@@ -119,7 +119,7 @@ test("Send excludes Antigravity for every request and route state", () => {
       }
     }
   }
-  assert.equal(cases, 10 * 5 * 81 * 5);
+  assert.equal(cases, 11 * 6 * 81 * 5);
 });
 
 test("the split Send falls back to the next remembered route when newer routes are unavailable or ineligible", () => {
