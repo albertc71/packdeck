@@ -36,7 +36,7 @@ A pasted reply adds no record.
 
 ## Watching a reply as it is written
 
-In the desktop app, a Send shows the reply as the route writes it, as plain text, and the AI's thinking when the route sends it (Antigravity and Claude Code do). Settings, AI Studio, Live reply chooses where: under its request in the thread (the default), or in a Live tab in the sidebar. This is for watching only: the reply that is checked, kept and applied is the one the route returns when it finishes, and nothing leaves your computer that did not before. A Send that is cancelled or stops before the route finished its reply keeps the text written so far on its thread, marked as a partial reply never checked. A complete reply that fails the checks is kept as refused, with the reason, as before. The `packdeck send` command prints no live text.
+In the desktop app, a Send shows the reply as the route writes it, as plain text, and the AI's thinking when the route sends it (Claude Code does). Settings, AI Studio, Live reply chooses where: under its request in the thread (the default), or in a Live tab in the sidebar. This is for watching only: the reply that is checked, kept and applied is the one the route returns when it finishes, and nothing leaves your computer that did not before. A Send that is cancelled or stops before the route finished its reply keeps the text written so far on its thread, marked as a partial reply never checked. A complete reply that fails the checks is kept as refused, with the reason, as before. The `packdeck send` command prints no live text.
 
 ## Connecting accounts
 

@@ -30,7 +30,7 @@ function readString(text: string, index: number): { value: string; end: number; 
 
 const blank = (text: string, at: number) => { while (at < text.length && /\s/.test(text[at])) at++; return at }
 
-// Past one JSON value that is not a string: a number or word, or an object or array with its strings read as strings.
+// Past one JSON value (a string, number, keyword, object or array, with strings read as strings).
 // Null when the value has not ended yet.
 function skipValue(text: string, start: number): number | null {
   let at = start
@@ -56,7 +56,10 @@ function skipValue(text: string, start: number): number | null {
 // bracket inside another property's text is not taken for it. -1 when the reply has no such list yet.
 function filesStart(reply: string): number {
   let at = blank(reply, 0)
-  if (reply.startsWith("```")) at = blank(reply, reply.indexOf("\n") < 0 ? reply.length : reply.indexOf("\n") + 1)
+  if (reply.startsWith("```", at)) {
+    const nl = reply.indexOf("\n", at)
+    at = blank(reply, nl < 0 ? reply.length : nl + 1)
+  }
   if (reply[at] !== "{") return -1
   at++
   while (at < reply.length) {

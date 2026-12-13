@@ -25,8 +25,7 @@ import { Ask } from "./ask"
 import { AskPackdeck } from "./ask-packdeck"
 import { Organizer } from "./organizer"
 import { SendControls } from "./send-controls"
-import { SendProgress } from "./send-progress"
-import { SendCard } from "./live-reply"
+import { draftSending, SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -90,7 +89,7 @@ export function Studio() {
         <div className="mb-3 hidden items-center gap-2 max-[900px]:flex">
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
-              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span>{Object.keys(state.sending).length ? <span className="text-[11px] text-muted-foreground">Sending</span> : null}<ChevronDownIcon data-icon="inline-end" />
+              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span>{draftSending(state).length ? <span className="text-[11px] text-muted-foreground">Sending</span> : null}<ChevronDownIcon data-icon="inline-end" />
             </DropdownMenuTrigger>
             <DropdownMenuContent className="w-72">
               <DropdownMenuItem onClick={() => actions.studio()}><PlusIcon />New thread</DropdownMenuItem>
@@ -390,7 +389,7 @@ function ThreadView({ id }: { id: string }) {
 }
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
-function RequestCard({ id, message, progress, onChecked }: { id: string; message: RequestMessage; progress: React.ReactNode; onChecked: () => void }) {
+function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
   const { state, set, run, actions, recentRoutes } = usePanel()
   // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
   // so a refreshed request never renders, or checks, an earlier reply.

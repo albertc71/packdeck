@@ -473,8 +473,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         return result;
       } catch (error) {
         // A Send that stopped after the route had written some of its reply keeps that text, marked never checked.
+        // A code route withholds onReply when the wrong model answered or plugin approval was withdrawn, so its
+        // partial live text is never written to thread history either.
         if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
-        else if (live.reply() || live.thinking()) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
+        else if (route === undefined && (live.reply() || live.thinking())) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
         throw error;
       } finally {
