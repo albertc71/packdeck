@@ -234,7 +234,7 @@ export function Reader() {
                 ) : null}
               </>
             )}
-            <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
+            <Button variant="outline" size="sm" disabled={state.text === null || Boolean(state.readerError)} onClick={copy}>
               {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
               <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>
             </Button>
@@ -301,7 +301,6 @@ export function Reader() {
                     size="sm"
                     aria-pressed={state.file === file}
                     data-focus-key={`file:${file}`}
-                    disabled={busy}
                     className="h-auto min-h-8 justify-start py-1.5 text-left font-mono text-xs font-normal whitespace-normal [overflow-wrap:anywhere]"
                     onClick={() => {
                       actions.readFile(file)

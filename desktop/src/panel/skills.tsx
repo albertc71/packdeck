@@ -88,7 +88,7 @@ const QuickProfileBar = React.memo(function QuickProfileBar() {
           ) : null}
         </>
       ) : (
-        <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.startCreate} className="h-6 px-2 text-[11px]">
+        <Button type="button" variant="outline" size="xs" onClick={actions.startCreate} className="h-6 px-2 text-[11px]">
           <PlusIcon data-icon="inline-start" />New profile
         </Button>
       )}
@@ -120,8 +120,8 @@ export function Skills() {
             <EmptyDescription>{viewOn(state.data, "studio") ? "Scan your agent skill folders, add a custom folder in Settings, or add a pack from GitHub or a local folder." : "Scan your agent skill folders, or switch AI Studio on in Plugins to add a pack."}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row flex-wrap justify-center">
-            <Button variant="brand" disabled={busy} onClick={actions.scan}>Re-scan</Button>
-            {viewOn(state.data, "studio") ? <Button variant="outline" disabled={busy} onClick={actions.startAdd}>Add pack</Button> : null}
+            <Button variant="brand" disabled={busy} onClick={actions.refresh}>Re-scan</Button>
+            {viewOn(state.data, "studio") ? <Button variant="outline" onClick={actions.startAdd}>Add pack</Button> : null}
           </EmptyContent>
         </Empty>
       </div>
@@ -133,14 +133,13 @@ export function Skills() {
       <QuickProfileBar />
       <div className={`flex shrink-0 flex-wrap items-center gap-3 px-[18px] pt-3 ${all ? "" : "border-b pb-3"}`}>
         <div role="group" aria-label="Skills view" className="flex rounded-lg bg-muted p-0.5">
-          {([["all", "All Skills"], ["packs", "By Harness / Pack"]] as const).map(([mode, label]) => (
+          {([["all", "All Skills"], ["packs", "By agent / pack"]] as const).map(([mode, label]) => (
             <Toggle
               key={mode}
               size="sm"
               pressed={state.skillsMode === mode}
               onPressedChange={(pressed) => { if (pressed) set({ skillsMode: mode, confirmPack: "" }) }}
               data-focus-key={`skills-mode:${mode}`}
-              disabled={busy}
               className="rounded-md text-xs text-muted-foreground aria-pressed:bg-card aria-pressed:text-brand-foreground aria-pressed:shadow-sm"
             >
               {label}
@@ -150,7 +149,7 @@ export function Skills() {
         {all ? (
           <div role="group" aria-label="Layout" className="flex gap-0.5">
             {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon]] as const).map(([layout, label, Icon]) => (
-              <Toggle key={layout} disabled={busy} size="sm" aria-label={label} title={label}
+              <Toggle key={layout} size="sm" aria-label={label} title={label}
                 pressed={state.skillsLayout === layout}
                 onPressedChange={(pressed) => { if (pressed) set({ skillsLayout: layout }) }}
                 data-focus-key={`skills-layout:${layout}`}
@@ -210,8 +209,8 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
         </div>
       </div>
       {selected.size > 0 ? <BatchToolbar selected={selected} catalog={catalog} filtered={filtered} /> : null}
-      {/* The inspector is modal. Its reads leave covered controls alone, and run also rejects concurrent writes. */}
-      <SkillBusy.Provider value={state.busy && !state.reader}>
+      {/* Only write controls subscribe to SkillBusy so reads and navigation stay usable while a change runs. */}
+      <SkillBusy.Provider value={state.busy}>
         <SkillResults
           catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
           readerKey={state.reader?.key}
@@ -220,7 +219,7 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
           {!filtered.length ? (
             <div className="flex flex-col items-center justify-center gap-2 py-6">
               <span className="font-medium">{active ? "No skills match your search or filters." : "No skills in these packs."}</span>
-              {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.scan} disabled={state.busy}>Re-scan</Button>}
+              {active ? <ClearFilters onClear={clear} /> : <Button variant="outline" size="sm" onClick={actions.refresh} disabled={state.busy}>Re-scan</Button>}
             </div>
           ) : null}
         </SkillResults>
@@ -386,10 +385,10 @@ function BatchToolbar({
       <span role="status" className="text-xs font-semibold text-brand-foreground">
         {`${selected.size} selected`}{hidden ? ` (including ${hidden} hidden)` : ""}
       </span>
-      <Button type="button" variant="outline" size="xs" disabled={busy || !filtered.length} title="Replace selection with shown skills" onClick={() => set({ selectedKeys: filtered.map((i) => i.key) })}>
+      <Button type="button" variant="outline" size="xs" disabled={!filtered.length} title="Replace selection with shown skills" onClick={() => set({ selectedKeys: filtered.map((i) => i.key) })}>
         Select shown
       </Button>
-      <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => set({ selectedKeys: [] })}>
+      <Button type="button" variant="ghost" size="xs" onClick={() => set({ selectedKeys: [] })}>
         Clear
       </Button>
       <div className="flex items-center gap-1 border-l border-brand-border pl-2">
@@ -457,7 +456,6 @@ function BatchToolbar({
           placeholder="Tags"
           className="h-7 w-24 bg-background text-xs"
           value={batchTag}
-          disabled={busy}
           onChange={(e) => setBatchTag(e.target.value)}
         />
         <Button type="submit" variant="outline" size="xs" disabled={busy || !batchTag.trim()}>Add tag</Button>
@@ -502,13 +500,11 @@ const SkillRow = React.memo(function SkillRow(props: SkillProps) {
   a.latestActions === b.latestActions && a.set === b.set && a.labels === b.labels)
 
 function SkillSelection({ item, selected, set }: SkillProps) {
-  const busy = React.useContext(SkillBusy)
   return (
     <Checkbox
       checked={selected}
       aria-label={`Select ${item.name}`}
       title="Select for batch actions"
-      disabled={busy}
       data-focus-key={`skill-select:${item.key}`}
       onCheckedChange={() => set((s) => ({
         selectedKeys: s.selectedKeys.includes(item.key)
@@ -521,12 +517,10 @@ function SkillSelection({ item, selected, set }: SkillProps) {
 }
 
 function SkillTitle({ item, latestActions }: SkillProps) {
-  const busy = React.useContext(SkillBusy)
   return (
     <button
       type="button"
       data-focus-key={`skill-inspect:${item.key}`}
-      disabled={busy}
       title={item.name}
       onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "rendered", item.key, item.skill.studioKey)}
       className="line-clamp-2 min-w-0 rounded-sm text-left text-sm font-semibold text-foreground hover:text-brand-foreground hover:underline focus-visible:outline-brand [overflow-wrap:anywhere]"
@@ -597,14 +591,12 @@ function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boo
 }
 
 function SkillTagButton({ item, latestActions }: SkillProps) {
-  const busy = React.useContext(SkillBusy)
   return (
     <Button
       type="button"
       variant="ghost"
       size="xs"
       aria-label={`Tag ${item.name}`}
-      disabled={busy}
       data-focus-key={`skill-tags:${item.key}`}
       onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
       className="ml-auto px-1 text-muted-foreground"

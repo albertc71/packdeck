@@ -21,7 +21,7 @@ function ProfileForm() {
     if (!name) throw new Error("Enter a profile name.")
     await request("packdeck.profile.create", { name })
     set({ name: "", create: false, selected: name, target: name })
-  })
+  }, state.name.trim() ? `Creating profile ${state.name.trim()}` : "Creating profile")
   const missingName = state.error === "Enter a profile name."
   return (
     <form
@@ -29,7 +29,7 @@ function ProfileForm() {
       className="flex w-full flex-col gap-2 text-left"
       onSubmit={(e) => { e.preventDefault(); create() }}
       onKeyDown={(e) => {
-        if (e.key === "Escape" && !e.nativeEvent.isComposing && !state.busy) actions.cancelCreate()
+        if (e.key === "Escape" && !e.nativeEvent.isComposing) actions.cancelCreate()
       }}
     >
       <label htmlFor="input-name" className="text-xs font-medium">New profile name</label>
@@ -38,12 +38,11 @@ function ProfileForm() {
         placeholder="e.g. Code review"
         autoFocus
         aria-invalid={missingName}
-        disabled={state.busy}
         value={state.name}
         onChange={(e) => set({ name: e.target.value, ...(missingName ? { error: "" } : {}) })}
       />
       <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" variant="ghost" disabled={state.busy} onClick={actions.cancelCreate}>Cancel</Button>
+        <Button type="button" variant="ghost" onClick={actions.cancelCreate}>Cancel</Button>
         <Button type="submit" variant="brand" disabled={state.busy}>Create</Button>
       </div>
     </form>
@@ -68,11 +67,11 @@ function FirstProfile() {
         <EmptyContent className="max-w-xs">
           {state.create ? <ProfileForm /> : (
             <>
-              <Button variant="brand" size="lg" disabled={state.busy} data-focus-key="first-profile" onClick={actions.startCreate}>
+              <Button variant="brand" size="lg" data-focus-key="first-profile" onClick={actions.startCreate}>
                 <PlusIcon />Create first profile
               </Button>
               {skills ? (
-                <Button variant="ghost" disabled={state.busy} onClick={() => actions.go("skills", "all")}>
+                <Button variant="ghost" onClick={() => actions.go("skills", "all")}>
                   <LibraryIcon />Browse {count(skills, "skill")}
                 </Button>
               ) : (
@@ -91,16 +90,19 @@ export function Profiles() {
   const busy = state.busy
   const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
   const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
-  const toggle = (p: Profile) => void run(() => request("packdeck.profile.switch", { name: p.name, enabled: !p.on }))
+  const toggle = (p: Profile) => actions.toggleProfile(p.name, !p.on)
   useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name, Boolean(profileFor(state.selected)))
   if (!profiles.length) return <FirstProfile />
   const p = profileFor(state.selected) ?? profiles[0]
-  const remove = (m: Member) => () => void run(() => request("packdeck.profile.remove", { name: p.name, pack: m.packId, ...(m.skillName ? { skill: m.skillName } : {}) }))
+  const remove = (m: Member) => () => {
+    const pack = packFor(m.packId)
+    const what = m.skillName ?? (pack ? packTitle(pack) : m.packId)
+    void run(() => request("packdeck.profile.remove", { name: p.name, pack: m.packId, ...(m.skillName ? { skill: m.skillName } : {}) }), `Removing ${what} from ${p.name}`)
+  }
   const whole = p.members.filter((m) => !m.skillName), single = p.members.filter((m) => m.skillName)
   const addSkills = (
     <Button
       variant={p.members.length ? "outline" : "brand"}
-      disabled={busy}
       onClick={() => {
         set({ target: p.name, search: "", filter: "all" })
         actions.go("skills", "packs")
@@ -129,7 +131,6 @@ export function Profiles() {
               title={q.name}
               sub={summary(q)}
               focusKey={`profile:${q.name}`}
-              disabled={busy}
               onSelect={() => set({ selected: q.name, target: q.name })}
             >
               {clashes.some((c) => c.profiles.includes(q.name)) ? <Badge variant="warning">clash</Badge> : null}
@@ -183,7 +184,6 @@ export function Profiles() {
                         className={`h-auto min-h-7 max-w-full font-normal whitespace-normal [overflow-wrap:anywhere] text-left ${clashIn(p.name, s.name) ? "border-warning-border text-warning-foreground" : ""}`}
                         aria-label={`Read ${s.name}`}
                         data-focus-key={`profile-reader:${p.name}:${s.packId}:${s.name}`}
-                        disabled={busy}
                         onClick={() => actions.openReader(s.packId, s.name, s.relativePath, "rendered", undefined, s.studioKey)}
                       >
                         <FileIcon data-icon="inline-start" />{s.name}
@@ -205,7 +205,7 @@ export function Profiles() {
                     <TableRow key={`${m.packId}\n${m.skillName}`} className="hover:bg-transparent">
                       <TableCell className="px-3 whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!, m.relativePath)}>{m.skillName}</Button>
+                          <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} onClick={() => actions.openReader(m.packId, m.skillName!, m.relativePath)}>{m.skillName}</Button>
                           <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{m.packId.startsWith("installed:") ? <HarnessIcon packId={m.packId} className="size-3" /> : null}{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
                           {clashIn(p.name, m.skillName!) ? <Badge variant="warning">clash</Badge> : null}
                         </div>
@@ -232,7 +232,7 @@ export function Profiles() {
             {packs.length ? addSkills : (
               <EmptyContent className="flex-row flex-wrap justify-center">
                 <Button variant="brand" disabled={busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
-                {viewOn(state.data, "studio") ? <Button variant="outline" disabled={busy} onClick={actions.startAdd}><LinkIcon />Add pack</Button> : null}
+                {viewOn(state.data, "studio") ? <Button variant="outline" onClick={actions.startAdd}><LinkIcon />Add pack</Button> : null}
               </EmptyContent>
             )}
           </Empty>

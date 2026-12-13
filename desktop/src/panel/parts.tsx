@@ -120,8 +120,8 @@ export function Rows({ label, shows, children }: { label: string; shows: string;
   return <ul key={shows} aria-label={label} className="rows m-0 flex min-h-0 flex-1 list-none flex-col gap-1 overflow-auto p-2">{children}</ul>
 }
 
-export function Row({ selected, title, sub, icon, focusKey, disabled, onSelect, children }: {
-  selected: boolean; title: string; sub: string; icon?: React.ReactNode; focusKey: string; disabled: boolean; onSelect: () => void; children?: React.ReactNode
+export function Row({ selected, title, sub, icon, focusKey, disabled = false, onSelect, children }: {
+  selected: boolean; title: string; sub: string; icon?: React.ReactNode; focusKey: string; disabled?: boolean; onSelect: () => void; children?: React.ReactNode
 }) {
   return (
     <Item
@@ -161,7 +161,7 @@ export function EmptyView() {
         <EmptyDescription>Add a link or folder, or scan the skills your agents already have.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent className="flex-row flex-wrap justify-center">
-        <Button variant="brand" disabled={state.busy} onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
+        <Button variant="brand" onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
         <Button variant="outline" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
       </EmptyContent>
     </Empty>

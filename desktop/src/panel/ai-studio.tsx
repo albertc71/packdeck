@@ -71,7 +71,7 @@ export function Studio() {
   const { state, actions } = usePanel()
   const busy = state.busy
   const rows = state.drafts.map((d) => (
-    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} disabled={busy} onSelect={() => actions.openThread(d.id)} />
+    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
   ))
   return (
     <>
@@ -80,7 +80,7 @@ export function Studio() {
         <ListPane head={
           <div className="flex items-center gap-2">
             <Cap>Threads</Cap>
-            <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" disabled={busy} onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
+            <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
           </div>
         }>
           {rows.length ? <Rows label="Threads" shows="threads">{rows}</Rows> : <div className="p-3"><Note>Your drafts and replies will appear here.</Note></div>}
@@ -168,7 +168,7 @@ function Composer() {
   const modes = (
     <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
         {COMPOSE.filter(([id]) => (id !== "mix" || mixOn) && (id !== "plan" || planOn)).map(([id, label, Icon]) => (
-          <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
+          <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
@@ -501,7 +501,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         <Cap>Review</Cap>
         <Badge variant={checks.blockers ? "warning" : "success"}>{count(checks.blockers, "blocker")}</Badge>
         <Badge variant="secondary">{count(checks.warnings, "warning")}</Badge>
-        {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
+        {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
       </div>
       {kind === "import" ? (
         <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
