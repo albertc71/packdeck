@@ -69,7 +69,7 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
+                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 && state.drafts.some((d) => d.id === running[0]) ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>
