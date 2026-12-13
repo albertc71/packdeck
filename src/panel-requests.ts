@@ -222,15 +222,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
-      return { packs: engine.list().packs, installed, pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      return { packs: engine.list().packs, installed, agents: engine.harnesses(), pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
     // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
     "packdeck.plugins.list": () => engine.plugins.list(),
     // What an interrupted plugin write's recovery left alone, said once. The engine process sends it beside the answer of the
     // request that ran the recovery, so no request's data carries it.
     "packdeck.recoveryNotes": () => engine.recoveryNotices(),
-    "packdeck.plugins.check": ({ set }: { set: unknown }) => {
-      try { return engine.plugins.check(set); } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
+    "packdeck.plugins.check": async ({ set }: { set: unknown }) => {
+      try {
+        const prepared = await engine.plugins.prepare(set);
+        return { ...engine.plugins.check(prepared), prepared };
+      } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
     "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),
     "packdeck.plugins.history": () => engine.plugins.history(),

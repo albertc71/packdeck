@@ -2,7 +2,7 @@
 
 Packdeck's own code is under the MIT License in [LICENSE](LICENSE). This file lists the parts of Packdeck that come from other people, each under its own license, and the trademarks Packdeck shows.
 
-The `packdeck` command needs no packages at run time: it runs on Node.js alone. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
+The `packdeck` command uses saxes and xmlchars to parse SVG logos. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
 
 ## Copied source code
 
@@ -36,8 +36,10 @@ The `packdeck` command needs no packages at run time: it runs on Node.js alone. 
 | [scheduler](https://github.com/facebook/react) | 0.28.0 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [use-sync-external-store](https://github.com/facebook/react) | 1.7.0 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [reselect](https://github.com/reduxjs/reselect) | 5.3.0 | MIT | Copyright (c) 2015-2018 Reselect Contributors |
+| [saxes](https://github.com/lddubeau/saxes) | 6.0.0 | ISC | Copyright (c) Contributors; Copyright (c) Isaac Z. Schlueter and Contributors |
 | [tailwindcss](https://github.com/tailwindlabs/tailwindcss) (its base styles in `ui.css`) | 4.3.5 | MIT | Copyright (c) Tailwind Labs, Inc. |
 | [tw-animate-css](https://github.com/Wombosvideo/tw-animate-css) (its styles in `ui.css`) | 1.4.0 | MIT | Copyright (c) 2025 Wombosvideo |
+| [xmlchars](https://github.com/lddubeau/xmlchars) | 2.2.0 | MIT | Copyright Louis-Dominique Dubeau and contributors to xmlchars |
 
 The installers also carry [Electron](https://github.com/electron/electron) (MIT, Copyright (c) Electron contributors and Copyright (c) 2013-2020 GitHub Inc.) and the Chromium it runs on. Electron's license is installed as `LICENSE.electron.txt`, beside `LICENSES.chromium.html`, which lists Chromium's parts and their licenses.
 
@@ -62,7 +64,7 @@ The two-person icon for the shared `~/.agents/skills` folder and the folder icon
 
 ### MIT License
 
-Used by shadcn/ui, the shadcn package, Base UI, Floating UI, clsx, cn, React, react-dom, scheduler, use-sync-external-store, reselect, Tailwind CSS, tw-animate-css and Electron, each under the copyright line listed above. This is the text from shadcn/ui; the others differ only in their copyright line.
+Used by shadcn/ui, the shadcn package, Base UI, Floating UI, clsx, cn, React, react-dom, scheduler, use-sync-external-store, reselect, Tailwind CSS, tw-animate-css, xmlchars and Electron, each under the copyright line listed above. This is the text from shadcn/ui; the others differ only in their copyright line.
 
 ```text
 MIT License
@@ -86,6 +88,27 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### ISC License (saxes and sax)
+
+```text
+The ISC License
+
+Copyright (c) Contributors
+Copyright (c) Isaac Z. Schlueter and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
 ### ISC License and MIT License (lucide icons)
