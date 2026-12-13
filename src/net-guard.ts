@@ -96,6 +96,14 @@ export function isPublicAddress(address: string): boolean {
   return (groups[0] & 0xe000) === 0x2000;
 }
 
+// Stricter than checkLink, for a host a code parser is given or names. The network this computer is on answers a
+// name without a dot and its home.arpa. A name ending in a dot is refused too, so no second spelling of a private
+// name passes these checks.
+export function privateName(host: string): boolean {
+  const name = host.replace(/^\[|\]$/g, "");
+  return !net.isIP(name) && (!name.includes(".") || name.endsWith(".") || name === "home.arpa" || name.endsWith(".home.arpa"));
+}
+
 export function checkLink(value: string | URL): URL {
   let url: URL;
   try {
@@ -161,6 +169,15 @@ const defaultTransport: Transport = (url, address, signal) => new Promise((resol
   request.on("error", reject);
   request.end();
 });
+
+// The same network with each lookup, request and Git connection started through allow, which throws to refuse it.
+export function guardedNetwork(network: NetworkOptions, allow: <T>(start: () => T) => T): NetworkOptions {
+  return {
+    lookup: (host) => allow(() => (network.lookup ?? systemLookup)(host)),
+    transport: (url, address, signal) => allow(() => (network.transport ?? defaultTransport)(url, address, signal)),
+    connect: (address, port, servername) => allow(() => (network.connect ?? defaultConnect)(address, port, servername)),
+  };
+}
 
 export interface FetchedFile {
   url: URL;
@@ -236,7 +253,9 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
     for (const name of ["user-agent", "accept", "content-type", "content-encoding", "content-length", "git-protocol"]) {
       if (request.headers[name] !== undefined) headers[name] = request.headers[name];
     }
-    const upstream = track(https.request({ method: request.method, path: target, headers, createConnection: () => connect(address, port, servername) }, (answer) => {
+    let upstream: http.ClientRequest;
+    // connect can refuse, and https.request throws what it throws.
+    try { upstream = track(https.request({ method: request.method, path: target, headers, createConnection: () => connect(address, port, servername) }, (answer) => {
       track(answer);
       // An answer compressed on the way would reach Git larger than what was counted.
       const encoding = answer.headers["content-encoding"];
@@ -278,7 +297,10 @@ export function openTunnel(remote: URL, address: ResolvedAddress, maxBytes: numb
         if (!waiting) response.end();
       });
       answer.on("error", () => response.destroy());
-    }));
+    })); } catch {
+      response.destroy();
+      return;
+    }
     upstream.on("error", () => response.destroy());
     response.on("close", () => upstream.destroy());
     request.pipe(upstream);
