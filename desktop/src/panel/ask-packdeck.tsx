@@ -12,25 +12,11 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { usePanel, type ChangeOperation, type Checked, type PlanMessage, type PlanRecord } from "./panel-state"
-import { AgentStepDetail, Cap, Note, type AgentStep } from "./parts"
+import { usePanel, type PlanMessage, type PlanRecord } from "./panel-state"
+import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
-
-// One operation in plain words, from the set itself, so a refused operation is still listed.
-export function operationText(op: ChangeOperation): string {
-  switch (op.op) {
-    case "switch": return `Switch ${op.id} ${op.enabled ? "on" : "off"}`
-    case "set":
-      // A kept set holds the image fetched when the reply arrived, or null where a link could not be fetched.
-      if (op.key === "logo") return op.value?.startsWith("data:image/") ? `Change the logo of ${op.id}` : `Give ${op.id} a letter tile`
-      return op.value === null ? `Go back to the built-in text of ${op.id}` : `Keep your own text for ${op.id} (${count([...op.value].length, "character")})`
-    case "add": return `Add ${op.id}${op.manifest ? ` (${op.manifest.name})` : op.draft ? ` from draft ${op.draft}` : ""}`
-    case "remove": return `Remove ${op.id}`
-    case "add-member": return `Add ${op.pack}${op.skill ? `/${op.skill}` : ""} to ${op.profile}`
-    case "remove-member": return `Remove ${op.pack}${op.skill ? `/${op.skill}` : ""} from ${op.profile}`
-  }
-}
+import { SetChecks, useFreshCheck } from "./set-checks"
 
 const OUTCOME: Record<NonNullable<PlanRecord["decision"]>, string> = {
   applied: "Applied",
@@ -43,66 +29,24 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
   const { state, run, actions } = usePanel()
   const sending = Boolean(state.sending.plan)
   const open = !plan.decision
-  // An undecided set is checked again whenever the library may have changed, and Apply sends that check's digest, so
-  // what applies is what the card shows.
-  const [fresh, setFresh] = React.useState<Checked | null>(null)
-  const [checkError, setCheckError] = React.useState("")
-  React.useEffect(() => {
-    if (!open || state.busy) return
-    let live = true
-    request("packdeck.plan.check", { conversation, message: index }).then(
-      (result: Checked) => { if (live) { setFresh(result); setCheckError("") } },
-      (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)) } })
-    return () => { live = false }
-  }, [open, conversation, index, state.data, state.busy])
-  const shown = open ? fresh : null
-  const refusals = open ? shown?.refusals ?? [] : plan.checked.refusals
-  const ok = open ? shown?.ok === true : plan.checked.ok
-  const refusedAt = new Map(refusals.filter((item) => item.n > 0).map((item) => [item.n, item.text]))
-  // A passed check lists its own steps: an open card those of the check its Apply binds, a decided one those kept when
-  // the answer arrived. A refused or unchecked set has none, so the card lists the set's operations instead.
-  const steps: Array<{ text: string; agent?: AgentStep }> | null = ok ? (open ? shown!.steps : plan.checked.steps.map((text) => ({ text }))) : null
+  const { fresh: shown, checking, checkError } = useFreshCheck(open, "packdeck.plan.check", { conversation, message: index })
   const decide = (decision: "apply" | "discard") => void run(async () => {
     const result = await request("packdeck.plan.decide", { conversation, message: index, decision, ...(decision === "apply" ? { digest: shown!.digest } : {}) })
     actions.updatePlan({ current: result.conversation })
     return { effects: [...(result.applied?.effects ?? []), ...(result.warning ? [result.warning] : [])], commands: result.applied?.commands ?? [] }
-  })
+  }, decision === "apply" ? "Applying plugin changes" : "Discarding change set")
   const undo = () => void run(async () => {
     const result = await request("packdeck.plan.undo", { conversation, message: index })
     actions.updatePlan({ current: result.conversation })
     return { effects: [...(result.undone?.effects ?? []), ...(result.warning ? [result.warning] : [])], commands: result.undone?.commands ?? [] }
-  })
+  }, "Undoing plugin change")
   return (
     <div role="group" aria-label="Change card" data-testid="ask-change-card" className="mt-1.5 flex flex-col gap-2 rounded-lg border bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
         <b className="min-w-0 flex-1 basis-40 font-semibold [overflow-wrap:anywhere]">{plan.set.title || "Change set"}</b>
         {plan.decision ? <Badge variant={plan.decision === "applied" ? "success" : "secondary"}>{plan.decision === "unconfirmed" ? "Not recorded" : OUTCOME[plan.decision]}</Badge> : null}
       </div>
-      <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
-        {steps ? steps.map((step, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {step.text}
-            {step.agent ? <AgentStepDetail agent={step.agent} /> : null}
-          </li>
-        )) : plan.set.operations.map((op, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {operationText(op)}
-            {refusedAt.has(i + 1) ? <span className="text-destructive-foreground">{` · refused: ${refusedAt.get(i + 1)}`}</span> : null}
-          </li>
-        ))}
-      </ol>
-      <section aria-label="Checks" className="flex flex-col gap-1.5">
-        <Cap>Checks</Cap>
-        {open && !shown && !checkError ? <Note>Checking…</Note> : null}
-        {checkError ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`The set could not be checked: ${checkError}`}</div> : null}
-        {refusals.filter((item) => item.n === 0).map((item) => <div key={item.text} role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{item.text}</div>)}
-        {(open ? shown !== null : true) ? (ok
-          ? <Note brand>{open ? "The plugin list's check passed. The whole set applies in one step when you press Apply." : "The plugin list's check passed when the answer arrived."}</Note>
-          : <div role="alert" className="rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Refused: ${refusals.map((item) => item.n ? `operation ${item.n}: ${item.text}` : item.text).join("; ")}. Nothing changes.`}</div>) : null}
-        {open && shown ? shown.dependents.map((d) => <Note key={d.id}><span className="font-mono">{d.id}</span> is still held by {d.heldBy.join(", ")}</Note>) : null}
-        {(open ? shown?.touchesSettings : plan.checked.touchesSettings) ? <Note>This changes what an agent reads. Undo puts every file Packdeck changed back; agent commands it ran are not run backwards.</Note> : null}
-        {(open ? shown?.note : plan.checked.note) ? <Note>{open ? shown?.note : plan.checked.note}</Note> : null}
-      </section>
+      <SetChecks set={plan.set} kept={plan.checked} open={open} fresh={shown} checkError={checkError} keptWhen="when the answer arrived" />
       {message.reply !== undefined ? (
         <details className="text-xs">
           <summary className="cursor-pointer">Raw reply</summary>
@@ -111,7 +55,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
       ) : null}
       {open ? (
         <div className="flex gap-1.5">
-          <Button size="sm" disabled={state.busy || sending || !ok || !shown} onClick={() => decide("apply")}>Apply</Button>
+          <Button size="sm" disabled={state.busy || sending || checking || shown?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
           <Button size="sm" variant="outline" disabled={state.busy || sending} onClick={() => decide("discard")}>Discard</Button>
         </div>
       ) : plan.decision === "applied" ? (
@@ -132,12 +76,12 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
   const locked = state.busy || Boolean(sending)
 
-  const open = (id: string) => void run(async () => updatePlan({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", pasted: "" }))
+  const open = (id: string) => void run(async () => updatePlan({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", pasted: "" }), "Opening conversation")
   const input = { conversation: current?.id ?? null, text }
   const show = () => void run(async () => {
     updatePlan({ shown: null, pasted: "" })
     updatePlan({ shown: await request("packdeck.plan.request", input) })
-  })
+  }, "Preparing plugin request")
   const copy = async () => {
     try { await navigator.clipboard.writeText(asked!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -150,9 +94,9 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
       throw new Error(result.message)
     }
     await actions.keepPlan(result)
-  })
-  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updatePlan({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshPlan() })
-  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updatePlan({ current: null, shown: null, pasted: "", text: "" }); await refreshPlan(); await actions.refreshSendHistory() })
+  }, "Checking AI reply")
+  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updatePlan({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshPlan() }, "Forgetting conversation history")
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updatePlan({ current: null, shown: null, pasted: "", text: "" }); await refreshPlan(); await actions.refreshSendHistory() }, "Deleting conversation")
 
   return (
     <section aria-label="Ask Packdeck" className="flex flex-col gap-3">

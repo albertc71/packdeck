@@ -51,7 +51,7 @@ function AiConnections() {
   const disconnect = (route: string) => void run(async () => {
     await request("packdeck.account.disconnect", { id: route })
     void actions.loadRoutes(true)
-  })
+  }, "Disconnecting account")
   // A route note already says when a program is not found, or Claude Code is not signed in, and where to sign in.
   const program = (r: Route) => {
     if (r.state !== "ready") return null
@@ -156,6 +156,14 @@ export function Settings() {
     void window.packdeckZoom?.set(action).then((factor) => setZoom(factor))
   }
   const zoomPct = Math.round(zoom * 100)
+  const fingerprintSeq = React.useRef(0)
+  const [fingerprintBusy, setFingerprintBusy] = React.useState(false)
+  React.useEffect(() => {
+    if (!busy) return
+    fingerprintSeq.current++
+    setFingerprintBusy(false)
+  }, [busy])
+  React.useEffect(() => () => { fingerprintSeq.current++ }, [])
   const restore = React.useRef<HTMLElement>(null)
   React.useLayoutEffect(() => {
     if (state.confirmRestore) restore.current?.scrollIntoView?.({ block: "nearest" })
@@ -167,15 +175,15 @@ export function Settings() {
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in AI Studio.">
-              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place })) }}>
+              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place }), "Saving setting") }}>
                 <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
                 <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
               </NativeSelect>
             </Setting>
             <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
-              <Button variant="outline" size="sm" aria-label="Zoom out" disabled={busy || !window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
-              <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={busy || !window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>
-              <Button variant="outline" size="sm" aria-label="Zoom in" disabled={busy || !window.packdeckZoom || zoomPct >= 150} onClick={() => changeZoom("in")}>+</Button>
+              <Button variant="outline" size="sm" aria-label="Zoom out" disabled={!window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
+              <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={!window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>
+              <Button variant="outline" size="sm" aria-label="Zoom in" disabled={!window.packdeckZoom || zoomPct >= 150} onClick={() => changeZoom("in")}>+</Button>
             </Setting>
           </Card>
         </section>
@@ -183,16 +191,16 @@ export function Settings() {
           <Cap>Switching</Cap>
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Single-skill plugin takeover" detail="Turn off the original plugin when a profile uses one of its skills separately.">
-              <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }))} />
+              <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }), "Saving setting")} />
             </Setting>
             <Setting title="Batch switch library skills" detail="Include skills from library packs when you enable or disable a selection in Skills.">
-              <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }))} />
+              <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }), "Saving setting")} />
             </Setting>
             <Setting title="Take back a yes before removing a pack" detail="A set in Plugins refuses to remove a pack while a yes for its hooks or tool servers stands. Off, Apply takes the yes back as it removes the pack. Undo never gives a yes back.">
-              <PanelSwitch checked={withdrawFirst} label="Take back a yes before removing a pack" disabled={busy} onChange={() => void run(() => request("packdeck.setting.withdrawBeforeRemoval", { enabled: !withdrawFirst }))} />
+              <PanelSwitch checked={withdrawFirst} label="Take back a yes before removing a pack" disabled={busy} onChange={() => void run(() => request("packdeck.setting.withdrawBeforeRemoval", { enabled: !withdrawFirst }), "Saving setting")} />
             </Setting>
             <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
-              <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }))} />
+              <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }), "Saving setting")} />
             </Setting>
           </Card>
         </section>
@@ -208,7 +216,7 @@ export function Settings() {
                 void run(async () => {
                   await request("packdeck.customRoot.add", { path: folder })
                   set({ customRootInput: "" })
-                })
+                }, "Adding custom skill folder")
               }}
             >
               <Input
@@ -230,7 +238,7 @@ export function Settings() {
                   variant="outline"
                   size="xs"
                   disabled={busy}
-                  onClick={() => void run(() => request("packdeck.customRoot.remove", { id: root.id }))}
+                  onClick={() => void run(() => request("packdeck.customRoot.remove", { id: root.id }), "Removing custom skill folder")}
                 >
                   Remove
                 </Button>
@@ -264,12 +272,34 @@ export function Settings() {
               <Button
                 variant="outline"
                 size="sm"
-                aria-label={state.fingerprints ? "Hide skill fingerprints" : "Inspect skill fingerprints"}
+                aria-label={state.fingerprints || fingerprintBusy ? "Hide skill fingerprints" : "Inspect skill fingerprints"}
                 data-focus-key="fingerprints"
-                disabled={busy}
-                onClick={() => (state.fingerprints ? set({ fingerprints: null }) : void run(async () => { set({ fingerprints: await request("packdeck.fingerprint") }) }))}
+                disabled={!(state.fingerprints || fingerprintBusy) && busy}
+                onClick={() => {
+                  if (state.fingerprints || fingerprintBusy) {
+                    fingerprintSeq.current++
+                    setFingerprintBusy(false)
+                    set({ fingerprints: null })
+                    return
+                  }
+                  if (busy) return
+                  const seq = ++fingerprintSeq.current
+                  setFingerprintBusy(true)
+                  void request("packdeck.fingerprint").then(
+                    (fingerprints) => {
+                      if (fingerprintSeq.current !== seq) return
+                      setFingerprintBusy(false)
+                      set({ fingerprints })
+                    },
+                    (error) => {
+                      if (fingerprintSeq.current !== seq) return
+                      setFingerprintBusy(false)
+                      set({ error: message(error) })
+                    },
+                  )
+                }}
               >
-                {state.fingerprints ? "Hide" : "Inspect"}
+                {state.fingerprints || fingerprintBusy ? "Hide" : "Inspect"}
               </Button>
             </Setting>
             {state.fingerprints ? (
@@ -283,8 +313,8 @@ export function Settings() {
             <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved AI Studio copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also removes hooks and tool servers from generated plugins and clears their approvals. Packdeck reports any Codex skill settings it cannot verify and leaves them for a later retry. Your library stays intact.">
               {state.confirmRestore ? (
                 <>
-                  <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>
-                  <Button variant="outline" size="sm" disabled={busy} onClick={() => set({ confirmRestore: false })}>Cancel</Button>
+                  <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result }, "Restoring settings")}>Confirm restore</Button>
+                  <Button variant="outline" size="sm" onClick={() => set({ confirmRestore: false })}>Cancel</Button>
                 </>
               ) : (
                 <Button variant="destructive" size="sm" disabled={busy} onClick={() => set({ confirmRestore: true })}>Restore settings</Button>

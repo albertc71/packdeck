@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -19,7 +19,7 @@ import {
 
 import { count, OPEN_DRAFT, shortStep } from "./model"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
-import { Cap, IconButton } from "./parts"
+import { Cap } from "./parts"
 
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 
@@ -67,7 +67,6 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    disabled={state.busy}
                     onClick={() => actions.go(id)}
                   >
                     <Icon />
@@ -123,10 +122,9 @@ export function TopBar() {
         <div className={`sub mt-0.5 text-xs text-muted-foreground ${profileView ? "max-[1120px]:hidden" : "max-[720px]:hidden"}`}>{subtitle}</div>
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-2">
-        <Button variant="ghost" size="sm" aria-label="Scan installed agent skills" title="Scan installed agent skills" disabled={busy} onClick={actions.scan}>
-          <ScanLineIcon /><span className="max-[1120px]:hidden">Scan skills</span>
+        <Button variant="ghost" size="sm" aria-label="Refresh" title="Refresh and scan installed agent skills" data-focus-key="refresh" disabled={busy} onClick={actions.refresh}>
+          <RefreshCwIcon data-icon="inline-start" /><span className="max-[1120px]:hidden">Refresh</span>
         </Button>
-        <IconButton label="Refresh" variant="ghost" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
         {viewOn(state.data, "ask-packdeck") ? (
           <Button variant={state.askDock && state.data?.askPanel !== "studio" ? "secondary" : "ghost"} size="sm" aria-label="Ask Packdeck" title="Ask Packdeck (Ctrl+J)"
             aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
@@ -136,17 +134,17 @@ export function TopBar() {
         {view !== "studio" && viewOn(state.data, "studio") ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />
-            <Button id="open-add" aria-label="Add link or folder" title="Review a link or local folder" variant={view === "skills" ? "brand" : "outline"} disabled={busy} onClick={actions.startAdd}>
+            <Button id="open-add" aria-label="Add link or folder" title="Review a link or local folder" variant={view === "skills" ? "brand" : "outline"} onClick={actions.startAdd}>
               <LinkIcon data-icon="inline-start" /><span className="max-[680px]:hidden">Add link or folder</span>
             </Button>
           </>
         ) : null}
         {profileView && profiles.length > 0 ? (
           <>
-            {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" disabled={busy} onClick={() => actions.studio("mix")}>
+            {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <Button variant="outline" aria-label="Mix with AI" title="Mix with AI" data-focus-key="mix-with-ai" onClick={() => actions.studio("mix")}>
               <ShuffleIcon data-icon="inline-start" /><span className="max-[680px]:hidden">Mix with AI</span>
             </Button> : null}
-            <Button variant="brand" aria-expanded={state.create} data-focus-key="new-profile" disabled={busy} onClick={state.create ? actions.cancelCreate : actions.startCreate}>
+            <Button variant="brand" aria-expanded={state.create} data-focus-key="new-profile" onClick={state.create ? actions.cancelCreate : actions.startCreate}>
               <PlusIcon data-icon="inline-start" />New profile
             </Button>
           </>

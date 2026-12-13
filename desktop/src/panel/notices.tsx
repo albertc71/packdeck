@@ -5,6 +5,7 @@ import { InfoIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
 
 import { shortStep, type Clash } from "./model"
 import { usePanel } from "./panel-state"
@@ -17,16 +18,26 @@ const text = "text min-w-0 whitespace-pre-wrap text-[12.5px] [overflow-wrap:anyw
 
 export function Notices() {
   const { state, set, clashes } = usePanel()
-  const busy = state.busy
   const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
     <AlertAction className="top-1.5 right-1.5">
-      <IconButton label={label} size="icon-xs" variant="ghost" disabled={busy} onClick={() => set(patch)}><XIcon /></IconButton>
+      <IconButton label={label} size="icon-xs" variant="ghost" onClick={() => set(patch)}><XIcon /></IconButton>
     </AlertAction>
   )
   const groups = new Map<string, Clash[]>()
   for (const clash of clashes) { const key = clash.profiles.join("\n"); groups.set(key, [...(groups.get(key) ?? []), clash]) }
   return (
     <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-[18px] pb-2.5 empty:p-0">
+      {state.busy && state.data && state.activity ? (
+        <div
+          key="activity"
+          role="status"
+          data-testid="activity-status"
+          className="flex items-center gap-2 rounded-lg border border-brand-border bg-brand-soft px-2.5 py-1.5 text-[12.5px] font-medium text-brand-foreground"
+        >
+          <Spinner className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">{state.activity}</span>
+        </div>
+      ) : null}
       {state.error ? (
         <Alert key="error" role={undefined} variant="destructive" className={`${notice} error border-destructive/30 bg-destructive/10`}>
           <TriangleAlertIcon />
@@ -44,7 +55,7 @@ export function Notices() {
               {` ${group.length === 1 ? "is" : "are"} on in ${where.slice(0, -1).join(", ")}${where.length > 1 ? " and " : ""}${where[where.length - 1]}. Agents load only one of them.`}
             </AlertDescription>
             <AlertAction className="top-1.5 right-1.5">
-              <Button size="xs" variant="outline" aria-label={`Inspect ${where[0]}`} disabled={busy} onClick={() => set({ reader: null, view: "profiles", selected: where[0], target: where[0] })}>Inspect</Button>
+              <Button size="xs" variant="outline" aria-label={`Inspect ${where[0]}`} onClick={() => set({ reader: null, view: "profiles", selected: where[0], target: where[0] })}>Inspect</Button>
             </AlertAction>
           </Alert>
         )

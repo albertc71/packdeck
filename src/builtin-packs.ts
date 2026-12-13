@@ -78,10 +78,72 @@ Tell the person, in your own words:
 - Never install software, run package managers or fetch anything from the network to build the files.
 `;
 
+const PACKDECK_CHANGE = `---
+name: packdeck-change
+description: Turns what the person asks for into a Packdeck change set (switching views, AI routes, link sources, warnings or profiles on or off, putting skills in or out of a profile) and stages it with packdeck plugins stage, so the person reviews it and presses Apply in the Packdeck desktop app. Use when the person asks you to change what Packdeck has on or off, or what a Packdeck profile holds.
+---
+
+# Change Packdeck with a staged change set
+
+You write a change set and stage it. Packdeck checks it and keeps it on the change card in its Plugins view, where only the person's Apply applies it and Undo takes it back. Staging changes nothing else, and you never apply a set yourself.
+
+## 1. Read what Packdeck has
+
+Run:
+
+    packdeck plugins list --json
+
+Each record has an \`id\` (such as \`view:studio\`, \`route:grok\` or \`profile:Daily\`), a \`kind\`, whether it is \`enabled\` and whether it is \`locked\`. Locked records are never changed by a set. Profiles and packs are records too (\`profile:Daily\`, \`pack:matt\`). To see the skills in the library, run \`packdeck list --json\`: each skill's \`name\` and its \`packId\`, where pack \`matt\` is \`pack:matt\` in a set.
+
+## 2. Write the change set
+
+Write a JSON file in your working folder, such as \`packdeck-change.json\`:
+
+    {
+      "title": "Daily profile with tdd",
+      "operations": [
+        { "op": "switch", "id": "route:grok", "enabled": false },
+        { "op": "add", "id": "profile:Daily" },
+        { "op": "add-member", "profile": "profile:Daily", "pack": "pack:matt", "skill": "tdd" }
+      ]
+    }
+
+Give it a short title in the person's terms. Use only what the person asked for:
+
+- \`switch\` turns a record on or off (\`"enabled": true\` or \`false\`). Switching a profile on makes its skills reach the agents.
+- \`add\` with a \`profile:<name>\` id makes an empty profile; \`remove\` takes a profile away.
+- \`add-member\` and \`remove-member\` put a pack's skill in a profile or take it out; leave out \`skill\` for the whole pack.
+
+Leave out every operation the person did not ask for. Never \`set\` a prompt's text, add or remove a pack or an Agent, or switch a warning off, unless the person asked for exactly that.
+
+## 3. Stage it
+
+Run:
+
+    packdeck plugins stage <file> --json
+
+A staged set answers with its \`staged\` id, its steps and \`"changed": false\`. A refused set names the operation and why, and nothing is kept: fix the file and stage it again. Stop after five rounds and tell the person what is still refused. \`packdeck plugins check <file> --json\` shows the same check without staging.
+
+## 4. Hand it to the person
+
+Tell the person, in your own words:
+
+- the set's title and each step it would make;
+- that nothing has changed yet: they review it on the change card in the Plugins view of the Packdeck desktop app and press Apply there, or Discard;
+- that Undo, on the card or in History, takes the set back;
+- that the staged set waits there for a day.
+
+## What this skill does not do
+
+- The only Packdeck commands you run are \`packdeck plugins list\`, \`packdeck list\`, \`packdeck plugins check\` and \`packdeck plugins stage\`. Never run \`packdeck plugins apply\`, \`on\`, \`off\` or \`undo\`, never turn profiles, packs or skills on or off any other way, and never run \`packdeck restore\`, \`packdeck add\`, \`packdeck remove\` or the draft commands under \`packdeck stage\`.
+- Never edit Packdeck's own files or any agent's settings by hand; every change goes through a staged set the person applies.
+- Never add packs from a folder, a link or a download, and never install software, run package managers or fetch anything from the network.
+`;
+
 // The shipped text of each built-in pack, by its relative path. Packdeck carries it in its own code, so the
 // packaged desktop app adds the pack with no file of its own on disk and no network.
 const BUILTIN_PACKS: Record<string, Record<string, string>> = {
-  [PACKDECK_TOOLS_ID]: { "packdeck-build/SKILL.md": PACKDECK_BUILD },
+  [PACKDECK_TOOLS_ID]: { "packdeck-build/SKILL.md": PACKDECK_BUILD, "packdeck-change/SKILL.md": PACKDECK_CHANGE },
 };
 
 export function builtinPackFiles(id: string): Record<string, string> | null {

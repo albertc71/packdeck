@@ -1,4 +1,4 @@
-// The command palette's results (Ctrl+K), loaded on first open: fuzzy search across skills, packs/harnesses, profiles, and quick actions.
+// The command palette's results (Ctrl+K), loaded on first open: fuzzy search across skills, packs/agents, profiles, and quick actions.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
@@ -10,7 +10,6 @@ import {
   PlusIcon,
   PuzzleIcon,
   RefreshCwIcon,
-  ScanLineIcon,
   ShuffleIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
@@ -27,6 +26,7 @@ type PaletteItem = {
   subtitle: string
   badge?: string
   icon?: React.ReactNode
+  writes?: boolean
   run: () => void
 }
 
@@ -50,13 +50,14 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
 
   const allItems: PaletteItem[] = [
     {
-      id: "action:scan",
+      id: "action:refresh",
       kind: "action",
-      title: "Scan installed agent skills",
-      subtitle: "Re-scan .claude, .codex, .agents, .gemini, .grok, .cursor, .pi, and custom folders",
+      title: "Refresh",
+      subtitle: "Rescan agent skill folders, reload snapshot and skill descriptions",
       badge: "Action",
-      icon: <ScanLineIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.scan() },
+      icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
+      writes: true,
+      run: () => { close(); latestActions.current.refresh() },
     },
     {
       id: "action:all-off",
@@ -65,6 +66,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       subtitle: "Disable all toggleable skills across library packs and installed folders",
       badge: "Action",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
+      writes: true,
       run: () => { close(); latestActions.current.allPacksOff() },
     },
     {
@@ -74,6 +76,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       subtitle: "Turn off all active profiles",
       badge: "Action",
       icon: <LayersIcon className="size-4 text-muted-foreground" />,
+      writes: true,
       run: () => { close(); latestActions.current.allProfilesOff() },
     },
     {
@@ -131,15 +134,6 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       run: () => { close(); latestActions.current.studio("mix") },
     },
     {
-      id: "action:refresh",
-      kind: "action",
-      title: "Refresh",
-      subtitle: "Reload snapshot and skill descriptions",
-      badge: "Action",
-      icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.refresh() },
-    },
-    {
       id: "action:connections",
       kind: "action",
       title: "AI connections",
@@ -178,8 +172,8 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
     {
       id: "action:view-packs",
       kind: "action",
-      title: "Switch to By Harness / Pack",
-      subtitle: "Browse skills grouped by harness folder and library pack",
+      title: "Switch to By agent / pack",
+      subtitle: "Browse skills grouped by agent folder and library pack",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "packs") },
@@ -194,6 +188,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       subtitle: `Profile · currently ${p.on ? "on" : "off"} · click to ${p.on ? "turn off" : "turn on"}`,
       badge: p.on ? "Profile · On" : "Profile · Off",
       icon: <LayersIcon className="size-4 text-muted-foreground" />,
+      writes: true,
       run: () => { close(); latestActions.current.toggleProfile(p.name, !p.on) },
     })
   }
@@ -205,7 +200,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       kind: "pack",
       title,
       subtitle: `${count(pack.skills.length, "skill")} · ${pack.source}`,
-      badge: pack.id.startsWith("installed:") ? "Harness" : "Pack",
+      badge: pack.id.startsWith("installed:") ? "Agent" : "Pack",
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
@@ -262,6 +257,7 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
 
 export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
   const { state, set, profiles, packs, getCatalog, latestActions } = usePanel()
+  const busy = state.busy
   const data = state.data
   const items = React.useMemo(() => {
     let found = data ? built.get(data) : undefined
@@ -280,26 +276,30 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
     list.current?.children[clampedIndex]?.scrollIntoView?.({ block: "nearest" })
   }, [clampedIndex, results])
 
-  const options = React.useMemo(() => results.length ? results.map((item, idx) => (
-    <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex}>
-      <button
-        type="button"
-        tabIndex={-1}
-        onMouseMove={() => { if (input.current?.value === deferred) select(idx) }}
-        onClick={() => { if (input.current?.value === deferred) item.run() }}
-        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
-      >
-        {item.icon}
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold">{item.title}</div>
-          <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
-        </div>
-        {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
-      </button>
-    </li>
-  )) : (
+  const options = React.useMemo(() => results.length ? results.map((item, idx) => {
+    const disabled = Boolean(item.writes && busy)
+    return (
+      <li key={item.id} id={`${resultsId}-${idx}`} role="option" aria-selected={idx === clampedIndex} aria-disabled={disabled || undefined}>
+        <button
+          type="button"
+          tabIndex={-1}
+          disabled={disabled}
+          onMouseMove={() => { if (input.current?.value === deferred) select(idx) }}
+          onClick={() => { if (!disabled && input.current?.value === deferred) item.run() }}
+          className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50 ${idx === clampedIndex ? "bg-brand-soft text-brand-foreground" : "hover:bg-accent/50"}`}
+        >
+          {item.icon}
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-semibold">{item.title}</div>
+            <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
+          </div>
+          {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+        </button>
+      </li>
+    )
+  }) : (
     <li className="px-3 py-6 text-center text-xs text-muted-foreground">No matching skills, profiles, or actions.</li>
-  ), [results, resultsId, clampedIndex, deferred, input, select])
+  ), [results, resultsId, clampedIndex, deferred, input, select, busy])
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return
@@ -307,7 +307,11 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
     const typed = event.currentTarget.value
     const current = typed === deferred ? results : rank(items, typed)
     const index = highlighted.current < current.length ? highlighted.current : 0
-    if (event.key === "Enter") return current[index]?.run()
+    if (event.key === "Enter") {
+      const picked = current[index]
+      if (picked && !(picked.writes && busy)) picked.run()
+      return
+    }
     const step = event.key === "ArrowDown" ? 1 : -1
     select(current.length ? (index + step + current.length) % current.length : 0)
   }
