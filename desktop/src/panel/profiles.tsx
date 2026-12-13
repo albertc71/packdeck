@@ -206,7 +206,7 @@ export function Profiles() {
                       <TableCell className="px-3 whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`profile-reader:${p.name}:${m.packId}:${m.skillName}`} disabled={busy} onClick={() => actions.openReader(m.packId, m.skillName!, m.relativePath)}>{m.skillName}</Button>
-                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                          <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{m.packId.startsWith("installed:") ? <HarnessIcon packId={m.packId} className="size-3" /> : null}{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
                           {clashIn(p.name, m.skillName!) ? <Badge variant="warning">clash</Badge> : null}
                         </div>
                       </TableCell>

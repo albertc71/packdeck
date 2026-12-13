@@ -151,7 +151,7 @@ export function withLibraryLock<T>(home: string, operation: (candidate: string) 
 
 // confirm, when given, runs after the new contents are written aside and just before they replace the file; a throw
 // there leaves the file as it is.
-export function atomicWrite(file: string, contents: string, confirm?: () => void): void {
+export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void): void {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   try {
     const checked = pluginWriteActive();
