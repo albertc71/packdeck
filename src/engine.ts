@@ -1,4 +1,5 @@
-import { withdrawViews } from "./code-views.ts";
+import { codeViews, withdrawViews, type CodeRun } from "./code-views.ts";
+import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { restoreSwitches } from "./harness-switch.ts";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -72,7 +73,7 @@ import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
-import type { NetworkOptions } from "./net-guard.ts";
+import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -84,6 +85,8 @@ export interface EngineOptions extends ApplyOptions {
   claude?: ClaudeProgram;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
   network?: NetworkOptions;
+  // Loads the isolated worker that runs approved code; without it code routes and source parsers are off.
+  worker?: () => Promise<Invoke>;
   // Set when the homes come from Packdeck's settings: the homes and writable places those settings give.
   settingsRoots?: (settings: PackdeckSettings) => Pick<ApplyOptions, "homes" | "allowRoots">;
 }
@@ -405,6 +408,18 @@ export function openEngine(options: EngineOptions) {
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
+  const code = codeViews(options.home, () => options.homes);
+  const worker = async () => {
+    if (!options.worker) throw new PackdeckError("Code off: the packaged worker is unavailable");
+    return options.worker();
+  };
+  // Starts an effect of approved code under the library lock, the authority withdrawal writes under too, so nothing
+  // starts after a withdrawal has returned. The lock is released once the effect has started, never held across it.
+  const whileApproved = <T,>(run: CodeRun, check: () => void, effect: () => T): T => fileStep("use the code plugin", () => withWriteLock(options.home, () => {
+    run.verify();
+    check();
+    return { started: effect() };
+  }, (result) => result)).started;
   const takeLock = lockedFor(options.home);
   const locked = <T>(run: () => T, onTrouble?: (error: unknown) => void, beforeRecovery?: () => void) => takeLock(() => {
     refreshAgents();
@@ -599,7 +614,62 @@ export function openEngine(options: EngineOptions) {
       switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)),
     });
   };
+  // The request a Send would carry for these options, rendered again.
+  const sendRequest = (id: string, text: string | undefined, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
+    const kind = draftKind(options.home, id);
+    const request = engine.draftRequest(id, text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; revision?: string; sendSystem?: ReturnType<typeof getPrompt> };
+    if (!request.prompt || !request.sha256) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+    return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send"), sha256: request.sha256, revision: request.revision };
+  };
+  const routed = async (id: string, input: { route: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; signal?: AbortSignal }) => {
+    const request = draftStep("make the request", () => sendRequest(id, input.text, { fix: input.fix, review: input.review }));
+    const { run, backend, model } = await chooseRoute(code, input.route, purposeOf(request.prompt.id), await worker(), input.signal ?? new AbortController().signal);
+    assertOn(`route:${backend}`, `Send through ${backend}`);
+    const shown = {
+      plugin: { id: run.scope.id, version: run.scope.version, sha256: run.scope.digest },
+      agent: backend === "claude-code" ? "claude" : "codex", backend, model, request: request.sha256,
+      destination: binding(["packdeck route v1", id, request.sha256, run.scope, run.generation, backend, model]),
+    };
+    return { run, shown };
+  };
+  const parsedSource = async (link: string, parser: string, signal?: AbortSignal) => {
+    const chosen = await chooseSource(code, parser, link, await worker(), signal ?? new AbortController().signal);
+    const kind = linkSourceId(chosen.parsed);
+    assertOn(`link-source:${kind}`, "Links from this kind of source");
+    const shown = {
+      plugin: { id: chosen.run.scope.id, version: chosen.run.scope.version, sha256: chosen.run.scope.digest },
+      link: chosen.link, source: chosen.source, host: chosen.host, pin: chosen.pin, kind,
+      destination: binding(["packdeck source v1", chosen.link, chosen.run.scope, chosen.run.generation, chosen.source, chosen.pin]),
+    };
+    return { ...chosen, kind, shown };
+  };
+  // Fetches the source a parser named, under its approval: every lookup, request and connection starts only while
+  // the parser and the source kind stay on, and the draft is kept only if they still are.
+  const stageParsed = async (link: string, input: { parser: string; destination: string; signal?: AbortSignal }, started?: (id: string) => void) => {
+    const chosen = await parsedSource(link, input.parser, input.signal);
+    if (chosen.shown.destination !== input.destination) throw new PackdeckError("the parser's source differs from the one shown; read it again and fetch the destination it shows now");
+    const approval = new AbortController();
+    const refuse = (error: unknown) => approval.abort(error instanceof PackdeckError ? error : new PackdeckError((error as Error).message));
+    const cancel = () => refuse(new PackdeckError("import cancelled"));
+    const allow = <T,>(start: () => T): T => {
+      try { return whileApproved(chosen.run, () => assertOn(`link-source:${chosen.kind}`, "Links from this kind of source"), start); }
+      catch (error) { refuse(error); throw error; }
+    };
+    const unwatch = chosen.run.watch(() => refuse(new PackdeckError("import stopped: the source parser's approval changed")));
+    input.signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      if (input.signal?.aborted) throw new PackdeckError("import cancelled");
+      return await stageImport(options.home, chosen.source, started, {
+        network: guardedNetwork(options.network ?? {}, allow),
+        chosen: { parsed: chosen.parsed, origin: `https://${chosen.host}`, signal: approval.signal, commit: (save) => allow(save) },
+      });
+    } finally {
+      unwatch();
+      input.signal?.removeEventListener("abort", cancel);
+    }
+  };
   const engine = {
+    codePlugins: () => code.list(),
     add(source: string, skillFolders: string[] = []) {
       if (isBuiltinSource(source)) {
         if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
@@ -613,7 +683,16 @@ export function openEngine(options: EngineOptions) {
     stageMix(name: string, profiles: string[]) {
       return shownDraft(stageMix(options.home, options.homes.skillRoots, name, profiles));
     },
-    stageImport(source: string, started?: (id: string) => void, entry?: string) {
+    // The source a parser plugin names for a link, shown before anything is fetched.
+    async sourceChoice(link: string, parser: string, signal?: AbortSignal) {
+      return (await parsedSource(link, parser, signal)).shown;
+    },
+    // With code, the link goes to that parser and only the source shown for destination is fetched.
+    stageImport(source: string, started?: (id: string) => void, entry?: string, code?: { parser: string; destination: string; signal?: AbortSignal }) {
+      if (code) {
+        if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
+        return stageParsed(source, code, started).then(shownDraft);
+      }
       assertLinkSourceOn(source);
       return stageImport(options.home, source, started, { ...(entry === undefined ? {} : { entry }), ...(options.network ? { network: options.network } : {}) }).then(shownDraft);
     },
@@ -927,32 +1006,49 @@ export function openEngine(options: EngineOptions) {
     async antigravityStatus(_signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
       throw new PackdeckError("Antigravity status is disabled in Packdeck");
     },
+    // What a code route chooses for this request. Running it makes no call anywhere; Send takes its destination.
+    async routeChoice(id: string, input: { route: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; signal?: AbortSignal }) {
+      return (await routed(id, input)).shown;
+    },
     // A Send replaces only the copy and paste: the text sent is the one packdeck request showed for this sha256 and
     // these request options, and the reply goes through the same validate or check step as a pasted reply. The
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
-    // remove the draft while it runs.
-    async send(id: string, input: { agent: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
-      assertSendRoute(input.agent);
-      const backend = runner().backend(input.agent);
+    // remove the draft while it runs. A code route's choice takes the place of the agent and model, and its approval
+    // is held again as the call starts and before the reply is applied.
+    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      let chosen: Awaited<ReturnType<typeof routed>> | undefined;
+      if (input.route !== undefined) {
+        if (input.agent !== undefined || input.model !== undefined) throw new PackdeckError("a code route chooses the backend and model; leave out --agent and --model");
+        if (input.revise) throw new PackdeckError("a code route takes only build, fix, review and mix requests");
+        input.onStage?.("starting");
+        chosen = await routed(id, { route: input.route, text: input.text, fix: input.fix, review: input.review, signal: input.signal }).catch((error) => {
+          throw input.signal?.aborted ? new PackdeckError("Send cancelled") : error;
+        });
+      } else if (input.destination !== undefined) throw new PackdeckError("--destination goes with --route");
+      const agent = chosen?.shown.agent ?? input.agent ?? "";
+      const routeOn = () => assertSendRoute(agent);
+      routeOn();
+      const backend = runner().backend(agent);
       const ask = { fix: input.fix, revise: input.revise, review: input.review };
       const shown = () => {
-        const kind = draftKind(options.home, id);
-        const request = engine.draftRequest(id, input.text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; revision?: string; sendSystem?: ReturnType<typeof getPrompt> };
-        if (!request.prompt) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+        const request = sendRequest(id, input.text, ask);
         if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
         if (input.revise && request.revision !== input.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and send it");
-        return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send") };
+        // The route chose for the request as it stood before the worker ran, so that one is the only one its choice covers.
+        if (chosen && (chosen.shown.request !== request.sha256 || input.destination !== chosen.shown.destination)) throw new PackdeckError("the route's choice differs from the one shown; read it again and send the destination it shows now");
+        return request;
       };
       // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
       // just before the call, after any wait for the sign-in. Making a build or import draft's request refuses it
       // once the draft expired or was cancelled, and a fix or review request also once the preview it was made from
       // changed; a mix is held to its library here.
-      const current = () => draftStep("make the request", () => {
+      const fresh = () => {
         const request = shown();
         if (request.kind === "mix") assertMixCurrent(options.home, options.homes.skillRoots, id);
         return request;
-      });
+      };
+      const current = () => draftStep("make the request", fresh);
       const { kind, prompt, system } = current();
       // A revise reply is held to the marked fix path on every route.
       const maker: DraftMaker = input.revise ? { ...input.made, marked: true } : input.made ?? {};
@@ -963,24 +1059,35 @@ export function openEngine(options: EngineOptions) {
       input.signal?.addEventListener("abort", forward, { once: true });
       if (input.signal?.aborted) controller.abort();
       const watch = setInterval(() => { if (!draftFile(options.home, id)) controller.abort(); }, 200);
+      let withdrawn = false;
+      const unwatch = chosen?.run.watch(() => { withdrawn = true; controller.abort(); });
+      // Every name counts: a stream may open as another model and finish naming none.
+      const checkModel = chosen && ((name: string) => {
+        // The provider's own name for it is left out: its words reach the thread's history.
+        if (!answersAs(chosen.shown.model, name)) throw new PackdeckError(`another model answered, not the ${chosen.shown.model} the route chose. Nothing was applied.`);
+      });
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, beforeCall: () => {
+        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, beforeCall: () => {
           // Switched off while the Send waited for a sign-in still stops it before anything is spent.
-          assertSendRoute(input.agent);
+          routeOn();
           current();
           input.onStage?.("waiting");
-        } });
+        }, ...(chosen ? { dispatch: <T,>(start: () => T) => whileApproved(chosen.run, () => { routeOn(); fresh(); }, start) } : {}) });
       } catch (error) {
         if (!(error instanceof StopNotConfirmed) && !draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        if (!(error instanceof StopNotConfirmed) && withdrawn) throw new PackdeckError("Send stopped: the route plugin's approval changed. Nothing was applied.");
         throw error;
       } finally {
         clearInterval(watch);
+        unwatch?.();
         input.signal?.removeEventListener("abort", forward);
       }
       const reply = result.text;
-      input.onReply?.(reply);
+      checkModel?.(result.model);
+      // A routed reply is handed on only once it may be applied, so a late one reaches no history.
+      if (!chosen) input.onReply?.(reply);
       input.onStage?.("checking");
       const record = (): SendRecord => ({
         route: result.route,
@@ -994,7 +1101,10 @@ export function openEngine(options: EngineOptions) {
       // The request is shown again first, so a reply only lands on the draft as it stood when it was asked for.
       const applying = () => {
         if (!draftFile(options.home, id)) throw new PackdeckError("Send cancelled: the draft was cancelled");
+        chosen?.run.verify();
+        if (chosen) routeOn();
         shown();
+        if (chosen) input.onReply?.(reply);
       };
       if (input.review) {
         const review = input.review;
@@ -1855,21 +1965,22 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
   return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
 }
 
-export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions) {
+// worker is where approved code runs; the default is the one npm run build:runner makes in this checkout.
+export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions, worker = packagedWorker(path.resolve(import.meta.dirname, "../desktop/dist-runner"))) {
   commandLimit(env);
   const baseHomes = homesFromEnv(env);
   let settings: ReturnType<typeof loadSettings>;
   try {
     settings = loadSettings(baseHomes.packdeck);
   } catch {
-    return settingsUnread(env, baseHomes.packdeck, network);
+    return settingsUnread(env, baseHomes.packdeck, network, worker);
   }
-  return openEngine(envOptions(env, baseHomes, settings, network));
+  return openEngine(envOptions(env, baseHomes, settings, network, worker));
 }
 
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
-function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network?: NetworkOptions): EngineOptions {
+function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): EngineOptions {
   const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...(homes.pi ? [homes.pi] : []), ...homes.skillRoots.map((root) => root.path)];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
@@ -1886,6 +1997,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
     runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
     ...(network ? { network } : {}),
+    worker,
   };
 }
 
@@ -1897,15 +2009,15 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
 // Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
 // stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
 // whose own steps read the settings when they need them.
-function settingsUnread(env: NodeJS.ProcessEnv, home: string, network?: NetworkOptions): ReturnType<typeof openEngine> {
+function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): ReturnType<typeof openEngine> {
   let engine: ReturnType<typeof openEngine> | undefined;
   const opened = () => {
     if (engine) return engine;
     const settings = loadSettings(home);
-    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network)));
+    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network, worker)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = () => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network))).restore();
+  const restore = () => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network, worker))).restore();
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();

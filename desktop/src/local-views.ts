@@ -1,5 +1,4 @@
-import { pathToFileURL } from "node:url";
-import path from "node:path";
+import { packagedWorker } from "../../src/code-contracts.ts";
 import { codeViews } from "../../src/code-views.ts";
 import { homesFromEnv } from "../../src/paths.ts";
 
@@ -10,10 +9,7 @@ export function localViews(resources: string) {
   let operation: AbortController | undefined;
   let offered: ReturnType<typeof views.switches> | undefined;
   let proposal: Awaited<ReturnType<NonNullable<typeof offered>["propose"]>> | undefined;
-  async function worker() {
-    const url = pathToFileURL(path.join(resources, "client.mjs"));
-    return import(url.href).catch(() => { throw Error("Code off: the packaged worker is unavailable"); });
-  }
+  const worker = packagedWorker(resources);
   function close() {
     review = undefined;
     view = undefined;
@@ -35,7 +31,7 @@ export function localViews(resources: string) {
       close();
       if (!held) throw Error("Choose the skill again");
       const current = operation = new AbortController();
-      const result = await held.propose(value, (await worker()).invoke, current.signal);
+      const result = await held.propose(value, await worker(), current.signal);
       if (current.signal.aborted) throw Error("View closed");
       // The list stays for another choice; only this proposal can be applied.
       offered = held;
@@ -69,8 +65,7 @@ export function localViews(resources: string) {
       }
       case "open": {
         const current = operation = new AbortController();
-        const client = await worker();
-        const result = await views.open(value, client.invoke, current.signal);
+        const result = await views.open(value, await worker(), current.signal);
         if (current.signal.aborted) throw Error("View closed");
         view = result;
         return result.items;
