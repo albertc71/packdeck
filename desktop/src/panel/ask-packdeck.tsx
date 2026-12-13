@@ -75,7 +75,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
   return (
     <div role="group" aria-label="Change card" data-testid="ask-change-card" className="mt-1.5 flex flex-col gap-2 rounded-lg border bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <b className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{plan.set.title || "Change set"}</b>
+        <b className="min-w-0 flex-1 basis-40 font-semibold [overflow-wrap:anywhere]">{plan.set.title || "Change set"}</b>
         {plan.decision ? <Badge variant={plan.decision === "applied" ? "success" : "secondary"}>{plan.decision === "unconfirmed" ? "Not recorded" : OUTCOME[plan.decision]}</Badge> : null}
       </div>
       <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
