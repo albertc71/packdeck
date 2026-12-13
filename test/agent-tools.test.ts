@@ -56,16 +56,18 @@ function libraryIds(home: string): string[] {
   return fs.existsSync(root) ? fs.readdirSync(root).sort() : [];
 }
 
-test("the packdeck command adds the built-in packdeck-tools pack from Packdeck's own text, and a profile holding it puts packdeck-build into the profile plugin", (t) => {
+test("the packdeck command adds the built-in packdeck-tools pack from Packdeck's own text, and a profile holding it puts packdeck-build and packdeck-change into the profile plugin", (t) => {
   const { env, home } = workspace(t);
-  const shipped = builtinPackFiles(PACKDECK_TOOLS_ID)!["packdeck-build/SKILL.md"];
+  const files = builtinPackFiles(PACKDECK_TOOLS_ID)!;
   const added = run(env, "add", PACKDECK_TOOLS_ID, "--json");
   assert.equal(added.status, 0, added.stderr);
   const pack = JSON.parse(added.stdout);
   assert.equal(pack.id, PACKDECK_TOOLS_ID);
   assert.equal(pack.author, "Packdeck");
-  assert.deepEqual(pack.skills.map((skill: { name: string }) => skill.name), ["packdeck-build"]);
-  assert.equal(fs.readFileSync(path.join(home, "library", "builtin--packdeck-tools", "files", "packdeck-build", "SKILL.md"), "utf8"), shipped);
+  assert.deepEqual(pack.skills.map((skill: { name: string }) => skill.name).sort(), ["packdeck-build", "packdeck-change"]);
+  for (const name of ["packdeck-build", "packdeck-change"]) {
+    assert.equal(fs.readFileSync(path.join(home, "library", "builtin--packdeck-tools", "files", name, "SKILL.md"), "utf8"), files[`${name}/SKILL.md`]);
+  }
   assert.equal(run(env, "add", PACKDECK_TOOLS_ID, "--skills", "packdeck-build").stderr.trim(), "a built-in pack is added whole; it takes no --skills");
   assert.match(run(env, "add", "builtin:no-such-pack").stderr, /^unknown built-in pack builtin:no-such-pack/);
   for (const step of [["profile", "create", "Agent tools"], ["profile", "add", "Agent tools", "--pack", PACKDECK_TOOLS_ID], ["on", "Agent tools"]]) {
@@ -73,7 +75,8 @@ test("the packdeck command adds the built-in packdeck-tools pack from Packdeck's
     assert.equal(result.status, 0, result.stderr);
   }
   const plugin = path.join(home, "generated", "marketplace", "plugins", "pd-agent-tools");
-  assert.equal(fs.readFileSync(path.join(plugin, "skills", "packdeck-build", "SKILL.md"), "utf8"), shipped);
+  assert.deepEqual(fs.readdirSync(path.join(plugin, "skills")).sort(), ["packdeck-build", "packdeck-change"]);
+  for (const name of ["packdeck-build", "packdeck-change"]) assert.equal(fs.readFileSync(path.join(plugin, "skills", name, "SKILL.md"), "utf8"), files[`${name}/SKILL.md`]);
 });
 
 test("adding the built-in pack again leaves an up-to-date copy alone and replaces an older copy with the shipped text", (t) => {
@@ -85,18 +88,21 @@ test("adding the built-in pack again leaves an up-to-date copy alone and replace
   const saved = fs.readFileSync(record, "utf8");
   assert.equal((engine.add(PACKDECK_TOOLS_ID) as { updated?: boolean }).updated, undefined);
   assert.equal(fs.readFileSync(record, "utf8"), saved);
-  // An older Packdeck's copy: another version and other text.
+  // An older Packdeck's copy: another version, other text, and only the packdeck-build skill.
   fs.writeFileSync(record, saved.replace(first.version, "0".repeat(64)));
   fs.writeFileSync(skillFile, "---\nname: packdeck-build\ndescription: An older text.\n---\n");
-  const refreshed = engine.add(PACKDECK_TOOLS_ID) as { version: string; updated?: boolean };
+  fs.rmSync(path.join(home, "library", "builtin--packdeck-tools", "files", "packdeck-change"), { recursive: true });
+  const refreshed = engine.add(PACKDECK_TOOLS_ID) as { version: string; updated?: boolean; skills: { name: string }[] };
   assert.equal(refreshed.updated, true);
   assert.equal(refreshed.version, first.version);
   assert.equal(fs.readFileSync(skillFile, "utf8"), builtinPackFiles(PACKDECK_TOOLS_ID)!["packdeck-build/SKILL.md"]);
+  assert.deepEqual(refreshed.skills.map((skill) => skill.name).sort(), ["packdeck-build", "packdeck-change"]);
+  assert.equal(fs.readFileSync(path.join(home, "library", "builtin--packdeck-tools", "files", "packdeck-change", "SKILL.md"), "utf8"), builtinPackFiles(PACKDECK_TOOLS_ID)!["packdeck-change/SKILL.md"]);
   assert.deepEqual(libraryIds(home), ["builtin--packdeck-tools"]);
   assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".builtin")), []);
 });
 
-test("the shipped packdeck-build skill passes Packdeck's own built-in checks with no finding", (t) => {
+test("the shipped packdeck-build and packdeck-change skills pass Packdeck's own built-in checks with no finding", (t) => {
   const { dir, engine } = workspace(t);
   const staged = engine.stageFolder(writeFolder(path.join(dir, "shipped"), builtinPackFiles(PACKDECK_TOOLS_ID)!)) as { id: string; checks: { blocked: boolean; findings: { rule: string; file: string | null }[] } };
   assert.equal(staged.checks.blocked, false);
