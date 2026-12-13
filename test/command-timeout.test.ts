@@ -6,7 +6,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { describe } from "node:test";
 import { pathToFileURL } from "node:url";
 import { assertCommandsStopped, newCommandRecord, removeCommandRecord } from "../src/command-records.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
@@ -14,6 +14,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 import { standInPath, watcherTools } from "./agent-env.ts";
+import { alive, timedCommand } from "./timed-command.ts";
 
 const windows = process.platform === "win32";
 
@@ -26,12 +27,13 @@ const timeLimit = 15_000;
 // write Codex's settings a few seconds later. The codex waits for that program, or with "leaves" exits at once
 // and leaves it running, as a command that hands work to a background program does. With "ignores" the program
 // it leaves also ignores the interrupt, as a noninteractive shell's background programs do, and writes later.
-// Node resets an inherited ignored interrupt, so that program ignores it itself. late is when it writes, in milliseconds.
+// Node resets an inherited ignored interrupt, so that program ignores it itself. The writer waits for a delay in
+// milliseconds or, when the watcher must have finished first, a release file beside the settings.
 // PATH and CODEX_HOME point only into the scratch folder, so no installed Codex or real Codex home is used.
 function slowCodex(
   root: string,
   mode: "waits" | "leaves" | "ignores" = "waits",
-  late = mode === "ignores" ? 8000 : 4000,
+  late: number | "release" = mode === "ignores" ? 8000 : 4000,
 ): { env: NodeJS.ProcessEnv; homes: Homes; settings: string } {
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
@@ -39,7 +41,10 @@ function slowCodex(
   const settings = path.join(homes.codex, "config.toml");
   fs.mkdirSync(homes.codex, { recursive: true });
   const ignores = mode === "ignores" ? "process.on('SIGINT', function () {}); " : "";
-  const writer = `${ignores}require('fs').writeFileSync(process.argv[1] + '.started', String(process.pid)); setTimeout(function () { require('fs').writeFileSync(process.argv[1], 'late write') }, ${late})`;
+  const when = late === "release"
+    ? `const end = Date.now() + 60000; function wait() { if (fs.existsSync(file + '.release')) write(); else if (fs.existsSync(file + '.started') && Date.now() < end) setTimeout(wait, 20); } wait();`
+    : `setTimeout(write, ${late});`;
+  const writer = `${ignores}const fs = require('fs'), file = process.argv[1]; function write() { fs.writeFileSync(file, 'late write'); } fs.writeFileSync(file + '.started', String(process.pid)); ${when}`;
   const program = `"${process.execPath}" -e "${writer}" "${settings}"`;
   // A program left behind keeps none of the command's output open, so the command's own run ends at once.
   if (windows) {
@@ -69,100 +74,103 @@ function bystander(t: import("node:test").TestContext): ChildProcess {
   return child;
 }
 
-// In these two tests the writer is still running when the limit stops the command, and the runner returns only once
-// everything the command started has stopped. A writer that is gone then can no longer write, so they wait no longer.
-test("a timed-out codex command leaves no program behind that writes settings later", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, "waits", 4 * timeLimit);
-  const other = bystander(t);
-  const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
-  assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
-  assert.notEqual(result.code, 0);
-  assert.match(result.stderr, /ETIMEDOUT/);
-  assert.equal(alive(Number(fs.readFileSync(`${settings}.started`, "utf8"))), false, "codex's settings writer was stopped with the command");
-  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings");
-  // Node records a child's exit only when its event loop polls, which the synchronous run held up; on macOS and Linux
-  // a child it has not reaped still answers a signal-0 check. Two turns poll at least once, in whichever phase this began.
-  for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(other.exitCode ?? other.signalCode, null, "a program the command did not start kept running");
-});
+// Each command and watcher has a private home and process group. Keep Windows job launches
+// serial: on a busy PC starting the writer can itself take much of the time limit.
+describe("Command deadlines and interrupts", { concurrency: windows ? 1 : 3 }, () => {
+  // In these two tests the writer is still running when the limit stops the command, and the runner returns only once
+  // everything the command started has stopped. A writer that is gone then can no longer write, so they wait no longer.
+  test("a timed-out codex command leaves no program behind that writes settings later", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { env, homes, settings } = slowCodex(root, "waits", 4 * timeLimit);
+    const other = bystander(t);
+    const result = await timedCommand(env, homes, settings);
+    assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /ETIMEDOUT/);
+    assert.equal(result.writerAlive, false, "codex's settings writer was stopped with the command");
+    assert.equal(result.settingsWritten, false, "nothing wrote Codex's settings");
+    // Node records a child's exit only when its event loop polls. Two turns poll at least once, in whichever phase this began.
+    for (let turn = 0; turn < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(other.exitCode ?? other.signalCode, null, "a program the command did not start kept running");
+  });
 
-test("a codex command that exits early is not finished until the program it left behind stops", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, "leaves", 4 * timeLimit);
-  const result = commandRunner(env, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
-  assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
-  assert.match(result.stderr, /ETIMEDOUT/, "the program it left was stopped at the time limit");
-  assert.equal(alive(Number(fs.readFileSync(`${settings}.started`, "utf8"))), false, "the program it left was stopped before the command returned");
-  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings");
-});
+  test("a codex command that exits early is not finished until the program it left behind stops", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { env, homes, settings } = slowCodex(root, "leaves", 4 * timeLimit);
+    const result = await timedCommand(env, homes, settings);
+    assert.ok(fs.existsSync(`${settings}.started`), "codex's settings writer started");
+    assert.match(result.stderr, /ETIMEDOUT/, "the program it left was stopped at the time limit");
+    assert.equal(result.writerAlive, false, "the program it left was stopped before the command returned");
+    assert.equal(result.settingsWritten, false, "nothing wrote Codex's settings");
+  });
 
-// The job launcher also runs Claude Code for a Send, with controls that end the job early. Settings commands must
-// keep waiting for what they left running, whatever Packdeck itself inherited, in any spelling.
-test("a Windows agent command waits for the program it left running even when Packdeck inherited the launcher's controls", { skip: !windows && "the job launcher runs only on Windows" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, "leaves", 1000);
-  const cancel = path.join(root, "cancel");
-  fs.writeFileSync(cancel, "");
-  const result = commandRunner({ ...env, PACKDECK_COMMAND_TIMEOUT_MS: "20000", PACKDECK_JOB_END_WITH_COMMAND: "1", packdeck_job_cancel: cancel }, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
-  assert.equal(result.code, 0, result.stderr);
-  assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the command finished only after the program it left wrote");
-});
+  // The job launcher also runs Claude Code for a Send, with controls that end the job early. Settings commands must
+  // keep waiting for what they left running, whatever Packdeck itself inherited, in any spelling.
+  test("a Windows agent command waits for the program it left running even when Packdeck inherited the launcher's controls", { skip: !windows && "the job launcher runs only on Windows" }, (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-timeout-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { env, homes, settings } = slowCodex(root, "leaves", 1000);
+    const cancel = path.join(root, "cancel");
+    fs.writeFileSync(cancel, "");
+    const result = commandRunner({ ...env, PACKDECK_COMMAND_TIMEOUT_MS: "20000", PACKDECK_JOB_END_WITH_COMMAND: "1", packdeck_job_cancel: cancel }, homes).run("codex", ["plugin", "add", "pd-daily@packdeck"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the command finished only after the program it left wrote");
+  });
 
-// A terminal's Ctrl+C reaches Packdeck's process group, not the agent command's own group.
-// Stopping Packdeck must still stop the command before it writes settings, as it did before commands had their own group,
-// both while the codex runs and while Packdeck waits for the program a codex that already exited left behind,
-// including a program that ignores the interrupt.
-const stoppingCases = { waits: "runs", leaves: "has left a program running", ignores: "has left a program running that ignores the interrupt" };
-for (const mode of ["waits", "leaves", "ignores"] as const) test(`stopping Packdeck while a codex command ${stoppingCases[mode]} stops that program too`, { skip: windows && "a Windows console sends Ctrl+C to every program attached to it" }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cancel-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, mode);
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
-  const exited = once(packdeck, "exit");
-  const writer = Number(await started(settings));
-  packdeck.kill("SIGINT");
-  await exited;
-  await until(() => !alive(writer), "the settings writer stopped");
-  assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after Packdeck stopped");
-  const records = path.join(homes.packdeck, "commands");
-  await until(() => fs.readdirSync(records).length === 0, "the watcher removed the command record");
-  assert.deepEqual(fs.readdirSync(records), [], "the command's record went once it stopped");
-});
+  // A terminal's Ctrl+C reaches Packdeck's process group, not the agent command's own group.
+  // Stopping Packdeck must still stop the command before it writes settings, as it did before commands had their own group,
+  // both while the codex runs and while Packdeck waits for the program a codex that already exited left behind,
+  // including a program that ignores the interrupt.
+  const stoppingCases = { waits: "runs", leaves: "has left a program running", ignores: "has left a program running that ignores the interrupt" };
+  for (const mode of ["waits", "leaves", "ignores"] as const) test(`stopping Packdeck while a codex command ${stoppingCases[mode]} stops that program too`, { skip: windows && "a Windows console sends Ctrl+C to every program attached to it" }, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cancel-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { env, homes, settings } = slowCodex(root, mode);
+    const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
+    const exited = once(packdeck, "exit");
+    const writer = Number(await started(settings));
+    packdeck.kill("SIGINT");
+    await exited;
+    await until(() => !alive(writer), "the settings writer stopped");
+    assert.equal(fs.existsSync(settings), false, "nothing wrote Codex's settings after Packdeck stopped");
+    const records = path.join(homes.packdeck, "commands");
+    await until(() => fs.readdirSync(records).length === 0, "the watcher removed the command record");
+    assert.deepEqual(fs.readdirSync(records), [], "the command's record went once it stopped");
+  });
 
-// A Packdeck stopped outright, with no chance to stop its command, leaves the command's record. Until that command
-// and what it started have stopped, a later Packdeck must not read or change settings they may still write.
-// On macOS and Linux the program that ignores the interrupt outlives Packdeck by the watcher's grace period.
-test("a later Packdeck reads settings only once a command an earlier one left running has stopped", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-later-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root, "ignores");
-  const claude = libraryWithProfileOn(root, homes);
-  const before = claude();
-  const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
-  const exited = once(packdeck, "exit");
-  const writer = Number(await started(settings));
-  packdeck.kill("SIGKILL");
-  await exited;
-  const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
-  for (const deadline = Date.now() + 30_000; ; ) {
-    try {
-      later();
-      break;
-    } catch (error) {
-      assert.match((error as Error).message, /may still be running/);
-      assert.equal(claude(), before, "a refused restore changed no settings");
-      assert.ok(Date.now() < deadline, "the earlier command stopped");
-      await new Promise((resolve) => setTimeout(resolve, 200));
+  // A Packdeck stopped outright, with no chance to stop its command, leaves the command's record. Until that command
+  // and what it started have stopped, a later Packdeck must not read or change settings they may still write.
+  // On macOS and Linux the program that ignores the interrupt outlives Packdeck by the watcher's grace period.
+  test("a later Packdeck reads settings only once a command an earlier one left running has stopped", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-later-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { env, homes, settings } = slowCodex(root, "ignores");
+    const claude = libraryWithProfileOn(root, homes);
+    const before = claude();
+    const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
+    const exited = once(packdeck, "exit");
+    const writer = Number(await started(settings));
+    packdeck.kill("SIGKILL");
+    await exited;
+    const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
+    for (const deadline = Date.now() + 30_000; ; ) {
+      try {
+        later();
+        break;
+      } catch (error) {
+        assert.match((error as Error).message, /may still be running/);
+        assert.equal(claude(), before, "a refused restore changed no settings");
+        assert.ok(Date.now() < deadline, "the earlier command stopped");
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
     }
-  }
-  assert.throws(() => process.kill(writer, 0), { code: "ESRCH" }, "the earlier command's program had stopped when the later Packdeck went on");
-  assert.notEqual(claude(), before, "the restore went ahead");
-  assert.notEqual(fs.existsSync(settings) && fs.readFileSync(settings, "utf8"), "late write", "the earlier command was stopped before it wrote Codex's settings");
-  assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the stopped command's record was removed");
+    assert.throws(() => process.kill(writer, 0), { code: "ESRCH" }, "the earlier command's program had stopped when the later Packdeck went on");
+    assert.notEqual(claude(), before, "the restore went ahead");
+    assert.notEqual(fs.existsSync(settings) && fs.readFileSync(settings, "utf8"), "late write", "the earlier command was stopped before it wrote Codex's settings");
+    assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), [], "the stopped command's record was removed");
+  });
 });
 
 // A later Packdeck reads settings only where a command record shows its command stopped. It leaves alone what is
@@ -608,12 +616,13 @@ const watcherCases = { origin: "no longer shows it is Packdeck's", linked: "has 
 for (const change of ["origin", "linked"] as const) test(`the watcher leaves alone a record that ${watcherCases[change]}`, { skip: windows && "the watcher runs only on macOS and Linux" }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-watcher-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { env, homes, settings } = slowCodex(root);
+  const { env, homes, settings } = slowCodex(root, "waits", "release");
   const packdeck = runCodexAdd(root, { ...env, PACKDECK_COMMAND_TIMEOUT_MS: "60000" });
   const exited = once(packdeck, "exit");
-  await started(settings);
+  const writer = Number(await started(settings));
   const records = path.join(homes.packdeck, "commands");
   const record = path.join(records, fs.readdirSync(records)[0]);
+  const watcher = watcherPid(packdeck, record);
   const elsewhere = path.join(root, "elsewhere");
   if (change === "origin") fs.writeFileSync(path.join(record, "origin"), "someone else's");
   else {
@@ -626,8 +635,11 @@ for (const change of ["origin", "linked"] as const) test(`the watcher leaves alo
   // A later Packdeck cannot tell from such a record that the command stopped, before or after it has.
   const later = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).restore();
   assert.throws(later, /may still be running/, "the later Packdeck refused while the command ran");
-  // The command finishes by itself four seconds after it started.
-  await until(() => fs.existsSync(settings), "the command ran to its end");
+  // The watcher must have decided to leave this live command alone before its writer can finish.
+  await until(() => !alive(watcher), "the watcher finished checking the changed record");
+  assert.ok(alive(writer), "the watcher did not stop the writer");
+  fs.writeFileSync(`${settings}.release`, "");
+  await until(() => !alive(writer), "the command ran to its end");
   assert.throws(later, /may still be running/, "the later Packdeck refused once the command ended");
   assert.equal(fs.readFileSync(settings, "utf8"), "late write", "the watcher did not stop the command");
   assert.deepEqual(fs.readdirSync(records), [path.basename(record)], "the record was not moved");
@@ -714,16 +726,6 @@ function stopBeforeRemoving(t: import("node:test").TestContext, root: string): (
   return (packdeck, settings) => {
     watched = { packdeck, exited: once(packdeck, "exit"), settings };
   };
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
 }
 
 // A command-line restore run while an agent command another Packdeck started is still running refuses and changes no

@@ -178,19 +178,28 @@ test("an agent-made build draft is saved only when a person confirms the preview
     requests["packdeck.setting.agentDraftSave"]({ mode: setting });
     for (const stagedByAgent of [false, true]) {
       for (const validator of ["person", "app send", "agent --folder", "agent --draft", "agent send"] as const) {
+        const preparation = `saving set to ${setting}, staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}`;
+        // A person staging in the app, or anyone, an agent included, through the packdeck command.
+        const id = stagedByAgent
+          ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
+          : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
+        if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, preparation);
+        else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, preparation);
+        else if (validator === "app send") await createPanelRequests(sender)["packdeck.send"]({ id, agent: "codex", request: shownRequest(id) });
+        else if (validator === "agent send") await sender.send(id, { agent: "codex", sha256: shownRequest(id), made: { agent: true } });
+        else engine.validateDraft(id, reply);
+        const agentMade = stagedByAgent || validator.startsWith("agent");
+        // Each confirmation consumes or cancels its draft. Branch from the same real validated
+        // preview, including its settings and thread, instead of staging it seven times.
+        const validated = path.join(dir, "validated");
+        fs.cpSync(home, validated, { recursive: true });
         for (const confirmPath of paths) {
           cases++;
-          const label = `saving set to ${setting}, staged by ${stagedByAgent ? "agent" : "person"}, validated by ${validator}, confirmed through ${confirmPath}`;
-          // A person staging in the app, or anyone, an agent included, through the packdeck command.
-          const id = stagedByAgent
-            ? (JSON.parse(run(env, "stage", "build", "--text", "A skill that writes release notes", "--json").stdout).id as string)
-            : (engine.stageBuild("A skill that writes release notes", [], "skill") as { id: string }).id;
-          if (validator === "agent --folder") assert.equal(run(env, "validate", id, "--folder", folder).status, 0, label);
-          else if (validator === "agent --draft") assert.equal(run(env, "validate", id, "--draft", replyFile).status, 0, label);
-          else if (validator === "app send") await createPanelRequests(sender)["packdeck.send"]({ id, agent: "codex", request: shownRequest(id) });
-          else if (validator === "agent send") await sender.send(id, { agent: "codex", sha256: shownRequest(id), made: { agent: true } });
-          else engine.validateDraft(id, reply);
-          const agentMade = stagedByAgent || validator.startsWith("agent");
+          const label = `${preparation}, confirmed through ${confirmPath}`;
+          if (confirmPath !== paths[0]) {
+            fs.rmSync(home, { recursive: true });
+            fs.cpSync(validated, home, { recursive: true });
+          }
           assert.equal(draftJson(home, id).agentMade === true, agentMade, label);
           const shown = draftJson(home, id).preview.hash as string;
           const attempt = (): { saved: boolean; message: string } => {
@@ -226,6 +235,7 @@ test("an agent-made build draft is saved only when a person confirms the preview
           if (expected) engine.removePack("built:release-notes");
           else engine.cancelDraft(id);
         }
+        fs.rmSync(validated, { recursive: true });
       }
     }
   }
