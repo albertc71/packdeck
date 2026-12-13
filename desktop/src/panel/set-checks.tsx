@@ -24,14 +24,13 @@ export function operationText(op: ChangeOperation): string {
 
 // The engine's check of an undecided set, read again whenever the library may have changed: after a request, and when
 // the window comes back into focus, since a command or an agent can change it from outside. Apply sends its digest, so
-// what applies is what the card shows; checking is true from the moment a new check is asked until it answers, and
-// Apply waits for it. The last check stays on screen meanwhile, so the card does not flash on every focus. A decided
-// set is not checked again.
+// what applies is what the card shows. Each answer is tagged with the inputs it was asked for, and checking is worked
+// out while rendering, so the very render in which those inputs change already holds Apply back until the new answer
+// arrives; the last check stays on screen meanwhile, so the card does not flash on every focus. A decided set is not
+// checked again.
 export function useFreshCheck(open: boolean, name: string, input: Record<string, unknown>): { fresh: Checked | null; checking: boolean; checkError: string } {
   const { state } = usePanel()
-  const [fresh, setFresh] = React.useState<Checked | null>(null)
-  const [checking, setChecking] = React.useState(open)
-  const [checkError, setCheckError] = React.useState("")
+  const [answer, setAnswer] = React.useState<{ for: object; fresh: Checked | null; error: string } | null>(null)
   const [focused, setFocused] = React.useState(0)
   const asked = JSON.stringify(input)
   React.useEffect(() => {
@@ -40,16 +39,17 @@ export function useFreshCheck(open: boolean, name: string, input: Record<string,
     window.addEventListener("focus", again)
     return () => window.removeEventListener("focus", again)
   }, [open])
+  // A new object whenever anything the check depends on changes; an answer counts only for the object it was asked for.
+  const current = React.useMemo(() => ({}), [open, name, asked, state.data, state.busy, focused])
   React.useEffect(() => {
     if (!open || state.busy) return
     let live = true
-    setChecking(true)
     request(name, JSON.parse(asked)).then(
-      (result: Checked) => { if (live) { setFresh(result); setCheckError(""); setChecking(false) } },
-      (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)); setChecking(false) } })
+      (result: Checked) => { if (live) setAnswer({ for: current, fresh: result, error: "" }) },
+      (error: unknown) => { if (live) setAnswer({ for: current, fresh: null, error: (error as Error)?.message || String(error) }) })
     return () => { live = false }
-  }, [open, name, asked, state.data, state.busy, focused])
-  return { fresh: open ? fresh : null, checking: open && (checking || state.busy), checkError }
+  }, [current])
+  return { fresh: open ? answer?.fresh ?? null : null, checking: open && (state.busy || answer?.for !== current), checkError: answer?.error ?? "" }
 }
 
 // A change card's operations and checks. A passed check lists its own steps: an open card those of the check its Apply
