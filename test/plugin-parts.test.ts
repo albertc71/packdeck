@@ -17,7 +17,7 @@ import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState, saveState } from "../src/store.ts";
-import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
+import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload, type Inventory } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 import { standInPath, useStandInPath } from "./agent-env.ts";
@@ -3172,11 +3172,18 @@ test("a copy's manifest naming more places than the reading limit asks the file 
   fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: places }));
   const asked = new Set<string>();
   const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (file: string, ...rest: []) => {
+  // The distinct names are the observation, not a mock history of all the
+  // route checks along the way to each missing file.
+  fs.lstatSync = ((file: fs.PathLike, ...rest: []) => {
     if (/[\\/]c\d+\.md$/.test(String(file))) asked.add(path.basename(String(file)));
     return lstat(file, ...rest);
-  });
-  const payload = readPayload(folderSource(root));
+  }) as typeof fs.lstatSync;
+  let payload: ReturnType<typeof readPayload>;
+  try {
+    payload = readPayload(folderSource(root));
+  } finally {
+    fs.lstatSync = lstat;
+  }
   assert.ok(asked.size <= SOURCE_LIMITS.files, `${asked.size} places asked about`);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
@@ -6117,6 +6124,14 @@ test("restore gives no advice to remove a plugin it left when its home is spelle
 // Packdeck's record follows an accepted check, nothing follows a lasting refusal, and the next Restore, unrefused, finishes
 // the plugin as the healthy run does. Each run starts from a plugin published afresh, with its own record.
 test("restore reads and changes a plugin only after an accepted route check, and a restore refused at any check can be finished", (t) => {
+  const kinds: Record<string, "read" | "change"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", rmSync: "change", rmdirSync: "change", unlinkSync: "change", renameSync: "change", chmodSync: "change" };
+  // The route trace is the only history needed. A mock would additionally retain
+  // every call, buffer and stack across all the simulated refusals.
+  const methods = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const originals = Object.fromEntries([...Object.keys(kinds), "openSync", "readSync"].map((name) => [name, methods[name]]));
+  // Restore fs before the fixture cleanup, even if that cleanup fails.
+  t.after(() => { Object.assign(fs, originals); });
+
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
@@ -6139,15 +6154,14 @@ test("restore reads and changes a plugin only after an accepted route check, and
       depth -= 1;
     }
   };
-  const kinds: Record<string, "read" | "change"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", rmSync: "change", rmdirSync: "change", unlinkSync: "change", renameSync: "change", chmodSync: "change" };
   for (const [name, op] of Object.entries(kinds)) {
-    const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
-    t.mock.method(fs, name as "readFileSync", (...args: unknown[]) => recorded(op, name === "renameSync" ? [args[0], args[1]] : [args[0]], () => original(...args)));
+    const original = methods[name];
+    methods[name] = (...args: unknown[]) => recorded(op, name === "renameSync" ? [args[0], args[1]] : [args[0]], () => original(...args));
   }
   const open = fs.openSync;
   // Each handle Restore opened itself for reading in the plugin or its record, until its first read is recorded.
   const handles = new Map<number, string>();
-  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+  fs.openSync = ((file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
     const writes = typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) !== 0 : flags !== undefined && flags !== "r";
     const own = trace !== null && depth === 0;
     const fd = recorded(writes ? "change" : "read", [file], () => (open as (...args: unknown[]) => number)(file, flags, ...rest));
@@ -6155,22 +6169,25 @@ test("restore reads and changes a plugin only after an accepted route check, and
     if (own && !writes && inside(place)) handles.set(fd, place);
     else handles.delete(fd);
     return fd;
-  });
+  }) as typeof fs.openSync;
   // The first bytes read from such a handle are their own read, after the check that follows the open.
   const readSync = fs.readSync;
-  t.mock.method(fs, "readSync", (fd: number, ...rest: unknown[]) => {
+  fs.readSync = ((fd: number, ...rest: unknown[]) => {
     const place = handles.get(fd);
     if (place !== undefined && trace && depth === 0) {
       handles.delete(fd);
       trace.push({ op: "read", places: [place], handle: true });
     }
     return (readSync as (...args: unknown[]) => number)(fd, ...rest);
-  });
+  }) as typeof fs.readSync;
   const lstat = fs.lstatSync;
   const approvals = loadApprovals(homes.packdeck);
+  // Only the source pack is immutable. Keep its parsed parts across refusals,
+  // never the generated plugin, its publication record or any route observation.
+  const inventory: Inventory = new Map();
   // refused(index) says whether the index-th route check of the run is refused; fresh publishes the plugin again first.
   const runWith = (refused: (index: number) => boolean, fresh: boolean) => {
-    if (fresh) writeProfilePlugins(homes.packdeck, approvals);
+    if (fresh) writeProfilePlugins(homes.packdeck, approvals, inventory);
     const events: RouteEvent[] = [];
     const skipped: string[] = [];
     let checks = 0;
@@ -6180,7 +6197,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
       for (const where of places) {
         let sight: fs.BigIntStats | "absent";
         try {
-          sight = lstat(where, { bigint: true });
+          sight = lstat(where, { bigint: true, throwIfNoEntry: false }) ?? "absent";
         } catch {
           sight = "absent";
         }
@@ -6194,7 +6211,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
     trace = events;
     let notices: string[];
     try {
-      notices = writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped });
+      notices = writeProfilePlugins(homes.packdeck, [], inventory, new Map(), { allows, absent: () => false, skipped });
     } finally {
       trace = null;
     }

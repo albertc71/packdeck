@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getCallSites } from "node:util";
 import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
 import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
@@ -1377,24 +1378,14 @@ for (const walk of configWalks) {
       let units = 0;
       let after: number | null = null;
       const now = Date.now;
-      const frame = new RegExp(`\\bat (?:\\S+\\.)?${walk.within} \\(`);
-      const limit = Error.stackTraceLimit;
-      // Deep enough to see past the mock's own frames to the walk.
-      Error.stackTraceLimit = 40;
-      t.after(() => { Error.stackTraceLimit = limit; });
       const [owner, name] = walk.spy;
-      const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name];
-      let reading = false;
-      t.mock.method(owner, name, function (this: unknown, ...args: unknown[]) {
-        // Reading the stack may itself call the spied method.
-        if (reading) return original.apply(this, args);
-        reading = true;
-        let inWalk: boolean;
-        try {
-          inWalk = frame.test(new Error().stack ?? "");
-        } finally {
-          reading = false;
-        }
+      const methods = owner as Record<string, (...args: unknown[]) => unknown>;
+      const original = methods[name];
+      // The walk alone counts. Inspect the same 40 frames without formatting
+      // a stack or retaining every unrelated trim, normalize or parse call.
+      t.after(() => { methods[name] = original; });
+      methods[name] = function (this: unknown, ...args: unknown[]) {
+        const inWalk = getCallSites(40, { sourceMap: false }).some(frame => frame.functionName === walk.within && frame.scriptName.endsWith("/checks.ts"));
         if (inWalk) {
           if (after !== null) after++;
           else if (++units === 1000) {
@@ -1404,7 +1395,7 @@ for (const walk of configWalks) {
           }
         }
         return original.apply(this, args);
-      });
+      };
       await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
       assert.notEqual(after, null, `the checks reached ${units} entries of ${walk.name}, not 1,000`);
       // Finishing the walk would go through each of its remaining entries.
@@ -1609,11 +1600,15 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   // at the first commit: Git prints each of them when asked for HEAD or that branch by name. A host
   // speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's own
   // negotiation as well as in each listing: here more than a fifth of the 100 MB.
+  // Fixed-width indices keep these two ranges in Git's byte order. Mark the
+  // file sorted so each upload-pack need not sort all 316,000 refs again.
   const refs = [
     ...Array.from({ length: 300000 }, (_, index) => `${head} refs/heads/n/${String(index).padStart(6, "0")}/HEAD\n`),
     ...Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`),
   ].join("");
-  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs);
+  const packed = path.join(repo, ".git", "packed-refs");
+  if (!fs.existsSync(packed)) fs.writeFileSync(packed, "# pack-refs with: sorted \n");
+  fs.appendFileSync(packed, refs);
   assert.ok(refs.length > 20 * 1024 * 1024);
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
   for (const oldProtocol of [true, false]) {
