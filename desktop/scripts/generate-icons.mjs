@@ -1,6 +1,7 @@
 // Deterministic icon generator: rasterizes desktop/assets/icon.svg with Electron's Chromium
 // renderer and packages icon.png (512x512), icon-256.png (256x256), multi-resolution
 // Windows icon.ico (16/24/32/48/64/128/256), and macOS icon.icns.
+import { offlineArgs } from "../platform/offline.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -148,7 +149,7 @@ app.whenReady().then(async () => {
 
   try {
     const electron = createRequire(import.meta.url)("electron");
-    const run = spawnSync(electron, [scriptPath, `--user-data-dir=${userDataDir}`], {
+    const run = spawnSync(electron, [scriptPath, ...offlineArgs, `--user-data-dir=${userDataDir}`], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
