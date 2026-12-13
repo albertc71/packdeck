@@ -101,6 +101,40 @@ test("a revise reply for a plugin writes only skill files, never a part the requ
   assert.throws(() => engine.validateDraft(draft.id, JSON.stringify(reply)), /a fix reply writes only skill files, and files\[1\] is not one/);
 });
 
+// Intent: the shown Revise request names the draft's local revision beside its digest, so a reply to a request shown before
+// a change to a part the request does not render (a plugin manifest) is refused with the draft untouched, though the
+// request text and digest are identical.
+test("a pasted revise reply to a request shown before a manifest-only change is refused although the request text is identical", (t) => {
+  const { engine } = workspace(t);
+  const draft = engine.stageBuild("Release tools", [], "plugin") as { id: string };
+  const plugin = (version: string) => JSON.stringify({ name: "release-tools", description: "Release helpers.", files: [
+    { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version }) },
+    { path: "commands/notes.md", text: "Write release notes for the current branch.\n" },
+    { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes.") },
+  ] });
+  const words = "Mention the tag";
+  const previewHash = () => (engine.inspectDraft(draft.id) as { preview: { hash: string } }).preview.hash;
+  engine.validateDraft(draft.id, plugin("0.1.0"));
+  const shown = engine.draftRequest(draft.id, words, { revise: true }) as Request & { revision: string };
+  const hashBefore = previewHash();
+
+  engine.validateDraft(draft.id, plugin("0.1.1"));
+  const later = engine.draftRequest(draft.id, words, { revise: true }) as Request & { revision: string };
+  assert.equal(later.prompt.text, shown.prompt.text, "the manifest is not part of the request text");
+  assert.equal(later.sha256, shown.sha256);
+  assert.notEqual(later.revision, shown.revision, "the local revision still tells the two apart");
+  const hashAfter = previewHash();
+  assert.notEqual(hashAfter, hashBefore);
+
+  const reply = { fix: true, name: "release-tools", description: "Release helpers.", files: [
+    { path: "skills/release-notes/SKILL.md", text: skillText("release-notes", "Writes release notes.", "Name the tag first.\n") },
+  ] };
+  assert.throws(() => engine.validateDraft(draft.id, reply, { marked: true }, { request: shown.sha256, revision: shown.revision, text: words }), /the skill changed since the request was shown/);
+  assert.equal(previewHash(), hashAfter, "the refused reply changed nothing");
+  const accepted = engine.validateDraft(draft.id, reply, { marked: true }, { request: later.sha256, revision: later.revision, text: words }) as { rounds: number };
+  assert.ok(accepted.rounds > 2, "the reply to the request shown after the change is accepted");
+});
+
 test("a build thread keeps each request as shown and each reply, refused ones with the reason, and outlives its saved draft", (t) => {
   const { panel } = workspace(t);
   const requests = panel();

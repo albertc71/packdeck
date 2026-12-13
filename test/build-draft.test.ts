@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { validateBuild } from "../src/build-draft.ts";
-import { engineFromEnv } from "../src/engine.ts";
+import { checkBuild, stageImprove, validateBuild } from "../src/build-draft.ts";
+import { engineFromEnv, type SendRecord } from "../src/engine.ts";
 import { finishRequest } from "../src/draft-requests.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -124,6 +124,72 @@ test("a build draft returns its whole build prompt, saves the checked reply and 
   engine.addToProfile("Releases", "built:release-notes");
   engine.on("Releases");
   assert.equal(engine.status().profiles[0].on, true);
+});
+
+test("saved Improve and Fork copies attribute only the reply that produced their current files (approved AI Studio plan)", (t) => {
+  const { dir, env, engine } = workspace(t);
+  const source = path.join(dir, RELEASE_NOTES.name);
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "SKILL.md"), RELEASE_NOTES.files[0].text);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const system = getPrompt("send");
+  const send = (route: string, model: string, request: { sha256: string; prompt: Request["prompt"] }, reply: string): SendRecord => ({
+    route, model, prompt: { id: "send", version: system.version, sha256: hash(system.text) },
+    request: { sha256: request.sha256, prompt: { id: request.prompt.id, version: request.prompt.version } },
+    replySha256: hash(reply), usage: null, sentAt: Date.now(),
+  });
+  const copy = (mode: "improve" | "fork") => stageImprove(env.PACKDECK_HOME, { directory: source, name: RELEASE_NOTES.name, pack: "local:release" }, mode);
+  const revise = (draft: ReturnType<typeof copy>, text: string, route: string, model: string) => {
+    const words = "Explain how to verify the release notes.";
+    const request = engine.draftRequest(draft.id, words, { revise: true }) as { sha256: string; prompt: Request["prompt"] };
+    const name = draft.preview!.name;
+    const reply = JSON.stringify({ fix: true, name, description: RELEASE_NOTES.description, files: [{ path: `${name}/SKILL.md`, text }] });
+    const record = send(route, model, request, reply);
+    validateBuild(env.PACKDECK_HOME, draft.id, reply, record, { marked: true });
+    return record;
+  };
+  const review = (id: string) => {
+    const request = engine.draftRequest(id, undefined, { review: "security" }) as { sha256: string; prompt: Request["prompt"] };
+    const reply = '{"findings":[]}';
+    checkBuild(env.PACKDECK_HOME, id, { kind: "security", reply }, send("codex", "gpt-5.4", request, reply));
+  };
+  const fork = copy("fork");
+  revise(fork, RELEASE_NOTES.files[0].text.replace("name: release-notes\n", "name: release-notes-fork\n"), "claude-code", "sonnet");
+  review(fork.id);
+  const local = engine.confirmDraft(fork.id) as { source: string; builtWithAi: { localCopy?: boolean; aiSends?: unknown } };
+  assert.equal(local.builtWithAi.localCopy, true, "neither a byte-identical reply nor a review authored the local copy");
+  assert.equal(local.builtWithAi.aiSends, undefined);
+  assert.equal(local.source, "local copy");
+
+  const draft = copy("improve");
+  const name = draft.preview!.name;
+  revise(draft, skillText(name, RELEASE_NOTES.description, "Compare each heading with the git log.\n"), "claude-code", "sonnet");
+  const finalText = skillText(name, RELEASE_NOTES.description, "Check every linked issue before publishing.\n");
+  const final = revise(draft, finalText, "codex", "gpt-5.4");
+  revise(draft, finalText, "claude-code", "sonnet");
+  review(draft.id);
+  const improved = engine.confirmDraft(draft.id) as { skills: { directory: string }[]; builtWithAi: { prompt: string; promptVersion: number; aiSends?: unknown } };
+  assert.equal(fs.readFileSync(path.join(improved.skills[0].directory, "SKILL.md"), "utf8"), finalText);
+  assert.equal(improved.builtWithAi.prompt, "revise");
+  assert.equal(improved.builtWithAi.promptVersion, getPrompt("revise").version);
+  assert.deepEqual(improved.builtWithAi.aiSends, [{ route: final.route, model: final.model, requestSha256: final.request.sha256, replySha256: final.replySha256 }]);
+});
+
+test("a saved copy credits the verified pasted Revise request without naming a provider (approved AI Studio plan)", (t) => {
+  const { dir, env, engine } = workspace(t);
+  const source = path.join(dir, RELEASE_NOTES.name);
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "SKILL.md"), RELEASE_NOTES.files[0].text);
+  const draft = stageImprove(env.PACKDECK_HOME, { directory: source, name: RELEASE_NOTES.name, pack: "local:release" }, "fork");
+  const words = "Explain how to verify the release notes.";
+  const shown = engine.draftRequest(draft.id, words, { revise: true }) as Request & { revision: string };
+  const name = draft.preview!.name;
+  const text = skillText(name, RELEASE_NOTES.description, "Compare each heading with the git log.\n");
+  engine.validateDraft(draft.id, { fix: true, name, description: RELEASE_NOTES.description, files: [{ path: `${name}/SKILL.md`, text }] }, { marked: true }, { request: shown.sha256, revision: shown.revision, text: words });
+  const saved = engine.confirmDraft(draft.id);
+  assert.equal(saved.builtWithAi?.requestSha256, createHash("sha256").update(shown.prompt.text).digest("hex"));
+  assert.equal(saved.builtWithAi?.aiSends, undefined);
+  assert.equal(fs.readFileSync(path.join(saved.skills[0].directory, "SKILL.md"), "utf8"), text);
 });
 
 test("a blocked reply cannot be saved, the fix request carries only the current files and findings, and a corrected reply saves", (t) => {

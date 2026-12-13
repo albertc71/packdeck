@@ -850,7 +850,17 @@ function parseConfig(text: string): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void): void {
+// Studio has the declarations but must decide ownership before opening any companion files.
+export function declaredPartTargets(configs: Map<string, string>): Set<string> {
+  const out = new Collector();
+  return scanPluginParts(out, out, configs, [...configs.keys()], () => null, undefined, (file) => file, undefined, true);
+}
+
+export function partConfigName(name: string): boolean {
+  return PART_FILES.has(name);
+}
+
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void, includeUnopened = false): Set<string> {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
   const parsed = new Map<string, Record<string, unknown> | null>();
@@ -906,7 +916,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
-    if (known.has(relative)) markAt(relative);
+    if (includeUnopened || known.has(relative)) markAt(relative);
     const folder = path.posix.dirname(relative);
     const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
     // A manifest makes its own folder, such as .claude-plugin, and its root's hook, command and subagent folders plugin
@@ -1080,6 +1090,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       kept.line = lines.get(JSON.stringify(at)) ?? null;
     }
   }
+  return partTargets;
 }
 
 export function clashFindings(choices: { code: string; name: string }[], library: { name: string; packId: string }[]): Finding[] {
