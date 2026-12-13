@@ -2828,3 +2828,124 @@ test('Ask says why when it may not read conversations (the documented storage bo
   await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
   assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
 });
+
+// Ask Packdeck: a dock beside every view on Ctrl+J, or a thread in AI Studio as Settings chooses. Each answer's change
+// set shows on a change card with every operation, the plugin list's check and the raw reply folded; only Apply
+// changes the list, Undo takes it back, and a refused set names its reason and changes nothing.
+const grokOff = (requests: ReturnType<typeof createPanelRequests>) => requests['packdeck.plugins.list']().find((plugin: { id: string }) => plugin.id === 'route:grok')!.enabled === false;
+const pressCtrlJ = (doc: Document) => doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'j', ctrlKey: true, bubbles: true, cancelable: true }));
+
+test('Ctrl+J docks Ask Packdeck beside every view; a sent answer shows its change card, Apply changes the list and Undo takes it back', async t => {
+  const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, withReplyFile);
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]');
+  const inDock = (selector: string) => dock()?.querySelector(selector) ?? null;
+  const card = () => inDock('[data-testid=ask-change-card]');
+  assert.ok(!dock(), 'the dock starts closed');
+  pressCtrlJ(doc);
+  await wait('Ctrl+J opens the dock', dock);
+  for (const view of ['skills', 'profiles', 'plugins', 'settings', 'studio']) {
+    nav(view);
+    await wait(`the dock stays beside ${view}`, () => dock() && doc.querySelector('#content'));
+  }
+  pressCtrlJ(doc);
+  await wait('Ctrl+J closes the dock', () => !dock());
+  button('Ask Packdeck').click();
+  await wait('the top bar button opens it again', dock);
+
+  type(inDock('textarea[aria-label="Your message"]') as HTMLTextAreaElement, 'Stop sending through Grok Build');
+  (dock()!.querySelector('[data-focus-key="show-plan"]') as HTMLButtonElement).click();
+  await wait('the request shows', () => inDock('[aria-label="Request text"]'));
+  const shown = inDock('[aria-label="Request text"]')!.textContent!;
+  assert.match(shown, /^route:grok \| route \| on \| Grok Build: Send a request through this AI$/m);
+  assert.match(shown, /Newest message: Stop sending through Grok Build/);
+  await wait('Send is offered', () => [...dock()!.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  const reply = JSON.stringify({ answer: 'Switching off the Grok Build route stops Send through it.', changeSet: { title: 'Stop sending through Grok Build', operations: [{ op: 'switch', id: 'route:grok', enabled: false }] } });
+  fs.writeFileSync(path.join(dir, 'reply.txt'), reply);
+  [...dock()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.trim() === 'Send to Claude Code')!.click();
+  await wait('the change card is ready', () => card() && [...card()!.querySelectorAll('button')].some(node => node.textContent === 'Apply' && !node.disabled));
+  assert.deepEqual([...card()!.querySelectorAll('[aria-label=Operations] li')].map(node => node.textContent), ['Switch route:grok off']);
+  assert.match(card()!.querySelector('[aria-label=Checks]')!.textContent!, /The plugin list's check passed/);
+  const raw = card()!.querySelector('details')!;
+  assert.equal(raw.open, false, 'the raw reply starts folded');
+  assert.equal(raw.querySelector('[aria-label="Raw reply"]')!.textContent, reply);
+  assert.match(inDock('[aria-label=Conversation]')!.textContent!, /AI · claude-code/);
+  assert.equal(grokOff(requests), false, 'an answer changes nothing');
+
+  [...card()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Apply')!.click();
+  await wait('the set is applied', () => card()?.textContent?.includes('Applied') && [...card()!.querySelectorAll('button')].some(node => node.textContent === 'Undo' && !node.disabled));
+  assert.equal(grokOff(requests), true);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 1);
+  [...card()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Undo')!.click();
+  await wait('the set is undone', () => card()?.textContent?.includes('Applied, then undone'));
+  assert.equal(grokOff(requests), false);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
+  assert.ok(![...card()!.querySelectorAll('button')].some(node => node.textContent === 'Apply' || node.textContent === 'Undo'), 'an undone set offers no second press');
+});
+
+test('a refused change set names its reason on the card, offers no Apply, and Discard changes nothing', async t => {
+  const { requests, doc, button, until, type } = await studioWith(t, undefined, withReplyFile);
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
+  const card = () => dock().querySelector('[data-testid=ask-change-card]');
+  const plugins = JSON.stringify(requests['packdeck.plugins.list']());
+  button('Ask Packdeck').click();
+  await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
+  type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Switch the library off');
+  dock().querySelector<HTMLButtonElement>('[data-focus-key="show-plan"]')!.click();
+  await wait('the request shows', () => dock().querySelector('[aria-label=Request] textarea'));
+  type(dock().querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'This switches the library off.', changeSet: { title: 'Switch the library off', operations: [{ op: 'switch', id: 'core:library', enabled: false }] } }));
+  [...dock().querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Keep reply')!.click();
+  await wait('the refusal shows', () => card()?.querySelector('[aria-label=Checks] [role=alert]'));
+  assert.equal(card()!.querySelector('[aria-label=Checks] [role=alert]')!.textContent, 'Refused: operation 1: core:library is locked and is never changed by a set. Nothing changes.');
+  assert.equal(card()!.querySelector('[aria-label=Operations] li')!.textContent, 'Switch core:library off · refused: core:library is locked and is never changed by a set');
+  assert.equal([...card()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Apply')!.disabled, true);
+  [...card()!.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Discard')!.click();
+  await wait('the set is discarded', () => card()?.textContent?.includes('Discarded'));
+  assert.equal(JSON.stringify(requests['packdeck.plugins.list']()), plugins);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
+});
+
+// The approved plan: before Apply, Packdeck checks an Agent's folders exist and lists the skills it finds. The card shows
+// the check's own steps, which Apply binds, with the letter tile an Agent without a logo gets.
+test('an Agent in a change set shows the check\'s steps on the card: its folder, the skills found and the letter tile', async t => {
+  const { requests, doc, dir, button, until, type } = await studioWith(t, undefined, (dir) => {
+    fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(dir, '.deepseek/skills/tdd'), { recursive: true });
+    return { ...withReplyFile(dir), homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] } };
+  });
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
+  const card = () => dock().querySelector('[data-testid=ask-change-card]');
+  button('Ask Packdeck').click();
+  await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
+  type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Add my DeepSeek harness');
+  dock().querySelector<HTMLButtonElement>('[data-focus-key="show-plan"]')!.click();
+  await wait('the request shows', () => dock().querySelector('[aria-label=Request] textarea'));
+  const manifest = { id: 'deepseek', name: 'DeepSeek Harness', reload: 'open a fresh session', skills: [{ path: '~/.deepseek/skills', switch: 'quarantine' }] };
+  type(dock().querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'I can register DeepSeek Harness.', changeSet: { title: 'Add DeepSeek', operations: [{ op: 'add', id: 'agent:deepseek', manifest }] } }));
+  [...dock().querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === 'Keep reply')!.click();
+  await wait('the change card is ready', () => card() && [...card()!.querySelectorAll('button')].some(node => node.textContent === 'Apply' && !node.disabled));
+  const step = card()!.querySelector('[aria-label=Operations] li')!;
+  assert.equal(step.firstChild!.textContent, 'Add DeepSeek Harness · 1 skill · letter tile');
+  assert.equal(step.querySelector('.font-mono')!.textContent, path.join(dir, '.deepseek', 'skills'));
+  assert.deepEqual([...step.querySelectorAll('ul li')].map(node => node.textContent), ['tdd']);
+  assert.match(step.textContent!, /Reload: open a fresh session/);
+  assert.equal(requests['packdeck.plugins.list']().some((plugin: { id: string }) => plugin.id === 'agent:deepseek'), false, 'the card changes nothing');
+});
+
+test('the Talk panel setting moves Ask Packdeck into an AI Studio thread, and Ctrl+J opens it there', async t => {
+  const { requests, doc, nav, until } = await studioWith(t, undefined, withReplyFile);
+  nav('settings');
+  chooseFilter(doc, 'Talk panel', 'studio');
+  await until('the setting is kept', () => requests['packdeck.snapshot']().askPanel === 'studio' && !doc.querySelector('#app[aria-busy=true]'));
+  nav('skills');
+  pressCtrlJ(doc);
+  await until('Ctrl+J opens the AI Studio thread', () => doc.querySelector('#content [aria-label="Ask Packdeck"]'));
+  assert.ok(!doc.querySelector('[aria-label="Ask Packdeck dock"]'), 'no dock beside the view');
+  assert.ok(doc.querySelector('#content textarea[aria-label="Your message"]'));
+  nav('settings');
+  chooseFilter(doc, 'Talk panel', 'dock');
+  await until('the dock setting is back', () => requests['packdeck.snapshot']().askPanel === 'dock' && !doc.querySelector('#app[aria-busy=true]'));
+  pressCtrlJ(doc);
+  await until('Ctrl+J docks it again', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
+});

@@ -271,6 +271,7 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
     "no AI work": { request: null, input: {}, program: false, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
     "a Claude Code Send": send("packdeck.send", { draftId: "d1", agent: "claude" }),
     "an Ask Send through Claude Code": send("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "claude" }),
+    "an Ask Packdeck Send through Claude Code": send("packdeck.plan.send", { conversation: null, text: "Switch off the Grok Build route", agent: "claude" }),
     "an Organizer Send through Claude Code": send("packdeck.organize.send", { page: 0, agent: "claude" }),
     "an Antigravity Send": programFree("packdeck.send", { draftId: "d1", agent: "antigravity" }, { ok: false, message: "Antigravity is disabled" }),
     "a routes check": send("packdeck.routes", {}),
@@ -278,6 +279,7 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
     "a link import": imported,
     "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
     "an Ask Send through Codex": programFree("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Ask Packdeck Send through Codex": programFree("packdeck.plan.send", { conversation: null, text: "Switch off the Grok Build route", agent: "codex" }, { ok: false, message: "Send cancelled" }),
     "an Organizer Send through Grok Build": programFree("packdeck.organize.send", { page: 0, agent: "grok" }, { ok: false, message: "Send cancelled" }),
     // A sign-in answers with its link and waits on for the person, inside the engine process.
     "a ChatGPT sign-in": programFree("packdeck.account.connect", { route: "codex" }, { ok: true, value: { session: "s1" } }),

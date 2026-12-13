@@ -68,7 +68,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
 
 // The desktop applies the reviewed bytes; the CLI prepares the file anew and can pin the review digest.
 // A chosen file carries only its bytes, never a path supplied by a proposal.
-export async function prepareLogos(set: ChangeSet, network?: NetworkOptions): Promise<ChangeSet> {
+export async function prepareLogos(set: ChangeSet, network?: NetworkOptions, signal?: AbortSignal): Promise<ChangeSet> {
   const links = new Map<string, string | null>();
   for (const op of set.operations) {
     if (!("id" in op) || !op.id.startsWith("agent:")) continue;
@@ -76,7 +76,7 @@ export async function prepareLogos(set: ChangeSet, network?: NetworkOptions): Pr
     if (!value || !/^https:/i.test(value)) continue;
     if (!links.has(value)) {
       if (links.size >= 8) throw new PackdeckError("review at most eight different Agent logo links in one set");
-      links.set(value, await fetchLogo(value, network));
+      links.set(value, await fetchLogo(value, network, signal));
     }
     const logo = links.get(value) ?? null;
     if (op.op === "add" && op.manifest) op.manifest.logo = logo;

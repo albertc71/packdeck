@@ -61,6 +61,7 @@ import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improv
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
 import { discoverOrganizerSkills, inventoryPause, keepOrganizerReply, libraryListing, ORGANIZER_LIMITS, organizerRequest, organizerRouteUses, parseOrganizerReply, recheckOrganizerBatch, retainedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSkill } from "./organizer.ts";
 import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
+import { changePlanRequest, decidePlan, keepPlanExchange, parseChangePlanReply, readPlan, undoPlan, type ChangePlanAnswer, type ChangePlanInput } from "./change-plan.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
@@ -351,6 +352,21 @@ export function openEngine(options: EngineOptions) {
       throw new AskRequestChanged("the attached skill changed while building the request; read a new request");
     }
     return request;
+  };
+  const planRequestFrom = async (files: ReturnType<typeof transcripts>, input: ChangePlanInput, signal?: AbortSignal) => {
+    const plugins = listAll(options.home, pluginLibrary());
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    return seal(await changePlanRequest(files, options.home, input, plugins, signal, promptCopies()));
+  };
+  const checkPlan = (set: Parameters<typeof checkChangeSet>[0]) => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
+  // An Agent logo link in a reply is fetched once, as the Plugins view prepares a set, and the conversation keeps the
+  // fetched image (or a letter tile when the fetch fails), so a later check or Apply never reaches the link again.
+  // A Send cancelled during the fetch stops there, keeping nothing, rather than keeping letter tiles for its links.
+  const withLogos = async (answer: ChangePlanAnswer, signal?: AbortSignal): Promise<ChangePlanAnswer> => {
+    if (!answer.set) return answer;
+    const set = await prepareLogos(answer.set, options.network, signal);
+    if (signal?.aborted) throw stopReason(signal, "Send cancelled");
+    return { ...answer, set };
   };
   const organizerPreviews = new Map<string, OrganizerRequest>();
   const organizerPreviewKey = (page: number, snapshot: string, digest: string) => `${page}:${snapshot}:${digest}`;
@@ -829,6 +845,66 @@ export function openEngine(options: EngineOptions) {
         return keepExchange(files, input.conversation, input.text, answer, { sha256: request.sha256, promptVersion: request.prompt.version, route: result.route }, input.signal);
       }, input.signal);
       return { conversation, route: result.route, model: result.model };
+    },
+    // Ask Packdeck: the same private conversations, with change-plan requests. A reply's change set is checked as the
+    // plugin list checks any set, and nothing changes until the person presses Apply on the set they were shown.
+    changePlanRequest(input: ChangePlanInput, signal?: AbortSignal) {
+      return withTranscripts((files) => planRequestFrom(files, input, signal), signal);
+    },
+    async changePlanReply(input: ChangePlanInput & { sha256: string; reply: unknown }) {
+      const raw = typeof input.reply === "string" ? input.reply : JSON.stringify(input.reply) ?? "";
+      const asShown = async (files: ReturnType<typeof transcripts>) => {
+        const request = await planRequestFrom(files, input);
+        if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation or the plugin list changed since the request was shown; read the new request and paste its reply");
+        return request;
+      };
+      // The shown request is confirmed before a logo link in the reply is fetched, and again before the answer is kept;
+      // the fetch itself runs outside the lock.
+      const answer = await withLogos(await withTranscripts(async (files) => { await asShown(files); return parseChangePlanReply(raw); }));
+      return withTranscripts(async (files) => {
+        const request = await asShown(files);
+        return keepPlanExchange(files, input.conversation, input.text, answer, raw, answer.set && checkPlan(answer.set), { sha256: request.sha256, promptVersion: request.prompt.version });
+      });
+    },
+    async changePlanSend(input: ChangePlanInput & { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
+      assertSendRoute(input.agent);
+      const backend = runner().backend(input.agent);
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      const asShown = (request: Awaited<ReturnType<typeof planRequestFrom>>) => {
+        if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation or the plugin list changed since the request was shown; read the new request and send it");
+        return request;
+      };
+      const shown = (signal = input.signal) => withTranscripts(async (files) => {
+        const request = asShown(await planRequestFrom(files, input, signal));
+        if (input.conversation === null) await requireConversationSpace(files, signal);
+        return request;
+      }, signal);
+      const request = await shown();
+      const system = request.sendSystem ?? getPrompt("send");
+      input.onStage?.("starting");
+      // One call with no tools: the route only answers, and Packdeck acts on the person's press alone.
+      const result = await backend.send({
+        system: system.text, request: request.prompt.text, model: input.model, signal: input.signal, timeoutMs: input.timeoutMs,
+        maxOutputBytes: CONVERSATION_LIMITS.replyBytes,
+        beforeCall: async (signal) => { await shown(signal); assertSendRoute(input.agent); input.onStage?.("waiting"); },
+      });
+      input.onStage?.("checking");
+      await shown();
+      const answer = await withLogos(parseChangePlanReply(result.text), input.signal);
+      const conversation = await withTranscripts(async (files) => {
+        const current = asShown(await planRequestFrom(files, input, input.signal));
+        return keepPlanExchange(files, input.conversation, input.text, answer, result.text, answer.set && checkPlan(answer.set), { sha256: current.sha256, promptVersion: current.prompt.version, route: result.route }, input.signal);
+      }, input.signal);
+      return { conversation, route: result.route, model: result.model };
+    },
+    // The check as it reads now, for the change card; its digest is what Apply binds to.
+    changePlanCheck: async (input: { conversation: string; message: number }) => checkPlan((await withTranscripts((files) => readPlan(files, input.conversation, input.message))).set),
+    changePlanDecide(input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) {
+      if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
+      return withTranscripts((files) => decidePlan(files, input, (set) => locked(() => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest))));
+    },
+    changePlanUndo(input: { conversation: string; message: number }) {
+      return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => undoNewest(options.home, pluginHost(), history))));
     },
     async converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
       const check = (target: ConverseTarget) => {
@@ -1595,6 +1671,7 @@ export function openEngine(options: EngineOptions) {
         customSkillRoots: settings.customSkillRoots ?? [],
         agentDraftSave: settings.agentDraftSave ?? "app",
         withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
+        askPanel: settings.askPanel ?? "dock",
       };
     },
     grokSkillsOff() {
@@ -1613,6 +1690,11 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(options.home, { ...before, batchLibrarySwitch: next });
       return { batchLibrarySwitch: next };
+    },
+    setAskPanel(place: "dock" | "studio"): { askPanel: "dock" | "studio" } {
+      if (place !== "dock" && place !== "studio") throw new PackdeckError("Ask Packdeck opens as dock or studio");
+      saveSettings(options.home, { ...loadSettings(options.home), askPanel: place });
+      return { askPanel: place };
     },
     setWithdrawBeforeRemoval(enabled: boolean): { withdrawBeforeRemoval: "on" | "off" } {
       const next = enabled ? "on" : "off";
@@ -1837,6 +1919,7 @@ export function openEngine(options: EngineOptions) {
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
+    setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
     restore: () => {
       let trouble: string | null = null;
       let stopping = "";
