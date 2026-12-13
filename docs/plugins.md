@@ -167,6 +167,20 @@ The desktop app applies only the checked version. Review it again if a reference
 
 [Ask Packdeck](../README.md#ask-packdeck) makes a change set from a conversation: an answer may carry one set, which shows on a change card under the answer with the same check, and applies only when you press Apply there. A logo link in that set is fetched once, when the answer arrives, and the answer keeps the image; checking the set again or Apply never reaches the link. Its Undo takes back that set while it is the newest in History.
 
+### Staged sets
+
+`packdeck plugins stage <file>` is how a coding agent hands a set to the person; the [`packdeck-change` skill](../README.md#change-packdeck-from-your-agent) runs it. Staging checks the set and, when the check passes, keeps it under `staged-sets/` in the Packdeck home, marked as made by a coding agent, with the file's name and text as staged. It writes nothing else: the plugin list, profiles, packs, History and every agent's settings stay as they were. A refused set, one that touches the locked core among them, names the operation and why, and is not kept.
+
+The change card in the desktop app's Plugins view shows each staged set with its operations, the check as it reads now and the staged file. A logo link in a staged set is fetched once, when it is staged; the check and Apply never reach the link.
+
+- **Apply** on the card is the only way to apply a staged set. It applies the set only while the check reads as the card showed it, and through the same steps and History as any other set. No `packdeck` command applies a staged set, and the engine refuses an Apply that is not marked as the person's.
+- **Undo** on the card takes back the applied set while it is the newest in History, as `packdeck plugins undo` does.
+- **Discard** drops a set that was not applied; **Close** takes a decided set off the card, and an applied one stays in History.
+
+A set nobody decides on is dropped after a day, and a decided one a day after its decision. At most 20 sets wait at a time, and a staged file holds at most 64 KB.
+
+This keeps an agent from applying its own set as one of its ordinary steps; it is not a sandbox. A program that runs as the person can still run `packdeck plugins apply` or change Packdeck's files.
+
 ## History and Undo
 
 History keeps the last 20 sets (`plugin-history.json`, with their copies in `plugin-history/`). `packdeck plugins undo` and the Undo button revert the newest set only.
@@ -193,12 +207,13 @@ packdeck plugins deny <code:id>
 packdeck plugins on <id>
 packdeck plugins off <id>
 packdeck plugins check <file>
+packdeck plugins stage <file>
 packdeck plugins apply <file>
 packdeck plugins history
 packdeck plugins undo
 ```
 
-For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. `stage` keeps a set that passes the check for the desktop app's Apply, as [Staged sets](#staged-sets) describes, and exits with 1 when it is refused. Change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
 
 ## What this does not change
 
