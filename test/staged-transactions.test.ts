@@ -20,7 +20,7 @@ const fixture = path.join(root, "fixtures", "matt");
 
 function workspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
-  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
+  const env = { ...process.env, PACKDECK_ACCOUNTS_HOME: path.join(dir, "accounts"), PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
   return { dir, env };
 }
 
@@ -95,6 +95,39 @@ test("a review of a skill imported from a repository's subfolder shares its skil
   const printed = run(env, "request", preview.id, "--review", "security");
   assert.equal(printed.status, 0, printed.stderr);
   assert.deepEqual(JSON.parse(printed.stdout).shared.map((file: { path: string }) => file.path), ["tools/notes/SKILL.md", "tools/notes/reference.md"]);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const reopened = engineFromEnv(env);
+  const ask = await reopened.converseRequest({ conversation: null, text: "How are notes recorded?", library: false, attachment: `${saved.id}:notes` });
+  assert.deepEqual(ask.shared.map((file) => file.path).sort(), ["SKILL.md", "reference.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = reopened.stageImprove({ pack: saved.id, skill: "notes", mode });
+    const request = reopened.draftRequest(copy.id, "Clarify the date format.", { revise: true });
+    assert.deepEqual(request.shared.map((file: { path: string }) => file.path).sort(), [`${copy.preview!.name}/SKILL.md`, `${copy.preview!.name}/reference.md`]);
+    assert.match(request.prompt.text, /Notes are dated/);
+    assert.doesNotMatch(request.prompt.text, /Deploy the notes site|Help with notes|MIT License|mcpServers/);
+  }
+});
+
+// Only commands, agents and hooks at the actual source top are conventional plugin parts.
+test("a whole Git import keeps a nested hooks skill when the repository is named skills", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "source");
+  const folder = path.join(source, "skills/hooks");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: hooks\ndescription: Explain hooks.\n---\nExplain lifecycle events.\n");
+  const preview = await stageLocalGithub(env, localGithubFixture(dir, undefined, source, []));
+  const engine = engineFromEnv(env);
+  engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
+  const saved = engine.confirmDraft(preview.id);
+  const reopened = engineFromEnv(env);
+  const ask = await reopened.converseRequest({ conversation: null, text: "Explain events.", library: false, attachment: `${saved.id}:hooks` });
+  assert.deepEqual(ask.shared.map((file) => file.path), ["SKILL.md"]);
+  for (const mode of ["improve", "fork"] as const) {
+    const copy = reopened.stageImprove({ pack: saved.id, skill: "hooks", mode });
+    assert.match(reopened.draftRequest(copy.id, "Expand the explanation.", { revise: true }).prompt.text, /Explain lifecycle events/);
+  }
 });
 
 // A review holds the files of the chosen skills only; a source@skill import hides the source's other skills and

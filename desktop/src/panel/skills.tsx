@@ -36,7 +36,7 @@ import {
   type HarnessSkillState,
 } from "./model"
 import { useDescription, usePanel, viewOn } from "./panel-state"
-import { PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
 
@@ -189,7 +189,7 @@ function AllSkills() {
   const catalog = React.useMemo(() => buildCatalogSkills(packs, installed, enabled, tags), [packs, installed, enabled, tags])
   const { filtered, active, clear } = useSkillFilters(catalog)
   React.useLayoutEffect(() => {
-    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath })))
+    wantMany(filtered.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
     return () => wantMany([])
   }, [filtered, generation, wantMany])
 
@@ -198,7 +198,7 @@ function AllSkills() {
   const Skill = grid ? SkillCard : SkillCompactRow
   const results = filtered.map((item) => (
     <Skill
-      key={item.key}
+      key={item.skill.studioKey ?? item.key}
       item={item}
       selected={selected.has(item.key)}
       busy={busy}
@@ -207,7 +207,7 @@ function AllSkills() {
           ? s.selectedKeys.filter((k) => k !== item.key)
           : [...s.selectedKeys, item.key],
       }))}
-      onInspect={(tab = "rendered") => actions.openReader(item.packId, item.name, item.relativePath, tab, item.key)}
+      onInspect={(tab = "rendered") => actions.openReader(item.packId, item.name, item.relativePath, tab, item.key, item.skill.studioKey)}
       onToggleMaster={(nextEnabled) => {
         if (item.installed) actions.toggleInstalled(item.packId, item.installed.relativePath, nextEnabled)
         else actions.toggleSkill(item.packId, item.name, item.relativePath)
@@ -499,7 +499,7 @@ function SkillSource({ item }: { item: CatalogSkill }) {
       {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
-      {item.pack.builtWithAi ? <Badge variant="brand">Built with AI</Badge> : null}
+      {item.pack.builtWithAi ? <Badge variant="brand" title={builtTitle(item.pack.builtWithAi)}>{builtLabel(item.pack.builtWithAi)}</Badge> : null}
     </>
   )
 }
@@ -514,7 +514,7 @@ function SkillTags({ item }: { item: CatalogSkill }) {
 
 function SkillCard(props: SkillProps) {
   const { item, selected, busy, onInspect } = props
-  const description = useDescription(item.packId, item.name, item.relativePath)
+  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
   return (
     <Card
       size="sm"
@@ -553,7 +553,7 @@ function SkillCard(props: SkillProps) {
 
 function SkillCompactRow(props: SkillProps) {
   const { item, selected } = props
-  const description = useDescription(item.packId, item.name, item.relativePath)
+  const description = useDescription(item.packId, item.name, item.relativePath, item.skill.studioKey)
   return (
     <TableRow data-skill-key={item.key} className={selected ? "bg-brand-soft hover:bg-brand-soft" : ""}>
       <TableCell className="w-px px-3"><SkillSelection {...props} /></TableCell>

@@ -11,6 +11,8 @@ import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
+import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
+import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -25,9 +27,53 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
-async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+function panelWindow(t: import('node:test').TestContext) {
+  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
+  if (!dom.window.requestAnimationFrame) {
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pending = new Set<Promise<unknown>>();
+  const errors: unknown[] = [];
+  // React reports uncaught render failures to the window instead of rejecting the bridge call.
+  dom.window.reportError = (error: unknown) => { errors.push(error); };
+  dom.window.addEventListener('error', event => errors.push(event.error ?? event.message));
+  t.after(async () => {
+    try {
+      // Route discovery can outlive the last assertion. Closing JSDOM first removes document,
+      // making Base UI skip its client-only ref hooks during the final render.
+      while (pending.size) {
+        await Promise.allSettled(pending);
+        await tick();
+      }
+    } finally {
+      dom.window.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    if (errors.length) throw new AggregateError(errors, 'Uncaught panel errors');
+  });
+  const mount = (dispatch: (name: keyof ReturnType<typeof createPanelRequests>, input: never) => Promise<unknown>) => {
+    dom.window.packdeckRequest = (name: Parameters<typeof dispatch>[0], input: never) => {
+      const call = dispatch(name, input);
+      pending.add(call);
+      return call.finally(() => pending.delete(call));
+    };
+    dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  };
+  return { dir, dom, mount };
+}
+
+async function setup(t: import('node:test').TestContext, answer: (name: string, result: any, input: any) => any = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
+  // Node runs after hooks in registration order. Release test holds before panelWindow drains
+  // the bridge, even when an assertion prevented the normal release or Cancel click.
+  let releaseSnapshot: (() => void) | undefined;
+  let stop: (() => Promise<unknown>) | undefined;
+  t.after(async () => {
+    releaseSnapshot?.();
+    if (!t.passed) await stop?.();
+  });
+  const { dir, dom, mount } = panelWindow(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
     fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
@@ -38,20 +84,19 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   const requests = createPanelRequests(service);
   requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
-  if (!dom.window.requestAnimationFrame) {
-    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
-  }
-  t.after(() => dom.window.close());
+  stop = requests['packdeck.stop-ai'];
   let snapshotGate: Promise<void> | undefined;
-  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => {
+  const dispatch = async (name: keyof typeof requests, input: never) => {
     const result = answer(name, requests[name](input), input);
     if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
     return result;
   };
-  const holdSnapshot = () => { let release!: () => void; snapshotGate = new Promise<void>(resolve => { release = resolve; }); return () => { snapshotGate = undefined; release(); }; };
-  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const holdSnapshot = () => {
+    assert.equal(snapshotGate, undefined);
+    snapshotGate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+    return () => { snapshotGate = undefined; releaseSnapshot?.(); };
+  };
+  mount(dispatch);
   const doc = dom.window.document;
   // React draws the first screen on a timer, then asks for the first snapshot.
   for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
@@ -85,8 +130,8 @@ async function setup(t: import('node:test').TestContext, answer: (name: string, 
   // The limit is wall time, not a count of timer turns: a turn lasts about 16 ms on Windows and 1 ms on Linux. It is the
   // longest the routes check may take to answer, which runs the Claude Code stand-in: its own limit, then the wait for
   // its stop to be confirmed, after which the launcher is ended.
-  const until = async (what: string, ready: () => unknown) => {
-    for (const end = Date.now() + CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
+  const until = async (what: string, ready: () => unknown, within = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS) => {
+    for (const end = Date.now() + within; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
   };
   // Add link or folder with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
   const stage = async (source: string) => {
@@ -282,6 +327,20 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
   assert.ok(text.includes('return quarantined folders'), text);
   assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
   assert.ok(text.includes('Your library stays intact'), text);
+});
+
+test('Restore confirmation distinguishes agent settings switches from saved copy choices', async t => {
+  const { doc, nav, button } = await setup(t);
+  nav('settings');
+  button('Restore settings').click();
+  const confirmation = button('Confirm restore').closest('[data-slot=card]');
+  assert.ok(confirmation);
+  const shown = confirmation.textContent ?? '';
+  assert.match(shown, /releases skill switches that changed agent settings/);
+  assert.match(shown, /keeps the local enablement choices for saved AI Studio copies/);
+  [...confirmation.querySelectorAll('button')].find((choice) => choice.textContent === 'Cancel')!.click();
+  assert.equal([...doc.querySelectorAll('button')].some((choice) => choice.textContent === 'Confirm restore'), false);
+  assert.ok(button('Restore settings'));
 });
 
 // Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its
@@ -951,6 +1010,7 @@ test('panes keep their scroll position across redraws of the same view', async t
 test('library reads each description once across redraws during a read', async t => {
   const reads: string[] = []; let release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const { nav, row, tick } = await setup(t, async (name, result, input) => {
     if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); if (reads.length === 1) await gate; }
     return result;
@@ -1035,6 +1095,9 @@ test('description reads follow the Library and never show a reply from before Re
     await t.test(order, async t => {
       let epoch = 0, ready = false;
       const epochOf: number[] = [], waiting: Array<() => void> = [], broken: string[] = [];
+      // Answering one read can immediately start the next. Stop intercepting before releasing.
+      const finishReads = () => { ready = false; for (const resume of waiting.splice(0)) resume(); };
+      t.after(finishReads);
       let doc!: Document;
       const onScreen = () => {
         const pack = doc.querySelector('.detail h2')?.textContent;
@@ -1068,7 +1131,7 @@ test('description reads follow the Library and never show a reply from before Re
           if (epochOf[n] !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
         }
       }
-      release?.(); while (waiting.length) waiting.shift()!(); await settle();
+      release?.(); finishReads(); await settle();
       assert.deepEqual(broken, []);
     });
   }
@@ -1104,8 +1167,10 @@ for (const action of ['Scan', 'Add'] as const) {
   test(`no description read before ${action} is shown after it, even a late reply`, async t => {
     let epoch = 0;
     const epochOf: number[] = [], waiting: Array<() => void> = [];
+    let intercept = true;
+    t.after(() => { intercept = false; for (const resume of waiting.splice(0)) resume(); });
     const { doc, button, nav, row, tick, holdSnapshot, until, stage } = await setup(t, (name, result, input) => {
-      if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
+      if (!intercept || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
       const n = epochOf.push(epoch) - 1;
       return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
     });
@@ -1134,8 +1199,7 @@ for (const action of ['Scan', 'Add'] as const) {
 // Intent: PACK-81 Part 1 — remove purple border/halo, show harness SVG icons beside clean names, search by harness/dot-folder/id,
 // master switches on Library rows/header/All off and Profiles All profiles off/per-pack switches, and unlock Grok's settings switch.
 test('Library shows harness icons without purple stripe or Installed badge, matches dot-folders, and toggles packs and profiles', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-part1-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { dir, dom, mount } = panelWindow(t);
   const skillRoots = [
     { id: 'claude', path: path.join(dir, 'skills', 'claude'), harnesses: ['claude', 'grok'] as const, configHarnesses: ['claude', 'grok'] as const },
     { id: 'codex', path: path.join(dir, 'skills', 'codex'), harnesses: ['codex'] as const, configHarnesses: ['codex'] as const },
@@ -1173,14 +1237,8 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   engine.on('Daily');
   const requests = createPanelRequests(engine);
 
-  const dom = new JSDOM(fs.readFileSync(path.join(panel, 'panel.html'), 'utf8'), { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
-  if (!dom.window.requestAnimationFrame) {
-    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
-  }
-  t.after(() => dom.window.close());
-  dom.window.packdeckRequest = async (name: keyof typeof requests, input: never) => requests[name](input);
-  dom.window.eval(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'));
+  const dispatch = async (name: keyof typeof requests, input: never) => requests[name](input);
+  mount(dispatch);
   const doc = dom.window.document;
   for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
     assert.ok(i < 500, 'panel draws');
@@ -1590,6 +1648,7 @@ test('Mix with AI beside New profile stages a mix, shows the mix request and sav
 test('Settings says the subscription routes are being checked until the routes check answers', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
   nav('settings');
   await until('the AI connections section shows', () => doc.querySelector('[aria-label="AI connections"]'));
@@ -1603,7 +1662,7 @@ test('Settings says the subscription routes are being checked until the routes c
 
 test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settings lists each agent route', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
-  for (const [title, pressed] of [['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
+  for (const [title, pressed] of [['Ask AI about your library', 'Ask'], ['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
     doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
     type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
     const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
@@ -1677,6 +1736,7 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
 test('a mix request offers Send to Claude Code beside Copy prompt, shows its progress and lands the reply in the Review as a paste would', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
   const sent: any[] = [];
   const { requests, doc, dir, button, until, sendButtons, menu, stageMix } = await studioWith(t, (name, result, input) => {
     if (name !== 'packdeck.send') return result;
@@ -1790,8 +1850,15 @@ test('after Cancel, a stop Packdeck could not confirm shows as an error, not as 
   assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was applied/);
 });
 
-test('Antigravity is never offered and a revise request has no Send', async t => {
-  const { doc, dir, button, until, type, nav, sendButtons, menu } = await studioWith(t, undefined, (dir) => {
+test('Antigravity is never offered, including for a connected revise request', async t => {
+  const marker = 'thread read after the retry';
+  let marking = false;
+  // The identical retry changes nothing on screen, so the first thread read after it carries an extra event: seeing it in
+  // History proves the panel rendered the refreshed thread, while the Revise request, digest and revision stay as they were.
+  const { requests, doc, dir, button, until, type, nav, sendButtons, menu } = await studioWith(t, (name, result) => {
+    if (marking && name === 'packdeck.thread.get') { marking = false; return { ...result, messages: [...result.messages, { role: 'event', text: marker, at: Date.now() }] }; }
+    return result;
+  }, (dir) => {
     const { program } = agyIn(dir, true);
     return { ...claudeIn('signed-in')(dir), agy: () => program };
   });
@@ -1815,10 +1882,49 @@ test('Antigravity is never offered and a revise request has no Send', async t =>
   type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
   button('Ask for changes').click();
   await until('the revise request shows', () => /revise v\d/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
-  assert.deepEqual(sendButtons(), []);
-  assert.equal([...doc.querySelectorAll('button')].some(node => node.getAttribute('aria-label') === 'Other ways to send'), false);
+  await until('Send is offered for the revise request', () => sendButtons().length);
+  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead'], 'a revise request carries skill files, so it offers no Antigravity Send');
   assert.ok(button('Copy prompt'));
   assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'no Antigravity program started');
+
+  const pasteBox = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!;
+  const askFor = async (change: string) => {
+    const before = doc.querySelector('[aria-label=Request]')?.textContent ?? '';
+    type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, change);
+    button('Ask for changes').click();
+    await until(`the request for "${change}" shows`, () => (doc.querySelector('[aria-label=Request]')?.textContent ?? '').includes(change) && doc.querySelector('[aria-label=Request]')?.textContent !== before);
+  };
+  type(pasteBox(), 'a reply to the first request');
+  assert.equal(pasteBox().value, 'a reply to the first request');
+  await askFor('Rename the first step');
+  assert.equal(pasteBox().value, '', 'a different request starts with an empty reply');
+  await askFor('Add a step that runs the tests');
+  assert.equal(pasteBox().value, '', 'returning to the first request does not bring its old reply back');
+
+  type(pasteBox(), 'a reply to the same request');
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
+  marking = true;
+  button('Ask for changes').click();
+  const change = doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!;
+  assert.equal(change.disabled, true, 'the request is being made');
+  await until('the refreshed thread is shown', () => (doc.querySelector('[aria-label="Thread history"]')?.textContent ?? '').includes(marker));
+  assert.equal(change.disabled, false, 'the retry finished');
+  assert.equal(pasteBox().value, 'a reply to the same request', 'asking for the identical request again keeps the reply being written');
+
+  const { id } = requests['packdeck.draft.list']().find(({ kind }) => kind === 'build')!;
+  const text = 'Add a step that runs the tests';
+  const withReport = (report: string) => ({ ...RELEASE_NOTES, files: RELEASE_NOTES.files.map((file) => ({ ...file, text: `${file.text}\nCheck results in /var/tmp/${report}.md.\n` })) });
+  requests['packdeck.draft.validate']({ id, reply: withReport('test-results-first') });
+  await askFor(text);
+  const shown = requests['packdeck.draft.request']({ id, text, revise: true }) as { sha256: string; revision: string };
+  type(pasteBox(), 'a reply to the prior local revision');
+  requests['packdeck.draft.validate']({ id, reply: withReport('test-results-latest') });
+  const latest = requests['packdeck.draft.request']({ id, text, revise: true }) as typeof shown;
+  assert.equal(latest.sha256, shown.sha256, 'both request previews mask the edited local path');
+  assert.notEqual(latest.revision, shown.revision);
+  type(change, text);
+  button('Ask for changes').click();
+  await until('the revised local copy discards the old paste', () => !change.disabled && pasteBox().value === '');
 });
 
 // Intent: Settings keeps Codex, Grok Build and Claude Code connections while PACK-233 removes Antigravity.
@@ -2078,6 +2184,9 @@ test('a pasted row that is no operation is refused before staging, and a prompt 
 // Intent: what a background recovery says (the places Packdeck kept files it did not write) is not lost when an action's own
 // answer arrives after it: the panel's one notice line shows both, the action's first.
 test('a notice a background read adds while an action runs stays beside the action\'s own answer', async t => {
+  let answer!: () => void;
+  const gate = new Promise<void>(resolve => { answer = resolve; });
+  t.after(answer);
   const { dir, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until } = await setup(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
@@ -2086,8 +2195,6 @@ test('a notice a background read adds while an action runs stays beside the acti
   const own = 'Packdeck kept /y/.plugin-kept-2, which holds files it did not write, and left it alone.';
   dom.window.packdeckNotes = () => [own];
   // The background read of the open thread's draft answers only once the action below is running.
-  let answer!: () => void;
-  const gate = new Promise<void>(resolve => { answer = resolve; });
   let reads = 0;
   dom.window.packdeckRequestWithNotes = async (name: keyof typeof requests, input: never) => {
     if (reads++ === 0) await gate;
@@ -2202,4 +2309,494 @@ test('Agent switch explanations use the live shared-folder name on cards, in Lib
   button('tdd').click(); await tick();
   button('Agents & Security').click();
   assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`Grok stays off while ${title} switches tdd off`));
+});
+
+test('checked draft Revise, Fix and review Sends can be cancelled after navigating away', async t => {
+  let active: { id: string; reply: Promise<unknown> } | undefined;
+  const { doc, dir, requests, button, nav, until, type, sendButtons } = await studioWith(t, (name, result, input) => {
+    if (name === 'packdeck.send') active = { id: input.send, reply: result };
+    return result;
+  }, claudeIn('hang'));
+  const title = 'Turn meeting notes into a list of actions';
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, title);
+  button('Make request').click();
+  await until('the initial request shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  const reply = { name: 'meeting-actions', description: 'Lists actions from meeting notes.', files: [{ path: 'meeting-actions/SKILL.md', text: '---\nname: meeting-actions\ndescription: Lists actions from meeting notes.\n---\n\nList each action\u200b and who owns it.\n' }] };
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(reply));
+  button('Check reply').click();
+  const draftId = () => requests['packdeck.draft.list']()[0].id;
+  await until('the draft shows the checked reply and its finding', () => doc.querySelector('[aria-label=Findings]')?.textContent?.includes('Blocker'));
+  const before = requests['packdeck.draft.inspect']({ id: draftId() }).preview.hash;
+  const progress = () => doc.querySelector('[aria-label="Send progress"]');
+  const record = path.join(dir, 'claude-run.json');
+  for (const action of ['Ask for changes', 'Fix findings', 'AI security review', 'AI compatibility review']) {
+    fs.rmSync(record, { force: true });
+    if (action === 'Ask for changes') type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add the due date next to each action.');
+    button(action).click();
+    await until(`${action} offers Send`, () => sendButtons().includes('Send to Claude Code') && !button('Send to Claude Code').disabled);
+    button('Send to Claude Code').click();
+    await until(`${action} sent the request`, () => fs.existsSync(record) && progress()?.textContent?.includes('Request sent, waiting for the reply'));
+    nav('profiles');
+    await until('leaving unmounts the thread', () => !progress());
+    nav('studio');
+    const thread = () => [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find((node) => node.textContent?.includes(title));
+    await until('the thread row returns', thread);
+    thread()!.click();
+    try {
+      await until(`${action} keeps progress on return`, () => progress()?.textContent?.includes('Request sent, waiting for the reply'), 3000);
+      (progress()!.querySelector('button') as HTMLButtonElement).click();
+      await until(`${action} ended without applying a reply`, () => !progress() && /cancelled\. Nothing was applied/.test(doc.querySelector('#messages')?.textContent ?? ''));
+      assert.equal(requests['packdeck.draft.inspect']({ id: draftId() }).preview.hash, before);
+    } finally {
+      if (active) {
+        requests['packdeck.send.cancel']({ send: active.id });
+        await active.reply.catch(() => undefined);
+      }
+    }
+  }
+});
+
+// Intent (AI Studio goal): Inspector Improve with AI copies a skill into a thread with a side-by-side diff, takes a
+// revision (pasted here) and saves a new local pack; the original is never written.
+const withReplyFile = (dir: string): Partial<EngineOptions> => {
+  const base = claudeIn('signed-in')(dir);
+  const claude = base.claude as any;
+  return { ...base, claude: { ...claude, env: { ...claude.env, CLAUDE_STAND_IN_REPLY_FILE: path.join(dir, 'reply.txt') } } };
+};
+
+test('Inspector Improve with AI opens a copy with a side-by-side diff and saves it as a local pack, leaving the original untouched', async t => {
+  const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
+  const files = fs.readdirSync(path.join(dir, 'packdeck'), { recursive: true, encoding: 'utf8' });
+  const skill = path.dirname(path.join(dir, 'packdeck', files.find(file => file.endsWith(path.join('tdd', 'SKILL.md')))!));
+  // A Windows line ending beside a typed ␍ that looks like one, in a short file and far apart in a file too long to
+  // line up.
+  fs.appendFileSync(path.join(skill, 'SKILL.md'), '\nFirst check\r\nSecond check ␍\n');
+  // Every step ends the Windows way, so drawing the whole file at once would mount thousands of marks.
+  const steps = Array.from({ length: 3400 }, (_, i) => `Step ${i + 1}: run the tests.\r`);
+  fs.writeFileSync(path.join(skill, 'notes.md'), ['Start here', 'Early step\r', ...steps, 'A lone return\rhere', 'Late step ␍', ''].join('\n'));
+  const original = ['SKILL.md', 'notes.md'].map(file => fs.readFileSync(path.join(skill, file)));
+
+  nav('skills');
+  [...doc.querySelectorAll('.skill-card')].find(card => card.getAttribute('data-skill-key')?.startsWith('matt:') && card.textContent!.includes('tdd'))!.querySelector<HTMLButtonElement>('button[data-focus-key^="skill-inspect:"]')!.click();
+  await tick();
+  button('Improve with AI').click();
+  const comparison = () => doc.querySelector('[aria-label="Changes from the original"]');
+  await until('the copy shows its comparison', comparison);
+  assert.match(comparison()!.textContent!, /Improved copy tdd-improved\. The original stays as it is\./);
+
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Swap the line endings');
+  button('Ask for changes').click();
+  await until('the revise request shows', () => doc.querySelector('[aria-label=Request] textarea'));
+  const text = (file: number) => original[file].toString('utf8');
+  const revised = [
+    { path: 'tdd-improved/SKILL.md', text: text(0).replace('name: tdd', 'name: tdd-improved').replace('First check\r\n', 'First check␍\n').replace('Second check ␍\n', 'Second check \r\n') },
+    { path: 'tdd-improved/notes.md', text: text(1).replace('Start here\n', 'Start here\nAdded step\n').replace('Early step\r\n', 'Early step␍\n').replace('Late step ␍\n', 'Late step \r\n') },
+  ];
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ fix: true, name: 'tdd-improved', description: 'Test-driven development.', files: revised }));
+  button('Check reply').click();
+  const file = (name: string) => [...doc.querySelectorAll<HTMLDetailsElement>('[aria-label="Changes from the original"] details')].find(item => item.querySelector('summary')!.textContent!.startsWith(name));
+  await until('both files are listed', () => file('SKILL.md') && file('notes.md'));
+  assert.equal(doc.querySelectorAll('[aria-label="Changes from the original"] [data-ending]').length, 0, 'closed files draw nothing');
+  file('SKILL.md')!.querySelector('summary')!.click();
+  file('notes.md')!.querySelector('summary')!.click();
+  await until('both files are open', () => doc.querySelector('[aria-label="Whole copy notes.md"]') && doc.querySelector('[aria-label="Side by side: SKILL.md"]'));
+
+  // Each shown line as its characters and the boxed ending marks Packdeck added to it.
+  const shown = (node: Element) => { const copy = node.cloneNode(true) as Element; const marks = [...copy.querySelectorAll('[data-ending]')].map(mark => { mark.remove(); return mark.getAttribute('data-ending'); }); return [copy.textContent, marks]; };
+  const cells = [...doc.querySelectorAll('[aria-label="Side by side: SKILL.md"] [role=cell] > span:last-child')].map(shown);
+  const cell = (line: string) => cells.filter(([value]) => value === line).map(([, marks]) => marks);
+  assert.deepEqual(cell('First check'), [['CRLF']], 'the original ends this line the Windows way');
+  assert.deepEqual(cell('First check␍'), [[]], 'the typed ␍ in the copy is a character, with no mark');
+  assert.deepEqual(cell('Second check ␍'), [[]]);
+  assert.deepEqual(cell('Second check '), [['CRLF']]);
+
+  // The added line moves every later line down one, so original line 500 is copy line 501, on the copy's next page.
+  const whole = (side: string) => doc.querySelector(`[aria-label="Whole ${side} notes.md"]`)!;
+  const turn = (way: 'Next' | 'Previous', side: string) => doc.querySelector<HTMLButtonElement>(`[aria-label="${way} lines of the ${side} notes.md"]`)!.click();
+  const onPage = (side: string, page: number) => file('notes.md')!.querySelector(`[data-page="${side}"]`)!.textContent === `Page ${page} of 7`;
+  turn('Next', 'copy');
+  await until('the copy turns its page', () => onPage('copy', 2));
+  assert.ok(onPage('original', 1), 'the original stays where it was');
+  assert.match(whole('original').textContent!, /Step 498: run the tests\.CRLF\n$/);
+  assert.match(whole('copy').textContent!, /^Step 498: run the tests\.CRLF\n/);
+  turn('Previous', 'copy');
+
+  // Both long sides read page by page, each mark turned back into the characters it stands for.
+  const read = { original: '', copy: '' };
+  for (let page = 1; ; page++) {
+    await until(`page ${page} shows`, () => onPage('original', page) && onPage('copy', page));
+    for (const side of ['original', 'copy'] as const) {
+      const node = whole(side).cloneNode(true) as Element;
+      assert.ok(node.querySelectorAll('[data-ending]').length <= 500, 'one page of marks is drawn');
+      for (const mark of node.querySelectorAll('[data-ending]')) {
+        if (mark.getAttribute('data-ending') === 'CR') { assert.equal(mark.nextSibling!.textContent!.slice(0, 1), '\n'); mark.nextSibling!.textContent = mark.nextSibling!.textContent!.slice(1); }
+        mark.replaceWith('\r');
+      }
+      read[side] += node.textContent;
+    }
+    if (page === 7) break;
+    turn('Next', 'original');
+    turn('Next', 'copy');
+  }
+  const reply = (name: string) => revised.find(item => item.path === `tdd-improved/${name}`)!.text;
+  assert.deepEqual(read, { original: text(1), copy: reply('notes.md') });
+
+  await until('Save is offered for the copy', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save as a local pack' && !node.disabled));
+  const earlier = requests['packdeck.snapshot']().packs.map((pack: any) => pack.id);
+  button('Save as a local pack').click();
+  await until('the copy is saved as a local pack', () => requests['packdeck.snapshot']().packs.some((pack: any) => pack.id === 'built:tdd-improved'));
+  assert.ok(earlier.every((id: string) => requests['packdeck.snapshot']().packs.some((pack: any) => pack.id === id)), 'every earlier pack is still there');
+  assert.deepEqual(['SKILL.md', 'notes.md'].map(file => fs.readFileSync(path.join(skill, file))), original, 'the original keeps its exact bytes');
+});
+
+test('Improve and Fork save off, and only explicit enablement publishes them to profiles', async t => {
+  const { doc, dir, requests, button, nav, until } = await setup(t);
+  const settings = ['claude/settings.json', 'codex/config.toml', 'gemini/config.json', 'gemini/skills.json', 'grok/config.toml'];
+  const before = settings.map((file) => fs.readFileSync(path.join(dir, file)));
+  const snapshot = () => requests['packdeck.snapshot']();
+  const source = snapshot().packs.find((pack) => pack.id === 'matt')!.skills.find((skill) => skill.name === 'tdd')!;
+  const original = fs.readFileSync(path.join(source.directory, 'SKILL.md'));
+  const skillCard = (pack: string) => pack === source.packId
+    ? doc.querySelector(`.skill-card[data-skill-key="${pack}:${source.relativePath ?? source.name}"]`)
+    : doc.querySelector(`.skill-card[data-skill-key^="${pack}:"]`);
+  const openInspector = async (pack: string, name: string) => {
+    nav('installed');
+    const inspect = () => skillCard(pack)?.querySelector<HTMLButtonElement>('button[data-focus-key^="skill-inspect:"]');
+    await until(`Skills offers Inspect for ${name}`, () => inspect() && !inspect()!.disabled, 5000);
+    inspect()!.click();
+    await until(`the Inspector opens for ${name}`, () => doc.querySelector(`.inspector-drawer [role="switch"][aria-label^="Switch ${name}"]`), 5000);
+  };
+  for (const [action, name] of [['Improve with AI', 'tdd-improved'], ['Fork', 'tdd-fork']]) {
+    await openInspector('matt', 'tdd');
+    await until(`${action} is available`, () => !button(action).disabled);
+    button(action).click();
+    const error = () => doc.querySelector('#messages .error')?.textContent;
+    await until(`${action} is ready to save`, () => error() || [...doc.querySelectorAll('button')].find((node) => node.textContent?.trim() === 'Save as a local pack' && !node.disabled), 5000);
+    assert.equal(error(), undefined);
+    button('Save as a local pack').click();
+    await until(`${action} saved`, () => error() || doc.querySelector('[aria-label=Saved]'));
+    assert.equal(error(), undefined);
+    const pack = `built:${name}`;
+    await until('Show in Skills is available', () => !button('Show in Skills').disabled);
+    button('Show in Skills').click();
+    await until('the saved pack appears', () => doc.querySelector('.detail-head h2')?.textContent === pack, 5000);
+    assert.equal(doc.querySelector('.detail-head [role=switch]')!.getAttribute('aria-checked'), 'false', 'the saved pack starts off');
+    assert.ok([...doc.querySelectorAll('.detail-head [data-slot=badge]')].some((badge) => badge.textContent === 'Off'));
+    await openInspector(pack, name);
+    assert.equal(skillCard(pack)!.querySelector('[role=switch]')!.getAttribute('aria-checked'), 'false');
+    assert.equal(doc.querySelector(`.inspector-drawer [role="switch"][aria-label^="Switch ${name}"]`)!.getAttribute('aria-checked'), 'false');
+    await until('Close inspector is available', () => !button('Close inspector').disabled, 5000);
+    button('Close inspector').click();
+    await until('the Inspector closes', () => !doc.querySelector('.inspector-drawer'), 5000);
+  }
+  assert.deepEqual(settings.map((file) => fs.readFileSync(path.join(dir, file))), before);
+  assert.deepEqual(fs.readFileSync(path.join(source.directory, 'SKILL.md')), original);
+
+  const improved = 'built:tdd-improved', forked = 'built:tdd-fork';
+  const saved = (pack: string) => snapshot().packs.find((item) => item.id === pack)!.skills[0];
+  const plugin = (profile: string) => path.join(dir, 'packdeck', 'generated', 'marketplace', 'plugins', `pd-${profile.toLowerCase()}`);
+  for (const name of ['Daily', 'Team', 'Review']) requests['packdeck.profile.create']({ name });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: improved, skill: saved(improved).name });
+  requests['packdeck.profile.switch']({ name: 'Team', enabled: true });
+  requests['packdeck.profile.addMany']({ name: 'Team', items: [improved, forked].map((packId) => ({ packId, skillName: saved(packId).name })) });
+  requests['packdeck.profile.add']({ name: 'Review', pack: forked });
+  requests['packdeck.profile.switch']({ name: 'Review', enabled: true });
+  const settingsAfterProfiles = settings.map((file) => fs.readFileSync(path.join(dir, file)));
+  assert.match(settingsAfterProfiles[1].toString(), /\[plugins\."pd-review@packdeck"\][\r\n]+enabled = true/);
+  assert.deepEqual(fs.readFileSync(path.join(plugin('Daily'), 'skills', 'tdd', 'SKILL.md')), original);
+
+  const manifests = { claude: '.claude-plugin/plugin.json', codex: '.codex-plugin/plugin.json', antigravity: 'plugin.json' } as const;
+  const harnesses = ['claude', 'codex', 'antigravity'] as const;
+  const expectIn = (profile: string, pack: string, active: readonly string[]) => {
+    const skill = saved(pack);
+    const content = fs.readFileSync(path.join(skill.directory, 'SKILL.md'));
+    for (const harness of harnesses) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(plugin(profile), manifests[harness]), 'utf8'));
+      const visible = [manifest.skills].flat().map((root) => path.join(plugin(profile), root, skill.name, 'SKILL.md')).filter((file) => fs.existsSync(file));
+      assert.deepEqual(visible.map((file) => fs.readFileSync(file)), active.includes(harness) ? [content] : [], `${profile}: ${skill.name} for ${harness}`);
+    }
+  };
+  expectIn('Daily', improved, []);
+  expectIn('Team', improved, []);
+  expectIn('Team', forked, []);
+  expectIn('Review', forked, []);
+
+  // Walking all three-harness subsets in Gray-code order makes each step a single scoped action.
+  let prior = 0;
+  for (let i = 1; i <= 8; i++) {
+    const slot = i % 8;
+    const next = slot ^ (slot >> 1);
+    const harness = harnesses[Math.log2(next ^ prior)];
+    requests['packdeck.skill.switchMany']({ items: [{ packId: improved, name: saved(improved).name, harness, enabled: (next & (next ^ prior)) !== 0 }] });
+    expectIn('Team', improved, harnesses.filter((_harness, index) => next & (1 << index)));
+    expectIn('Team', forked, []);
+    prior = next;
+  }
+  requests['packdeck.skill.switchMany']({ items: [{ packId: improved, name: saved(improved).name, harness: 'codex', enabled: true }] });
+  button('Refresh').click();
+  await until('Skills shows only Codex on for the copy', () => {
+    const card = skillCard(improved);
+    return card?.querySelector('[title="Codex on"]') && card.querySelector('[title="Claude off"]') && card.querySelector('[title="Antigravity off"]');
+  }, 5000);
+  requests['packdeck.skill.switch']({ pack: improved, name: saved(improved).name, enabled: true });
+  requests['packdeck.pack.switch']({ pack: forked, enabled: true });
+  expectIn('Daily', improved, harnesses);
+  expectIn('Review', forked, harnesses);
+  requests['packdeck.skill.switchMany']({ items: [{ packId: improved, name: saved(improved).name, harness: 'codex', enabled: false }] });
+  expectIn('Daily', improved, ['claude', 'antigravity']);
+  requests['packdeck.skill.switch']({ pack: improved, name: saved(improved).name, enabled: true });
+  expectIn('Daily', improved, harnesses);
+  assert.deepEqual(settings.map((file) => fs.readFileSync(path.join(dir, file))), settingsAfterProfiles, 'copy switches do not edit harness settings');
+  button('Refresh').click();
+  await until('Refresh reads both explicit enables', () => ['built:tdd-improved', 'built:tdd-fork'].every((pack) => skillCard(pack)?.querySelector('[role=switch]')?.getAttribute('aria-checked') === 'true'), 5000);
+});
+
+test('the Library Organizer shows the request and audit, sends it and tags only what the person leaves ticked', async t => {
+  const { requests, doc, dir, button, nav, until, sendButtons } = await studioWith(t, undefined, (dir) => {
+    const claude = path.join(dir, 'claude');
+    const root = path.join(claude, 'skills');
+    // A newline in the chosen folder must not redirect its tag to the shorter sibling.
+    if (process.platform !== 'win32') for (const folder of ['tests', 'tests\nworkflow']) {
+      fs.cpSync(path.join(fixtures, 'matt', 'skills', 'tdd'), path.join(root, folder), { recursive: true });
+    }
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
+    return { ...withReplyFile(dir), homes };
+  });
+  nav('studio');
+  button('Organize library').click();
+  button('Show request').click();
+  await until('the request shows', () => doc.querySelector('[aria-label=Request]'));
+  assert.match(doc.querySelector('[aria-label="Request text"]')!.textContent!, /fingerprint/);
+  assert.ok(doc.querySelector('[aria-label=Audit]'), 'the offline audit shows before any Send');
+  await until('Send is offered', () => sendButtons().length);
+  assert.deepEqual(sendButtons(), ['Send to Claude Code']);
+  const { keys, ids } = await requests['packdeck.organize.request']();
+  const key = process.platform === 'win32' ? keys[0] : 'installed:claude:tests\nworkflow';
+  const id = Object.keys(ids).find(item => ids[item] === key)!;
+  fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ tags: [{ id, add: ['testing', 'workflow'] }], duplicates: [], drift: [] }));
+  button('Send to Claude Code').click();
+  await until('the suggested tags show', () => doc.querySelector('[aria-label="Suggested tags"]'));
+  assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {}, 'nothing is tagged before Apply');
+  [...doc.querySelectorAll<HTMLElement>('[aria-label]')].find((el) => el.getAttribute('aria-label') === `Add workflow to ${key}`)!.click();
+  await until('Apply counts one tag', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Apply 1 tag'));
+  button('Read the library again').click();
+  await until('the unchanged batch keeps its checked reply and one picked tag', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Apply 1 tag' && !node.disabled));
+  button('Send to Claude Code').click();
+  assert.equal(button('Apply 1 tag').disabled, true, 'a pending Send keeps the reviewed batch in place until Cancel or completion');
+  button('Cancel').click();
+  await until('Cancel leaves the prior checked reply and picks available', () => !doc.querySelector('[aria-label="Send progress"]') && !button('Apply 1 tag').disabled);
+  assert.match(doc.querySelector('#messages')!.textContent!, /cancelled\. Nothing was applied\./);
+  assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {});
+  button('Apply 1 tag').click();
+  await until('the tag is applied', () => doc.querySelector('#messages')?.textContent?.includes('Added 1 tag to 1 skill.'));
+  assert.deepEqual(requests['packdeck.snapshot']().tags, { [key]: ['testing'] });
+});
+
+test('Ask and Organizer offer ready Send routes during history loading and prefer the latest supported Send on one kept thread', async t => {
+  let release!: () => void;
+  const loading = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  const { requests, doc, button, nav, until, sendButtons, menu, stageMix, type } = await studioWith(t, (name, result) => {
+    return name === 'packdeck.routes.recent' ? loading.then(() => result) : result;
+  }, (dir) => {
+    const accounts = openAccounts(path.join(dir, 'accounts'), path.join(dir, 'packdeck'));
+    accounts.save({ route: 'codex', access: codexAccess(), refresh: 'rt_first', accountId: '4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f', expires: Date.now() + 3_600_000, connectedAt: Date.now() });
+    return claudeIn('signed-in')(dir);
+  });
+  const ready = (text: string) => sendButtons().includes(text);
+  await stageMix();
+  await until('the split is ready before private history answers', () => ready('Send to Codex') || ready('Send to Claude Code'), 2 * STORAGE_CHECK_TIMEOUT_MS);
+  assert.ok((await menu()).some(item => item.startsWith('Send to Codex: Ready')));
+  const draft = requests['packdeck.draft.list']().find(({ kind }) => kind === 'mix')!;
+  const request = requests['packdeck.draft.request']({ id: draft.id, text: 'Reviewing pull requests' });
+  await requests['packdeck.send']({ id: draft.id, request: request.sha256, agent: 'claude', text: 'Reviewing pull requests' });
+  requests['packdeck.draft.confirm']({ id: draft.id });
+  const kept = requests['packdeck.draft.list']().find(({ id }) => id === draft.id)!;
+  assert.equal(kept.route, 'claude-code');
+  button('Refresh').click();
+  await until('the refreshed panel is ready', () => doc.querySelector('#app[aria-busy=false]'));
+  nav('studio');
+  button('New thread').click();
+  button('Organize library').click();
+  button('Show request').click();
+  await until('the Organizer can send to the remembered route', () => ready('Send to Claude Code'), 2 * STORAGE_CHECK_TIMEOUT_MS);
+  const offered = await menu();
+  assert.ok(offered.some(item => item.startsWith('Send to Codex: Ready')));
+  assert.ok(!offered.some(item => item.includes('Antigravity')));
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'Where can I add tags?');
+  button('Show request').click();
+  await until('Ask can also send to the remembered route', () => ready('Send to Claude Code'), 3 * STORAGE_CHECK_TIMEOUT_MS);
+  release();
+});
+
+test('the Organizer drops a vanished batch and lets the person show the remaining library', async t => {
+  const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+    const claude = path.join(dir, 'claude');
+    const root = path.join(claude, 'skills');
+    const fixture = path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md');
+    for (let copy = 0; copy <= 300; copy++) {
+      const folder = path.join(root, `tests-${copy}`);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.copyFileSync(fixture, path.join(folder, 'SKILL.md'));
+    }
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
+    return { homes, agy: () => null };
+  });
+  nav('studio');
+  button('Organize library').click();
+  button('Show request').click();
+  const page = () => doc.querySelector('[aria-label=Batch]')?.textContent ?? '';
+  await until('the first batch can be changed', () => /Batch 1 of [2-9]/.test(page()) && !button('Next batch').disabled);
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea');
+  const replyFor = async (page: number) => {
+    const { ids } = await requests['packdeck.organize.request']({ page });
+    const [id, key] = Object.entries(ids)[0];
+    return { key, reply: JSON.stringify({ tags: [{ id, add: ['testing'] }], duplicates: [], drift: [] }) };
+  };
+  const first = await replyFor(0);
+  type(paste()!, first.reply);
+  button('Check reply').click();
+  await until('the first batch has one checked tag', () => doc.querySelector('[aria-label="Suggested tags"]') && !button('Apply 1 tag').disabled);
+  const pick = () => doc.querySelector<HTMLElement>(`[aria-label="Add testing to ${first.key}"]`);
+  pick()!.click();
+  button('Next batch').click();
+  await until('the second batch is on screen', () => /Batch 2 of [2-9]/.test(page()) && !button('Previous batch').disabled);
+  button('Previous batch').click();
+  await until('the first reply is restored', () => /Batch 1 of [2-9]/.test(page()) && pick() && !button('Next batch').disabled);
+  assert.equal(pick()!.getAttribute('aria-checked'), 'false', 'returning to the same checked reply keeps its tag unticked');
+  button('Next batch').click();
+  await until('the second batch is ready for a reply', () => /Batch 2 of [2-9]/.test(page()) && !button('Check reply').disabled);
+  const old = await replyFor(1);
+  type(paste()!, old.reply);
+  button('Check reply').click();
+  await until('the reply was checked against the now-current second batch', () => doc.querySelector('[aria-label="Suggested tags"]')?.textContent?.includes(old.key) && !button('Apply 1 tag').disabled);
+  type(paste()!, old.reply);
+  fs.rmSync(path.join(dir, 'claude', 'skills'), { recursive: true });
+  button('Read the library again').click();
+  await until('the vanished batch leaves no request to send or check', () => /batch 2 does not exist/.test(doc.querySelector('#messages')?.textContent ?? '') && !doc.querySelector('[aria-label=Request]'));
+  button('Show request').click();
+  await until('the remaining library shows a fresh request', () => paste() && page() === '' && !button('Check reply').disabled);
+  assert.equal(paste()!.value, '');
+  type(paste()!, old.reply);
+  button('Check reply').click();
+  await until('submitting the old reply is refused against the fresh request', () => doc.querySelector('#messages .error')?.textContent?.includes('not in the request'));
+  assert.equal(doc.querySelector('[aria-label="Suggested tags"]'), null);
+  assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {});
+});
+
+// Intent: the approved Ask flow: the request is read whole, a Send keeps the answer, Forget leaves the history out and Delete removes the thread.
+test('Ask shows the request with the conversation so far, sends it, keeps the answer and forgets it on request', async t => {
+  const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
+  // One step on screen makes several storage checks in turn, each with its own time limit; this only bounds a hang.
+  const untilAsked = (what: string, ready: () => unknown) => until(what, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  nav('studio');
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
+  const attachment = doc.querySelector<HTMLSelectElement>('select[aria-label="Attach a skill"]')!;
+  attachment.value = [...attachment.options].find(option => option.text === 'tdd · pstack')!.value;
+  attachment.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
+  button('Show request').click();
+  await untilAsked('the request shows', () => doc.querySelector('[aria-label="Request text"]'));
+  const preview = doc.querySelector('[aria-label="Request text"]')!.textContent!;
+  assert.match(preview, /Newest message: How do I tag a skill\?/);
+  const file = fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'tdd', 'SKILL.md'), 'utf8');
+  const inPreview = preview.match(/Files from the skill the person attached \(JSON\):\n([\s\S]*?)\nEND DATA/)?.[1];
+  assert.deepEqual(JSON.parse(inPreview ?? 'null'), [{ path: 'SKILL.md', text: file }]);
+  await untilAsked('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  assert.ok(doc.querySelector('button[aria-label="Other ways to send"]'), 'Ask uses the approved split Send button');
+  const shown = doc.querySelector('[aria-label="Request text"]')!.textContent;
+  fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
+  button('Send to Claude Code').click();
+  nav('skills');
+  assert.equal(doc.querySelector('[aria-label=Ask]'), null, 'the Ask view actually unmounted');
+  nav('studio');
+  assert.equal(doc.querySelector('[aria-label="Request text"]')?.textContent, shown, 'returning during Send keeps the exact reviewed request');
+  assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
+  await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
+  assert.equal((await requests['packdeck.ask.list']()).length, 1);
+  assert.deepEqual((await requests['packdeck.routes.recent']()).map(({ route }) => route), ['claude-code']);
+  button('Forget history').click();
+  // The screen is what is waited on: reading the store in a loop would keep taking the lock the change waits for.
+  await untilAsked('the history is forgotten but the thread stays', () => doc.querySelectorAll('[aria-label=Conversation] .opacity-60').length === 2);
+  assert.equal((await requests['packdeck.ask.list']()).length, 1);
+  await untilAsked('Delete is ready', () => !(button('Delete conversation') as HTMLButtonElement).disabled);
+  button('Delete conversation').click();
+  await untilAsked('the conversation is deleted', () => !doc.querySelector('[aria-label=Conversation]'));
+  assert.deepEqual(await requests['packdeck.ask.list'](), []);
+  assert.deepEqual(await requests['packdeck.routes.recent'](), [], 'a deleted conversation no longer supplies a route preference');
+  await tick();
+});
+test('Ask clears a pasted preview after the conversation is deleted, but keeps it after a malformed reply', async t => {
+  const { requests, doc, button, nav, until, type } = await studioWith(t, undefined, withReplyFile);
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const input = { text: 'Where do I set tags?', library: false };
+  const shown = await requests['packdeck.ask.request'](input);
+  const kept = await requests['packdeck.ask.reply']({ ...input, request: shown.sha256, reply: { answer: 'In the Inspector.' } });
+  nav('studio');
+  button('Ask').click();
+  await wait('retained conversation is listed', () => [...doc.querySelectorAll('button')].some(node => node.textContent === input.text));
+  button(input.text).click();
+  await wait('the conversation is open and ready', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('In the Inspector.') && !button('New conversation').disabled);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, 'Can I remove a tag?');
+  button('Show request').click();
+  await wait('the request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!;
+  type(paste(), '{"extra":"not an Ask reply"}');
+  button('Keep reply').click();
+  await wait('the malformed reply is refused without discarding it', () => doc.querySelector('#messages .error')?.textContent?.includes('invalid reply'));
+  assert.equal(paste().value, '{"extra":"not an Ask reply"}');
+  type(paste(), '{"answer":"Untick the tag."}');
+  await requests['packdeck.ask.delete']({ id: kept.id });
+  button('Keep reply').click();
+  await wait('the disappeared thread is reported', () => doc.querySelector('#messages .error')?.textContent?.includes('no such conversation'));
+  assert.equal(Boolean(doc.querySelector('[aria-label=Request]')), false, 'the departed conversation cannot still be copied or sent');
+  assert.deepEqual(await requests['packdeck.ask.list'](), []);
+});
+
+test('an Ask suggestion button identifies and changes exactly one of two same-name Codex skills', async t => {
+  const installed = (dir: string) => path.join(dir, 'codex', 'skills');
+  const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+    for (const folder of ['personal-tdd', 'team-tdd']) fs.cpSync(path.join(fixtures, 'matt', 'skills', 'tdd'), path.join(installed(dir), folder), { recursive: true });
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'codex', path: installed(dir) }] };
+    return { homes, agy: () => null };
+  });
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  const text = 'Can I turn off my personal copy of tdd?';
+  const first = await requests['packdeck.ask.request']({ text, library: true });
+  const ids = [...first.prompt.text.matchAll(/^tdd:.*\[can switch off: (s-[0-9a-f]{24})\]$/gm)].map(([, id]) => id);
+  assert.equal(new Set(ids).size, 2);
+  const settings = ['claude/settings.json', 'codex/config.toml', 'gemini/config.json', 'gemini/skills.json'];
+  const snapshot = () => settings.map((name) => fs.readFileSync(path.join(dir, name), 'utf8'));
+  const before = snapshot();
+  nav('studio');
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, text);
+  button('Show request').click();
+  await wait('the reviewed request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
+  assert.equal(doc.querySelector('[aria-label="Request text"]')!.textContent, first.prompt.text);
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'Pick the personal copy.', suggestions: ids.map((skill) => ({ action: 'switch-off', skill })) }));
+  button('Keep reply').click();
+  const consent = 'Switch off tdd in Codex (codex: personal-tdd)';
+  await wait('the personal switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === consent && !node.disabled));
+  assert.deepEqual(snapshot(), before);
+  button(consent).click();
+  await wait('the conversation confirms the switch', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  const after = snapshot();
+  assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'personal-tdd', 'SKILL.md')), 'false');
+  assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'team-tdd', 'SKILL.md')), 'absent');
+  assert.deepEqual([after[0], ...after.slice(2)], [before[0], ...before.slice(2)]);
+});
+
+test('Ask says why when it may not read conversations (the documented storage boundary)', async t => {
+  const { doc, dir, button, nav, until } = await studioWith(t, undefined, withReplyFile);
+  // A folder made the ordinary way keeps the access it inherits, which Packdeck refuses to use.
+  fs.mkdirSync(path.join(dir, 'accounts'));
+  nav('studio');
+  button('Ask').click();
+  await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
+  assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
 });
