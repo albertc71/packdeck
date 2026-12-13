@@ -94,59 +94,60 @@ function earlierRecord(home: string, grokFile: string, name = "tdd"): void {
   fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function* orders(depth: number): Generator<Step[]> {
-  if (depth === 0) return;
-  for (const step of ["off", "on", "other", "hand"] as Step[]) {
-    yield [step];
-    for (const rest of orders(depth - 1)) yield [step, ...rest];
-  }
-}
-
 const sorted = <T>(items: T[], key: (item: T) => string) => [...items].sort((a, b) => key(a).localeCompare(key(b)));
 
 for (const start of starts) {
-  test(`switching tdd on for Grok takes out only Packdeck's own entry, in every order of up to ${DEPTH} steps, from ${start.name}`, () => {
-    let cases = 0;
-    for (const order of orders(DEPTH)) {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
-      try {
-        const homes = defaultHomes(root);
-        const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
-        const pack = engine.add(packFixture);
-        const file = path.join(homes.grok, "config.toml");
-        fs.mkdirSync(homes.grok, { recursive: true });
-        fs.writeFileSync(file, start.text);
-        if (start.earlier) {
-          engine.skillSwitch("tdd", false, pack.id);
-          engine.skillSwitch("tdd", true, pack.id);
-          earlierRecord(homes.packdeck, file);
-        }
-        const read = () => fs.readFileSync(file, "utf8");
-        const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
-        let model: Model = { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false };
-        const otherOwn = !start.items.includes("blast-radius");
-        for (const [index, step] of order.entries()) {
-          const where = `${start.name}, after ${order.slice(0, index + 1).join(", ")}`;
-          if (step === "off") engine.skillSwitch("tdd", false, pack.id);
-          if (step === "on") engine.skillSwitch("tdd", true, pack.id);
-          if (step === "other") engine.skillSwitch("blast-radius", false, pack.id);
-          if (step === "hand") fs.writeFileSync(file, handEdit(read(), !model.listed));
-          const next = expect(model, step);
-          const others = [...start.items.map((name) => ({ name, packdeck: false })), ...(next.other && otherOwn ? [{ name: "blast-radius", packdeck: true }] : [])];
-          const tdd = next.listed ? [{ name: "tdd", packdeck: next.mine }] : [];
-          assert.deepEqual(listed(), [...others, ...tdd].map((item) => item.name).sort(), where);
-          assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), sorted([...others, ...tdd], (item) => item.name), `the panel's read, ${where}`);
-          model = next;
-        }
-        const where = `${start.name}, restore after ${order.join(", ")}`;
-        engine.restore();
-        assert.deepEqual(listed(), [...start.items, ...(model.listed && !model.mine ? ["tdd"] : [])].sort(), where);
-        if (!model.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${where}`);
-        cases += 1;
-      } finally {
-        fs.rmSync(root, { recursive: true, force: true });
-      }
+  test(`switching tdd on for Grok takes out only Packdeck's own entry, in every order of up to ${DEPTH} steps, from ${start.name}`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const root = path.join(dir, "home");
+    const homes = defaultHomes(root);
+    const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const setup = open();
+    const pack = setup.add(packFixture);
+    const file = path.join(homes.grok, "config.toml");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.writeFileSync(file, start.text);
+    if (start.earlier) {
+      setup.skillSwitch("tdd", false, pack.id);
+      setup.skillSwitch("tdd", true, pack.id);
+      earlierRecord(homes.packdeck, file);
     }
+    const read = () => fs.readFileSync(file, "utf8");
+    const listed = () => tomlStringArrayItems(read(), "skills", "disabled").map((item) => item.value).sort();
+    const otherOwn = !start.items.includes("blast-radius");
+    let cases = 0;
+    // Every nonempty prefix is itself a case. Branch from its checked home
+    // before Restore, always at the same address the journal names. Moving
+    // it back keeps the original files for that prefix's own Restore.
+    const visit = (prefix: Step[], model: Model) => {
+      const saved = path.join(dir, `depth-${prefix.length}`);
+      fs.renameSync(root, saved);
+      for (const step of ["off", "on", "other", "hand"] as const) {
+        fs.cpSync(saved, root, { recursive: true, verbatimSymlinks: true });
+        const engine = open();
+        const order = [...prefix, step];
+        const where = `${start.name}, after ${order.join(", ")}`;
+        if (step === "off") engine.skillSwitch("tdd", false, pack.id);
+        if (step === "on") engine.skillSwitch("tdd", true, pack.id);
+        if (step === "other") engine.skillSwitch("blast-radius", false, pack.id);
+        if (step === "hand") fs.writeFileSync(file, handEdit(read(), !model.listed));
+        const next = expect(model, step);
+        const others = [...start.items.map((name) => ({ name, packdeck: false })), ...(next.other && otherOwn ? [{ name: "blast-radius", packdeck: true }] : [])];
+        const tdd = next.listed ? [{ name: "tdd", packdeck: next.mine }] : [];
+        assert.deepEqual(listed(), [...others, ...tdd].map((item) => item.name).sort(), where);
+        assert.deepEqual(sorted(engine.grokSkillsOff(), (item) => item.name), sorted([...others, ...tdd], (item) => item.name), `the panel's read, ${where}`);
+        if (order.length < DEPTH) visit(order, next);
+        const restored = `${start.name}, restore after ${order.join(", ")}`;
+        engine.restore();
+        assert.deepEqual(listed(), [...start.items, ...(next.listed && !next.mine ? ["tdd"] : [])].sort(), restored);
+        if (!next.edited) assert.equal(read(), start.text, `bytes as before Packdeck, ${restored}`);
+        cases += 1;
+        fs.rmSync(root, { recursive: true });
+      }
+      fs.renameSync(saved, root);
+    };
+    visit([], { listed: start.tdd, mine: false, off: false, ghost: false, other: false, edited: false });
     assert.equal(cases, (4 ** (DEPTH + 1) - 4) / 3);
   });
 }
