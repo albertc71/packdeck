@@ -2186,7 +2186,7 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Plugins");
-  const local = page.getByRole("region", { name: "Local code views" });
+  const local = page.getByRole("region", { name: "Local code plugins" });
   const press = (action: string) => local.locator(`[data-local-view="${action}"]`).first().click();
   const capture = async (part: string, target: Locator) => {
     for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
@@ -2197,7 +2197,7 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
       await shot(page, `local-${part}-${theme}-${width}`);
     }
   };
-  await local.getByLabel("Local view folder").fill(folder);
+  await local.getByLabel("Local plugin folder").fill(folder);
   await press("add");
   await press("review");
   const field = local.getByLabel("Type yes to allow this code");
@@ -2236,6 +2236,69 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   await page.locator(".inspector-drawer").waitFor();
   assert.equal(cli("deny", id).approved, false);
   assert.equal(cli("inspect", id).enabled, false);
+});
+
+// PACK-201's settings harness: the real worker proposes, the person reads the exact entry and presses Apply.
+test("harness skill switch: approval, preview, Apply and Undo", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 120_000 }, async t => {
+  const { switchPackage, id } = await import("../../test/harness-fixture.ts");
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = switchPackage(root);
+  const orbit = path.join(root, ".orbit");
+  fs.mkdirSync(path.join(orbit, "skills", "release-notes"), { recursive: true });
+  fs.writeFileSync(path.join(orbit, "skills", "release-notes", "SKILL.md"), "---\nname: release-notes\ndescription: Write release notes\n---\nWrite them.\n");
+  const settings = path.join(orbit, "settings.json");
+  const before = '{\n  "theme": "dark",\n  "skills": {\n    "disabled": []\n  }\n}\n';
+  fs.writeFileSync(settings, before);
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
+  const set = path.join(root, "orbit-agent.json");
+  fs.writeFileSync(set, JSON.stringify({ operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", skills: [{ path: "~/.orbit/skills", switch: "quarantine" }], reload: "open a new Orbit session" } }] }));
+  cli("apply", set);
+  const { page } = await launch(root, env);
+  await tab(page, "Plugins");
+  const local = page.getByRole("region", { name: "Local code plugins" });
+  const press = (action: string) => local.locator(`[data-local-view="${action}"]`).first().click();
+  const capture = async (part: string, target: Locator) => {
+    for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await target.scrollIntoViewIfNeeded();
+      assert.equal(await local.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, `switch-${part}-${theme}-${width}`);
+    }
+  };
+  await local.getByLabel("Local plugin folder").fill(folder);
+  await press("add");
+  await press("review");
+  const review = local.getByTestId("local-review");
+  await review.waitFor();
+  assert.ok((await review.innerText()).includes(JSON.stringify(settings)));
+  await local.getByLabel("Type yes to allow this code").pressSequentially("yes");
+  await capture("review", review);
+  await press("apply");
+  await local.locator('[data-local-view="skills"]').waitFor();
+  assert.equal(fs.readFileSync(settings, "utf8"), before);
+  await press("skills");
+  const list = local.getByRole("region", { name: "Skill switches" });
+  await list.waitFor();
+  await press("propose");
+  const preview = local.getByTestId("switch-preview");
+  await preview.or(local.getByRole("alert")).waitFor();
+  assert.equal(await local.getByRole("alert").count(), 0, await local.innerText());
+  assert.equal(await preview.getByLabel("After").innerText(), '    "disabled": ["release-notes"]');
+  assert.equal(fs.readFileSync(settings, "utf8"), before, "a preview writes nothing");
+  await capture("preview", preview);
+  // A script has no person's press, so it cannot apply the shown change.
+  await assert.rejects(page.evaluate(id => (window as any).packdeckLocalView("switch", id), id), /button/);
+  await press("switch");
+  await local.getByRole("alert").waitFor();
+  assert.match(await local.getByRole("alert").innerText(), /Switched release-notes off for Orbit/);
+  assert.equal(fs.readFileSync(settings, "utf8"), before.replace('"disabled": []', '"disabled": ["release-notes"]'));
+  const history = page.getByTestId("plugin-history");
+  await history.getByText(/Switch release-notes off for Orbit/).first().waitFor();
+  await capture("applied", local);
+  await history.getByRole("button", { name: "Undo" }).click();
+  await until("Undo to put the settings back", Date.now() + 30_000, () => fs.readFileSync(settings, "utf8") === before, t.signal);
 });
 
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
