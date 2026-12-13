@@ -4,7 +4,7 @@
 import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
-import { ChevronDownIcon, FileIcon, LinkIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, FileIcon, LinkIcon, MessageSquareIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -22,6 +22,7 @@ import { saveAllowed } from "./save-rule"
 import { routeLabel, type SendRoute } from "./send-rule"
 import { DiffCard } from "./improve-diff"
 import { Ask } from "./ask"
+import { AskPackdeck } from "./ask-packdeck"
 import { Organizer } from "./organizer"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
@@ -41,6 +42,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
   ["mix", "Mix profile", ShuffleIcon],
   ["organize", "Organize library", TagIcon],
   ["ask", "Ask", SparklesIcon],
+  ["plan", "Ask Packdeck", MessageSquareIcon],
 ]
 // A path on this computer is staged as a folder; anything else is a link the engine fetches. A path relative to the
 // current folder is not one: the engine's process has no folder the person chose.
@@ -110,7 +112,9 @@ export function Studio() {
 function Composer() {
   const { state, set, run, profiles } = usePanel()
   const mixOn = viewOn(state.data, "mix-with-ai")
-  const busy = state.busy, mode = state.compose === "mix" && !mixOn ? "build-skill" : state.compose
+  // Ask Packdeck is a thread here only when Settings chose AI Studio for it; otherwise it docks beside every view.
+  const planOn = state.data?.askPanel === "studio" && viewOn(state.data, "ask-packdeck")
+  const busy = state.busy, mode = (state.compose === "mix" && !mixOn) || (state.compose === "plan" && !planOn) ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
   const choices = AGENT_CHOICES.filter(([id]) => !state.data?.pluginsOff?.includes(`agent:${id}`))
   const [excluded, setExcluded] = React.useState<string[]>([])
@@ -163,18 +167,18 @@ function Composer() {
   const building = mode === "build-skill" || mode === "build-plugin"
   const modes = (
     <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
-        {COMPOSE.filter(([id]) => id !== "mix" || mixOn).map(([id, label, Icon]) => (
+        {COMPOSE.filter(([id]) => (id !== "mix" || mixOn) && (id !== "plan" || planOn)).map(([id, label, Icon]) => (
           <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
       </div>
   )
-  if (mode === "organize" || mode === "ask") {
+  if (mode === "organize" || mode === "ask" || mode === "plan") {
     return (
       <div className="flex max-w-[760px] flex-col gap-3.5">
         {modes}
-        {mode === "ask" ? <Ask /> : <Organizer />}
+        {mode === "ask" ? <Ask /> : mode === "plan" ? <AskPackdeck /> : <Organizer />}
       </div>
     )
   }

@@ -15,6 +15,7 @@ export {
   LinkIcon,
   ListIcon,
   LockIcon,
+  MessageSquareIcon,
   PlusIcon,
   PuzzleIcon,
   RefreshCwIcon,

@@ -9,6 +9,7 @@ The README gives the ten-minute limit and how to stop a Send. Each reply is limi
 | Reply | Limit |
 | --- | --- |
 | Mix | 64 KB |
+| Ask or Ask Packdeck | 64 KB |
 | Build or fix | 1 MB |
 | Review | 256 KB |
 
