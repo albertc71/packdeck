@@ -134,7 +134,7 @@ export function Reader() {
 
   const p = packFor(r.pack)
   const grok = grokOnly(p)
-  const busy = state.busy
+  const busy = state.busy || state.readerRefreshing
   const isMarkdown = /\.(?:md|markdown)$/i.test(state.file)
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))

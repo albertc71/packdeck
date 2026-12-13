@@ -53,6 +53,7 @@ export type State = {
   reload: Reload[]
   busy: boolean
   activity: string
+  readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
   confirmRestore: boolean
@@ -129,7 +130,7 @@ const initial: State = {
   installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -230,12 +231,14 @@ function usePanelState() {
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const readSeq = React.useRef(0)
+  const writeEpoch = React.useRef(0)
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
     busy.current = true
+    writeEpoch.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    set({ busy: true, activity, error: "", notice: "" })
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "" })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     try {
@@ -259,28 +262,48 @@ function usePanelState() {
       set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
     }
   }, [set, state.data, state.installedHarness])
-  // Reader requests stay outside the write lock and never touch state.data, so reads remain usable during a write and
-  // show either the state before or after a change, never a mix. A sequence number drops superseded or closed reads.
-  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string }>) => {
+  // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
+  // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
+  // if a write starts meanwhile, writeEpoch drops the stale refresh.
+  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string }>, refreshWhenIdle = false) => {
     const seq = ++readSeq.current
-    set({ ...start, text: null, readerError: "" })
+    const shouldRefresh = refreshWhenIdle && !busy.current
+    const epoch = writeEpoch.current
+    set({ ...start, text: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
     void load().then(
-      (result) => {
-        if (readSeq.current !== seq) return
+      async (result) => {
+        if (readSeq.current !== seq) {
+          if (shouldRefresh && writeEpoch.current === epoch) set({ readerRefreshing: false })
+          return
+        }
         set({
           ...(result.files !== undefined ? { files: result.files } : {}),
           ...(result.file !== undefined ? { file: result.file } : {}),
           text: result.text,
           readerError: "",
         })
+        if (!shouldRefresh) return
+        try {
+          const data = await request("packdeck.snapshot")
+          const drafts = await request("packdeck.draft.list")
+          if (busy.current || writeEpoch.current !== epoch) return
+          set({ data, drafts, readerRefreshing: false })
+        } catch (error) {
+          if (busy.current || writeEpoch.current !== epoch) return
+          set({ error: (error as Error)?.message || String(error), readerRefreshing: false })
+        }
       },
       (error) => {
-        if (readSeq.current !== seq) return
+        if (readSeq.current !== seq) {
+          if (shouldRefresh && writeEpoch.current === epoch) set({ readerRefreshing: false })
+          return
+        }
         const message = (error as Error)?.message || String(error)
         set({
           error: message,
           readerError: message,
           text: "",
+          ...(shouldRefresh ? { readerRefreshing: false } : {}),
         })
       },
     )
@@ -495,7 +518,7 @@ function usePanelState() {
         const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
         const text = file ? (await request("packdeck.read", { ...source, file })).text : ""
         return { files, file, text: typeof text === "string" ? text : "" }
-      })
+      }, true)
     },
     openDraftFiles: (id: string, title: string) => {
       read({
