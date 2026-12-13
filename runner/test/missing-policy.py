@@ -1,8 +1,15 @@
 """The worker must refuse before reading input when a required kernel call fails."""
-import ctypes as c
 import os
 import subprocess
 import sys
+
+# Take descriptor 3 before importing ctypes: with libffi's static trampolines (libffi 3.5 on Ubuntu 26.04)
+# that import keeps libffi's own file open on the lowest free descriptor.
+lease = os.open(sys.argv[1], os.O_RDONLY)
+if lease != 3:
+    raise RuntimeError('expected executable lease on descriptor 3')
+
+import ctypes as c
 
 
 class Filter(c.Structure):
@@ -24,9 +31,6 @@ def deny(number):
     return install
 
 
-lease = os.open(sys.argv[1], os.O_RDONLY)
-if lease != 3:
-    raise RuntimeError('expected executable lease on descriptor 3')
 for name, number in [('descriptor closure', 436), ('wall timer', 38), ('Landlock ruleset', 444), ('Landlock restrict', 446), ('seccomp', 317)]:
     result = subprocess.run([sys.argv[1], str(os.getpid())], preexec_fn=deny(number),
                             pass_fds=(lease,), env={}, input=b'', capture_output=True, timeout=4)
