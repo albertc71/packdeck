@@ -58,7 +58,7 @@ The app and the command share one library, so a profile you make in one shows in
 
 Each clip was recorded in the desktop app with sample skills, profiles and packs, in a scratch home folder.
 
-- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By Harness / Pack, as a card grid or a compact list. Profile pills and filters sit above it.
+- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By agent / pack, as a card grid or a compact list. Profile pills and filters sit above it.
 
   <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
 
@@ -196,14 +196,14 @@ The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the s
 Its window has:
 
 - a sidebar with Profiles, Skills, AI Studio, Plugins and Settings;
-- a unified Skills hub, By Harness / Pack or All Skills, as a card grid or a compact list;
+- a unified Skills hub, By agent / pack or All Skills, as a card grid or a compact list;
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
 - Quick Profile Pills;
 - a command palette for finding skills, packs, profiles and actions with Ctrl+K;
 - [Ask Packdeck](#ask-packdeck), opened with Ctrl+J or the top bar's Ask Packdeck button, docked beside every view or, with Settings' **Talk panel** set to **Thread in AI Studio**, as a thread there.
 
-Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
+Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the top bar reloads the library and rescans your agents' skill folders. While a change runs, one status line names it while navigating, search, and the inspector stay usable; only writing actions wait. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
 
 A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `settings.json`), controls whether batch Enable/Disable also switches library-pack skills.
 
@@ -213,7 +213,7 @@ Because of that, a library skill's switch can also reach other skills: Claude Co
 
 Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. Grok Build's own settings then decide that name. While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for. While they switch it off, the skill shows Grok off: switching it on takes out an entry Packdeck wrote there, and leaves one it did not write.
 
-The app can add and remove packs, scan existing skills, toggle installed skills per harness, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
+The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
 
 Before removing a pack:
 

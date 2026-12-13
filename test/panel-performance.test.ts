@@ -822,7 +822,9 @@ test("an independent switch renders one row and inspecting it leaves other rows 
     if (!grid) button("Compact List").click();
     const before = rows();
     await waitForDom(doc, "the mounted descriptions", () => before.every((row) => row.querySelector('[title^="Review changes in "]')));
-    const controls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-focus-key]")]);
+    const writeControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-switch:"], [data-focus-key^="skill-agent:"]')]);
+    const readControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-select:"], [data-focus-key^="skill-inspect:"], [data-focus-key^="skill-tags:"]')]);
+    const controls = [...writeControls, ...readControls];
     const props = before.map(rowProps);
     const rendered = () => rows().filter((row, i) => rowProps(row) !== props[i]).map((row) => row.dataset.skillKey);
     const changed = new Set<string>();
@@ -834,8 +836,10 @@ test("an independent switch renders one row and inspecting it leaves other rows 
     });
     observer.observe(results(), { subtree: true, characterData: true, childList: true, attributeFilter: ["aria-checked", "aria-pressed", "aria-label"] });
     const switched = clickSwitch(panel, before[0], false);
-    assert.ok(controls.every((control) => control.matches(':disabled, [aria-disabled="true"], [data-disabled]')),
-      "the pending switch disables controls on every row");
+    assert.ok(writeControls.every((control) => control.matches(':disabled, [aria-disabled="true"], [data-disabled]')),
+      "the pending switch disables writing controls on every row");
+    assert.ok(readControls.every((control) => !control.matches(':disabled, [aria-disabled="true"], [data-disabled]')),
+      "read and selection controls stay usable while a switch is pending");
     await switched;
     await Promise.resolve();
     observer.disconnect();

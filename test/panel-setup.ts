@@ -110,7 +110,7 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
     assert.ok(found, `Section ${view} exists`);
     found.click();
     if (view === 'library') {
-      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
+      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By agent / pack');
       packsBtn?.click();
     } else if (view === 'installed') {
       const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');

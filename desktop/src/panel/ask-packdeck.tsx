@@ -34,12 +34,12 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
     const result = await request("packdeck.plan.decide", { conversation, message: index, decision, ...(decision === "apply" ? { digest: shown!.digest } : {}) })
     actions.updatePlan({ current: result.conversation })
     return { effects: [...(result.applied?.effects ?? []), ...(result.warning ? [result.warning] : [])], commands: result.applied?.commands ?? [] }
-  })
+  }, decision === "apply" ? "Applying plugin changes" : "Discarding change set")
   const undo = () => void run(async () => {
     const result = await request("packdeck.plan.undo", { conversation, message: index })
     actions.updatePlan({ current: result.conversation })
     return { effects: [...(result.undone?.effects ?? []), ...(result.warning ? [result.warning] : [])], commands: result.undone?.commands ?? [] }
-  })
+  }, "Undoing plugin change")
   return (
     <div role="group" aria-label="Change card" data-testid="ask-change-card" className="mt-1.5 flex flex-col gap-2 rounded-lg border bg-card p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -76,12 +76,12 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
   const locked = state.busy || Boolean(sending)
 
-  const open = (id: string) => void run(async () => updatePlan({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", pasted: "" }))
+  const open = (id: string) => void run(async () => updatePlan({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", pasted: "" }), "Opening conversation")
   const input = { conversation: current?.id ?? null, text }
   const show = () => void run(async () => {
     updatePlan({ shown: null, pasted: "" })
     updatePlan({ shown: await request("packdeck.plan.request", input) })
-  })
+  }, "Preparing plugin request")
   const copy = async () => {
     try { await navigator.clipboard.writeText(asked!.prompt.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -94,9 +94,9 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
       throw new Error(result.message)
     }
     await actions.keepPlan(result)
-  })
-  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updatePlan({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshPlan() })
-  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updatePlan({ current: null, shown: null, pasted: "", text: "" }); await refreshPlan(); await actions.refreshSendHistory() })
+  }, "Checking AI reply")
+  const forget = (id: string) => void run(async () => { await request("packdeck.ask.forget", { id }); updatePlan({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id }) }); await refreshPlan() }, "Forgetting conversation history")
+  const remove = (id: string) => void run(async () => { await request("packdeck.ask.delete", { id }); updatePlan({ current: null, shown: null, pasted: "", text: "" }); await refreshPlan(); await actions.refreshSendHistory() }, "Deleting conversation")
 
   return (
     <section aria-label="Ask Packdeck" className="flex flex-col gap-3">

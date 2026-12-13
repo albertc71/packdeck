@@ -321,7 +321,7 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
 async function tab(page: Page, name: string): Promise<void> {
   if (name === "Library" || name === "Installed") {
     await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Skills/ }).click();
-    const sub = name === "Library" ? "By Harness / Pack" : "All Skills";
+    const sub = name === "Library" ? "By agent / pack" : "All Skills";
     await page.getByRole("button", { name: sub, exact: true }).click();
     return;
   }
@@ -420,7 +420,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
-  await click(page, "Scan installed agent skills");
+  await click(page, "Refresh");
   const library = await rows(page);
   for (const pack of ["matt", "example/ponytail", "Claude Code"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
   // Part 1: no purple left stripe on selected row, harness SVG icon present, no Installed badge, Ctrl zoom + Settings Display
@@ -837,12 +837,12 @@ test("keys typed while the palette's results load stay in the palette, and Escap
   assert.equal(await page.locator(".inspector-drawer").count(), 1, "Escape closed only the palette");
 
   await page.keyboard.press("Control+k");
-  await page.keyboard.type("By Harness");
+  await page.keyboard.type("By agent");
   assert.equal(await page.getByRole("listbox", { name: "Command palette results" }).count(), 0, "the results were still loading");
-  assert.equal(await search.inputValue(), "By Harness");
+  assert.equal(await search.inputValue(), "By agent");
   await page.waitForFunction(() => "release_palette" in window);
   await releaseChunk(page, "palette");
-  await page.getByRole("option", { name: /Switch to By Harness/ }).waitFor();
+  await page.getByRole("option", { name: /Switch to By agent/ }).waitFor();
   await page.keyboard.press("Enter");
   await page.locator(".command-palette").waitFor({ state: "detached" });
 });
@@ -1679,7 +1679,7 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   }
   const app = await launch(root, env);
   const { page } = app;
-  await click(page, "Scan installed agent skills");
+  await click(page, "Refresh");
   await tab(page, "Installed");
   await idle(page);
   await page.setViewportSize({ width: 720, height: 700 });
@@ -1706,7 +1706,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   const { page } = app1;
 
   await addPack(page, path.join(root, "matt"));
-  await click(page, "Scan installed agent skills");
+  await click(page, "Refresh");
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
     if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: /^(Create first profile|New profile)$/ }).click();
@@ -1826,7 +1826,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
     const option = node.getBoundingClientRect();
     return option.top >= list.top && option.bottom <= list.bottom;
   }));
-  await page.getByLabel("Command palette search").fill("By Harness");
+  await page.getByLabel("Command palette search").fill("By agent");
   await page.keyboard.press("Enter");
   assert.equal(await page.locator(".command-palette").count(), 0);
   assert.ok(await page.locator(".list").isVisible());
