@@ -1,4 +1,5 @@
-// What a Send shows while it runs and in its menu; shared by AI Studio's request card and the Library Organizer.
+// What a Send shows while it runs and in its menu; shared by AI Studio's Send card (and Live tab), Ask, Ask Packdeck
+// and the Library Organizer.
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
@@ -15,14 +16,15 @@ export function menuState(r: MenuRoute): string {
   return [r.last ? "Ready, used last" : "Ready", r.model ?? `${r.label} chooses the model`].join(" · ")
 }
 
-const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
+const STAGES: Record<NonNullable<Sending["stage"]> | "writing", string> = {
   starting: "Checking the route and sign-in",
   waiting: "Request sent, waiting for the reply",
+  writing: "Writing the reply",
   checking: "Checking the reply as a pasted one would be",
 }
 
 // A running Send: where it went, the model, how long it has run and the stage the engine reports.
-export function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
+export function SendProgress({ sending, onCancel, children }: { sending: Sending; onCancel: () => void; children?: React.ReactNode }) {
   const [now, setNow] = React.useState(Date.now())
   React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
   const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
@@ -31,9 +33,10 @@ export function SendProgress({ sending, onCancel }: { sending: Sending; onCancel
       <Spinner className="size-4" />
       <span className="min-w-0 flex-1">
         <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
+        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage === "waiting" && (sending.reply || sending.thinking) ? "writing" : sending.stage ?? "starting"]}`}
       </span>
       <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
+      {children}
     </div>
   )
 }

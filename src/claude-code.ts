@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import type { OnText } from "./types.ts";
 import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
 
 // The program to start, with any arguments before Packdeck's own, and the environment it would inherit.
@@ -20,7 +22,7 @@ export const CLAUDE_DEFAULT_MODEL = "sonnet";
 
 // Each flag a Send passes. A program whose help lacks one would ignore it or refuse to start, and without
 // --tools "" the model would have its built-in tools.
-const SEND_FLAGS = ["--print", "--output-format", "--tools", "--setting-sources", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "--model"];
+const SEND_FLAGS = ["--print", "--output-format", "--tools", "--setting-sources", "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "--model", "--verbose", "--include-partial-messages"];
 export const CHECK_TIMEOUT_MS = 30_000;
 const CHECK_OUTPUT_BYTES = 4 * 1024 * 1024;
 const STOP_GRACE_MS = 2_000;
@@ -80,7 +82,9 @@ export function installedClaude(env: NodeJS.ProcessEnv, configDir?: string): Cla
 export function claudeArgs(system: string, model: string): string[] {
   return [
     "-p",
-    "--output-format", "json",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
     "--tools", "",
     "--setting-sources", "",
     "--strict-mcp-config",
@@ -157,6 +161,7 @@ export interface ClaudeSend {
   maxOutputBytes: number;
   signal: AbortSignal;
   dispatch?: <T>(start: () => T) => T;
+  onText?: OnText;
 }
 
 // Runs one Send and reads claude's JSON result. Aborting the signal ends the program and what it started in its
@@ -165,11 +170,10 @@ export interface ClaudeSend {
 export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet");
   spec.signal.throwIfAborted();
-  // JSON escaping can at most sextuple the reply (\u0000 for each byte); the rest is claude's own fields.
-  const stdoutLimit = spec.maxOutputBytes * 6 + 256 * 1024;
   try {
+    const stream = claudeStream(spec);
     const run = await inScratch((cwd) => {
-      const start = () => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit });
+      const start = () => runProgram(program, claudeArgs(spec.system, spec.model), { cwd, stdin: spec.request, signal: spec.signal, stdoutLimit: 0, sink: stream });
       return spec.dispatch ? spec.dispatch(start) : start();
     });
     return readResult(run, spec);
@@ -216,6 +220,63 @@ interface RunOptions {
   stdin: string;
   signal: AbortSignal;
   stdoutLimit: number;
+  // Reads standard output as it arrives instead of gathering it under stdoutLimit: write says whether the output has
+  // gone over what is allowed, end says the same of what was left when the output closed, and text answers with what
+  // the run reports as its output.
+  sink?: { write(chunk: Buffer): boolean; end(): boolean; text(): string };
+}
+
+// Reads claude's stream-json output line by line. A chunk can end inside a line or inside a multi-byte character,
+// so bytes go through one decoder and split only at line ends. The reply's bytes are counted as its text deltas
+// arrive, so the cap holds against the reply and not against the stream's own envelope, and one line may not pass
+// what a reply of that size could take once escaped. Text and thinking deltas are passed on for showing; only the
+// result line is kept, and it is the reply that is checked.
+function claudeStream(spec: ClaudeSend) {
+  const decoder = new StringDecoder("utf8");
+  const lineLimit = spec.maxOutputBytes * 6 + 256 * 1024;
+  let pending = "";
+  let replyBytes = 0;
+  let result = "";
+  const line = (text: string): boolean => {
+    if (text.length > lineLimit) return true;
+    let event: Record<string, any> | null = null;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    if (event?.type === "result") result = text;
+    const inner = event?.type === "stream_event" ? event.event : null;
+    if (inner?.type !== "content_block_delta") return false;
+    if (inner.delta?.type === "text_delta" && typeof inner.delta.text === "string") {
+      replyBytes += Buffer.byteLength(inner.delta.text, "utf8");
+      if (replyBytes > spec.maxOutputBytes) return true;
+      spec.onText?.(inner.delta.text, "reply");
+    } else if (inner.delta?.type === "thinking_delta" && typeof inner.delta.thinking === "string") {
+      spec.onText?.(inner.delta.thinking, "thinking");
+    }
+    return false;
+  };
+  return {
+    write(chunk: Buffer): boolean {
+      pending += decoder.write(chunk);
+      let end: number;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        const done = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        if (line(done)) return true;
+      }
+      return pending.length > lineLimit;
+    },
+    // A last line the program ended without a line break still counts, the cap included.
+    end(): boolean {
+      pending += decoder.end();
+      const over = pending.trim() ? line(pending) : false;
+      pending = "";
+      return over;
+    },
+    text: (): string => result,
+  };
 }
 
 // A run resolves only once claude's job or process group is empty and its output has closed, however it ended:
@@ -235,19 +296,27 @@ function unconfirmed(): StopNotConfirmed {
   return new StopNotConfirmed("Packdeck could not confirm that Claude Code and the programs it started have stopped");
 }
 
-// Gathers standard output up to its limit; over is called once when the limit is passed.
-function collect(stream: NodeJS.ReadableStream, limit: number, over: () => void) {
+// Gathers standard output up to its limit, or hands it to the sink, which decides when it is too much; over is
+// called once when the output is.
+function collect(stream: NodeJS.ReadableStream, options: RunOptions, over: () => void) {
   const chunks: Buffer[] = [];
   let bytes = 0;
-  const state = { tooLong: false, text: () => Buffer.concat(chunks).toString("utf8") };
+  const state = {
+    tooLong: false,
+    end() {
+      if (!state.tooLong && options.sink?.end()) state.tooLong = true;
+      return { stdout: options.sink ? options.sink.text() : Buffer.concat(chunks).toString("utf8"), tooLong: state.tooLong };
+    },
+  };
   stream.on("data", (chunk: Buffer) => {
+    if (state.tooLong) return;
     bytes += chunk.length;
-    if (bytes > limit) {
-      if (!state.tooLong) over();
+    if (options.sink ? options.sink.write(chunk) : bytes > options.stdoutLimit) {
       state.tooLong = true;
+      over();
       return;
     }
-    chunks.push(chunk);
+    if (!options.sink) chunks.push(chunk);
   });
   return state;
 }
@@ -295,7 +364,7 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
       // A launcher that never acts on the cancel is ended; its job then ends with it, but unconfirmed.
       backstop = setTimeout(() => launcher.kill(), 2 * STOP_CONFIRM_MS);
     };
-    const output = collect(launcher.stdout, options.stdoutLimit, stop);
+    const output = collect(launcher.stdout, options, stop);
     const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
@@ -319,7 +388,7 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
       // Only the launcher's written result confirms the job is empty; it writes stopped only after a cancel.
       if (outcome !== "exited" && !(outcome === "stopped" && stopping)) return reject(unconfirmed());
       if (signal.aborted) return reject(cancelReason(signal));
-      resolve({ code, stdout: output.text(), tooLong: output.tooLong });
+      resolve({ code, ...output.end() });
     }));
     launcher.stdin.on("error", () => undefined);
     launcher.stdin.end(options.stdin, "utf8");
@@ -387,7 +456,7 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
       settle(() => {
         if (signal.aborted) return reject(cancelReason(signal));
         if (failed) return reject(new StartFailure(failed.code ?? "error", failed.code === "ENOENT"));
-        resolve({ code, stdout: output.text(), tooLong: output.tooLong });
+        resolve({ code, ...output.end() });
       });
     };
     // Only ESRCH shows the group is gone. It is asked to stop, then killed after the grace time; a group still
@@ -439,7 +508,7 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
       }
       poll();
     }
-    const output = collect(child.stdout, options.stdoutLimit, endGroup);
+    const output = collect(child.stdout, options, endGroup);
     signal.addEventListener("abort", endGroup, { once: true });
     child.on("error", (error: NodeJS.ErrnoException) => {
       failed = error;
@@ -459,12 +528,15 @@ function runInGroup(program: ClaudeProgram, args: string[], options: RunOptions)
 
 function readResult(run: Finished, spec: ClaudeSend): { model: string; text: string; usage: Record<string, number> | null } {
   if (run.tooLong) throw new PackdeckError(`the reply is over ${spec.maxOutputBytes} bytes`);
+  // The stream's result line is the reply; the events before it are only for showing.
   let result: Record<string, unknown> | null = null;
-  try {
-    const value = JSON.parse(run.stdout.trim());
-    if (value && typeof value === "object" && !Array.isArray(value) && value.type === "result") result = value;
-  } catch {
-    result = null;
+  for (const line of run.stdout.split("\n")) {
+    try {
+      const value = JSON.parse(line);
+      if (value && typeof value === "object" && !Array.isArray(value) && value.type === "result") result = value;
+    } catch {
+      continue;
+    }
   }
   if (!result) throw new PackdeckError(`Claude Code stopped without an answer (exit code ${run.code})`);
   if (result.is_error === true || result.subtype !== "success" || typeof result.result !== "string") {
