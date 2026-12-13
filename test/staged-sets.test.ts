@@ -6,9 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { engineFromEnv } from "../src/engine.ts";
+import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { parseChangeSet } from "../src/plugins.ts";
+import { parseChangeSet, pluginEffects, readHistory } from "../src/plugins.ts";
 import { decideStaged, listStaged, readStaged, stageSet, STAGED_LIMITS, stagedDir } from "../src/staged-sets.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
 
@@ -270,4 +270,102 @@ test("a staged record is read only from a plain file whose every field is as Pac
   assert.deepEqual(fs.readdirSync(stagedDir(home)).sort(), [`${linked}.json`, path.basename(folder)].sort());
   assert.equal(JSON.parse(fs.readFileSync(outside, "utf8")).id, linked);
   assert.ok(fs.statSync(folder).isDirectory());
+});
+
+// Formal verification, bounded check. Rule: a staged set changes the plugin list, profiles, History or agent settings
+// only when the person's Apply in the app (the person mark and the digest of the check the card shows) lands on an
+// undecided set, or Undo lands on the set that Apply made; staging, a refused locked-core set, Apply without the person
+// mark or with another check's digest, Discard, a second press and Undo of anything else change nothing. Every
+// sequence of up to four events runs on a fresh library through the engine's own calls; the expected state comes from
+// a small record of the events, not from Packdeck's code.
+test("bounded: only the person's Apply on a waiting staged set, or Undo of what it applied, changes anything", async (t) => {
+  type Event = "stage" | "stage locked" | "apply" | "apply without the person mark" | "apply another check" | "discard" | "undo";
+  const events: Event[] = ["stage", "stage locked", "apply", "apply without the person mark", "apply another check", "discard", "undo"];
+  const GROK_OFF = { title: "Stop sending through Grok Build", operations: [{ op: "switch", id: "route:grok", enabled: false }] };
+  const LOCKED = { title: "Switch the library off", operations: [{ op: "switch", id: "core:library", enabled: false }] };
+  const sequences: Event[][] = [];
+  const grow = (prefix: Event[]) => { if (prefix.length) sequences.push(prefix); if (prefix.length < 4) for (const event of events) grow([...prefix, event]); };
+  grow([]);
+  assert.equal(sequences.length, 7 + 49 + 343 + 2401);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-bounded-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  let applies = 0;
+  let undos = 0;
+  for (const [n, sequence] of sequences.entries()) {
+    const root = path.join(base, String(n));
+    const homes = { packdeck: path.join(root, "packdeck"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [], userHome: root };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false, accountsHome: path.join(root, "accounts"), agy: () => null, network: { lookup: async () => { throw new Error("no network in tests"); } } });
+    const home = homes.packdeck;
+    // Every file but the staged sets' own folder and the write lock.
+    const written = () => {
+      const out: Record<string, string> = {};
+      const walk = (dir: string) => {
+        for (const entry of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
+          const file = path.join(dir, entry.name);
+          if (file === stagedDir(home) || entry.name === "write.lock") continue;
+          if (entry.isDirectory()) walk(file);
+          else out[path.relative(root, file)] = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+        }
+      };
+      walk(root);
+      return out;
+    };
+    const name = sequence.join(", ");
+    // The record: each kept staged set and what the person chose, and the History the presses made.
+    const staged: Array<{ id: string; decision?: "applied" | "undone" | "discarded"; history?: string }> = [];
+    const history: Array<{ id: string; grokOffBefore: boolean }> = [];
+    let grokOff = false;
+    for (const [step, event] of sequence.entries()) {
+      const at = `${name} (event ${step + 1})`;
+      const before = written();
+      const target = staged.at(-1);
+      const id = target?.id ?? "00000000-0000-4000-8000-000000000000";
+      const waiting = target !== undefined && target.decision === undefined;
+      if (event === "stage" || event === "stage locked") {
+        if (event === "stage") staged.push({ id: (await engine.stagedSets.stage({ name: "set.json", text: JSON.stringify(GROK_OFF) })).id });
+        else await assert.rejects(engine.stagedSets.stage({ name: "locked.json", text: JSON.stringify(LOCKED) }), /^PackdeckError: the set is refused, so nothing was staged: operation 1: core:library is locked/, at);
+        assert.deepEqual(written(), before, at);
+      } else if (event === "undo") {
+        if (target?.decision !== "applied") {
+          assert.throws(() => engine.stagedSets.undo({ id }), at);
+          assert.deepEqual(written(), before, at);
+        } else {
+          engine.stagedSets.undo({ id });
+          const undone = history.pop()!;
+          assert.equal(undone.id, target.history, at);
+          grokOff = undone.grokOffBefore;
+          target.decision = "undone";
+          undos += 1;
+        }
+      } else if (event === "discard") {
+        if (waiting) {
+          engine.stagedSets.decide({ id, decision: "discard" });
+          target.decision = "discarded";
+        } else assert.throws(() => engine.stagedSets.decide({ id, decision: "discard" }), at);
+        assert.deepEqual(written(), before, at);
+      } else {
+        const digest = event === "apply another check" || !waiting ? "0".repeat(64) : engine.stagedSets.check({ id }).digest;
+        const person = event === "apply without the person mark" ? {} : { person: true };
+        if (event !== "apply" || !waiting) {
+          assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest, ...person }), at);
+          assert.deepEqual(written(), before, at);
+        } else {
+          const applied = engine.stagedSets.decide({ id, decision: "apply", digest, ...person });
+          history.push({ id: applied.applied!.id, grokOffBefore: grokOff });
+          grokOff = true;
+          target.decision = "applied";
+          target.history = applied.applied!.id;
+          applies += 1;
+        }
+      }
+      assert.equal(pluginEffects(home).off.has("route:grok"), grokOff, at);
+      assert.deepEqual(readHistory(home).sets.map((entry) => entry.id), history.map((entry) => entry.id), at);
+      // Sets staged within the same millisecond have no order of their own, so both sides are compared by id.
+      const byId = (a: [string, unknown], b: [string, unknown]) => a[0].localeCompare(b[0]);
+      assert.deepEqual(listStaged(home).map((item): [string, unknown] => [item.id, item.decision]).sort(byId), staged.filter((item) => item.decision !== "discarded").map((item): [string, unknown] => [item.id, item.decision]).sort(byId), at);
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+  // The record lets 238 Applies and 24 Undos through across the sequences, so both kinds of change were reached.
+  assert.deepEqual({ applies, undos }, { applies: 238, undos: 24 });
 });
