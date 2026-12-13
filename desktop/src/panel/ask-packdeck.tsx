@@ -165,7 +165,7 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
       <Note>Ask for a change to your plugin list. You read each request before it leaves, and nothing changes until you press Apply. Antigravity is not offered here.</Note>
       {refused ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Your conversations could not be read: ${refused}`}</div> : null}
       <div className="flex flex-wrap items-center gap-1.5">
-        <NativeSelect aria-label="Choose a conversation" size="sm" className="max-w-full min-w-0 flex-1" value={current?.id ?? ""} disabled={locked} onChange={(e) => open(e.target.value)}>
+        <NativeSelect aria-label="Choose a conversation" size="sm" className="max-w-full min-w-0 flex-1 [&_select]:truncate" title={current ? current.title || "Conversation" : "New conversation"} value={current?.id ?? ""} disabled={locked} onChange={(e) => open(e.target.value)}>
           <NativeSelectOption value="">New conversation</NativeSelectOption>
           {list.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.title || "Conversation"}</NativeSelectOption>)}
         </NativeSelect>
