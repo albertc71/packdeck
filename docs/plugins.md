@@ -4,26 +4,41 @@ Packdeck keeps one list of what it is made of. Each entry is a plugin with an id
 
 ## Local code plugins
 
-A local code plugin either shows a view of your skills or [switches one skill in an Agent's settings file](#settings-switches). Only the Linux x64 desktop with the [verified worker](plugin-worker.md) can run these. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code.
+A local code plugin is a small WebAssembly module of one of four kinds: a **view** over your library, a **switch** that [turns one skill on or off in an Agent's settings file](#settings-switches), an **AI route** that picks the backend and model for a Send, or a **link source parser** that turns a link into a source to import. Only the Linux x64 desktop and command line with the [verified worker](plugin-worker.md) can run them, and switches run in the desktop only. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code. The module itself performs no call, download or write: Packdeck checks its answer and does the one thing shown, under your approval.
 
 1. In **Plugins → Local code plugins**, enter the absolute path of a plain local folder and press **Add plugin**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
-2. Press **Review**. Check the source, version, ID, library, requested data and full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the view or approve a hook, server, Send, draft or settings edit.
-3. For a view, choose **Open view** to run once. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
-4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit open. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
+2. Press **Review**. Check the source, version, ID, library, what it may do and the full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the plugin or approve a hook, server, Send, draft or settings edit.
+3. Use it: **Open view** for a view, **Choose skill** for a switch, **Choose with** its ID in a request's Send menu for a route, or **Read the link with** its ID when reviewing a link for a parser. A view runs once when opened. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
+4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit use. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
 
-The CLI uses the same library. `packdeck plugins list --kind view` includes local code plugins of both kinds. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant or run command exists, so a switch can only be proposed and applied in the desktop.
+Switching a plugin off and on again, revoking it, replacing it or restoring ends every choice it made before: the next Send or fetch is shown and confirmed again. The CLI uses the same library. `packdeck plugins list --kind view` includes local views and switches, and `--kind route` and `--kind link-source` include local routes and parsers. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant exists, and a switch can only be proposed and applied in the desktop.
 
-### Package and data contract
+### Package contract
 
-A view uses exactly two plain files with no links: `view.wasm` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)) and `manifest.json` (at most 4096 bytes). Use compact UTF-8 JSON in this exact order with no trailing newline:
+Use exactly two plain files with no links: `manifest.json` (at most 4096 bytes) and the module, named `view.wasm`, `harness.wasm`, `route.wasm` or `source.wasm` after its `point` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)). Write the manifest as compact UTF-8 JSON in exactly this field order with no trailing newline:
 
 ```json
 {"schema":1,"id":"code:profile-groups","version":"1.0.0","point":"view","permissions":["skills:status"],"destination":"library"}
 ```
 
-Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local code plugins. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, when you open a view or choose a skill to switch.
+| Kind | `point` | `permissions` | `destination` |
+| --- | --- | --- | --- |
+| View | `view` | `["skills:status"]` | `"library"` |
+| Switch | `harness` | `["skill:switch"]` | `"agent:<id>"`, followed by a [`template`](#settings-switches) field |
+| AI route | `route` | `["request:purpose"]` | one to eight different `{"backend":…,"model":…}` choices |
+| Link source parser | `source` | `["link:public"]` | one public host name |
 
-Input is a compact JSON object such as `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions. A view has no routes, link parsers or settings changes.
+Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local code plugins. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, when it is used.
+
+The module reads one compact JSON object and answers with another.
+
+**View.** Input is like `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions.
+
+**Switch.** See [Settings switches](#settings-switches).
+
+**AI route.** A route may offer only `codex` with a `gpt-` model, or `claude-code` with `opus`, `sonnet`, `haiku`, `fable` or a `claude-` model; no other backend, address, key, command or fallback. Input is `{"purpose":"mix","choices":[…]}`, where `purpose` is `build`, `fix`, `review` or `mix` and `choices` is its own manifest list. It is never given the request's text, a reply, a sign-in or the history. Answer with one of the choices, byte for byte.
+
+**Link source parser.** Input is `{"link":"https://…"}`: a public https link with no query, no part after `#`, no credential, percent-encoded or not, and no private host name. Answer `{"source":"https://<its host>/…"}`, with an optional `"pin"` (a 40-character commit for a Git source, a 64-character SHA-256 for an archive). The source must be a plain link on the declared host that Packdeck already imports, other than a marketplace or a skills.sh page. See [Link source parsers](importing-skills.md#link-source-parsers).
 
 Treat `.code-views` as private local state, not a portable backup. Approvals are separate from `plugins.json`, History, Undo and hook approvals. A missing, damaged, replaced or mismatched installation or permission cannot inherit a built-in default. A changed digest or scope needs a new review. This assumes a trusted desktop, OS and user account; it does not defend against someone controlling the account, its debugger or the entire disk.
 
