@@ -969,10 +969,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   }
   // Keep all recovery material while a pending record still names any of it.
   if (pluginRecoveryPending(home)) effects.add("Apply finished; the next Packdeck write will retry recovery cleanup.");
-  else try {
-    const kept = new Set([...history.sets.map((item) => item.id), id]);
-    for (const name of fs.readdirSync(historyDir(home))) if (!kept.has(name)) fs.rmSync(saves(home, name), { recursive: true, force: true });
-  } catch { /* the next set tries again */ }
+  else try { pruneSaves(home, history.sets, id); } catch { /* the next set tries again */ }
   return { id, steps: checked.steps.map((step) => step.text), effects: [...effects], commands, ...(checked.note ? { note: checked.note } : {}) };
 }
 
@@ -1018,6 +1015,41 @@ onPluginRebound((home, file, from, to) => {
     if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it");
   });
 });
+
+// Drops the Undo copies of sets History no longer names, once nothing is waiting to be recovered from them.
+function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
+  const kept = new Set([...sets.map((item) => item.id), id]);
+  for (const name of fs.readdirSync(historyDir(home))) if (!kept.has(name)) fs.rmSync(saves(home, name), { recursive: true, force: true });
+}
+
+// A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
+// the same Undo, conflict refusal and interrupted-write recovery. The caller holds the library write lock.
+export function applyFileSet(home: string, summary: string, files: string[], write: () => void, now = new Date()): string {
+  const history = readHistory(home);
+  const historyPath = path.join(home, HISTORY_FILE);
+  const historyText = readText(historyPath);
+  const id = newId();
+  const folder = saves(home, id);
+  try {
+    const saved = capture(files.map((file) => ({ path: file })), path.join(folder, "before"));
+    if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
+    withPluginWrites(home, () => {
+      write();
+      const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
+        targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
+      atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
+        if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran");
+      });
+    }, saved.map((item) => [item.path, item.before] as const));
+  } catch (error) {
+    if (!pluginRecoveryPending(home)) {
+      try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* The next committed set prunes unused History copies. */ }
+    }
+    throw error;
+  }
+  if (!pluginRecoveryPending(home)) try { pruneSaves(home, history.sets, id); } catch { /* the next set tries again */ }
+  return id;
+}
 
 const changed = (item: Saved) => item.undo !== false && item.before !== item.after;
 

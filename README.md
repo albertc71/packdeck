@@ -131,13 +131,14 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 
 `packdeck restore`:
 
-- first withdraws every [local code view](docs/plugins.md#local-code-views) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
+- first withdraws every [local code plugin](docs/plugins.md#local-code-plugins) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
 - puts Packdeck's settings entries back, reporting unverified Codex skill entries it leaves in place for a later retry;
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - restores quarantined folders and links from `~/.packdeck/disabled`;
 - turns saved profiles off;
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
+- puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
 - takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
 
@@ -255,7 +256,7 @@ packdeck parts deny <part-id>
 packdeck restore
 ```
 
-For [local WebAssembly views](docs/plugins.md#local-code-views), only the Linux x64 desktop can approve and open code. The CLI can inspect, pause, resume or revoke it.
+For [local WebAssembly plugins](docs/plugins.md#local-code-plugins), only the Linux x64 desktop can approve and run code. The CLI can inspect, pause, resume or revoke it.
 
 Installed skills and status:
 
