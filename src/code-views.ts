@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { withLibraryLock } from "./transaction.ts";
+import { atomicWrite, withLibraryLock, withWriteLock } from "./transaction.ts";
 import { pluginRecoveryPending } from "./plugin-writes.ts";
-import { loadPlugins } from "./plugins.ts";
+import { applyFileSet, loadPlugins } from "./plugins.ts";
+import { affected, assertHarnessOn, bindHarness, harnessSkills, readRecords, readSettings, RECORD_FILE, recordText, switchEntry, switchRecord, templates, type Binding, type Template } from "./harness-switch.ts";
+import { homesFromEnv } from "./paths.ts";
+import type { Homes } from "./types.ts";
 import { loadPacks, loadProfiles, PackdeckError } from "./store.ts";
 import { bounded, copyPackage, hash, installed, slug } from "./view-package.ts";
 
@@ -88,7 +91,7 @@ export function withdrawViews(home: string) {
   } catch (cause) { failedWithdrawal(home, cause); }
 }
 
-type Scope = ReturnType<typeof installed>["scope"];
+type Scope = ReturnType<typeof installed>["scope"] & { binding?: Binding };
 type Mode = "review" | "on" | "off";
 function ticket(scope: Scope, mode: Mode, generation: string) {
   const body = { scope, mode, generation };
@@ -112,8 +115,9 @@ function summaries(home: string) {
 }
 
 type Invoke = typeof import("../runner/client.ts").invoke;
-export function codeViews(folder: string) {
+export function codeViews(folder: string, environment: () => Homes = () => homesFromEnv(process.env)) {
   const home = path.resolve(folder);
+  const homes = () => ({ ...environment(), packdeck: home });
   const file = (id: string) => path.join(root(home), `${slug(id)}.pkg`);
   const grant = (id: string) => path.join(permits(home), slug(id));
   function lock<T>(fn: () => T) {
@@ -148,12 +152,23 @@ export function codeViews(folder: string) {
       return generation;
     } catch (error) { forget(home, scope.id); throw error; }
   }
+  // A switch package's scope includes the target the host derives now, so a moved or replaced harness ends the permission.
+  function bound(pkg: ReturnType<typeof installed>): { scope: Scope; module: Buffer } {
+    if (pkg.scope.point !== "harness") return pkg;
+    const { destination, template } = pkg.scope as unknown as { destination: string; template: Template };
+    return { ...pkg, scope: { ...pkg.scope, binding: bindHarness(homes(), destination, template) } };
+  }
   function current(id: string) {
     let pkg;
     try { pkg = installed(home, file(id), id); }
     catch (cause) {
       forget(home, id);
       throw new PackdeckError("Package missing or damaged. Code off; remove it and add again.", { cause });
+    }
+    try { pkg = bound(pkg); }
+    catch (cause) {
+      if (exists(grant(id)) || exists(seal(home, id))) forget(home, id);
+      throw cause;
     }
     if (exists(permits(home))) plain(permits(home));
     if (exists(grant(id))) {
@@ -184,6 +199,118 @@ export function codeViews(folder: string) {
     fs.accessSync(permits(home), fs.constants.W_OK);
     return { ...pkg, generation: pkg.generation };
   }
+  function choices(binding: Binding) {
+    const { text } = readSettings(binding.file);
+    const rows = harnessSkills(homes(), binding).map(({ name, directory, problem }) => {
+      if (problem) return { name, directory, enabled: null, problem };
+      try { return { name, directory, enabled: switchEntry(text, binding.template, name).enabled as boolean | null, problem: null }; }
+      catch (error) { return { name, directory, enabled: null, problem: (error as Error).message }; }
+    });
+    if (!rows.some(row => row.enabled !== null)) throw new PackdeckError(rows.find(row => row.problem)?.problem ?? `${binding.name} has no skills to switch`);
+    return rows;
+  }
+  // One worker at a time per library. prepare runs under the lock before launch, accept under it after the worker ends.
+  async function work<C extends { input: Buffer; verify: () => void }, T>(id: string, point: "view" | "harness", invoke: Invoke, signal: AbortSignal,
+      prepare: (check: () => void) => C, accept: (value: object, run: C) => T) {
+    const op = uuid();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal.aborted) throw stale();
+    const run = lock(() => {
+      const { module, generation, scope } = authorize(id);
+      if (scope.point !== point) throw new PackdeckError(point === "view" ? "This plugin switches a setting; choose a skill instead" : "This plugin shows a view and switches nothing");
+      const context = prepare(() => {
+        if (controller.signal.aborted) throw stale();
+        authorize(id, generation);
+      });
+      if (exists(active(home))) {
+        const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
+        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
+        try { process.kill(owner.pid, 0); throw new PackdeckError("A local plugin is already running"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+      publish(active(home), JSON.stringify({ pid: process.pid, op }));
+      const result = invoke(module, point, BigInt(`0x${generation.slice(0, 16)}`) || 1n, context.input, controller.signal,
+        send => lock(() => { context.verify(); send(); }));
+      return { context, generation, result };
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    // The CLI changes the ticket under the same lock. Poll for prompt worker
+    // cancellation; correctness never depends on this interval winning a race.
+    const timer = setInterval(() => {
+      try { if (JSON.parse(bounded(grant(id), 65536).bytes.toString()).generation !== run.generation) cancel(); }
+      catch { cancel(); }
+    }, 25);
+    try {
+      const value = await run.result;
+      return lock(() => {
+        run.context.verify();
+        return accept(value, run.context);
+      });
+    } finally {
+      clearInterval(timer);
+      signal.removeEventListener("abort", cancel);
+      // No other writer retires the marker of a live process. A busy
+      // library must not leave this process permanently marked as running.
+      if (exists(active(home)) && JSON.parse(bounded(active(home), 256).bytes.toString()).op === op) fs.unlinkSync(active(home));
+    }
+  }
+  // Runs the approved code for one skill and returns the change it may make, to be applied by a person's later press.
+  async function propose(id: string, approved: string, row: { ref: string; name: string; directory: string }, invoke: Invoke, signal: AbortSignal) {
+    return work(id, "harness", invoke, signal, check => {
+      const { scope } = authorize(id, approved);
+      const binding = scope.binding!;
+      const settings = readSettings(binding.file);
+      const entry = switchEntry(settings.text, binding.template, row.name);
+      const { form } = templates[binding.template];
+      const input = Buffer.from(JSON.stringify({ skill: row.ref, current: entry.enabled, desired: !entry.enabled, field: form === "list" ? "member" : "boolean" }));
+      // Everything that was read for the preview must still be what is there.
+      const unchanged = () => {
+        const now = readSettings(binding.file);
+        if (now.stamp !== settings.stamp || now.text !== settings.text) throw new PackdeckError(`${binding.file} changed; choose the skill again`);
+      };
+      const still = () => {
+        authorize(id, approved);
+        assertHarnessOn(homes(), binding);
+        unchanged();
+        if (!harnessSkills(homes(), binding).some(skill => !skill.problem && skill.name === row.name && skill.directory === row.directory)) throw new PackdeckError(`${row.name} moved or changed; choose it again`);
+      };
+      return { input, binding, settings, entry, form, unchanged, still, verify() { check(); still(); } };
+    }, (value, { binding, settings, entry, form, unchanged, still }) => {
+      const enabled = !entry.enabled;
+      // Exactly the one matching change, written one way; any other skill, state or field is refused.
+      const expected = form === "list" ? { skill: row.ref, member: !enabled } : { skill: row.ref, value: enabled };
+      if (JSON.stringify(value) !== JSON.stringify(expected)) throw new PackdeckError("The plugin proposed something else than this one switch; nothing changed");
+      const next = entry.write(enabled);
+      if (next === settings.text || switchEntry(next, binding.template, row.name).enabled !== enabled) throw new PackdeckError("Packdeck could not make this one change safely; nothing changed");
+      let used = false;
+      return {
+        skill: row.name, agent: binding.name, file: binding.file, field: binding.field.replace("<skill>", row.name), enabled,
+        change: affected(settings.text, next),
+        apply() {
+          if (used) throw stale();
+          used = true;
+          fs.mkdirSync(home, { recursive: true });
+          plain(home);
+          return withWriteLock(home, () => {
+            still();
+            const records = readRecords(home);
+            if (records.length >= 256) throw new PackdeckError("Run Restore before switching more skills; the record of switches is full");
+            const record = path.join(home, RECORD_FILE);
+            const set = applyFileSet(home, `Switch ${row.name} ${enabled ? "on" : "off"} for ${binding.name} in ${binding.file}`, [record, binding.file], () => {
+              atomicWrite(record, recordText([...records, switchRecord(binding, row.name, enabled, settings.text, next)]));
+              atomicWrite(binding.file, next, unchanged);
+            });
+            return { set, skill: row.name, agent: binding.name, enabled, reload: binding.reload };
+          }, undefined, undefined, () => {
+            // Only a process with an engine open can finish recovery: without its rebuild, a hook or server whose yes was
+            // taken back would return.
+            if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
+          });
+        },
+      };
+    });
+  }
   const list = () => !exists(root(home)) ? [] : lock(() => {
     if (!exists(root(home))) return [];
     const ids = new Set(fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).map(n => `code:${n.slice(0, -4)}`));
@@ -206,7 +333,9 @@ export function codeViews(folder: string) {
         ready(pkg.id);
         if (!exists(root(home))) fs.mkdirSync(root(home), { mode: 0o700 });
         if (exists(file(pkg.id))) throw new PackdeckError("Duplicate ID. Remove the old installation before replacing it.");
-        if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local views");
+        if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local plugins");
+        // A switch for a harness the host cannot bind is refused before anything is kept.
+        if (pkg.destination !== "library") bindHarness(homes(), pkg.destination, pkg.template as Template);
         forget(home, pkg.id);
         publish(file(pkg.id), pkg.data);
         return info(pkg.id);
@@ -235,6 +364,8 @@ export function codeViews(folder: string) {
       ready(id);
       const { scope, mode } = current(id);
       if (mode === "off" || mode === "on") throw new PackdeckError("Revoke the existing permission first");
+      // Settings the host cannot switch are refused before anyone is asked to approve.
+      if (scope.binding) choices(scope.binding);
       const challenge = write(scope, "review");
       let used = false;
       return { scope, apply() {
@@ -249,64 +380,47 @@ export function codeViews(folder: string) {
       } };
     }),
     async open(id: string, invoke: Invoke, signal: AbortSignal) {
-      const op = uuid();
-      const controller = new AbortController();
-      const cancel = () => controller.abort();
-      if (signal.aborted) throw stale();
-      const run = lock(() => {
-        const { module, generation } = authorize(id);
+      return work(id, "view", invoke, signal, check => {
         const skills = summaries(home);
         const rows = skills.map(({ enabled }) => ({ id: uuid(), enabled }));
         const input = Buffer.from(JSON.stringify({ rows }));
-        function verify() {
-          if (controller.signal.aborted) throw stale();
-          authorize(id, generation);
+        return { input, rows, skills, verify() {
+          check();
           if (JSON.stringify(summaries(home)) !== JSON.stringify(skills)) throw stale();
-        }
-        if (exists(active(home))) {
-          const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
-          if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
-          try { process.kill(owner.pid, 0); throw new PackdeckError("A local view is already running"); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-        }
-        publish(active(home), JSON.stringify({ pid: process.pid, op }));
-        const result = invoke(module, "view", BigInt(`0x${generation.slice(0, 16)}`) || 1n, input, controller.signal,
-          send => lock(() => { verify(); send(); }));
-        return { rows, skills, generation, verify, result };
-      });
-      signal.addEventListener("abort", cancel, { once: true });
-      // The CLI changes the ticket under the same lock. Poll for prompt worker
-      // cancellation; correctness never depends on this interval winning a race.
-      const timer = setInterval(() => {
-        try { if (JSON.parse(bounded(grant(id), 65536).bytes.toString()).generation !== run.generation) cancel(); }
-        catch { cancel(); }
-      }, 25);
-      try {
-        const value = await run.result;
-        return lock(() => {
-          run.verify();
-          const { rows } = value as { rows?: unknown };
-          if (!Array.isArray(rows) || rows.length > run.rows.length || Object.keys(value).length !== 1) throw stale();
-          const seen = new Set<string>();
-          const items = rows.map(row => {
-            const i = run.rows.findIndex(item => item.id === row?.id);
-            if (i < 0 || seen.has(row.id) || JSON.stringify(row) !== JSON.stringify(run.rows[i])) throw new PackdeckError("Invalid view row");
-            seen.add(row.id);
-            return { ...row, name: run.skills[i].name };
-          });
-          return { items, navigate: (key: string) => lock(() => {
-            run.verify();
-            if (!seen.has(key) || !loadPlugins(home).plugins.find(p => p.id === "view:inspector")?.enabled) throw stale();
-            return run.skills[run.rows.findIndex(row => row.id === key)];
-          }) };
+        } };
+      }, (value, run) => {
+        const { rows } = value as { rows?: unknown };
+        if (!Array.isArray(rows) || rows.length > run.rows.length || Object.keys(value).length !== 1) throw stale();
+        const seen = new Set<string>();
+        const items = rows.map(row => {
+          const i = run.rows.findIndex(item => item.id === row?.id);
+          if (i < 0 || seen.has(row.id) || JSON.stringify(row) !== JSON.stringify(run.rows[i])) throw new PackdeckError("Invalid view row");
+          seen.add(row.id);
+          return { ...row, name: run.skills[i].name };
         });
-      } finally {
-        clearInterval(timer);
-        signal.removeEventListener("abort", cancel);
-        // No other writer retires the marker of a live process. A busy
-        // library must not leave this process permanently marked as running.
-        if (exists(active(home)) && JSON.parse(bounded(active(home), 256).bytes.toString()).op === op) fs.unlinkSync(active(home));
-      }
+        return { items, navigate: (key: string) => lock(() => {
+          run.verify();
+          if (!seen.has(key) || !loadPlugins(home).plugins.find(p => p.id === "view:inspector")?.enabled) throw stale();
+          return run.skills[run.rows.findIndex(row => row.id === key)];
+        }) };
+      });
     },
+    // The skills this approved switch plugin may propose for, under fresh opaque references.
+    switches: (id: string) => lock(() => {
+      const { scope, generation } = authorize(id);
+      const binding = scope.binding;
+      if (!binding) throw new PackdeckError("This plugin shows a view and switches nothing");
+      assertHarnessOn(homes(), binding);
+      const rows = choices(binding).map(row => ({ ref: uuid(), ...row }));
+      return {
+        agent: binding.name, file: binding.file, field: binding.field,
+        rows: rows.map(({ ref, name, enabled, problem }) => ({ ref, name, enabled, problem })),
+        propose: (ref: string, invoke: Invoke, signal: AbortSignal) => {
+          const row = rows.find(item => item.ref === ref && item.enabled !== null);
+          if (!row) return Promise.reject(stale());
+          return propose(id, generation, row, invoke, signal);
+        },
+      };
+    }),
   };
 }
