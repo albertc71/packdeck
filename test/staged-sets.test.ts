@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { engineFromEnv } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { parseChangeSet } from "../src/plugins.ts";
+import { decideStaged, listStaged, readStaged, stageSet, STAGED_LIMITS, stagedDir } from "../src/staged-sets.ts";
+import { loadProfiles, PackdeckError } from "../src/store.ts";
+
+// Intent: the person's own coding agent writes a change set and runs packdeck plugins stage <file>. The staged set is
+// kept as an agent-made record and shows on the app's change card; only the person's Apply in the app applies it, and
+// Undo takes it back. A staged set changes nothing until Apply, and one that touches the locked core is refused.
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const cli = path.join(here, "..", "src", "cli.ts");
+const DAILY_SET = { title: "Daily with tdd, no Grok Build Send", operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }, { op: "switch", id: "route:grok", enabled: false }] };
+
+// Scratch Packdeck and agent homes that the real command line and the engine share, a library pack and a profile.
+function scratch(t: import("node:test").TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const env = { ...process.env, PACKDECK_HOME: path.join(root, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"), PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"), PACKDECK_GEMINI_SKILLS: path.join(root, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+  const home = env.PACKDECK_HOME;
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+  assert.equal(run("add", path.join(here, "fixtures", "matt")).status, 0);
+  assert.equal(run("profile", "create", "Daily").status, 0);
+  const engine = engineFromEnv(env);
+  const write = (name: string, value: unknown) => {
+    const file = path.join(root, "work", name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2) + "\n");
+    return file;
+  };
+  // Every file under the scratch homes but the staged sets' own folder, the agent's working folder and the write lock.
+  const hashes = () => {
+    const out: Record<string, string> = {};
+    const walk = (dir: string) => {
+      for (const entry of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
+        const file = path.join(dir, entry.name);
+        if (file === stagedDir(home) || file === path.join(root, "work") || entry.name === "write.lock") continue;
+        if (entry.isDirectory()) walk(file);
+        else out[path.relative(root, file)] = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+      }
+    };
+    walk(root);
+    return out;
+  };
+  const panel = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => any>;
+  return { root, home, env, run, engine, write, hashes, panel };
+}
+
+const plugin = (engine: ReturnType<typeof engineFromEnv>, id: string) => engine.plugins.list().find((item) => item.id === id);
+const members = (home: string) => loadProfiles(home).find((profile) => profile.name === "Daily")!.members.map((member) => member.skillName);
+
+test("packdeck plugins stage keeps an agent-made set and changes nothing else until the app's Apply", (t) => {
+  const { home, run, engine, write, hashes } = scratch(t);
+  const file = write("set.json", DAILY_SET);
+  const before = hashes();
+  const staged = run("plugins", "stage", file, "--json");
+  assert.equal(staged.status, 0, staged.stderr);
+  const answer = JSON.parse(staged.stdout);
+  assert.deepEqual(answer.steps, ["Add pack:matt/tdd to profile:Daily", "Switch route:grok off"]);
+  assert.equal(answer.title, DAILY_SET.title);
+  assert.equal(answer.changed, false);
+  assert.deepEqual(hashes(), before, "staging writes nothing outside its own folder");
+  assert.equal(plugin(engine, "route:grok")!.enabled, true);
+  assert.deepEqual(members(home), []);
+  assert.deepEqual(engine.plugins.history().sets, []);
+  const [record] = listStaged(home);
+  assert.equal(record.id, answer.staged);
+  assert.equal(record.agentMade, true);
+  assert.equal(record.name, "set.json");
+  assert.equal(record.file, fs.readFileSync(file, "utf8"));
+  assert.deepEqual(record.set, DAILY_SET);
+  assert.equal(record.decision, undefined);
+  assert.deepEqual(fs.readdirSync(stagedDir(home)), [`${answer.staged}.json`]);
+
+  // Without --json the command says nothing changed and where the person applies it.
+  const plain = run("plugins", "stage", write("again.json", DAILY_SET));
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stderr, /^Nothing has changed yet\. The set waits on the change card in Packdeck's Plugins view until the person presses Apply there/);
+  assert.deepEqual(hashes(), before);
+});
+
+test("a staged set that touches the locked core, or any locked record, is refused whole and keeps nothing", (t) => {
+  const { home, run, write, hashes } = scratch(t);
+  const before = hashes();
+  const valid = { op: "switch", id: "view:studio", enabled: false };
+  for (const [operation, reason] of [
+    [{ op: "switch", id: "core:library", enabled: false }, "core:library is locked and is never changed by a set"],
+    [{ op: "switch", id: "core:consent", enabled: false }, "core:consent is locked and is never changed by a set"],
+    [{ op: "set", id: "core:journal", key: "text", value: "x" }, "core:journal is locked and is never changed by a set"],
+    [{ op: "remove", id: "core:blockers" }, "core:blockers: locked"],
+    [{ op: "switch", id: "warning:hook", enabled: false }, "warning:hook is locked and is never changed by a set"],
+    [{ op: "switch", id: "view:plugins", enabled: false }, "view:plugins is locked and is never changed by a set"],
+  ] as const) {
+    const refused = run("plugins", "stage", write("locked.json", { operations: [valid, operation] }));
+    assert.equal(refused.status, 1, `${operation.id} is refused`);
+    assert.equal(refused.stderr.trim(), `the set is refused, so nothing was staged: operation 2: ${reason}`);
+    assert.equal(refused.stdout, "");
+  }
+  assert.equal(fs.existsSync(stagedDir(home)), false, "a refused set keeps no record");
+  assert.deepEqual(hashes(), before);
+  // A file that is not a change set is refused the same way.
+  for (const [text, reason] of [["not json", "the change set file is not valid JSON"], [JSON.stringify({ operations: [valid], extra: 1 }), /unknown field|extra/]] as const) {
+    const refused = run("plugins", "stage", write("bad.json", text));
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, typeof reason === "string" ? new RegExp(`^${reason}`) : reason);
+  }
+  assert.equal(fs.existsSync(stagedDir(home)), false);
+});
+
+test("only the app's Apply applies a staged set: no command, no call without the person mark and no stale check changes anything", async (t) => {
+  const { home, run, engine, write, hashes, panel } = scratch(t);
+  const file = write("set.json", DAILY_SET);
+  const id = JSON.parse(run("plugins", "stage", file, "--json").stdout).staged;
+  const before = hashes();
+  const shown = panel["packdeck.plugins.staged.check"]({ id });
+  assert.equal(shown.ok, true);
+  assert.match(shown.digest, /^[0-9a-f]{64}$/);
+
+  // The engine's own call without the person mark, as the command line would make it.
+  assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest: shown.digest }), /a staged set is applied only by the person's Apply in Packdeck's Plugins view/);
+  // Apply needs the digest of the check that was shown.
+  await assert.rejects(async () => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply" }), /Apply needs the digest of the check that was shown/);
+  // No plugins command reaches a staged set by its id.
+  for (const args of [["plugins", "apply", id], ["plugins", "on", id], ["plugins", "stage", id]]) assert.notEqual(run(...args).status, 0, args.join(" "));
+  assert.deepEqual(hashes(), before);
+  assert.equal(readStaged(home, id).decision, undefined);
+
+  // The list changed after the card's check: Apply refuses, nothing changes, and the set waits again.
+  engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  const changed = hashes();
+  await assert.rejects(async () => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: "0".repeat(64) }), /differs from what was shown, so nothing changed/);
+  assert.deepEqual(hashes(), changed);
+  assert.equal(readStaged(home, id).decision, undefined);
+  engine.plugins.undo();
+  assert.deepEqual(hashes(), before);
+
+  // The app's Apply, with the check it showed.
+  const applied = panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: panel["packdeck.plugins.staged.check"]({ id }).digest });
+  assert.deepEqual(applied.applied.steps, ["Add pack:matt/tdd to profile:Daily", "Switch route:grok off"]);
+  assert.equal(applied.staged.decision, "applied");
+  assert.equal(applied.staged.history, applied.applied.id);
+  assert.equal(plugin(engine, "route:grok")!.enabled, false);
+  assert.deepEqual(members(home), ["tdd"]);
+  assert.deepEqual(engine.plugins.history().sets.map((set: { title?: string }) => set.title), [DAILY_SET.title]);
+  // A second press finds the choice made and changes nothing.
+  const after = hashes();
+  assert.throws(() => panel["packdeck.plugins.staged.decide"]({ id, decision: "apply", digest: shown.digest }), /you already chose what to do with this staged set/);
+  assert.deepEqual(hashes(), after);
+});
+
+test("Undo takes an applied staged set back byte for byte, Discard and Close change nothing else", (t) => {
+  const { home, run, engine, write, hashes, panel } = scratch(t);
+  const first = JSON.parse(run("plugins", "stage", write("set.json", DAILY_SET), "--json").stdout).staged;
+  const second = JSON.parse(run("plugins", "stage", write("other.json", { title: "Quiet", operations: [{ op: "switch", id: "view:studio", enabled: false }] }), "--json").stdout).staged;
+  assert.deepEqual(panel["packdeck.plugins.staged"]().map((item: { id: string }) => item.id).sort(), [first, second].sort());
+  const before = hashes();
+
+  assert.deepEqual(panel["packdeck.plugins.staged.decide"]({ id: second, decision: "discard" }), {});
+  assert.deepEqual(hashes(), before, "Discard changes nothing");
+  assert.deepEqual(listStaged(home).map((item) => item.id), [first]);
+
+  panel["packdeck.plugins.staged.decide"]({ id: first, decision: "apply", digest: panel["packdeck.plugins.staged.check"]({ id: first }).digest });
+  assert.notDeepEqual(hashes(), before);
+  const undone = panel["packdeck.plugins.staged.undo"]({ id: first });
+  assert.equal(undone.staged.decision, "undone");
+  assert.deepEqual(hashes(), before, "Undo puts every file back");
+  assert.equal(plugin(engine, "route:grok")!.enabled, true);
+  assert.throws(() => panel["packdeck.plugins.staged.undo"]({ id: first }), /only an applied staged set can be undone/);
+
+  panel["packdeck.plugins.staged.close"]({ id: first });
+  assert.deepEqual(listStaged(home), []);
+  assert.deepEqual(hashes(), before, "Close changes nothing else");
+  assert.throws(() => panel["packdeck.plugins.staged.decide"]({ id: first, decision: "discard" }), /no such staged set/);
+  assert.match(panel["packdeck.plugins.staged.check"]({ id: "../plugins" }).refusals[0].text, /invalid staged set id/);
+});
+
+test("Apply whose outcome is unknown keeps the set off the card's choices, and one that changed nothing puts the choice back", (t) => {
+  const { home, engine } = scratch(t);
+  const checked = engine.plugins.check(DAILY_SET);
+  const record = stageSet(home, { name: "set.json", file: JSON.stringify(DAILY_SET), set: parseChangeSet(DAILY_SET), checked });
+  const decide = (apply: () => never) => decideStaged(home, { id: record.id, decision: "apply", person: true }, apply);
+  assert.throws(() => decide(() => { throw new PackdeckError("the set is refused and nothing changed: test"); }), /nothing changed/);
+  assert.equal(readStaged(home, record.id).decision, undefined);
+  const unknown = decide(() => { throw new Error("the disk went away"); });
+  assert.match(unknown.warning!, /^Packdeck could not confirm that the set was applied\. Check its History\. the disk went away$/);
+  assert.equal(readStaged(home, record.id).decision, "unconfirmed");
+  assert.throws(() => decideStaged(home, { id: record.id, decision: "apply", person: true }, () => { throw new Error("never called"); }), /you already chose/);
+});
+
+test("a staged set expires a day after it was staged, and at most twenty wait at once", (t) => {
+  const { home, engine } = scratch(t);
+  const checked = engine.plugins.check(DAILY_SET);
+  const at = Date.parse("2026-12-01T09:00:00Z");
+  const stage = (now: number) => stageSet(home, { name: "set.json", file: "{}", set: parseChangeSet(DAILY_SET), checked }, now);
+  const kept = stage(at);
+  assert.deepEqual(listStaged(home, at + STAGED_LIMITS.lifetimeMs).map((item) => item.id), [kept.id]);
+  assert.throws(() => decideStaged(home, { id: kept.id, decision: "apply", person: true }, () => { throw new Error("never called"); }, at + STAGED_LIMITS.lifetimeMs + 1), /no such staged set; it was discarded, closed or expired/);
+  assert.deepEqual(fs.readdirSync(stagedDir(home)), [], "the expired record is removed");
+
+  const waiting = Array.from({ length: STAGED_LIMITS.waiting }, () => stage(at));
+  assert.throws(() => stage(at), { message: "20 staged sets already wait in Packdeck's Plugins view; the person applies or discards one there before another is staged" });
+  assert.equal(listStaged(home, at).length, STAGED_LIMITS.waiting);
+  decideStaged(home, { id: waiting[0].id, decision: "discard" }, () => { throw new Error("never called"); }, at);
+  assert.ok(stage(at).id);
+  // A file larger than the card shows is refused.
+  assert.throws(() => stageSet(home, { name: "big.json", file: "x".repeat(STAGED_LIMITS.fileBytes + 1), set: parseChangeSet(DAILY_SET), checked }, at), /a staged change set file is at most 64 KB/);
+});

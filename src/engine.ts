@@ -69,6 +69,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
+import { closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
@@ -1846,6 +1847,36 @@ export function openEngine(options: EngineOptions) {
         try { return undoNewest(options.home, pluginHost(), id); }
         finally { refreshAgents(); }
       },
+    },
+    // Sets a coding agent staged with packdeck plugins stage. Staging and reading take no lock; Apply, Discard and Undo
+    // hold it for the whole step, so two presses never apply one set twice.
+    stagedSets: {
+      async stage(file: { name: string; text: string }) {
+        let value: unknown;
+        try { value = JSON.parse(file.text); }
+        catch { throw new PackdeckError("the change set file is not valid JSON"); }
+        const set = await prepareLogos(parseChangeSet(value), options.network);
+        refreshAgents();
+        return stageSet(options.home, { name: file.name, file: file.text, set, checked: checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary()) });
+      },
+      list: () => listStaged(options.home),
+      // The check as it reads now, for the change card; its digest is what Apply binds to.
+      check: (input: { id: string }) => {
+        refreshAgents();
+        return checkChangeSet(readStaged(options.home, input.id).set, loadPlugins(options.home).plugins, pluginLibrary());
+      },
+      decide(input: { id: string; decision: "apply" | "discard"; digest?: string; person?: boolean }) {
+        if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
+        return locked(() => decideStaged(options.home, input, (set) => {
+          try { return applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest); }
+          finally { refreshAgents(); }
+        }));
+      },
+      undo: (input: { id: string }) => locked(() => undoStaged(options.home, input, (history) => {
+        try { return undoNewest(options.home, pluginHost(), history); }
+        finally { refreshAgents(); }
+      })),
+      close: (input: { id: string }) => closeStaged(options.home, input),
     },
     // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
     recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map(recoveryLine),
