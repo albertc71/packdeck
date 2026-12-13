@@ -1,15 +1,21 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
 import type { HarnessId, SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+
+// Front matter as parsed from each SKILL.md, by file, with the text it came from.
+export type ParsedMatter = Map<string, { text: string; matter: FrontMatter }>;
 
 export interface DiscoverOptions {
   rootId?: string;
   systemRoot?: boolean;
   harnesses?: HarnessId[];
+  // What last holds is reused only for identical text. Each file read is put in next, so a caller that keeps next
+  // alone holds nothing for a file that is gone.
+  parsed?: { last: ParsedMatter; next: ParsedMatter };
 }
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
@@ -25,13 +31,16 @@ export function discoverSkills(
   if (!fs.existsSync(root)) return skills;
   for (const file of walk(root, followLinks, check)) {
     check?.();
-    if (path.basename(file) !== "SKILL.md") continue;
+    if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
     const text = readHead(file, SKILL_MD_BYTES);
+    const known = options?.parsed?.last.get(file);
+    const matter = known?.text === text ? known.matter : readFrontMatter(text);
+    options?.parsed?.next.set(file, { text, matter });
     const folderName = path.basename(directory);
-    const name = frontmatter(text, "name") ?? folderName;
-    const skillAuthor = frontmatter(text, "author") ?? author;
-    const relativePath = path.relative(root, directory).replaceAll("\\", "/") || ".";
+    const name = frontMatterText(matter, "name") ?? folderName;
+    const skillAuthor = frontMatterText(matter, "author") ?? author;
+    const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     skills.push({
@@ -52,6 +61,8 @@ export function discoverSkills(
   return skills;
 }
 
+// Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
+// between two reads.
 function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string } {
   const base = path.resolve(root);
   const full = path.resolve(directory);
@@ -110,11 +121,12 @@ export function readSkillFile(directory: string, relative: string): string {
   return bytes.toString("utf8");
 }
 
-export function fingerprint(roots: string[]): { hash: string; files: number } {
+export function fingerprint(roots: (string | { path: string; manifest?: boolean })[]): { hash: string; files: number } {
   const lines: string[] = [];
-  for (const root of roots) {
+  for (const source of roots) {
+    const root = typeof source === "string" ? source : source.path;
     if (!fs.existsSync(root)) continue;
-    for (const file of walk(root, true)) {
+    for (const file of walk(root, typeof source === "string" || !source.manifest)) {
       const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
       lines.push(`${hash}  ${path.relative(root, file).replaceAll("\\", "/")}`);
     }
@@ -138,11 +150,15 @@ export function frontmatter(text: string, key: string): string | null {
   return frontMatterText(text, key);
 }
 
+// Shared by every read, which is synchronous and copies its bytes into a string before returning.
+let head = Buffer.alloc(0);
+
 // Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
 function readHead(file: string, maxBytes: number): string {
   const handle = fs.openSync(file, "r");
   try {
-    const buffer = Buffer.alloc(maxBytes);
+    if (head.length < maxBytes) head = Buffer.allocUnsafe(maxBytes);
+    const buffer = head;
     let length = 0;
     for (let read = -1; read !== 0 && length < maxBytes; length += read) read = fs.readSync(handle, buffer, length, maxBytes - length, null);
     return buffer.subarray(0, length).toString("utf8");
@@ -154,10 +170,10 @@ function readHead(file: string, maxBytes: number): string {
 function walk(root: string, followLinks = false, check?: () => void): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
-  const visit = (directory: string) => {
-    let real = directory;
+  const visit = (directory: string, knownReal?: string) => {
+    let real: string;
     try {
-      real = fs.realpathSync(directory);
+      real = knownReal ?? fs.realpathSync(directory);
     } catch {
       return;
     }
@@ -169,11 +185,13 @@ function walk(root: string, followLinks = false, check?: () => void): string[] {
     } catch {
       return;
     }
+    // Joined once per folder: an entry's name needs no normalizing of its own.
+    const prefix = path.join(directory, "_").slice(0, -1);
     for (const entry of entries) {
       check?.();
       if (SKIP.has(entry.name)) continue;
-      const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(full);
+      const full = prefix + entry.name;
+      if (entry.isDirectory()) visit(full, path.join(real, entry.name));
       else if (entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: fs.Stats;

@@ -1,6 +1,7 @@
 // Small pieces the panel's screens share, all drawn from the design system.
 import * as React from "react"
 
+import { AgentImage } from "@/components/harness-icons"
 import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -9,19 +10,50 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { agentList, count, skillIn, type Pack } from "./model"
+import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
+
+// What the plugin list's check found for an Agent step: its picture, each folder it reads, how to reload it and the
+// skills found there. Both change cards show it, so Apply never binds folders or skills the person did not see.
+export type AgentStep = { record: { name: string; manifest?: { reload: string } }; roots?: string[]; logo?: string; writeLogo?: boolean; folders?: { kind: string; path: string }[]; skills?: Array<{ name: string; folder: string }> }
+export function AgentStepDetail({ agent, children }: { agent: AgentStep; children?: React.ReactNode }) {
+  if (!agent.folders && !(agent.writeLogo && !agent.roots)) return null
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <AgentImage name={agent.record.name} logo={agent.logo} className="size-7" />
+        {children}
+      </div>
+      {agent.folders?.map(({ kind, path }) => <div key={path}>
+        <b className="font-semibold">{kind}</b>
+        <div className="font-mono text-[11px] text-muted-foreground">{path}</div>
+      </div>)}
+      {agent.folders ? <span className="text-muted-foreground">Skill switches move folders to quarantine. Reload: {agent.record.manifest?.reload}</span> : null}
+      {agent.skills?.length ? <ul className="list-disc pl-4">{agent.skills.map((skill) => <li key={skill.folder} title={skill.folder}>{skill.name}</li>)}</ul> : null}
+    </div>
+  )
+}
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
+export const builtLabel = (built: { localCopy?: boolean }) => built.localCopy ? "Local copy" : "Built with AI"
+
+export function builtTitle(built: NonNullable<Pack["builtWithAi"]>): string {
+  if (built.localCopy) return "Copied locally by Packdeck without AI changes"
+  const last = built.improvedFrom ? built.aiSends?.[0] : undefined
+  const prompt = `Written using Packdeck's ${built.prompt} prompt, version ${built.promptVersion}`
+  if (last) return `${prompt} · ${last.route}${last.model ? ` · ${last.model}` : ""} · Request SHA-256 ${last.requestSha256}`
+  return built.requestSha256 ? `${prompt} · Pasted reply · Request SHA-256 ${built.requestSha256}` : prompt
+}
+
 export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
-  if (pack.builtWithAi) return <Badge variant="brand">Built with AI</Badge>
+  if (pack.builtWithAi) return <Badge variant="brand" title={builtTitle(pack.builtWithAi)}>{builtLabel(pack.builtWithAi)}</Badge>
   if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }
@@ -48,15 +80,13 @@ const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.so
 // selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
 // switch with it, which are in other packs unless a folder shares its name with one in this pack.
 export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
-  if (copies < 2 && reach.length === 0) return null
-  const samePack = reach.some((where) => where.packId === pack)
-  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
-  const text = [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
+  const text = sharedSwitchText(pack, copies, reach)
+  if (!text) return null
   const title = [
     copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
     reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
   ]
-  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text.filter(Boolean).join(" + ")}</Badge>
+  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text}</Badge>
 }
 
 export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
@@ -70,8 +100,8 @@ export const switchLabel = (label: string, copies: number, pack = "", reach: Rea
 }
 
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
-export function PanelSwitch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void }) {
-  return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} disabled={disabled} onCheckedChange={() => onChange()} />
+export function PanelSwitch({ checked, label, disabled, onChange, focusKey }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void; focusKey?: string }) {
+  return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
 }
 
 // The left pane of Profiles and Library: a head with its controls over the rows.

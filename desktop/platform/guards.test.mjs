@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { complete, restore, verify } from './evidence.mjs';
+import { report } from './suites.mjs';
 
 test('every required observation is necessary, including the separate packaged fuse reading', () => {
   const keys = ['contained', 'linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit', 'matched', 'fuses'];
@@ -22,6 +23,58 @@ test('changed bytes fail even when the settings parse the same way', () => {
   restore(file, bytes);
   assert.throws(() => restore(file, Buffer.concat([bytes, Buffer.from('\r\n')])), /byte exact/);
   assert.throws(() => verify(file, '0'.repeat(64)), /digest mismatch/);
+});
+
+// The Linux platform protocol requires every applicable test. Replay the root and packaged TAP records in
+// each suite: a missing worker or display is a failure, not another platform exception.
+const clipboard = "# Copy's clipboard check passed on X display /tmp/packdeck-xvfb.ZUxkQn/tmp/.X11-unix/X0";
+const suites = [
+  { target: 'root', suite: 'root', pass: 'ok 916 - a wrapper exit does not signal the live Electron group' },
+  { target: 'source', suite: 'e2e', pass: 'ok 1 - the reader shows a file rendered and raw, and Copy copies its exact text' },
+  { target: 'package', suite: 'e2e', exe: 'linux-unpacked/packdeck', pass: 'ok 6 - the packaged app carries every configured fuse' },
+];
+
+test('Linux accepts only the matching OS and source-only skips, never missing tools', () => {
+  const records = {
+    root: [
+      'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
+      'ok 588 - Ask history and capacity scans survive Windows first-use candidate cleanup # SKIP',
+      'ok 589 - Ask refuses a Windows history scan if the accounts folder stops being private # SKIP',
+      'ok 590 - Ask refuses a replacement Windows private lock parent during first-use setup # SKIP',
+      'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
+      'ok 646 - Ask Cancel interrupts a Windows transcript publication retry without keeping the answer # SKIP Windows retries transient sharing errors',
+      'ok 647 - private files refuse an unsafe temporary file before writing, and anything changed after its check # SKIP the check is changed through Windows access lists',
+    ],
+    package: [
+      "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
+      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+      'ok 5 - a screen whose file cannot load says so and leaves the panel usable # SKIP breaks built files of the unpacked app',
+    ],
+    never: [
+      "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
+      'ok 847 - the CLI shows the destination without fetching and refuses any other one # SKIP the isolated worker is not built',
+      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP this computer refuses unprivileged user namespaces',
+    ],
+  };
+  for (const { target, suite, pass, exe } of suites) {
+    for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
+      const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe);
+      if (target === allowed) assert.doesNotThrow(() => check(row), row);
+      else assert.throws(() => check(row), /unexpected skip/, row);
+      assert.throws(() => check(row + ' (unexpected reason)'), /unexpected skip/, row);
+    }
+  }
+});
+
+// A numbered X display alone no longer identifies the private launcher used by the clipboard check.
+test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
+  for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {
+    const check = line => report([pass, line, '# tests 1', '# pass 1', '# skipped 0'].join('\n'), suite, exe);
+    assert.doesNotThrow(() => check(clipboard));
+    for (const line of ['', clipboard.replace(/\/tmp\/.+$/, ':0'), clipboard.replace(/\/tmp\/.+$/, '/tmp/.X11-unix/X0'), clipboard + ' failed']) {
+      assert.throws(() => check(line), assert.AssertionError);
+    }
+  }
 });
 
 // Use a real answering endpoint in this namespace to demonstrate that absent isolation stops the run.

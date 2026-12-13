@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "bin": {
-    "packdeck": "./src/cli.ts"
+    "packdeck": "./src/bin.js"
   },
   "scripts": {
     "test": "node test/run-tests.mjs"
@@ -15,5 +15,8 @@
   },
   "devDependencies": {
     "jsdom": "^29.1.1"
+  },
+  "dependencies": {
+    "saxes": "6.0.0"
   }
 }

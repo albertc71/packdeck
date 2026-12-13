@@ -107,6 +107,12 @@ function insertProperty(text: string, object: Span, key: string, rendered: strin
   const line = `${newline}  ${JSON.stringify(key)}: ${rendered}`;
   const inner = text.slice(object.open + 1, object.close);
   if (inner.trim() === "") {
+    // Only an empty root has its original bytes in the journal. For nested maps, deletion removes the
+    // property's leading line break, so leave the original whitespace before the closing brace intact.
+    if (object.open !== skipSpace(text, 0)) {
+      const property = inner.includes("\n") ? line : line.trimStart();
+      return text.slice(0, object.open + 1) + property + text.slice(object.open + 1);
+    }
     return text.slice(0, object.open + 1) + line + newline + text.slice(object.close);
   }
   return text.slice(0, object.open + 1) + line + "," + text.slice(object.open + 1);

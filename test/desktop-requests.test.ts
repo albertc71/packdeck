@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createRequests, shellLimit, type Answer } from "../desktop/src/requests.ts";
+import { createWorker } from "../desktop/src/engine-worker.ts";
+import { createRequests, shellLimit, type Answer, type EngineRequest } from "../desktop/src/requests.ts";
 
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
@@ -16,9 +17,10 @@ test("the login shell has five seconds unless its deadline is set to 1 through 6
 });
 
 class Engine extends EventEmitter {
-  sent: { id: number; name: string; input: unknown }[] = [];
+  messages: EngineRequest[] = [];
+  get sent() { return this.messages.filter((message) => "id" in message); }
   killed = false;
-  postMessage(message: { id: number; name: string; input: unknown }): void { this.sent.push(message); }
+  postMessage(message: EngineRequest): void { this.messages.push(message); }
   kill(): boolean { this.killed = true; return true; }
   answer(id: number, answer: Answer): void { this.emit("message", { ...answer, id }); }
   // As the engine process says, whenever it changes, whether a program its AI work started may still run.
@@ -29,18 +31,115 @@ function setup() {
   let resolveEnv!: (env: NodeJS.ProcessEnv) => void;
   const env = new Promise<NodeJS.ProcessEnv>((resolve) => { resolveEnv = resolve; });
   const engines: Engine[] = [];
+  const forks: { env: NodeJS.ProcessEnv; pathReady: boolean }[] = [];
   let quits = 0;
   const shown: string[] = [];
   const requests = createRequests({
     env,
-    fork: () => { const engine = new Engine(); engines.push(engine); return engine; },
+    fork: (env, pathReady) => {
+      forks.push({ env, pathReady });
+      const engine = new Engine();
+      engines.push(engine);
+      return engine;
+    },
     quit: () => { quits++; },
     stopFailed: (message) => { shown.push(`${message} (quits so far: ${quits})`); },
   });
-  return { requests, resolveEnv, engines, quits: () => quits, shown };
+  return { requests, resolveEnv, engines, forks, quits: () => quits, shown };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("launch forks once, only the initial reads pass the PATH wait, and a restart inherits the resolved environment", async () => {
+  const { requests, resolveEnv, engines, forks } = setup();
+  requests.launch();
+  assert.equal(forks.length, 1);
+  assert.ok(forks[0].env === process.env);
+  assert.equal(forks[0].pathReady, false);
+  const engine = engines[0];
+  assert.deepEqual(engine.messages, []);
+  const add = requests.request("packdeck.add", { source: "example/pack" });
+  const snapshot = requests.request("packdeck.snapshot", {});
+  const drafts = requests.request("packdeck.draft.list", {});
+  const read = requests.request("packdeck.read", {});
+  await tick();
+  assert.deepEqual(engine.messages, [
+    { id: 2, name: "packdeck.snapshot", input: {} },
+    { id: 3, name: "packdeck.draft.list", input: {} },
+  ]);
+  engine.answer(2, { ok: true, value: {} });
+  engine.answer(3, { ok: true, value: [] });
+  await Promise.all([snapshot, drafts]);
+  resolveEnv({ PATH: "/login/bin" });
+  await tick();
+  assert.deepEqual(engine.messages.slice(2), [
+    { path: "/login/bin" },
+    { id: 1, name: "packdeck.add", input: { source: "example/pack" } },
+    { id: 4, name: "packdeck.read", input: {} },
+  ]);
+  engine.answer(1, { ok: true, value: {} });
+  engine.answer(4, { ok: true, value: {} });
+  await Promise.all([add, read]);
+  engine.emit("exit", 1);
+  const routes = requests.request("packdeck.routes", {});
+  await tick();
+  assert.deepEqual(forks[1], { env: { PATH: "/login/bin" }, pathReady: true });
+  assert.deepEqual(engines[1].messages, [{ id: 5, name: "packdeck.routes", input: {} }]);
+  engines[1].answer(5, { ok: true, value: [] });
+  await routes;
+});
+
+test("quitting with an unused launch worker waits for nothing and still kills it", async () => {
+  const { requests, engines, resolveEnv } = setup();
+  resolveEnv({ PATH: "/ready" });
+  await tick();
+  requests.launch();
+  assert.equal(requests.beginQuit(), false);
+  assert.deepEqual(engines[0].messages, []);
+  requests.stop();
+  assert.equal(engines[0].killed, true);
+});
+
+test("an early exit fails only sent requests, and quit still waits for settings but refuses AI starts", async () => {
+  const { requests, engines, resolveEnv, quits, shown } = setup();
+  requests.launch();
+  const snapshot = requests.request("packdeck.snapshot", {});
+  const routes = requests.request("packdeck.routes", {});
+  const setting = requests.request("packdeck.setting", { enabled: true });
+  assert.equal(requests.beginQuit(), true);
+  engines[0].emit("exit", 3);
+  assert.deepEqual(await snapshot, { ok: false, message: "The Packdeck engine stopped (exit code 3)." });
+  assert.equal(quits(), 0);
+  resolveEnv({ PATH: "/login/bin" });
+  await tick();
+  assert.deepEqual(await routes, { ok: false, message: "Packdeck is closing." });
+  assert.deepEqual(engines[1].messages, [{ id: 3, name: "packdeck.setting", input: { enabled: true } }]);
+  assert.equal(quits(), 0);
+  engines[1].answer(3, { ok: true, value: {} });
+  await setting;
+  assert.equal(quits(), 1);
+  assert.deepEqual(shown, []);
+});
+
+test("the worker refuses commands before PATH and rebuilds handlers that captured the inherited PATH", () => {
+  const env = { PATH: "/inherited" };
+  const ran: string[] = [];
+  const handle = createWorker(env, false, () => {
+    const captured = env.PATH;
+    return {
+      "packdeck.snapshot": () => "snapshot",
+      "packdeck.draft.list": () => [],
+      "packdeck.routes": () => ran.push(captured),
+    };
+  });
+  assert.equal(handle({ id: 1, name: "packdeck.snapshot", input: {} }), "snapshot");
+  assert.deepEqual(handle({ id: 2, name: "packdeck.draft.list", input: {} }), []);
+  assert.throws(() => handle({ id: 3, name: "packdeck.routes", input: {} }), /waiting for PATH/);
+  assert.deepEqual(ran, []);
+  handle({ path: "/login/bin" });
+  handle({ id: 4, name: "packdeck.routes", input: {} });
+  assert.deepEqual(ran, ["/login/bin"]);
+});
 
 // A Send, a sign-in, a routes check and a link import each can start work outside the panel, a Send, sign-in or
 // routes check an AI program, here Claude Code, and Add from link a download; one asked for while the login-shell
@@ -145,8 +244,7 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
 // otherwise nothing holds the quit open behind that message.
 // Rule: quitting says it, once and before the quit goes ahead, exactly when an engine answers the quit's stop that it
 // could not confirm its AI work stopped, or an engine stopped before answering while work it was asked for that can run
-// a program of its own had not finished: a routes check, an Antigravity sign-in check, a Send through Claude Code or
-// Antigravity, or a link import.
+// a program of its own had not finished: a routes check, a Send through Claude Code or a link import.
 // A sign-in, or a Send through a Packdeck sign-in, which the engine process makes itself, never makes it say so. This
 // holds whatever order the engine's exit, the quit and the engine's messages come in.
 // Bounded check: every order of one engine's messages for one piece of work of each kind, one quit and one exit, with
@@ -172,11 +270,17 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
   const kinds: Record<string, Work> = {
     "no AI work": { request: null, input: {}, program: false, messages: [], stopAfter: null, finishedBy: null, answer: stopped, stopAnswer: stopped, unconfirmed: false },
     "a Claude Code Send": send("packdeck.send", { draftId: "d1", agent: "claude" }),
+    "an Ask Send through Claude Code": send("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "claude" }),
+    "an Ask Packdeck Send through Claude Code": send("packdeck.plan.send", { conversation: null, text: "Switch off the Grok Build route", agent: "claude" }),
+    "an Organizer Send through Claude Code": send("packdeck.organize.send", { page: 0, agent: "claude" }),
     "an Antigravity Send": programFree("packdeck.send", { draftId: "d1", agent: "antigravity" }, { ok: false, message: "Antigravity is disabled" }),
     "a routes check": send("packdeck.routes", {}),
     "an Antigravity sign-in check": programFree("packdeck.account.antigravity", {}, { ok: false, message: "Antigravity is disabled" }),
     "a link import": imported,
     "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Ask Send through Codex": programFree("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Ask Packdeck Send through Codex": programFree("packdeck.plan.send", { conversation: null, text: "Switch off the Grok Build route", agent: "codex" }, { ok: false, message: "Send cancelled" }),
+    "an Organizer Send through Grok Build": programFree("packdeck.organize.send", { page: 0, agent: "grok" }, { ok: false, message: "Send cancelled" }),
     // A sign-in answers with its link and waits on for the person, inside the engine process.
     "a ChatGPT sign-in": programFree("packdeck.account.connect", { route: "codex" }, { ok: true, value: { session: "s1" } }),
     // Its program stays reported as running, and the engine answers both the Send and the quit's stop with that error.

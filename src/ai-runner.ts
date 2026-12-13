@@ -11,7 +11,6 @@ export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
 export function sendableAgents(purpose: SendPurpose): AgentId[] {
-  if (purpose.prompt === "revise") return [];
   return AGENTS.filter((agent) => agent !== "antigravity");
 }
 
@@ -40,7 +39,11 @@ export interface SendSpec {
   signal?: AbortSignal;
   // Called once the sign-in is fresh, just before the request goes out; throwing stops the Send there. The
   // refresh can wait on another process, so what was true when the Send started is checked again.
-  beforeCall?: () => void;
+  beforeCall?: (signal: AbortSignal) => void | Promise<void>;
+  // Starts the one call itself; a code route's approval is held while it does. A throw there sends nothing.
+  dispatch?: <T>(start: () => T) => T;
+  // Given each model a provider's stream names, the finished one or not, as it arrives; a throw stops the reply.
+  checkModel?: (name: string) => void;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -112,8 +115,7 @@ export function createRunner(options: RunnerOptions) {
         };
       });
     },
-    // Refuses an agent without a ready route before anything is read or sent; the Claude Code route is checked
-    // when its Send starts, before anything is sent.
+    // Refuse missing routes early, but verify the sign-in inside the Send's limits so Cancel can reach that check.
     backend(agent: string): Backend {
       if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError("--agent needs codex, grok or claude");
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
@@ -124,10 +126,11 @@ export function createRunner(options: RunnerOptions) {
           send: async (spec) => {
             // The route is checked inside the Send's limits, so its cancel and time limit reach the check too.
             const reply = await withLimits(spec, async (signal) => {
-              const claude = await claudeState(program, signal);
+              const claude = await claudeState(program, signal, spec.dispatch);
               if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
-              spec.beforeCall?.();
-              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal });
+              await spec.beforeCall?.(signal);
+              signal.throwIfAborted();
+              return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal, dispatch: spec.dispatch });
             });
             return { route: "claude-code", ...reply };
           },
@@ -135,7 +138,7 @@ export function createRunner(options: RunnerOptions) {
       }
       if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
       const store = options.accounts();
-      if (!store || !store.read(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
+      if (!store || !store.hasAccountFile(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
       return {
         route: agent,
         send: (spec) => callRoute(store, agent, spec, endpoints, options.now),
@@ -175,8 +178,9 @@ function callRoute(store: AccountStore, route: RouteId, spec: SendSpec, endpoint
 async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec, endpoints: Endpoints, signal: AbortSignal, now?: () => number): Promise<SendResult> {
   const model = spec.model ?? DEFAULT_MODELS[route];
   const maxBytes = spec.maxOutputBytes ?? SEND_OUTPUT_BYTES;
-  const account = await freshAccount(store, route, { endpoints, signal, now });
-  spec.beforeCall?.();
+  const account = await freshAccount(store, route, { endpoints, signal, now, dispatch: spec.dispatch });
+  await spec.beforeCall?.(signal);
+  signal.throwIfAborted();
   const headers: Record<string, string> = {
     authorization: `Bearer ${account.access}`,
     accept: "text/event-stream",
@@ -201,15 +205,17 @@ async function callProvider(store: AccountStore, route: RouteId, spec: SendSpec,
       max_output_tokens: GROK_OUTPUT_TOKENS,
     };
   }
+  const post = () => fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+  const sending = spec.dispatch ? spec.dispatch(post) : post();
   let response: Response;
   try {
-    response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+    response = await sending;
   } catch (error) {
     if (signal.aborted) throw error;
     throw new PackdeckError(`cannot reach ${new URL(url).host}: ${(error as Error).message}`);
   }
   if (!response.ok) throw await httpFailure(route, response);
-  return { route, ...(await readStream(response, maxBytes, model)) };
+  return { route, ...(await readStream(response, maxBytes, model, spec.checkModel)) };
 }
 
 async function httpFailure(route: RouteId, response: Response): Promise<PackdeckError> {
@@ -252,17 +258,19 @@ function usageOf(response: Record<string, unknown> | undefined): Record<string, 
   return Object.keys(picked).length > 0 ? picked : null;
 }
 
+type StreamReply = { model: string; text: string; usage: Record<string, number> | null };
+
 // Reads Responses server-sent events to the finished reply. The text deltas are the reply; the completed
 // event's own output stands in when a server sends no deltas. A stream that ends before a completed event,
 // or a reply over the byte cap, is refused rather than handed on cut short.
-export async function readStream(response: Response, maxBytes: number, requestedModel: string): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
+export async function readStream(response: Response, maxBytes: number, requestedModel: string, checkModel?: (name: string) => void): Promise<StreamReply> {
   if (!response.body) throw new PackdeckError("the reply was empty");
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let text = "";
   let bytes = 0;
-  const handle = (data: string): { model: string; text: string; usage: Record<string, number> | null } | null => {
+  const handle = (data: string): StreamReply | null => {
     if (data === "[DONE]") return null;
     let event: Record<string, unknown>;
     try {
@@ -271,31 +279,35 @@ export async function readStream(response: Response, maxBytes: number, requested
       throw new PackdeckError("the reply stream held an unreadable event");
     }
     const type = event.type;
+    if (type === "error") {
+      const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : event;
+      throw stoppedWith(nested);
+    }
+    const reported = event.response as Record<string, unknown> | undefined;
+    if (type === "response.failed") throw stoppedWith(reported?.error);
+    if (type === "response.incomplete") {
+      const details = reported?.incomplete_details as Record<string, unknown> | undefined;
+      throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
+    }
+    const completed = type === "response.completed" || type === "response.done";
+    const status = completed ? reported?.status : undefined;
+    if (status === "incomplete") throw new PackdeckError("the reply was cut off");
+    if (status === "failed" || status === "cancelled") throw stoppedWith(reported?.error, `response ${status}`);
+    // Only a finished reply is handed on; queued or in_progress means the text so far is not the answer.
+    if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
+    // After every failure, so a failed reply is still reported by its error code, and before any event's text or
+    // result is taken.
+    if (typeof reported?.model === "string") checkModel?.(reported.model);
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
       bytes += Buffer.byteLength(event.delta, "utf8");
       if (bytes > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
       text += event.delta;
       return null;
     }
-    if (type === "error") {
-      const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : event;
-      throw stoppedWith(nested);
-    }
-    if (type === "response.failed") throw stoppedWith((event.response as Record<string, unknown> | undefined)?.error);
-    if (type === "response.incomplete") {
-      const details = (event.response as Record<string, unknown> | undefined)?.incomplete_details as Record<string, unknown> | undefined;
-      throw new PackdeckError(`the reply was cut off${errorCode(details?.reason) ? ` (${details!.reason})` : ""}`);
-    }
-    if (type === "response.completed" || type === "response.done") {
-      const finished = event.response as Record<string, unknown> | undefined;
-      const status = finished?.status;
-      if (status === "incomplete") throw new PackdeckError("the reply was cut off");
-      if (status === "failed" || status === "cancelled") throw stoppedWith(finished?.error, `response ${status}`);
-      // Only a finished reply is handed on; queued or in_progress means the text so far is not the answer.
-      if (status !== undefined && status !== "completed") throw new PackdeckError(`the AI said the reply is not finished${errorCode(status) ? ` (${status})` : ""}`);
-      const full = text || outputText(finished);
+    if (completed) {
+      const full = text || outputText(reported);
       if (Buffer.byteLength(full, "utf8") > maxBytes) throw new PackdeckError(`the reply is over ${maxBytes} bytes`);
-      return { model: typeof finished?.model === "string" ? finished.model : requestedModel, text: full, usage: usageOf(finished) };
+      return { model: typeof reported?.model === "string" ? reported.model : requestedModel, text: full, usage: usageOf(reported) };
     }
     return null;
   };

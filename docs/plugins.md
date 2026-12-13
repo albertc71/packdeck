@@ -2,30 +2,86 @@
 
 Packdeck keeps one list of what it is made of. Each entry is a plugin with an id (`kind:name`), a kind, where it came from, whether it is on, its settings and whether it is locked. Parts of Packdeck are changed by applying a set of operations to this list, never by editing a file by hand.
 
-## Local code views
+## Local code plugins
 
-Only the Linux x64 desktop with the [verified worker](plugin-worker.md) can run these. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code.
+A local code plugin is a small WebAssembly module of one of four kinds: a **view** over your library, a **switch** that [turns one skill on or off in an Agent's settings file](#settings-switches), an **AI route** that picks the backend and model for a Send, or a **link source parser** that turns a link into a source to import. Only the Linux x64 desktop and command line with the [verified worker](plugin-worker.md) can run them, and switches run in the desktop only. The OS must support the worker's Landlock and seccomp policies. Unsupported platforms and missing or rejected workers have no fallback. An ordinary skill pack never runs as code. The module itself performs no call, download or write: Packdeck checks its answer and does the one thing shown, under your approval.
 
-1. In **Plugins → Local code views**, enter the absolute path of a plain local folder and press **Add view**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
-2. Press **Review**. Check the source, version, ID, library, requested data and full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the view or approve a hook, server, Send, draft or settings edit.
-3. Choose **Open view** to run once. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
-4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit open. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
+1. In **Plugins → Local code plugins**, enter the absolute path of a plain local folder and press **Add plugin**. This copies a snapshot, off. The source folder is not watched or used again. There is no installer, script, marketplace, automatic update or sync.
+2. Press **Review**. Check the source, version, ID, library, what it may do and the full SHA-256. The digest identifies bytes, not an author. Type `yes` from the keyboard and press **Apply** once. A paste, flag, agent, hook or change set cannot do this. Approval does not run the plugin or approve a hook, server, Send, draft or settings edit.
+3. Use it: **Open view** for a view, **Choose skill** for a switch, **Choose with** its ID in a request's Send menu for a route, or **Read the link with** its ID when reviewing a link for a parser. A view runs once when opened. Only Packdeck draws the groups and skill names. **Inspect skill** checks the current installation, permission, profile membership and inspector switch again. A changed result must be opened again.
+4. **Off** cancels current use but keeps approval for the same installation. **Resume** allows another explicit use. **Revoke** takes permission back immediately. **Remove** revokes before deleting the copy. Remove and add again to replace a package, even at the same version. Restore withdraws every code permission before recovery. None of these actions creates an undoable permission. If a stop or withdrawal is unconfirmed, repair storage and run Restore before using code.
 
-The CLI uses the same library. `packdeck plugins list --kind view` includes local views. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant or run command exists.
+Switching a plugin off and on again, revoking it, replacing it or restoring ends every choice it made before: the next Send or fetch is shown and confirmed again. The CLI uses the same library. `packdeck plugins list --kind view` includes local views and switches, and `--kind route` and `--kind link-source` include local routes and parsers. Use `packdeck plugins inspect code:profile-groups` to see the binding, `packdeck plugins off code:profile-groups` to pause, `packdeck plugins on code:profile-groups` to resume an approved copy, or `packdeck plugins deny code:profile-groups` to revoke even with broken History. No CLI grant exists, and a switch can only be proposed and applied in the desktop.
 
-### Package and data contract
+### Package contract
 
-Use exactly two plain files with no links: `view.wasm` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)) and `manifest.json` (at most 4096 bytes). Use compact UTF-8 JSON in this exact order with no trailing newline:
+Use exactly two plain files with no links: `manifest.json` (at most 4096 bytes) and the module, named `view.wasm`, `harness.wasm`, `route.wasm` or `source.wasm` after its `point` (at most 5 MiB, [worker ABI](plugin-worker.md#binary-contract-v1)). Write the manifest as compact UTF-8 JSON in exactly this field order with no trailing newline:
 
 ```json
 {"schema":1,"id":"code:profile-groups","version":"1.0.0","point":"view","permissions":["skills:status"],"destination":"library"}
 ```
 
-Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local views. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, on Open.
+| Kind | `point` | `permissions` | `destination` |
+| --- | --- | --- | --- |
+| View | `view` | `["skills:status"]` | `"library"` |
+| Switch | `harness` | `["skill:switch"]` | `"agent:<id>"`, followed by a [`template`](#settings-switches) field |
+| AI route | `route` | `["request:purpose"]` | one to eight different `{"backend":…,"model":…}` choices |
+| Link source parser | `source` | `["link:public"]` | one public host name |
 
-Input is a compact JSON object such as `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions. No routes, link parsers or harness changes in this contract.
+Use a unique lowercase ASCII slug, starting with a letter, with digits and single internal hyphens allowed, up to 48 characters. Built-in names are reserved. Use three decimal version components of up to six digits without leading zeroes. A library holds up to 16 local code plugins. The hash covers `Packdeck package v1` followed by NUL, then each filename and its bytes, in filename order, each prefixed by a four-byte little-endian length. Only the isolated worker validates and executes the module, when it is used.
+
+The module reads one compact JSON object and answers with another.
+
+**View.** Input is like `{"rows":[{"id":"48e230bcbb8ab6914daca2ef62a3b9e5","enabled":true}]}`. The first 256 library skills get fresh opaque IDs for this call. `enabled` means membership in an active profile, not the effective settings of a specific agent. Return the same shape, preserving fields and order within each row. Select or reorder rows, without duplicates. The host groups them by membership. No guest text, custom labels, prompts, HTML, scripts, links, assets, IPC, file paths or arbitrary actions.
+
+**Switch.** See [Settings switches](#settings-switches).
+
+**AI route.** A route may offer only `codex` with a `gpt-` model, or `claude-code` with `opus`, `sonnet`, `haiku`, `fable` or a `claude-` model; no other backend, address, key, command or fallback. Input is `{"purpose":"mix","choices":[…]}`, where `purpose` is `build`, `fix`, `review` or `mix` and `choices` is its own manifest list. It is never given the request's text, a reply, a sign-in or the history. Answer with one of the choices, byte for byte.
+
+**Link source parser.** Input is `{"link":"https://…"}`: a public https link with no query, no part after `#`, no credential, percent-encoded or not, and no private host name. Answer `{"source":"https://<its host>/…"}`, with an optional `"pin"` (a 40-character commit for a Git source, a 64-character SHA-256 for an archive). The source must be a plain link on the declared host that Packdeck already imports, other than a marketplace or a skills.sh page. See [Link source parsers](importing-skills.md#link-source-parsers).
 
 Treat `.code-views` as private local state, not a portable backup. Approvals are separate from `plugins.json`, History, Undo and hook approvals. A missing, damaged, replaced or mismatched installation or permission cannot inherit a built-in default. A changed digest or scope needs a new review. This assumes a trusted desktop, OS and user account; it does not defend against someone controlling the account, its debugger or the entire disk.
+
+## Settings switches
+
+Some harnesses turn a skill on or off in their own settings file instead of by moving its folder. A switch plugin lets Packdeck make that one edit for an [Agent you added](#adding-an-agent). The Agent keeps its folder rules, name and logo, and adding, removing or using it needs no code.
+
+1. Add the plugin as above and press **Review**. The review names the Agent, the settings file, the field and the template. Type `yes` and press **Apply**. This writes nothing to the settings.
+2. Press **Choose skill**, then **Turn off** or **Turn on** beside one skill. The code runs once and Packdeck shows the affected lines as they are now and as they would be. Nothing is written yet.
+3. Press **Apply** to write them, then make the Agent load the change as the result tells you. **Cancel** writes nothing.
+
+### The target
+
+The package names an Agent and one of four templates. Packdeck derives the file from that Agent's registered folders: all of its own skill folders must sit directly in one folder below your home folder, and the settings file is in that folder. A plugin cannot name a file, a key or a path. Built-in harnesses, Packdeck's home, and folders shared with another Agent are refused.
+
+| Template | File | Recognised form |
+| --- | --- | --- |
+| `json-disabled-list` | `settings.json` | `"skills": { "disabled": ["name"] }` |
+| `json-boolean` | `settings.json` | `"skills": { "name": { "enabled": true } }` |
+| `toml-disabled-list` | `config.toml` | `[skills]` with `disabled = ["name"]` |
+| `toml-boolean` | `config.toml` | `[skills.name]` with `enabled = true` |
+
+The template must match what the harness really reads. Packdeck checks the shape of the file, not the harness. The list, or the skill's `enabled` key, must already exist: Packdeck never creates a file, a table or a field.
+
+Packdeck refuses a folder that holds both `settings.json` and `config.toml`; a linked, hard-linked or redirected file; a file over 256 KiB or not UTF-8; JSON with comments or a repeated key; and settings that mix the list and boolean forms. A skill whose folder is a link, whose name another of the Agent's skills shares, or whose name is not 1 to 64 letters, digits, dots, hyphens or underscores starting with a letter or digit is listed but cannot be switched. An Agent with more than 256 skills is refused.
+
+### What the code sees
+
+The second file is `harness.wasm` in place of `view.wasm`, with the same limits. The manifest is compact JSON in this order:
+
+```json
+{"schema":1,"id":"code:orbit-switches","version":"1.0.0","point":"harness","permissions":["skill:switch"],"destination":"agent:orbit","template":"json-disabled-list"}
+```
+
+The input is `{"skill":"…","current":true,"desired":false,"field":"member"}`: an opaque ID for this call, the current and wanted state, and `member` for a list or `boolean` for a key. The only accepted output is the matching change, `{"skill":"…","member":true}` to add the skill to the disabled list (`false` removes it) or `{"skill":"…","value":false}` to set the key, in that order. Anything else is refused and nothing changes. The code gets no skill name, path or file contents.
+
+### Apply, Undo and Restore
+
+Apply rechecks the permission, the Agent, the skill folder and the settings file under the library write lock, and refuses if any of them changed since the preview. It edits only that skill's entry and keeps the rest of the file, including comments and line endings. The yes covers one installation and one target: replacing the package or the settings folder, or changing the Agent's folders, needs a new review. Switching the Agent off refuses new switches.
+
+Each switch is one set in [History](#history-and-undo), and Packdeck records what it wrote in `harness-switches.json` in its home, up to 256 switches. **Undo** puts the file back as it was, and refuses if anything changed it since. **Restore** (`packdeck restore`) works through the recorded switches newest first. It puts an entry back only where it still holds what Packdeck wrote, keeps your later edits, and names anything it could not restore, which stays on record for another try. Neither needs the plugin, its permission or the Agent: you can remove all three first. Neither gives back a withdrawn yes.
+
+The Skills view and profiles do not read these settings, so a skill switched off here still shows as installed. A program that writes the settings at the very moment Packdeck replaces the file can lose its edit, so close the harness first. A write that is killed midway can leave a `.tmp` file beside the settings; it is safe to delete.
 
 ## The list
 
@@ -34,8 +90,8 @@ Treat `.code-views` as private local state, not a portable backup. Approvals are
 | Kind | Ids | What off does |
 | --- | --- | --- |
 | `core` | `core:library`, `core:journal`, `core:blockers`, `core:consent` | Locked: always on. The library and write lock, the settings journal and Restore, the blocking checks, and your yes and Save. |
-| `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:mix-with-ai`, `view:command-palette`, `view:inspector`, `view:plugins` | The desktop app hides it: a view leaves the sidebar, Mix with AI and the command palette lose their buttons (and Ctrl+K), with AI Studio off the buttons that add a link or folder go too, since the review opens there, and with the inspector off a skill does not open. `view:plugins` is locked, since it is the way back. Restore stays reachable from the Plugins view and the command palette when Settings is off. |
-| `agent` | one per harness in `packdeck harnesses`: `agent:claude`, `agent:codex`, `agent:antigravity`, `agent:grok`, `agent:pi`, `agent:copilot`, `agent:kimi`, `agent:opencode`, `agent:cursor` | A build request no longer names that agent, a request that names it is refused, and, for the four agents the desktop sidebar lists (Claude Code, Codex, Antigravity and Grok Build), the sidebar hides it. Build requests can name Claude Code, Codex, Antigravity and Grok Build; switching another agent off only changes what the list shows. The list has no Antigravity route, and switching `agent:antigravity` never sends to it, signs in or starts `agy`. Switching skills for the agent is unchanged. |
+| `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:mix-with-ai`, `view:command-palette`, `view:ask-packdeck`, `view:inspector`, `view:plugins` | The desktop app hides it: a view leaves the sidebar, Mix with AI, the command palette and Ask Packdeck lose their buttons (and Ctrl+K or Ctrl+J), with AI Studio off the buttons that add a link or folder go too, since the review opens there, and with the inspector off a skill does not open. `view:plugins` is locked, since it is the way back. Restore stays reachable from the Plugins view and the command palette when Settings is off. |
+| `agent` | one per harness in `packdeck harnesses`, including your own Agents | Off pauses scans and switches for this reader and hides it from the sidebar. Other readers still see shared folders. Off does not reverse past settings changes; Restore remains available. Only Claude Code, Codex, Antigravity and Grok Build are build targets. Switching an Agent on cannot enable an AI route, sign in or run it. |
 | `link-source` | `github`, `git`, `archive`, `skill-file`, `skills-sh`, `well-known`, `marketplace`, `folder` | Packdeck refuses links of that kind, with the plugin's id in the message. |
 | `warning` | the 11 warnings in [built-in checks](built-in-checks.md) | A muted warning is left out of the draft's shown report and its count. `warning:hook` and `warning:tool-server` are locked, since they belong to the typed yes. |
 | `route` | `route:codex`, `route:grok`, `route:claude-code` | The route's Send is off; copy and paste still works. |
@@ -45,6 +101,35 @@ Treat `.code-views` as private local state, not a portable backup. Approvals are
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
 A request that uses your edited Send system prompt shows that text separately. The Send digest covers both shown texts, so a later edit requires making and reading the request again. Copy prompt still copies only the request text.
+
+## Adding an Agent
+
+In Plugins choose **Paste a change set**, paste a proposal like this one and choose **Review set**. Replace the example folders with existing folders in your home. Omit `hooks` or `agents` if you do not use them.
+
+```json
+{
+  "title": "Add DeepSeek Harness",
+  "operations": [{
+    "op": "add",
+    "id": "agent:deepseek",
+    "manifest": {
+      "id": "deepseek",
+      "name": "DeepSeek Harness",
+      "skills": [{ "path": "~/.deepseek/skills", "switch": "quarantine" }],
+      "hooks": [{ "path": "~/.deepseek/hooks", "switch": "quarantine" }],
+      "agents": [{ "path": "~/.deepseek/agents", "switch": "quarantine" }],
+      "reload": "open a fresh session"
+    }
+  }]
+}
+```
+
+- The id is new, begins with a lowercase letter and uses up to 48 lowercase letters, digits or hyphens. Built-in ids stay reserved. Removing an Agent does not free its id for reuse in the same set. Folders must be plain directories below your home, outside Packdeck's home. Use `~/` or an absolute path. Links and overlapping roots are refused; an exact existing non-system built-in skills folder may be shared.
+- A manifest is data, never a command. It records hook and agent folders without installing or running their contents. It cannot edit settings or install a profile plugin. Skill switches move folders to quarantine; this affects every reader of a shared folder. The reload hint is text only.
+- Check the list of folders and skills before **Apply**. If the folders or the list change, review the proposal again. Nothing registers on review alone.
+- Packdeck reserves each inventory's library folder even when its Agent is paused or the source folder is missing. If an import and a scan would use the same folder, pick a different name before adding the second one. If their names differ only by case and Review has no existing folder name to compare, it says so. Apply then checks in the library before saving either one.
+- A proposal can include `"logo": "https://…"` in `manifest`. Review downloads public HTTPS links only. **Choose logo** selects a local file instead, both in the preview and later on the Agent row. Packdeck accepts PNG, WebP and SVG up to 256 KiB. It rebuilds SVG from static shapes without scripts or outside references. Missing or failed images give a letter tile. Apply saves the checked image under `~/.packdeck/agents/<id>/logo`, not the link. To change one by proposal use `{"op":"set","id":"agent:deepseek","key":"logo","value":"https://…"}` in `operations`, or `null` for a letter tile.
+- **Remove** stages removal. Apply returns the Agent's quarantined skills before dropping its scans. It leaves the harness and its original files in place. A blocked destination or a profile that would lose its source stops the set. Undo on the newest set brings back the registration, logo, inventory and previous quarantine. Switching an Agent off instead keeps its registration.
 
 ## Change sets
 
@@ -62,9 +147,9 @@ A change set is a JSON file:
 }
 ```
 
-Operations are `add` (a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (a prompt's `text`, or `null` to drop your copy), `add-member` and `remove-member`. A set holds at most 200 operations, and an unknown field is refused.
+Operations are `add` (an Agent with a `manifest`, a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (an Agent’s `logo`, a prompt’s `text`, or `null` to drop your copy), `add-member` and `remove-member`. A set holds at most 200 operations, and an unknown field is refused.
 
-Packdeck checks the whole set before it writes anything:
+Review is read-only. Packdeck checks the whole set before saving any of its changes:
 
 - every name exists, or is added earlier in the same set;
 - nothing locked is touched;
@@ -72,11 +157,15 @@ Packdeck checks the whole set before it writes anything:
 - a pack with a standing yes for hooks or tool servers is not removed until you take the yes back (`packdeck parts deny <part-id>`). The Settings switch `Take back a yes before removing a pack` (`packdeck setting withdraw-before-removal on|off`) is on by default; off, Apply takes the yes back as it removes the pack, and the change card and History say Undo will not give it again;
 - a pack from a link goes through the import draft and its checks, and is added only from a draft that is ready;
 - a profile change checks the settings paths, existing Codex plugin ownership, and whether an earlier agent command may still be running. It runs the applicable settings editors without saving their changes;
-- one refusal refuses the whole set, with the number of the operation, and no file changes.
+- one refusal stops the whole set. Packdeck gives the operation number and saves none of the proposed changes.
 
-A checked set then applies under the library write lock. Packdeck records each of its writes before making it, so it can roll back a failed or interrupted set. The next locked write finishes interrupted recovery or backup deletion before changing anything else. Restore and taking back a yes are the exception: they run even when finishing an interrupted write fails, keep its recovery copies and the conflicting file, and name the trouble beside their result. A yes taken back this way stays taken back when recovery finishes later. Recovery checks its recovery copy and the yes record before writing and leaves both as they are when it cannot verify them. When a yes was taken back meanwhile, even by a set that never wrote the yes record, recovery does not put a generated plugin or a Grok Build folder back on the path an agent loads; it keeps the record until it has rebuilt them from the yeses that stand and only then makes them reachable, so none ever holds a withdrawn part. A saved generated folder goes back without the plugins Packdeck published, which are then rebuilt; a plugin it did not publish, and any file someone changed in the saved folder, stay as they are, a saved plugin leaves the copy only while it is the same folder with the same contents Packdeck recorded, and a live folder that holds anything the set did not write is moved beside the generated folder as `.plugin-kept-` followed by a code, which the notice names, and a saved folder that no longer matches what the set saved is kept with the record. The plugins taken out of the saved copy are moved, one rename each, into a folder made for them beside the copy, and removed from there only while each is still the folder that was recorded; anything else in that folder stays. A saved Packdeck plugin that someone edited, and that holds hooks or tool servers, a file under its parts folder, anything Packdeck cannot read, or lists a part without a standing yes, is not put back (a plugin that holds only an inert manifest, even one routing to plain command or skill files, with every part it lists still approved, goes back as it was), whether or not it has a parts list, since a list names the yeses a plugin was made from and does not show its content is still that, and a yes recorded as taken back counts as gone even when the yes record was not yet written; it is moved beside the live folder as `.plugin-kept-` followed by a code, outside the History copy that Packdeck later deletes, the notice names that place, and the plugin is rebuilt from the yeses that stand. A plugin moved aside is deleted only while it is still the folder, with the contents, that was recorded, and anything left of that storage, a replaced folder or an entry Packdeck did not record, is moved beside the live folder as `.plugin-kept-` too, never left inside the History copy. A retry judges the saved plugins still headed for the live folder again against the withdrawals recorded by then. A live folder is compared with the saved one only after the saved one matches what the set saved, and one that does not is kept, not discarded. The place a live folder was moved to is named in the notice even when the recovery then stops. That place is named once a file is in it, and again by every later recovery that finds it recorded and filled, such as one after a restart or one run after the notice was read, whether the files were moved by the saved plugins' cleanup or the saved tree was already back, worded as kept, not as a finished recovery, and a notice that arrives while another action's result is shown is added to it. An Undo that was refused while a Grok Build folder it owned was set aside is retried on the same History entry after recovery, which rebinds the entry to the tree that came back only while it is still the tree and folder checked just before it moved. A refused rebuild leaves the plugins it touched off their paths; an engine that started in between and made an empty generated folder does not stop the recovery from finishing; after the rebuild the newest set in History follows the rebuilt folders, taking each new state from the writes the rebuild checked and not from a fresh read, so a file added meanwhile is never adopted and Undo still sees only what Packdeck itself changed; a stop or refusal before then is retried by the next write. A plugin slot that someone else filled meanwhile is left as it is. That rebuild touches only a plugin that is the one its published record names, with the contents that record lists, and a Grok Build folder Packdeck still holds copied only from such a plugin. It names anything else it left as it is beside the result of the operation that ran recovery, or after the command for one whose result has no place for it, apart from a pending record, which is reported where recovery could not finish. Finishing the yes record can be restarted after a stop, and it uses only the bytes it checked. If a file Packdeck wrote has since changed, recovery leaves that file alone and keeps its recovery copy.
+Apply and Undo check folder names under the library write lock. If two names differ only by case and no existing folder name can settle the question, Packdeck briefly creates and removes a temporary folder inside the library. It does this before deciding whether to proceed, even if it ultimately refuses. The check saves no pack, setting or History change.
+
+Under the same lock, Packdeck records each change in the set before making it, so it can roll back a failed or interrupted set. The next locked write finishes interrupted recovery or backup deletion before changing anything else. Restore and taking back a yes are the exception: they run even when finishing an interrupted write fails, keep its recovery copies and the conflicting file, and name the trouble beside their result. A yes taken back this way stays taken back when recovery finishes later. Recovery checks its recovery copy and the yes record before writing and leaves both as they are when it cannot verify them. When a yes was taken back meanwhile, even by a set that never wrote the yes record, recovery does not put a generated plugin or a Grok Build folder back on the path an agent loads; it keeps the record until it has rebuilt them from the yeses that stand and only then makes them reachable, so none ever holds a withdrawn part. A saved generated folder goes back without the plugins Packdeck published, which are then rebuilt; a plugin it did not publish, and any file someone changed in the saved folder, stay as they are, a saved plugin leaves the copy only while it is the same folder with the same contents Packdeck recorded, and a live folder that holds anything the set did not write is moved beside the generated folder as `.plugin-kept-` followed by a code, which the notice names, and a saved folder that no longer matches what the set saved is kept with the record. The plugins taken out of the saved copy are moved, one rename each, into a folder made for them beside the copy, and removed from there only while each is still the folder that was recorded; anything else in that folder stays. A saved Packdeck plugin that someone edited, and that holds hooks or tool servers, a file under its parts folder, anything Packdeck cannot read, or lists a part without a standing yes, is not put back (a plugin that holds only an inert manifest, even one routing to plain command or skill files, with every part it lists still approved, goes back as it was), whether or not it has a parts list, since a list names the yeses a plugin was made from and does not show its content is still that, and a yes recorded as taken back counts as gone even when the yes record was not yet written; it is moved beside the live folder as `.plugin-kept-` followed by a code, outside the History copy that Packdeck later deletes, the notice names that place, and the plugin is rebuilt from the yeses that stand. A plugin moved aside is deleted only while it is still the folder, with the contents, that was recorded, and anything left of that storage, a replaced folder or an entry Packdeck did not record, is moved beside the live folder as `.plugin-kept-` too, never left inside the History copy. A retry judges the saved plugins still headed for the live folder again against the withdrawals recorded by then. A live folder is compared with the saved one only after the saved one matches what the set saved, and one that does not is kept, not discarded. The place a live folder was moved to is named in the notice even when the recovery then stops. That place is named once a file is in it, and again by every later recovery that finds it recorded and filled, such as one after a restart or one run after the notice was read, whether the files were moved by the saved plugins' cleanup or the saved tree was already back, worded as kept, not as a finished recovery, and a notice that arrives while another action's result is shown is added to it. An Undo that was refused while a Grok Build folder it owned was set aside is retried on the same History entry after recovery, which rebinds the entry to the tree that came back only while it is still the tree and folder checked just before it moved. A refused rebuild leaves the plugins it touched off their paths; an engine that started in between and made an empty generated folder does not stop the recovery from finishing; after the rebuild the newest set in History follows the rebuilt folders, taking each new state from the writes the rebuild checked and not from a fresh read, so a file added meanwhile is never adopted and Undo still sees only what Packdeck itself changed; a stop or refusal before then is retried by the next write. A plugin slot that someone else filled meanwhile is left as it is. That rebuild touches only a plugin that is the one its published record names, with the contents that record lists, and a Grok Build folder Packdeck still holds copied only from such a plugin. It names anything else it left as it is beside the result of the operation that ran recovery, or after the command for one whose result has no place for it, apart from a pending record, which is reported where recovery could not finish. Finishing the yes record can be restarted after a stop, and it uses only the bytes it checked. If a file Packdeck wrote has since changed, recovery leaves that file alone and keeps its recovery copy.
 
 The desktop app applies only the checked version. Review it again if a referenced profile, pack, import draft, or quarantine copy or destination changes.
+
+[Ask Packdeck](../README.md#ask-packdeck) makes a change set from a conversation: an answer may carry one set, which shows on a change card under the answer with the same check, and applies only when you press Apply there. A logo link in that set is fetched once, when the answer arrives, and the answer keeps the image; checking the set again or Apply never reaches the link. Its Undo takes back that set while it is the newest in History.
 
 ## History and Undo
 
@@ -84,13 +173,15 @@ History keeps the last 20 sets (`plugin-history.json`, with their copies in `plu
 
 Undo puts every file and folder the set changed back to the bytes it had before: the plugin list, the profiles, packs the set added or removed, the import draft an added pack came from, quarantined skills, and, for a set that switched a profile or changed one that is on, the settings journal, the generated plugins, its backups and the agents' settings files, including Grok Build's `config.toml`, Pi's `settings.json` and the Grok Build plugin folders Packdeck published or removed, with Packdeck's record of owning each folder. Two exceptions keep consent and Restore intact:
 
-- A withdrawn yes is never given again. Undo restores the pack and profile together. It rebuilds any saved generated plugin that would otherwise contain withdrawn hooks or tool servers, or leaves it out if its profile no longer exists. If a cached native copy still holds those parts, Undo does not turn that copy back on. A Grok Build plugin folder comes back as the saved copy while it still matches the generated plugin Undo has just checked; if a yes it relied on was taken back since, Undo installs the plugin rebuilt from the generated tree it verified, without the withdrawn parts, and records Packdeck's ownership of the folder it installed. Undo refuses, and writes nothing, in two cases: a Grok Build folder that is no longer the exact one Packdeck published, and a generated plugin that changed or disappeared after Undo verified it. The first case covers, for example, a folder someone replaced with the same bytes: its recorded identity and bytes are checked.
+- A withdrawn yes is never given again. Undo restores the pack and profile together. It rebuilds any saved generated plugin that would otherwise contain withdrawn hooks or tool servers, or leaves it out if its profile no longer exists. If a cached native copy still holds those parts, Undo does not turn that copy back on. A Grok Build plugin folder comes back as the saved copy while it still matches the generated plugin Undo has just checked; if a yes it relied on was taken back since, Undo installs the plugin rebuilt from the generated tree it verified, without the withdrawn parts, and records Packdeck's ownership of the folder it installed. Undo refuses to restore the copy in two cases: a Grok Build folder that is no longer the exact one Packdeck published, and a generated plugin that changed or disappeared after Undo verified it. The first case covers, for example, a folder someone replaced with the same bytes: its recorded identity and bytes are checked.
 - Packdeck runs native registration after it commits the set in History. Undo does not rerun agent commands in reverse or overwrite settings those commands changed. It leaves settings for unverified Antigravity copies alone. Packdeck keeps verified install records, deferred settings entries and their backups for `packdeck restore`, even through older Undos that did not touch those settings. It keeps checking earlier agent homes where native copies may remain, and tells you what to reload.
 
-Undo is all or nothing. It is refused, and writes nothing, when:
+Undo is all or nothing. Packdeck leaves the set in History and saves none of the proposed reversals when:
 
 - an earlier agent command may still be running;
 - a file it would put back was changed after Packdeck last wrote it, even before the set reached History;
+- a later scan created an inventory for an initially empty folder that Undo would unregister;
+- a later import or custom folder now needs a library folder that Undo would give back to another source;
 - a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes.
 
 ## Commands
@@ -107,7 +198,7 @@ packdeck plugins history
 packdeck plugins undo
 ```
 
-For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused.
+For `code:` IDs, `on` and `off` resume or pause an existing approval without a change set. For other IDs they apply a set of one switch. `check` prints the checked set and exits with 1 when it is refused. Change set files over 512 KB are refused. To bind a command-line Apply to a preview, pass its `digest` as `packdeck plugins apply <file> --digest <digest>`. The command checks links again and refuses a different result. The desktop reuses the image from Review without another download.
 
 ## What this does not change
 

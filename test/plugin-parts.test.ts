@@ -17,9 +17,10 @@ import { commandRunner, engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, folderSpelling, missingPlainly, pluginSlug } from "../src/paths.ts";
 import { loadProfiles, loadState, saveState } from "../src/store.ts";
-import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload } from "../src/plugin-parts.ts";
+import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload, type Inventory } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
+import { standInPath, useStandInPath } from "./agent-env.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -196,6 +197,36 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   // Hooks and tool servers wait for a yes.
   assert.ok(!fs.existsSync(path.join(plugin, "hooks")));
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
+});
+
+test("a scoped saved copy shadows a translated command only where the copy is enabled", (t) => {
+  const { engine, pack, plugin, homes } = setup(t);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  const draft = engine.stageImprove({ pack: pack.id, skill: "review-pr", mode: "fork", name: "git-push" });
+  const saved = engine.confirmDraft(draft.id, { person: true, via: "app" });
+  const copy = engine.list().packs.find((item) => item.id === saved.id)!.skills[0];
+  const copyBytes = fs.readFileSync(path.join(copy.directory, "SKILL.md"));
+  const command = fs.readFileSync(path.join(toolkit, "commands", "git", "push.md"));
+  const translated = Buffer.concat([Buffer.from('---\nname: git-push\ndescription: "Push the current branch"\n---\n'), command]);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.addToProfile("Work", copy.packId, copy.name);
+  engine.on("Work");
+
+  const manifests = { claude: ".claude-plugin/plugin.json", codex: ".codex-plugin/plugin.json", antigravity: "plugin.json", grok: ".claude-plugin/plugin.json" } as const;
+  const harnesses = ["claude", "codex", "antigravity", "grok"] as const;
+  for (let mask = 0; mask < 1 << harnesses.length; mask++) {
+    const scopes = harnesses.map((harness, bit) => ({ harness, enabled: (mask & (1 << bit)) !== 0 }));
+    engine.skillSwitchMany(scopes.map((scope) => ({ packId: copy.packId, name: copy.name, ...scope })));
+    for (const { harness, enabled } of scopes) {
+      const destination = harness === "grok" ? path.join(homes.grok, "plugins", "pd-work") : plugin;
+      const manifest = JSON.parse(fs.readFileSync(path.join(destination, manifests[harness]), "utf8"));
+      const roots: string[] = [manifest.skills].flat();
+      const bytes = roots.map((root) => path.join(destination, root, "git-push", "SKILL.md")).filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file));
+      assert.deepEqual(bytes, enabled ? [copyBytes] : harness === "claude" || harness === "grok" ? [] : [translated], `${harness}: copy enabled for ${scopes.filter((scope) => scope.enabled).map((scope) => scope.harness).join(", ")}`);
+    }
+    assert.deepEqual(fs.readFileSync(path.join(plugin, "commands", "git", "push.md")), command);
+  }
 });
 
 test("a profile holding single skills from a pack carries none of its plugin parts", (t) => {
@@ -3048,20 +3079,14 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
-  // A stand-in agy first on PATH, so the real one is never reached either way. Elsewhere it leaves a marker if it is
-  // started; Packdeck starts only .com and .exe programs on Windows, so there it is a copy of a system program whose
-  // answer is not Packdeck's refusal.
+  // On Windows the launcher requires an executable, so the stand-in answers differently from Packdeck's refusal.
+  // On POSIX the script also leaves a marker if it starts.
   const bin = path.join(root, "bin");
   const marker = path.join(root, "agy-ran");
   fs.mkdirSync(bin);
   if (process.platform === "win32") fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(bin, "agy.exe"));
   else fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
-  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  const saved = process.env[key];
-  process.env[key] = `${bin}${path.delimiter}${saved ?? ""}`;
-  t.after(() => {
-    process.env[key] = saved;
-  });
+  useStandInPath(t, bin);
   const result = commandRunner({ ...process.env, PACKDECK_GEMINI_HOME: homes.gemini }, homes).run("agy", ["plugin", "install", path.join(root, "plugin")]);
   assert.equal(fs.existsSync(marker), false, "agy was not started");
   assert.equal(result.code, 1);
@@ -3147,11 +3172,18 @@ test("a copy's manifest naming more places than the reading limit asks the file 
   fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "copy", commands: places }));
   const asked = new Set<string>();
   const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (file: string, ...rest: []) => {
+  // The distinct names are the observation, not a mock history of all the
+  // route checks along the way to each missing file.
+  fs.lstatSync = ((file: fs.PathLike, ...rest: []) => {
     if (/[\\/]c\d+\.md$/.test(String(file))) asked.add(path.basename(String(file)));
     return lstat(file, ...rest);
-  });
-  const payload = readPayload(folderSource(root));
+  }) as typeof fs.lstatSync;
+  let payload: ReturnType<typeof readPayload>;
+  try {
+    payload = readPayload(folderSource(root));
+  } finally {
+    fs.lstatSync = lstat;
+  }
   assert.ok(asked.size <= SOURCE_LIMITS.files, `${asked.size} places asked about`);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
@@ -6092,6 +6124,14 @@ test("restore gives no advice to remove a plugin it left when its home is spelle
 // Packdeck's record follows an accepted check, nothing follows a lasting refusal, and the next Restore, unrefused, finishes
 // the plugin as the healthy run does. Each run starts from a plugin published afresh, with its own record.
 test("restore reads and changes a plugin only after an accepted route check, and a restore refused at any check can be finished", (t) => {
+  const kinds: Record<string, "read" | "change"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", rmSync: "change", rmdirSync: "change", unlinkSync: "change", renameSync: "change", chmodSync: "change" };
+  // The route trace is the only history needed. A mock would additionally retain
+  // every call, buffer and stack across all the simulated refusals.
+  const methods = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const originals = Object.fromEntries([...Object.keys(kinds), "openSync", "readSync"].map((name) => [name, methods[name]]));
+  // Restore fs before the fixture cleanup, even if that cleanup fails.
+  t.after(() => { Object.assign(fs, originals); });
+
   const { homes, engine, notes, plugin } = withRunner(t, () => {});
   const part = notes();
   engine.allowPart(part.id, part.hash);
@@ -6114,15 +6154,14 @@ test("restore reads and changes a plugin only after an accepted route check, and
       depth -= 1;
     }
   };
-  const kinds: Record<string, "read" | "change"> = { readFileSync: "read", opendirSync: "read", readdirSync: "read", mkdirSync: "change", writeFileSync: "change", rmSync: "change", rmdirSync: "change", unlinkSync: "change", renameSync: "change", chmodSync: "change" };
   for (const [name, op] of Object.entries(kinds)) {
-    const original = (fs as unknown as Record<string, (...args: unknown[]) => unknown>)[name];
-    t.mock.method(fs, name as "readFileSync", (...args: unknown[]) => recorded(op, name === "renameSync" ? [args[0], args[1]] : [args[0]], () => original(...args)));
+    const original = methods[name];
+    methods[name] = (...args: unknown[]) => recorded(op, name === "renameSync" ? [args[0], args[1]] : [args[0]], () => original(...args));
   }
   const open = fs.openSync;
   // Each handle Restore opened itself for reading in the plugin or its record, until its first read is recorded.
   const handles = new Map<number, string>();
-  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+  fs.openSync = ((file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
     const writes = typeof flags === "number" ? (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT)) !== 0 : flags !== undefined && flags !== "r";
     const own = trace !== null && depth === 0;
     const fd = recorded(writes ? "change" : "read", [file], () => (open as (...args: unknown[]) => number)(file, flags, ...rest));
@@ -6130,22 +6169,25 @@ test("restore reads and changes a plugin only after an accepted route check, and
     if (own && !writes && inside(place)) handles.set(fd, place);
     else handles.delete(fd);
     return fd;
-  });
+  }) as typeof fs.openSync;
   // The first bytes read from such a handle are their own read, after the check that follows the open.
   const readSync = fs.readSync;
-  t.mock.method(fs, "readSync", (fd: number, ...rest: unknown[]) => {
+  fs.readSync = ((fd: number, ...rest: unknown[]) => {
     const place = handles.get(fd);
     if (place !== undefined && trace && depth === 0) {
       handles.delete(fd);
       trace.push({ op: "read", places: [place], handle: true });
     }
     return (readSync as (...args: unknown[]) => number)(fd, ...rest);
-  });
+  }) as typeof fs.readSync;
   const lstat = fs.lstatSync;
   const approvals = loadApprovals(homes.packdeck);
+  // Only the source pack is immutable. Keep its parsed parts across refusals,
+  // never the generated plugin, its publication record or any route observation.
+  const inventory: Inventory = new Map();
   // refused(index) says whether the index-th route check of the run is refused; fresh publishes the plugin again first.
   const runWith = (refused: (index: number) => boolean, fresh: boolean) => {
-    if (fresh) writeProfilePlugins(homes.packdeck, approvals);
+    if (fresh) writeProfilePlugins(homes.packdeck, approvals, inventory);
     const events: RouteEvent[] = [];
     const skipped: string[] = [];
     let checks = 0;
@@ -6155,7 +6197,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
       for (const where of places) {
         let sight: fs.BigIntStats | "absent";
         try {
-          sight = lstat(where, { bigint: true });
+          sight = lstat(where, { bigint: true, throwIfNoEntry: false }) ?? "absent";
         } catch {
           sight = "absent";
         }
@@ -6169,7 +6211,7 @@ test("restore reads and changes a plugin only after an accepted route check, and
     trace = events;
     let notices: string[];
     try {
-      notices = writeProfilePlugins(homes.packdeck, [], new Map(), new Map(), { allows, absent: () => false, skipped });
+      notices = writeProfilePlugins(homes.packdeck, [], inventory, new Map(), { allows, absent: () => false, skipped });
     } finally {
       trace = null;
     }
@@ -6809,28 +6851,28 @@ test("codex plugin add runs in the Codex home whose settings were written, thoug
   for (const folder of [first, second]) fs.mkdirSync(folder);
   fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
   fs.symlinkSync(first, homes.codex, "junction");
-  // Stand-ins for the agents on a PATH of their own, so no installed agent or real agent home is used: codex writes
-  // the CODEX_HOME it was started with; claude and agy do nothing.
+  // Only Codex needs a child process. A claude.cmd would not contain Claude lookup on Windows:
+  // the launcher takes .cmd only for Codex and would keep looking for a Claude executable.
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
   const marker = path.join(root, "codex-home.txt");
   if (process.platform === "win32") {
     fs.writeFileSync(path.join(tools, "codex.cmd"), `@echo %CODEX_HOME%>"${marker}"\r\n`);
-    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, `${agent}.cmd`), "@exit /b 0\r\n");
   } else {
-    fs.writeFileSync(path.join(tools, "codex"), `#!/bin/sh\nprintf %s "$CODEX_HOME" > '${marker}'\n`, { mode: 0o755 });
-    for (const agent of ["claude", "agy"]) fs.writeFileSync(path.join(tools, agent), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(tools, "codex"), '#!/bin/sh\nprintf %s "$CODEX_HOME" > "$HOME/codex-home.txt"\n', { mode: 0o755 });
   }
-  const system = process.platform === "win32" ? [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")] : ["/usr/bin", "/bin"];
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH" && !key.toUpperCase().startsWith("PACKDECK_")));
-  Object.assign(env, { PATH: [tools, ...system].join(path.delimiter), CODEX_HOME: homes.codex });
+  Object.assign(env, { HOME: root, USERPROFILE: root, PATH: standInPath(tools), NoDefaultCurrentDirectoryInExePath: "1", CODEX_HOME: homes.codex });
+  const codex = commandRunner(env, homes);
   let moved = false;
   const engine = openEngine({
     home: homes.packdeck,
     homes,
     allowRoots: [root],
     registerWithCli: true,
-    runner: commandRunner(env, homes),
+    runner: {
+      run: (agent, args, home) => agent === "codex" ? codex.run(agent, args, home) : success,
+    },
     beforeWrite: (file) => {
       // Codex's settings are written by now; its home's link is pointed at another folder before codex runs.
       if (moved || path.basename(file) !== "config.json") return;

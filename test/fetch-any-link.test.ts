@@ -9,12 +9,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getCallSites } from "node:util";
 import zlib from "node:zlib";
 import { engineFromEnv } from "../src/engine.ts";
 import { cancelImport, hardenedGit, stageImport } from "../src/import-draft.ts";
 import { describePack } from "../src/store.ts";
 import { parseLink } from "../src/link-source.ts";
-import { fetchPublic, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
+import { fetchPublic, FETCH_TIMEOUT_MS, openTunnel, type NetworkOptions, type ResolvedAddress, type TransportResponse } from "../src/net-guard.ts";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -1377,24 +1378,14 @@ for (const walk of configWalks) {
       let units = 0;
       let after: number | null = null;
       const now = Date.now;
-      const frame = new RegExp(`\\bat (?:\\S+\\.)?${walk.within} \\(`);
-      const limit = Error.stackTraceLimit;
-      // Deep enough to see past the mock's own frames to the walk.
-      Error.stackTraceLimit = 40;
-      t.after(() => { Error.stackTraceLimit = limit; });
       const [owner, name] = walk.spy;
-      const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name];
-      let reading = false;
-      t.mock.method(owner, name, function (this: unknown, ...args: unknown[]) {
-        // Reading the stack may itself call the spied method.
-        if (reading) return original.apply(this, args);
-        reading = true;
-        let inWalk: boolean;
-        try {
-          inWalk = frame.test(new Error().stack ?? "");
-        } finally {
-          reading = false;
-        }
+      const methods = owner as Record<string, (...args: unknown[]) => unknown>;
+      const original = methods[name];
+      // The walk alone counts. Inspect the same 40 frames without formatting
+      // a stack or retaining every unrelated trim, normalize or parse call.
+      t.after(() => { methods[name] = original; });
+      methods[name] = function (this: unknown, ...args: unknown[]) {
+        const inWalk = getCallSites(40, { sourceMap: false }).some(frame => frame.functionName === walk.within && frame.scriptName.endsWith("/checks.ts"));
         if (inWalk) {
           if (after !== null) after++;
           else if (++units === 1000) {
@@ -1404,7 +1395,7 @@ for (const walk of configWalks) {
           }
         }
         return original.apply(this, args);
-      });
+      };
       await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/skills.tar.gz", (started) => { id = started; }, { network }), stop.expected);
       assert.notEqual(after, null, `the checks reached ${units} entries of ${walk.name}, not 1,000`);
       // Finishing the walk would go through each of its remaining entries.
@@ -1592,9 +1583,19 @@ test("submodule placeholders in a Git source count toward the 10,000 entries wit
   assert.ok("choices" in draft);
 });
 
-test("a Git source whose refs list as more than a fifth of 100 MB stages its default branch and the branch a long tree link names, under both protocol versions", async (t) => {
+// Intent: docs/importing-skills.md, a long ref list must pass before the pack. This checks ref
+// handling, not whether a busy Windows machine can serve and import the fixture in two minutes.
+test("a Git source whose refs list as more than a fifth of 100 MB stages its default branch and the branch a long tree link names, under both protocol versions", { timeout: 10 * 60_000 }, async (t) => {
   const { dir, env } = workspace();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let staging: ReturnType<typeof stageLocalGithub> | undefined;
+  t.after(async () => {
+    if (staging) {
+      // If the runner times out, let the import stop Git and close the server before removing the repo.
+      t.mock.timers.tick(FETCH_TIMEOUT_MS);
+      await Promise.allSettled([staging]);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const repo = localGithubFixture(dir);
   const head = runGit(repo, ["rev-parse", "HEAD"]);
   // A branch whose commit adds the tdd skill 150 folders down, so a link to it names 155 folders
@@ -1609,18 +1610,36 @@ test("a Git source whose refs list as more than a fifth of 100 MB stages its def
   // at the first commit: Git prints each of them when asked for HEAD or that branch by name. A host
   // speaking version 0 of Git's protocol sends every ref before the pack, in the fetch's own
   // negotiation as well as in each listing: here more than a fifth of the 100 MB.
+  // Fixed-width indices keep these two ranges in Git's byte order. Mark the
+  // file sorted so each upload-pack need not sort all 316,000 refs again.
   const refs = [
     ...Array.from({ length: 300000 }, (_, index) => `${head} refs/heads/n/${String(index).padStart(6, "0")}/HEAD\n`),
     ...Array.from({ length: 16000 }, (_, index) => `${head} refs/heads/topic/${String(index).padStart(5, "0")}/refs/heads/topic/branch-number-15999\n`),
   ].join("");
-  fs.appendFileSync(path.join(repo, ".git", "packed-refs"), refs);
+  const packed = path.join(repo, ".git", "packed-refs");
+  if (!fs.existsSync(packed)) fs.writeFileSync(packed, "# pack-refs with: sorted \n");
+  fs.appendFileSync(packed, refs);
   assert.ok(refs.length > 20 * 1024 * 1024);
   assert.equal(runGit(repo, ["rev-parse", "--verify", "refs/heads/topic/15999/refs/heads/topic/branch-number-15999"]), head);
+  // Pause both the import timer and its elapsed-time checks, but not Git trace polling or the runner.
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   for (const oldProtocol of [true, false]) {
     const what = oldProtocol ? "protocol version 0" : "protocol version 2";
-    // A stage that fails is reported as its message and the Git commands it ran, so the assertions
-    // below tell a refused or stalled fetch from a failed ref lookup.
-    const resolve = (link?: string) => stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol }).then((draft) => "choices" in draft ? draft.version : "no draft", (error: Error) => `${error.message.slice(0, 400)} (Git ran: ${gitTrace(dir).commands.slice(-8).join(" ")})`);
+    const resolve = async (link?: string) => {
+      staging = stageLocalGithub(env, repo, link, {}, [], { sent: 0, oldProtocol });
+      try {
+        const draft = await staging;
+        return "choices" in draft ? draft.version : "no draft";
+      } catch (error) {
+        const commands = fs.existsSync(path.join(dir, "git-trace.txt")) ? gitTrace(dir).commands.slice(-8).join(" ") : "no trace";
+        const failure = `${(error as Error).message.slice(0, 400)} (Git ran: ${commands})`;
+        // After a runner timeout the assertion no longer reports the stopped stage's error.
+        if (t.signal.aborted) t.diagnostic(`${what}, ${link ? "tree link" : "default branch"}: ${failure}`);
+        return failure;
+      } finally {
+        staging = undefined;
+      }
+    };
     assert.equal(await resolve(), head, what);
     assert.equal(await resolve(`https://github.com/example/skills/tree/topic/branch-number-15999/${deep}`), branch, what);
     fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });

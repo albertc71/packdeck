@@ -1,14 +1,18 @@
 import * as React from "react"
+import { AgentContext, harnessIconKeyFromPackId } from "@/components/harness-icons"
+import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { frontMatter, report, request, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, frontMatter, grokOnly, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
+import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
+import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
-export type Compose = "build-skill" | "build-plugin" | "review" | "mix"
+export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
 // Whether a part of the app is switched on in Plugins.
 export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name: string) => !data?.pluginsOff?.includes(`view:${name}`)
@@ -35,7 +39,6 @@ export type State = {
   target: string
   search: string
   filter: Filter
-  installedSearch: string
   installedHarness: string
   installedStatus: InstalledStatusFilter
   skillsSource: SkillsSourceFilter
@@ -52,9 +55,10 @@ export type State = {
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
   confirmRestore: boolean
+  focusConnections: boolean
   fingerprints: unknown
   // A draft's files open in the same reader, read from the draft instead of the library.
-  reader: { pack: string; skill: string; relativePath?: string; from: View; key?: string; draft?: string } | null
+  reader: { pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string } | null
   readerError: string
   inspectorTab: InspectorTab
   files: string[]
@@ -68,7 +72,47 @@ export type State = {
   // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
   // null until the engine answers with the link or code.
   signIn: SignIn | null
+  // The Improve or Fork the engine refused with its default name, so the reader can offer another name.
+  copyFailed: { pack: string; skill: string; studioKey?: string; relativePath?: string; mode: "improve" | "fork" } | null
+  // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
+  // finishes meanwhile still lands.
+  organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: TagPick[] } | null
+  organizerSelections: OrganizerSelections
+  ask: AskState
+  // Ask Packdeck: its conversation and request, kept here so closing the dock or leaving AI Studio keeps them, and
+  // whether the dock is open beside the view.
+  plan: PlanState
+  askDock: boolean
+  routeHistory: RouteUse[] | null
 }
+
+export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?: string; suggestions?: Array<{ id: string; name: string; harness: HarnessId; location?: string; decision?: "switch-off" | "keep" | "unconfirmed" }> }
+export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
+type RouteUse = { at: number; route: string }
+type AskSummary = { id: string; title: string; updatedAt: number; messages: number; kind?: "plan" }
+export type AskRequest = { sha256: string; bytes: number; history: number; dropped: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
+
+export type ChangeOperation =
+  | { op: "add"; id: string; draft?: string; manifest?: { name: string } }
+  | { op: "remove"; id: string }
+  | { op: "switch"; id: string; enabled: boolean }
+  | { op: "set"; id: string; key: string; value: string | null }
+  | { op: "add-member"; profile: string; pack: string; skill?: string; relativePath?: string }
+  | { op: "remove-member"; profile: string; pack: string; skill?: string }
+export type ChangeSet = { title?: string; operations: ChangeOperation[] }
+// What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
+export type Checked = { ok: boolean; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+export type PlanRecord = {
+  set: ChangeSet
+  checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }
+  decision?: "applied" | "discarded" | "undone" | "unconfirmed"
+  history?: string
+}
+export type PlanMessage = { role: "you" | "ai"; at: number; text: string; route?: string; reply?: string; plan?: PlanRecord }
+export type PlanConversation = { id: string; title: string; leftOut?: number; kind?: "plan"; messages: PlanMessage[] }
+export type PlanRequest = { sha256: string; bytes: number; history: number; dropped: number; plugins: number; leftOut: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string } }
+type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
@@ -81,25 +125,29 @@ export type SignIn = {
 const initial: State = {
   data: null, view: "profiles", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
   selected: "", pack: "", target: "", search: "", filter: "all",
-  installedSearch: "", installedHarness: "all", installedStatus: "all",
+  installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false,
+  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
-  routes: null, routesError: "", sending: {}, signIn: null,
+  routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
+  ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
+  plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
 
-type DescriptionRequest = { pack: string; skill: string; relativePath?: string }
+type DescriptionRequest = { pack: string; studioKey?: string; skill: string; relativePath?: string }
 
 // Installed skills can share a name within a pack. Keep the cache and listeners scoped to the file.
-function descriptionKey({ pack, skill, relativePath }: DescriptionRequest) {
-  return JSON.stringify([pack, skill, relativePath])
+function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionRequest) {
+  return JSON.stringify([pack, skill, relativePath, studioKey])
 }
 
 function usePanelState() {
   const [state, setState] = React.useState(initial)
+  // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
+  const installedSearch = React.useRef("")
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
@@ -133,13 +181,13 @@ function usePanelState() {
     if (r.reading || busy.current) return
     while (r.next < r.wanted.length && descriptions.current.has(descriptionKey(r.wanted[r.next]))) r.next++
     if (r.next === r.wanted.length) return
-    const { pack, skill, relativePath } = r.wanted[r.next++], at = r.generation
+    const { pack, skill, relativePath, studioKey } = r.wanted[r.next++], at = r.generation
     r.reading = true
     let description = ""
-    try { description = frontMatter((await request("packdeck.read", { pack, skill, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
+    try { description = frontMatter((await request("packdeck.read", { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), file: "SKILL.md" }))?.text ?? "").description } catch {}
     // A read started before descriptions were last forgotten is stale, so its skill stays unread and is read afresh.
     if (at === r.generation) {
-      const id = descriptionKey({ pack, skill, relativePath })
+      const id = descriptionKey({ pack, skill, relativePath, studioKey })
       descriptions.current.set(id, description)
       const group = listeners.current.get(id)
       if (group) flushSync(() => group.forEach((listener) => listener()))
@@ -157,28 +205,47 @@ function usePanelState() {
   const forgetDescriptions = React.useCallback(() => {
     descriptions.current.clear()
     const next = ++reader.current.generation
-    flushSync(() => setGeneration(next))
+    flushSync(() => {
+      setGeneration(next)
+      for (const group of listeners.current.values()) group.forEach((listener) => listener())
+    })
   }, [])
 
   // A button that a request disables loses keyboard focus; once the request ends, focus goes back to it, or to the
   // control that replaced it (the same data-focus-key).
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
-  const run = React.useCallback(async (action: () => unknown) => {
+  const readerTrigger = React.useRef<typeof focus.current>(null)
+  const run = React.useCallback(async (action: () => unknown, reading?: Partial<State>) => {
     if (busy.current) return
     busy.current = true
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    set({ busy: true, error: "", notice: "" })
+    set({ ...reading, busy: true, error: "", notice: "" })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false }
+    let published = false
     try {
-      const result = report(await action())
-      done.notice = result.notice
-      if (result.reload.length) done.reload = result.reload
+      const value = await action()
+      if (reading) {
+        // Show the file immediately, but keep switches locked until we pick up changes made outside the panel.
+        set({ text: typeof value === "string" ? value : "" })
+        published = true
+      } else {
+        const result = report(value, state.data?.agents)
+        done.notice = result.notice
+        if (result.reload.length) done.reload = result.reload
+      }
       done.data = await request("packdeck.snapshot")
+      const selected = ({ id }: { id: string }) => id === state.installedHarness
+      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
+      if (reading && !published) {
+        done.readerError = done.error
+        done.text = ""
+      }
     } finally {
       // What an interrupted plugin write's recovery left alone shows beside the answer of the action that ran it.
       const said = window.packdeckNotes?.() ?? []
@@ -187,7 +254,7 @@ function usePanelState() {
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
     }
-  }, [set])
+  }, [set, state.data, state.installedHarness])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -201,9 +268,16 @@ function usePanelState() {
   // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
   // tries again.
+  const historyRead = React.useRef(0)
+  const refreshSendHistory = React.useCallback(async () => {
+    const read = ++historyRead.current
+    const routeHistory = await request("packdeck.routes.recent").catch(() => [])
+    if (read === historyRead.current) set({ routeHistory: Array.isArray(routeHistory) ? routeHistory : [] })
+  }, [set])
   const routesCheck = React.useRef<Promise<void> | null>(null)
   const loadRoutes = React.useCallback((again = false) => {
     if (routesCheck.current && !again) return routesCheck.current
+    void refreshSendHistory()
     const check: Promise<void> = request("packdeck.routes").then(
       (routes) => { if (routesCheck.current === check) set({ routes, routesError: "" }) },
       (error) => {
@@ -216,7 +290,7 @@ function usePanelState() {
     // Settings asks again from its opening effect, where set and its flushSync may not run, so the clear uses keep.
     if (again) keep({ routes: null, routesError: "" })
     return check
-  }, [set, keep])
+  }, [set, keep, refreshSendHistory])
   // A route switched on or off changes what the cached check says, so it is asked again.
   const routesOff = (state.data?.pluginsOff ?? []).filter((id) => id.startsWith("route:")).join(" ")
   const routesFor = React.useRef(routesOff)
@@ -230,9 +304,43 @@ function usePanelState() {
   // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
   const signInCancelled = React.useRef(new Set<string>())
   const sendCount = React.useRef(0)
+  const updateAsk = React.useCallback((patch: Partial<AskState>) => set((s) => ({ ask: { ...s.ask, ...patch } })), [set])
+  // Ask and Ask Packdeck share the private conversations; each lists only its own.
+  const refreshAsk = React.useCallback(async () => {
+    try { updateAsk({ list: (await request("packdeck.ask.list") as AskSummary[]).filter((item) => item.kind !== "plan"), refused: "" }) }
+    catch (error) { updateAsk({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
+  }, [updateAsk])
+  const updatePlan = React.useCallback((patch: Partial<PlanState>) => set((s) => ({ plan: { ...s.plan, ...patch } })), [set])
+  const refreshPlan = React.useCallback(async () => {
+    try { updatePlan({ list: (await request("packdeck.ask.list") as AskSummary[]).filter((item) => item.kind === "plan"), refused: "" }) }
+    catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
+  }, [updatePlan])
 
+  const beginSend = (id: string, route: SendRoute) => {
+    const send = `send-${Date.now()}-${++sendCount.current}`
+    const startedAt = Date.now()
+    set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt, cancelling: false, stage: null } } }))
+    const poll = setInterval(() => {
+      request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
+    }, 400)
+    const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
+    return { send, stopPolling }
+  }
+
+  const recentRoutes = [...new Set([...(state.routeHistory ?? []), ...state.drafts.flatMap((d) => d.routeUses ?? (d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }])),
+    ...(state.ask.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : []),
+    ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
+    .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
-  const packs = state.data?.packs ?? []
+  const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
+  // Rows take the labels as a property, so they keep one identity until an agent's name changes.
+  const named = JSON.stringify(agents.map((agent) => [agent.id, agent.short]))
+  const labels = React.useMemo<Record<string, string>>(() => Object.fromEntries([...HARNESSES.map((agent) => [agent.id, agent.short]), ...JSON.parse(named)]), [named])
+  const packs = React.useMemo(() => (state.data?.packs ?? []).map((pack) => {
+    const id = harnessIconKeyFromPackId(pack.id, agents)
+    const agent = id && agents.find((agent) => agent.id === id)
+    return id ? { ...pack, sourceHarness: id, agent: agent || undefined } : pack
+  }), [state.data, agents])
   const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
   const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
   const packFor = (id: string) => packMap.get(id)
@@ -240,12 +348,19 @@ function usePanelState() {
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
-  const enabled = React.useMemo(() => indexSkillSwitches(state.data), [state.data])
+  const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
+  const getCatalog = React.useMemo(() => {
+    let catalog: CatalogSkill[] | undefined
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels)
+  }, [packs, installed, enabled, tags, labels])
   const clashes = state.data?.clashes ?? []
 
+  const read = (start: Partial<State>, load: () => Promise<string | undefined>) =>
+    void run(load, { ...start, text: null, readerError: "" })
+
   const actions = {
-    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false }),
+    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false, focusConnections: false }),
     toggleProfile: (name: string, nextEnabled: boolean) => void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled })),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
@@ -258,7 +373,7 @@ function usePanelState() {
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
       void run(() => request("packdeck.tags.batch", { keys, ...ops })),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
-      if (pack === "installed:grok") {
+      if (grokOnly(packFor(pack))) {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name
         void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))
@@ -299,20 +414,18 @@ function usePanelState() {
     }),
     readFile: (file: string) => {
       const r = state.reader!
-      set({ file, text: null, readerError: "" })
-      void run(async () => {
-        try {
-          const result = r.draft
-            ? await request("packdeck.draft.read", { id: r.draft, file })
-            : await request("packdeck.read", { pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
-          set({ text: result.text ?? "", readerError: "" })
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      read({ file }, async () => {
+        const result = r.draft
+          ? await request("packdeck.draft.read", { id: r.draft, file })
+          : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+        return result.text
       })
     },
-    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string) => {
+    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
+      if (busy.current) return
+      const trigger = document.activeElement
+      readerTrigger.current = skillKey && trigger && trigger.closest("[data-skill-key]")?.getAttribute("data-skill-key") === skillKey
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
       const resolvedRel = relativePath
         ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
         ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
@@ -320,67 +433,141 @@ function usePanelState() {
         set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to open a skill" })
         return
       }
-      set((s) => ({
-        reader: { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), ...(skillKey ? { key: skillKey } : {}), from: s.view },
-        readerError: "",
-        inspectorTab: tab,
-        files: [],
-        file: "",
-        text: null,
-      }))
-      void run(async () => {
-        try {
-          const result = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}) })
-          const files: string[] = result.files
-          const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-          set({ files, file })
-          if (file) {
-            const content = await request("packdeck.read", { pack, skill, ...(resolvedRel ? { relativePath: resolvedRel } : {}), file })
-            set({ text: content.text ?? "", readerError: "" })
-          } else {
-            set({ text: "", readerError: "" })
-          }
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      const source = { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) }
+      read({
+        reader: { ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
+        inspectorTab: tab, files: [], file: "",
+      }, async () => {
+        const { files } = await request("packdeck.read", source) as { files: string[] }
+        const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
+        set({ files, file })
+        return file ? (await request("packdeck.read", { ...source, file })).text : ""
       })
     },
     openDraftFiles: (id: string, title: string) => {
-      set((s) => ({ reader: { pack: "", skill: title, draft: id, from: s.view }, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null }))
-      void run(async () => {
-        try {
-          const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
-          const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
-          set({ files, file })
-          set({ text: file ? (await request("packdeck.draft.read", { id, file })).text ?? "" : "", readerError: "" })
-        } catch (error) {
-          set({ text: "", readerError: (error as Error)?.message || String(error) })
-          throw error
-        }
+      read({
+        reader: { pack: "", skill: title, draft: id, from: state.view },
+        inspectorTab: "rendered", files: [], file: "",
+      }, async () => {
+        const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
+        const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
+        set({ files, file })
+        return file ? (await request("packdeck.draft.read", { id, file })).text : ""
       })
     },
-    closeReader: () => set({ reader: null }),
+    closeReader: () => {
+      // A close during a read disables the trigger until run settles. Use the same restoration path as a switch.
+      if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
+      readerTrigger.current = null
+      set({ reader: null })
+    },
     // AI Studio opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
     loadRoutes,
+    updateAsk,
+    refreshAsk,
+    refreshSendHistory,
+    updatePlan,
+    refreshPlan,
+    // Ctrl+J and the top bar's button: the dock beside the view, or AI Studio's Ask Packdeck thread, as Settings chose.
+    toggleAskPackdeck: () => {
+      if (!viewOn(state.data, "ask-packdeck")) {
+        set({ notice: "Ask Packdeck is switched off in Plugins; switch view:ask-packdeck on to use it" })
+        return
+      }
+      if (state.data?.askPanel === "studio") {
+        if (!viewOn(state.data, "studio")) {
+          set({ notice: "AI Studio is switched off in Plugins; switch view:studio on, or dock Ask Packdeck in Settings" })
+          return
+        }
+        set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", confirmRestore: false, askDock: false })
+        return
+      }
+      set((s) => ({ askDock: !s.askDock }))
+    },
+    keepPlan: async (current: PlanConversation) => {
+      updatePlan({ current, shown: null, text: "", pasted: "" })
+      await refreshPlan()
+    },
+    sendPlan: async (route: SendRoute) => {
+      const { current, shown, text } = state.plan
+      if (!shown || state.sending.plan) return
+      const { send, stopPolling } = beginSend("plan", route)
+      const done: Partial<State> = {}
+      let conversation: PlanConversation | undefined
+      let stale = false
+      try {
+        const result = await request("packdeck.plan.send", { agent: route.agent, conversation: current?.id ?? null, text, request: shown.sha256, send })
+        if (result.status === "stale-preview") {
+          stale = true
+          done.error = result.message
+        } else {
+          conversation = result.conversation
+          done.notice = `Sent to ${route.label}. The answer was kept in this conversation; nothing changes until you press Apply.`
+        }
+      } catch (error) {
+        const message = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
+        else done.error = message
+      } finally {
+        stopPolling()
+        set((s) => {
+          const { plan: _, ...rest } = s.sending
+          const kept = conversation ? { plan: { ...s.plan, current: conversation, shown: null, text: "", pasted: "" } }
+            : stale && s.plan.shown === shown ? { plan: { ...s.plan, shown: null, pasted: "" } } : {}
+          return { ...done, ...kept, sending: rest }
+        })
+      }
+      if (conversation) { await refreshPlan(); await refreshSendHistory() }
+    },
+    keepAsk: async (current: AskConversation) => {
+      updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
+      await refreshAsk()
+    },
+    sendAsk: async (route: SendRoute) => {
+      const { current, shown, text, library, attachment } = state.ask
+      if (!shown || state.sending.ask) return
+      const { send, stopPolling } = beginSend("ask", route)
+      const done: Partial<State> = {}
+      let conversation: AskConversation | undefined
+      let stale = false
+      try {
+        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, attachment: attachment || undefined, request: shown.sha256, send })
+        if (result.status === "stale-preview") {
+          stale = true
+          done.error = result.message
+        } else {
+          conversation = result.conversation
+          done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
+        }
+      } catch (error) {
+        const message = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
+        else done.error = message
+      } finally {
+        stopPolling()
+        set((s) => {
+          const { ask: _, ...rest } = s.sending
+          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" } }
+            : stale && s.ask.shown === shown ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
+          return { ...done, ...kept, sending: rest }
+        })
+      }
+      if (conversation) { await refreshAsk(); await refreshSendHistory() }
+    },
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
-    send: async (id: string, message: { sha256: string; ask?: { text?: string; fix?: boolean; review?: string } }, route: SendRoute) => {
-      const send = `send-${Date.now()}-${++sendCount.current}`
-      set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt: Date.now(), cancelling: false, stage: null } } }))
-      // The engine reports how far the Send has got; the row shows it while the Send runs.
-      const poll = setInterval(() => {
-        request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
-      }, 400)
+    // With code, a route plugin chose the backend and model; the engine takes its destination in place of the agent.
+    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
+      const { send, stopPolling } = beginSend(id, route)
       const done: Partial<State> = {}
       let checked = false
       try {
-        const { text, fix, review } = message.ask ?? {}
-        await request("packdeck.send", { id, agent: route.agent, request: message.sha256, ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(review ? { review } : {}), send })
+        const { text, fix, revise, review } = message.ask ?? {}
+        await request("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
         done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
         checked = true
       } catch (error) {
@@ -390,13 +577,47 @@ function usePanelState() {
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
       } finally {
-        clearInterval(poll)
-        cancelled.current.delete(send)
+        stopPolling()
         try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
         set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
       }
       return checked
     },
+    // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
+    // the checked reply, or null when the Send failed or was cancelled.
+    sendOrganizer: async (sha256: string, snapshot: string, page: number, route: SendRoute) => {
+      if (state.sending.organizer) return null
+      const { send, stopPolling } = beginSend("organizer", route)
+      const done: Partial<State> = {}
+      let result: { reply: OrganizerReply; warning?: string } | null = null
+      let stale = false
+      try {
+        result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
+        done.notice = [`Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`, result?.warning].filter(Boolean).join(" ")
+      } catch (error) {
+        const text = (error as Error)?.message || String(error)
+        if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
+        else done.error = text
+        stale = /library changed/.test(text)
+      } finally {
+        stopPolling()
+        // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
+        // still shows its reply when the person comes back.
+        set((s) => finishOrganizerSend(s, { send, sha256, snapshot, page }, done, result?.reply ?? null, stale))
+      }
+      if (result) await refreshSendHistory()
+      return result
+    },
+    // Improve and Fork copy a skill into a new thread; the original is never written.
+    improve: (pack: string, skill: string, relativePath: string | undefined, mode: "improve" | "fork", name?: string, studioKey?: string) => void run(async () => {
+      try {
+        const draft = await request("packdeck.draft.improve", { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode, ...(name ? { name } : {}) })
+        set({ view: "studio", thread: draft.id, reader: null, copyFailed: null })
+      } catch (error) {
+        set({ copyFailed: { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode } })
+        throw error
+      }
+    }),
     cancelSend: (id: string) => {
       const sending = state.sending[id]
       if (!sending) return
@@ -455,19 +676,30 @@ function usePanelState() {
     restore: () => void run(() => request("packdeck.restore")),
   }
 
+  // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
+  const latestActions = React.useRef(actions)
+  React.useLayoutEffect(() => { latestActions.current = actions })
+  const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
-    state, set, keep, run, actions, wantMany, forgetDescriptions, generation, descriptions: descriptions.current, subscribeDescriptions,
-    profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes,
+    state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
+    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 
 export type Panel = ReturnType<typeof usePanelState>
 const PanelContext = React.createContext<Panel | null>(null)
+const DescriptionContext = React.createContext<Panel["descriptionStore"] | null>(null)
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
   React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
-  return <PanelContext.Provider value={panel}>{children}</PanelContext.Provider>
+  return (
+    <PanelContext.Provider value={panel}>
+      <AgentContext.Provider value={panel.agents}>
+        <DescriptionContext.Provider value={panel.descriptionStore}>{children}</DescriptionContext.Provider>
+      </AgentContext.Provider>
+    </PanelContext.Provider>
+  )
 }
 // A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
 // hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing
@@ -480,9 +712,9 @@ export function useKeepShown(field: "pack" | "selected", shown: string | undefin
 }
 
 // The description a Library row shows for a skill, once its read has answered.
-export function useDescription(pack: string, skill: string, relativePath?: string): string | undefined {
-  const { descriptions, subscribeDescriptions } = usePanel()
-  const id = descriptionKey({ pack, skill, relativePath })
+export function useDescription(pack: string, skill: string, relativePath?: string, studioKey?: string): string | undefined {
+  const { descriptions, subscribeDescriptions } = React.useContext(DescriptionContext)!
+  const id = descriptionKey({ pack, skill, relativePath, studioKey })
   const subscribe = React.useCallback((listener: () => void) => subscribeDescriptions(id, listener), [subscribeDescriptions, id])
   return React.useSyncExternalStore(subscribe, () => descriptions.get(id))
 }

@@ -40,7 +40,9 @@ def command(work, node, kind, mode):
     for directory in Path('/usr/lib').iterdir():
         if any(x in directory.name.lower() for x in ('claude', 'codex', 'grok', 'antigravity', 'node_modules')) and directory.is_dir():
             args.extend(['--tmpfs', str(directory)])
-    for tool in TOOLS:
+    # The private Xvfb launcher mounts its own /tmp; the desktop stall check reads socket peers with ss.
+    desktop_tools = [] if mode in ('cli', 'guards') else ['mount', 'ss']
+    for tool in TOOLS + desktop_tools:
         source = Path('/usr/bin') / tool
         if source.is_file():
             args.extend(['--ro-bind', str(source.resolve()), str(source)])

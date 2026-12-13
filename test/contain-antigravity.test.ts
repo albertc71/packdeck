@@ -13,6 +13,7 @@ import { loadState, saveState } from "../src/store.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { ANTIGRAVITY_SENDS } from "../src/antigravity.ts";
 import { compatibilityFor, PACKDECK_WRITES } from "../src/compatibility.ts";
+import { useStandInPath, watcherTools } from "./agent-env.ts";
 
 test("every formerly admitted purpose excludes Antigravity and backend refuses before lookup", () => {
   let lookups = 0;
@@ -75,9 +76,9 @@ test("stale desktop route data never offers Antigravity or substitutes it as the
   const stale = { agent: "antigravity", route: "antigravity", label: "Antigravity", state: "ready", model: null };
   const codex = { agent: "codex", route: "codex", label: "Codex", state: "ready", model: "gpt-6.1-terra" };
   const request = { ask: {}, sendable: ["antigravity", "codex"] };
-  assert.deepEqual(sendRoutes(request, [stale], "antigravity"), []);
-  assert.deepEqual(sendRoutes(request, [stale, codex], "antigravity"), [codex]);
-  assert.deepEqual(sendMenu(request, [stale, codex], "antigravity").map(({ route }) => route), ["codex"]);
+  assert.deepEqual(sendRoutes(request, [stale], ["antigravity"]), []);
+  assert.deepEqual(sendRoutes(request, [stale, codex], ["antigravity"]), [codex]);
+  assert.deepEqual(sendMenu(request, [stale, codex], ["antigravity"]).map(({ route }) => route), ["codex"]);
   assert.equal(routeLabel("antigravity"), "Antigravity");
 });
 
@@ -87,14 +88,12 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   const homes = defaultHomes(root);
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
-  const agyLog = path.join(root, "agy.log");
-  const claudeLog = path.join(root, "claude.log");
-  fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho called >> '${agyLog}'\n`, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\necho "$*" >> '${claudeLog}'\n`, { mode: 0o755 });
-  const originalPath = process.env.PATH;
-  process.env.PATH = `${bin}${path.delimiter}${originalPath ?? ""}`;
-  t.after(() => { if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath; });
-  const env = { ...process.env, HOME: root };
+  for (const agent of ["agy", "claude", "codex"]) {
+    fs.writeFileSync(path.join(bin, agent), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$0.log"\n', { mode: 0o755 });
+  }
+  // A profile can register with Codex even when this test only cares about Antigravity.
+  useStandInPath(t, bin, "node", "sh", ...watcherTools);
+  const env = { HOME: root, PATH: bin };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: commandRunner(env, homes) });
   engine.add(fileURLToPath(new URL("./fixtures/toolkit/", import.meta.url)));
   engine.createProfile("Work");
@@ -114,8 +113,9 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   assert.ok(effects.some((line) => line.includes("may still run hooks or tool servers")));
   assert.ok(notices.some((line) => line.includes(existing)));
   assert.equal(fs.readFileSync(hook, "utf8"), originalHook);
-  assert.equal(fs.existsSync(agyLog), false);
-  assert.match(fs.readFileSync(claudeLog, "utf8"), /plugin/);
+  assert.equal(fs.existsSync(path.join(bin, "agy.log")), false);
+  assert.match(fs.readFileSync(path.join(bin, "claude.log"), "utf8"), /plugin/);
+  assert.match(fs.readFileSync(path.join(bin, "codex.log"), "utf8"), /plugin add pd-work@packdeck/);
 });
 
 test("Restore preserves a historically owned copy and its record without starting agy", (t) => {
