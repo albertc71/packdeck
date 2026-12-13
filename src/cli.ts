@@ -17,7 +17,7 @@ const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
-  if (command === "send" && flag(rest, "--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
+  if (command === "send" && options(rest, "send").get("--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
@@ -37,8 +37,26 @@ async function main(): Promise<void> {
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
-    const imported = await engine.stageImport(required(rest[1], "import needs a public https link or owner/repo"), (id) => console.error(`draft ${id} is running`), flag(rest, "--entry"));
-    emit(imported);
+    const link = required(rest[1], "import needs a public https link or owner/repo");
+    const running = (id: string) => console.error(`draft ${id} is running`);
+    const given = options(rest, "import");
+    if (!given.has("--source")) {
+      if (given.has("--destination")) throw new PackdeckError("--destination goes with --source");
+      emit(await engine.stageImport(link, running, given.get("--entry")));
+      return;
+    }
+    const parser = required(given.get("--source"), "--source needs a code:name");
+    const destination = given.get("--destination");
+    if (destination === undefined) {
+      // Shown first; nothing is fetched until the same link is given again with this destination.
+      const choice = await engine.sourceChoice(link, parser);
+      emit(choice);
+      console.error(`Nothing was fetched. To fetch ${choice.source}: packdeck stage import <link> --source ${parser} --destination ${choice.destination}`);
+      return;
+    }
+    const controller = new AbortController();
+    process.once("SIGINT", () => controller.abort());
+    emit(await engine.stageImport(link, running, given.get("--entry"), { parser, destination, signal: controller.signal }));
     return;
   }
   if (command === "stage" && rest[0] === "folder") {
@@ -60,8 +78,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "request") {
     const id = required(rest[0], "request needs a draft id");
-    const { text, fix, review } = requestOptions(rest);
+    const given = options(rest, "request");
+    const { text, fix, review } = requestOptions(given);
     const request = engine.draftRequest(id, text, { fix, review });
+    const route = given.has("--route") ? required(given.get("--route"), "--route needs a code:name") : undefined;
+    const chosen = route === undefined ? undefined : await engine.routeChoice(id, { route, text, fix, review });
+    if (chosen && chosen.request !== (request as { sha256?: string }).sha256) throw new PackdeckError("the request changed while the route chose; run packdeck request again");
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
       const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
@@ -69,11 +91,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
-      console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${review ? ` --review ${review}` : fix ? " --fix" : ""}`);
+      const options = review ? ` --review ${review}` : fix ? " --fix" : "";
+      if (chosen) console.error(`${chosen.plugin.id} v${chosen.plugin.version} (sha256 ${chosen.plugin.sha256}) chose ${chosen.backend} with model ${chosen.model}.\nSend it: packdeck send ${id} --route ${route} --request ${sha256} --destination ${chosen.destination}${options}`);
+      else console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${options}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
-    emit(request);
+    emit(chosen ? { ...(request as object), route: chosen } : request);
     return;
   }
   if (command === "validate") {
@@ -177,14 +201,17 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "send") {
     const id = required(rest[0], "send needs a draft id");
+    const given = options(rest, "send");
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
     emit(await engine.send(id, {
-      agent: required(flag(rest, "--agent"), "send needs --agent codex, grok or claude"),
-      sha256: required(flag(rest, "--request"), "send needs --request with the sha256 that packdeck request showed"),
+      ...(given.has("--route")
+        ? { route: required(given.get("--route"), "--route needs a code:name"), destination: required(given.get("--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: given.get("--agent") }
+        : { agent: required(given.get("--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: given.get("--destination") }),
+      sha256: required(given.get("--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
-      ...requestOptions(rest),
-      model: flag(rest, "--model"),
+      ...requestOptions(given),
+      model: given.get("--model"),
       signal: controller.signal,
       // A build reply this command validates counts as an agent's, as validate's does.
       made: { agent: true },
@@ -385,14 +412,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const kind = flag(rest, "--kind");
       const records = engine.plugins.list().filter((item) => kind === undefined || item.kind === kind);
       const views: object[] = [];
-      if (kind === undefined || kind === "view") {
-        try {
-          for (const view of codeViews(homesFromEnv(process.env).packdeck).list()) {
-            views.push({ ...view, kind: "view", name: view.id, locked: false, settings: {} });
-          }
-        } catch (error) {
-          views.push({ kind: "view", name: "Local code views", enabled: false, locked: true, error: (error as Error).message });
+      try {
+        for (const plugin of codeViews(homesFromEnv(process.env).packdeck).list()) {
+          const point = "point" in plugin ? plugin.point : "view";
+          // A harness switch plugin stays with the views it is reviewed beside.
+          const listed = point === "source" ? "link-source" : point === "harness" ? "view" : point;
+          if (kind === undefined || kind === listed) views.push({ ...plugin, kind: listed, name: plugin.id, locked: false, settings: {} });
         }
+      } catch (error) {
+        if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
       return;
@@ -405,9 +433,11 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "check" || action === "apply") {
       const file = required(rest[1], `plugins ${action} needs a change set file`);
-      const set = readChangeSetFile(file);
+      const digest = flag(rest, "--digest");
+      if (action === "apply" && rest.includes("--digest") && !digest?.trim()) throw new PackdeckError("--digest needs a review digest");
+      const set = await engine.plugins.prepare(readChangeSetFile(file));
       if (action === "apply") {
-        const applied = engine.plugins.apply(set);
+        const applied = engine.plugins.apply(set, digest);
         emit(applied);
         printReport(applied);
         return;
@@ -560,10 +590,39 @@ function flag(argv: string[], name: string): string | undefined {
   return index >= 0 ? argv[index + 1] : undefined;
 }
 
-function requestOptions(argv: string[]): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
-  const review = flag(argv, "--review");
-  if (argv.includes("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
-  return { text: flag(argv, "--text"), fix: argv.includes("--fix"), review: review as "security" | "compatibility" | undefined };
+function requestOptions(given: Map<string, string | undefined>): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
+  const review = given.get("--review");
+  if (given.has("--review") && review !== "security" && review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
+  return { text: given.get("--text"), fix: given.has("--fix"), review: review as "security" | "compatibility" | undefined };
+}
+
+// The options that take the argument after them, for each command that reads them by position.
+const VALUED = {
+  import: ["--destination", "--entry", "--source"],
+  request: ["--review", "--route", "--text"],
+  send: ["--agent", "--destination", "--model", "--request", "--review", "--route", "--text"],
+};
+
+// --text is free words, so what follows it stays text even when it looks like an option. Any other option followed
+// by one of its command's options has no value: taking that one would pass over a --source or --route. A code
+// plugin's option written --source=code:name would be passed over too, and the link fetched without the parser.
+function options(argv: string[], command: keyof typeof VALUED): Map<string, string | undefined> {
+  const valued = VALUED[command];
+  const given = new Map<string, string | undefined>();
+  // The option a word spells, alone or with its value attached.
+  const spelled = (word: string) => /^(--(?:source|destination|route))=/.exec(word)?.[1] ?? word;
+  for (let index = 0; index < argv.length; index += 1) {
+    const name = argv[index];
+    if (spelled(name) !== name && valued.includes(spelled(name))) throw new PackdeckError(`${spelled(name)} takes its value as the next argument, after a space`);
+    let value: string | undefined;
+    if (valued.includes(name)) {
+      value = argv[++index];
+      if (name !== "--text" && value !== undefined && valued.includes(spelled(value))) throw new PackdeckError(`${name} needs a value`);
+    }
+    // The first of a repeated option counts, as for every other command.
+    if (!given.has(name)) given.set(name, value);
+  }
+  return given;
 }
 
 function flags(argv: string[], name: string): string[] {

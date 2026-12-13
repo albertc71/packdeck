@@ -241,7 +241,7 @@ export function readFrontMatter(text: string): FrontMatter {
   return { present: true, fields, malformed };
 }
 
-export function frontMatterText(text: string, key: string): string | null {
-  const field = readFrontMatter(text).fields.get(key);
+export function frontMatterText(source: string | FrontMatter, key: string): string | null {
+  const field = (typeof source === "string" ? readFrontMatter(source) : source).fields.get(key);
   return field?.text && !field.malformed && !field.repeated && field.value.trim() ? field.value.trim() : null;
 }

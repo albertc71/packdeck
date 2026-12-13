@@ -4,25 +4,32 @@
 import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
-import { ChevronDownIcon, CopyIcon, FileIcon, LinkIcon, PlusIcon, SendIcon, ShuffleIcon, SparklesIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, FileIcon, LinkIcon, MessageSquareIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ButtonGroup } from "@/components/ui/button-group"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
+import { RouteChoicePanel, SourceChoicePanel, useCodePlugins, type RouteChoice, type SourceChoice } from "./code-choices"
 import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
-import { usePanel, type Compose, type Sending, viewOn } from "./panel-state"
+import { usePanel, type Compose, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
-import { routeLabel, sendMenu, sendRoutes, type MenuRoute, type SendRoute } from "./send-rule"
+import { routeLabel, type SendRoute } from "./send-rule"
+import { DiffCard } from "./improve-diff"
+import { Ask } from "./ask"
+import { AskPackdeck } from "./ask-packdeck"
+import { Organizer } from "./organizer"
+import { SendControls } from "./send-controls"
+import { SendProgress } from "./send-progress"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
+import { HARNESSES } from "../../../src/harness-registry"
 
-export const AGENT_CHOICES = [["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["grok", "Grok Build"]] as const
+export const AGENT_CHOICES = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => [agent.id, agent.display] as const)
 const KIND_LABEL: Record<DraftSummary["kind"], string> = { build: "Build", import: "Review", mix: "Mix" }
 const STATUS_LABEL: Record<DraftSummary["status"], string> = {
   staging: "Staging", cancelling: "Cancelling", failed: "Failed", waiting: "Waiting for reply", ready: "Ready to save",
@@ -33,12 +40,15 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
   ["build-plugin", "Build plugin", SparklesIcon],
   ["review", "Review link or folder", LinkIcon],
   ["mix", "Mix profile", ShuffleIcon],
+  ["organize", "Organize library", TagIcon],
+  ["ask", "Ask", SparklesIcon],
+  ["plan", "Ask Packdeck", MessageSquareIcon],
 ]
 // A path on this computer is staged as a folder; anything else is a link the engine fetches. A path relative to the
 // current folder is not one: the engine's process has no folder the person chose.
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
-type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; revision?: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
   // What the request was rendered from and the agents a Send may take it to; a request kept before Send has neither.
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
@@ -102,7 +112,9 @@ export function Studio() {
 function Composer() {
   const { state, set, run, profiles } = usePanel()
   const mixOn = viewOn(state.data, "mix-with-ai")
-  const busy = state.busy, mode = state.compose === "mix" && !mixOn ? "build-skill" : state.compose
+  // Ask Packdeck is a thread here only when Settings chose AI Studio for it; otherwise it docks beside every view.
+  const planOn = state.data?.askPanel === "studio" && viewOn(state.data, "ask-packdeck")
+  const busy = state.busy, mode = (state.compose === "mix" && !mixOn) || (state.compose === "plan" && !planOn) ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
   const choices = AGENT_CHOICES.filter(([id]) => !state.data?.pluginsOff?.includes(`agent:${id}`))
   const [excluded, setExcluded] = React.useState<string[]>([])
@@ -112,8 +124,16 @@ function Composer() {
   const [mixFrom, setMixFrom] = React.useState<string[]>([])
   const [catalog, setCatalog] = React.useState<{ source: string; entries: Array<{ name: string; description: string; stageable: boolean; refused: string | null }> } | null>(null)
 
-  const stageLink = (link: string, entry?: string) => void run(async () => {
-    const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}) })
+  const parsers = useCodePlugins("source", mode === "review")
+  const [parser, setParser] = React.useState("")
+  const [chosen, setChosen] = React.useState<{ link: string; choice: SourceChoice } | null>(null)
+  // A chosen parser stays chosen when its approval or the list goes: the link never falls back to Packdeck by itself.
+  const unavailable = parser !== "" && !parsers.includes(parser)
+  const reading = parser
+  // A choice stands only for the link and parser it was made for.
+  const named = chosen && !unavailable && chosen.link === source.trim() && chosen.choice.plugin.id === reading ? chosen.choice : null
+  const stageLink = (link: string, entry?: string, code?: { parser: string; destination: string }) => void run(async () => {
+    const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}), ...code })
     if (started?.kind === "catalog") { setCatalog(started); return }
     setCatalog(null)
     set({ thread: started.id })
@@ -130,7 +150,10 @@ function Composer() {
     } else if (mode === "review") {
       const link = source.trim()
       if (!link) { set({ error: "Paste a link or a folder path." }); return }
+      if (reading && LOCAL_PATH.test(link)) { set({ error: "A parser reads links only. Choose Packdeck to review a folder." }); return }
+      if (unavailable) { set({ error: `${reading} is not available. Choose how to read the link.` }); return }
       if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) })
+      else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) })
       else stageLink(link)
     } else {
       void run(async () => {
@@ -142,20 +165,41 @@ function Composer() {
     }
   }
   const building = mode === "build-skill" || mode === "build-plugin"
-  return (
-    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
-      <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
-        {COMPOSE.filter(([id]) => id !== "mix" || mixOn).map(([id, label, Icon]) => (
+  const modes = (
+    <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
+        {COMPOSE.filter(([id]) => (id !== "mix" || mixOn) && (id !== "plan" || planOn)).map(([id, label, Icon]) => (
           <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
       </div>
+  )
+  if (mode === "organize" || mode === "ask" || mode === "plan") {
+    return (
+      <div className="flex max-w-[760px] flex-col gap-3.5">
+        {modes}
+        {mode === "ask" ? <Ask /> : mode === "plan" ? <AskPackdeck /> : <Organizer />}
+      </div>
+    )
+  }
+  return (
+    <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
+      {modes}
       {mode === "review" ? (
         <label className="flex flex-col gap-1.5 text-xs font-medium">
           Link or folder
           <Input id="input-source" autoFocus placeholder="GitHub link, archive link or local folder" value={source} disabled={busy} onChange={(e) => setSource(e.target.value)} />
           <span className="font-normal text-muted-foreground">Packdeck downloads linked files or reads a local folder. Review the checks and choose what to save to your library.</span>
+        </label>
+      ) : null}
+      {mode === "review" && (parsers.length || reading) ? (
+        <label className="flex flex-col gap-1.5 text-xs font-medium">
+          Read the link with
+          <NativeSelect size="sm" value={reading} disabled={busy} onChange={(e) => { setParser(e.target.value); setCatalog(null) }}>
+            <NativeSelectOption value="">Packdeck</NativeSelectOption>
+            {parsers.map((id) => <NativeSelectOption key={id} value={id}>{id}</NativeSelectOption>)}
+            {unavailable ? <NativeSelectOption value={reading}>{`${reading} (not available)`}</NativeSelectOption> : null}
+          </NativeSelect>
         </label>
       ) : null}
       {mode === "mix" ? (
@@ -194,8 +238,9 @@ function Composer() {
         </fieldset>
       ) : null}
       <div className="flex gap-2">
-        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy || (building && agents.length === 0)}>{mode === "review" ? "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
+        <Button type="submit" variant="brand" data-focus-key="start-thread" disabled={busy || (building && agents.length === 0)}>{mode === "review" ? reading ? "Show destination" : "Stage for review" : building ? "Make request" : "Stage mix"}</Button>
       </div>
+      {mode === "review" && named ? <SourceChoicePanel choice={named} busy={busy} onFetch={() => { setChosen(null); stageLink(source.trim(), undefined, { parser: named.plugin.id, destination: named.destination }) }} /> : null}
       {catalog ? (
         <Card size="sm" className="gap-2 px-3.5 py-3">
           <Cap>{`This link lists ${count(catalog.entries.length, "entry")}`}</Cap>
@@ -220,6 +265,8 @@ function ThreadView({ id }: { id: string }) {
   const [draft, setDraft] = React.useState<any>(null)
   const [asking, setAsking] = React.useState<string | null>(null)
   const [saved, setSaved] = React.useState<{ id?: string; name?: string } | null>(null)
+  // The preview hash of the comparison on screen; Save of a copy waits for it to match the preview being saved.
+  const [comparedHash, setComparedHash] = React.useState<string | null>(null)
   const waiting = React.useRef(false)
   const open = summary ? OPEN_DRAFT.has(summary.status) : false
 
@@ -255,6 +302,8 @@ function ThreadView({ id }: { id: string }) {
   // The request waiting for a paste: a build's first or a mix's until a reply is checked, else the one asked for.
   const pasteFor = asking ?? (summary.status === "waiting" && lastRequest && summary.kind !== "import" ? lastRequest.kind : null)
   const shown = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
+  const sending = state.sending[id]
+  const progress = sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null
 
   const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
     await request("packdeck.draft.request", { id, ...input })
@@ -290,7 +339,7 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
-      {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking(null)} /> : null}
+      {shown ? <RequestCard id={id} message={shown} progress={progress} onChecked={() => setAsking(null)} /> : progress}
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 
@@ -302,8 +351,11 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
+      {summary.kind === "build" && open && draft?.improvedFrom && preview?.hash ? <DiffCard id={id} hash={preview.hash} onShown={setComparedHash} /> : null}
+
       {(checks || (summary.kind === "mix" && draft)) && open ? (
         <ReviewCard id={id} kind={summary.kind} draft={draft} checks={checks} busy={busy}
+          compared={!draft?.improvedFrom || comparedHash === preview?.hash}
           onFiles={() => actions.openDraftFiles(id, summary.title || KIND_LABEL[summary.kind])}
           onAsk={ask} onSave={save} />
       ) : null}
@@ -331,17 +383,30 @@ function ThreadView({ id }: { id: string }) {
 }
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
-function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
-  const { state, set, run, actions } = usePanel()
-  const [reply, setReply] = React.useState("")
+function RequestCard({ id, message, progress, onChecked }: { id: string; message: RequestMessage; progress: React.ReactNode; onChecked: () => void }) {
+  const { state, set, run, actions, recentRoutes } = usePanel()
+  // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
+  // so a refreshed request never renders, or checks, an earlier reply.
+  const pasteKey = `${message.sha256}:${message.revision ?? ""}`
+  const [pasted, setPasted] = React.useState({ key: pasteKey, text: "" })
+  // Showing a different request discards the stored text, so returning to an earlier one does not revive it.
+  if (pasted.key !== pasteKey) setPasted({ key: pasteKey, text: "" })
+  const reply = pasted.key === pasteKey ? pasted.text : ""
+  const setReply = (text: string) => setPasted({ key: pasteKey, text })
   const sendable = Boolean(message.ask && message.sendable?.length)
   React.useEffect(() => { if (sendable) void actions.loadRoutes() }, [sendable])
-  // A retired last route requires an explicit new choice rather than selecting a replacement.
-  const lastRoute = state.drafts.reduce<DraftSummary | null>((last, d) => (d.sentAt !== null && (last === null || d.sentAt > last.sentAt!) ? d : last), null)?.route
-  const offered = sendRoutes(message, state.routes, lastRoute)
-  const menu = sendMenu(message, state.routes, lastRoute)
   const sending = state.sending[id]
-  const send = (route: SendRoute) => void actions.send(id, message, route).then((checked) => { if (checked) onChecked() })
+  // A code route takes build, fix, review and mix requests, so a revise request offers none.
+  const codeRoutes = useCodePlugins("route", sendable && !message.ask?.revise)
+  const [routeChoice, setRouteChoice] = React.useState<RouteChoice | null>(null)
+  React.useEffect(() => setRouteChoice(null), [message.sha256])
+  const send = (route: SendRoute, code?: { route: string; destination: string }) => void actions.send(id, message, route, code).then((checked) => { if (checked) onChecked() })
+  const chooseRoute = (route: string) => void run(async () => {
+    setRouteChoice(null)
+    const choice: RouteChoice = await request("packdeck.route.choose", { id, route, ...message.ask })
+    if (choice.request !== message.sha256) throw new Error("The request changed since it was shown. Show it again.")
+    setRouteChoice(choice)
+  })
   const copy = async () => {
     try { await navigator.clipboard.writeText(message.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -350,7 +415,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   const check = () => void run(async () => {
     if (!reply.trim()) throw new Error("Paste the AI's reply first.")
     if (review) await request("packdeck.draft.check", { id, review: { kind: message.kind, reply } })
-    else await request("packdeck.draft.validate", { id, reply })
+    else await request("packdeck.draft.validate", { id, reply, revise: message.ask?.revise === true, request: message.sha256, revision: message.revision, text: message.ask?.text })
     setReply("")
     onChecked()
   })
@@ -361,29 +426,18 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
         <Badge variant="secondary" className="font-mono text-[10.5px]">{`${message.prompt.id} v${message.prompt.version}`}</Badge>
         <span className="text-xs text-muted-foreground">{bytes(message.bytes)}</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {sendable && state.routes === null && !state.routesError ? <span role="status" className="text-xs text-muted-foreground">Checking Send routes…</span> : null}
-          {offered.length && !sending ? (
-            <ButtonGroup aria-label="Send">
-              {lastRoute !== "antigravity" ? <Button size="sm" data-focus-key="send" onClick={() => send(offered[0])}><SendIcon data-icon="inline-start" />{`Send to ${offered[0].label}`}</Button> : null}
-              <DropdownMenu>
-                <DropdownMenuTrigger render={<Button size="sm" aria-label={lastRoute === "antigravity" ? "Choose a Send route" : "Other ways to send"} className="px-1.5" />}>{lastRoute === "antigravity" ? "Choose a Send route" : <ChevronDownIcon />}</DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-64">
-                  {menu.map((r) => (
-                    <DropdownMenuItem key={r.agent} disabled={r.status !== "ready"} onClick={() => send(r)} className="flex-col items-start gap-0">
-                      <span>{`Send to ${r.label}`}</span>
-                      <span className="text-xs text-muted-foreground">{menuState(r)}</span>
-                    </DropdownMenuItem>
-                  ))}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => void copy()}><CopyIcon />Copy prompt instead</DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </ButtonGroup>
-          ) : null}
-          <Button variant={offered.length ? "outline" : "default"} size="sm" data-focus-key="copy-prompt" disabled={Boolean(sending)} onClick={() => void copy()}><CopyIcon data-icon="inline-start" />Copy prompt</Button>
+          <SendControls message={message} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
+            sending={Boolean(sending)} disabled={state.busy} onSend={send} onCopy={() => void copy()} codeRoutes={codeRoutes} onChoose={chooseRoute} />
         </div>
       </div>
-      {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null}
+      {routeChoice && !sending ? (
+        <RouteChoicePanel choice={routeChoice} busy={state.busy} onCancel={() => setRouteChoice(null)}
+          onSend={() => {
+            setRouteChoice(null)
+            send({ agent: routeChoice.agent, label: routeLabel(routeChoice.backend), route: routeChoice.backend, state: "ready", model: routeChoice.model }, { route: routeChoice.plugin.id, destination: routeChoice.destination })
+          }} />
+      ) : null}
+      {progress}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>
@@ -406,37 +460,6 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
   )
 }
 
-// A Send menu row's state: ready routes name their model, and the last one used says so; the rest say why they
-// cannot be picked.
-function menuState(r: MenuRoute): string {
-  if (r.status === "off") return "Off: see AI connections in Settings"
-  if (r.status === "not offered") return "Not offered for this request"
-  return [r.last ? "Ready, used last" : "Ready", r.model ?? `${r.label} chooses the model`].join(" · ")
-}
-
-const STAGES: Record<NonNullable<Sending["stage"]>, string> = {
-  starting: "Checking the route and sign-in",
-  waiting: "Request sent, waiting for the reply",
-  checking: "Checking the reply as a pasted one would be",
-}
-
-// A running Send: where it went, the model, how long it has run and the stage the engine reports.
-function SendProgress({ sending, onCancel }: { sending: Sending; onCancel: () => void }) {
-  const [now, setNow] = React.useState(Date.now())
-  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
-  const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
-  return (
-    <div role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
-      <Spinner className="size-4" />
-      <span className="min-w-0 flex-1">
-        <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage ?? "starting"]}`}
-      </span>
-      <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
-    </div>
-  )
-}
-
 // A mix draft asks an AI to pick its members from the words given here; the picks can also be made by hand below.
 function MixAsk({ onAsk, busy }: { onAsk: (text: string) => void; busy: boolean }) {
   const [words, setWords] = React.useState("")
@@ -450,7 +473,8 @@ function MixAsk({ onAsk, busy }: { onAsk: (text: string) => void; busy: boolean 
 
 const NO_CHECKS: Checks = { findings: [], aiFindings: [], blockers: 0, warnings: 0, blocked: false, aiCompatibility: [] }
 
-function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onSave }: {
+function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, onFiles, onAsk, onSave }: {
+  compared?: boolean
   id: string; kind: DraftSummary["kind"]; draft: any; checks: Checks | null; busy: boolean
   onFiles: () => void; onAsk: (input: Record<string, unknown>, kind: string) => void; onSave: () => void
 }) {
@@ -467,7 +491,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
   const selectionKey = JSON.stringify(checkedSelection)
   React.useEffect(() => { if (checkedSelection) setChosen(checkedSelection) }, [selectionKey])
   const choicesChecked = saveAllowed(kind, NO_CHECKS, checkedSelection, chosen)
-  const canSave = saveAllowed(kind, report, checkedSelection, chosen)
+  const canSave = compared && saveAllowed(kind, report, checkedSelection, chosen)
   const findings = [...checks.findings, ...checks.aiFindings.map((f) => ({ ...f, source: "ai" as const }))]
   const files = [...new Set(findings.map((f) => f.file ?? ""))]
   const commit = kind === "import" ? (draft.commit ? String(draft.commit).slice(0, 12) : draft.version ?? (draft.publicSource ? "" : "local folder, not pinned")) : ""
@@ -487,7 +511,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
           <dd>{draft.license ?? "No license found"}{draft.licenseExcerpt ? <details><summary className="cursor-pointer text-muted-foreground">License text</summary><pre className="mt-1 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{draft.licenseExcerpt}</pre></details> : null}</dd>
         </dl>
       ) : kind === "build" ? (
-        <div className="text-xs"><Badge variant="brand"><SparklesIcon />Built with AI</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
+        <div className="text-xs"><Badge variant="brand">{draft.improvedFrom && !draft.improvedFrom.contentReply ? "Local copy" : <><SparklesIcon />Built with AI</>}</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
       ) : null}
 
       <section aria-label="Findings" className="flex flex-col gap-1.5">
@@ -571,7 +595,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, onFiles, onAsk, onS
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2 border-t pt-2.5">
-        <Button data-focus-key="save-draft" disabled={busy || !canSave} onClick={onSave}>{kind === "mix" ? "Save profile" : "Save to library"}</Button>
+        <Button data-focus-key="save-draft" disabled={busy || !canSave} onClick={onSave}>{kind === "mix" ? "Save profile" : draft?.improvedFrom ? "Save as a local pack" : "Save to library"}</Button>
         <span className="text-xs text-muted-foreground">
           {checks.blocked ? "Save stays off while a blocker stands." : !choicesChecked ? "Check your choices before saving." : kind === "mix" ? "Saves a new profile, switched off." : "Saves to the library, switched off."}
         </span>

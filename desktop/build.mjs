@@ -6,22 +6,23 @@ import { build } from "esbuild";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
-const shared = { bundle: true, platform: "node", target: "node22", external: ["electron"], logLevel: "warning" };
+const shared = { bundle: true, nodePaths: [path.join(root, "node_modules")], platform: "node", target: "node22", external: ["electron"], logLevel: "warning" };
 
 // Builds a design system page: its TSX with esbuild into <name>.js, and src/ui/styles/globals.css
 // with the Tailwind CLI into ui.css, beside the Geist files that stylesheet loads from ./fonts.
-async function buildUi(entry, outdir) {
+async function buildUi(entry, outdir, splitting = false) {
   await build({
     bundle: true,
     platform: "browser",
-    format: "iife",
+    format: splitting ? "esm" : "iife",
+    splitting,
     target: "chrome140",
     jsx: "automatic",
     minify: true,
-    define: { "process.env.NODE_ENV": '"production"' },
+    define: { "process.env.NODE_ENV": '"production"', INLINE_PANEL: String(!splitting) },
     logLevel: "warning",
     entryPoints: [entry],
-    outfile: path.join(outdir, `${path.basename(entry, path.extname(entry))}.js`),
+    outdir,
   });
   const tailwind = path.join(root, "node_modules", "@tailwindcss", "cli", "dist", "index.mjs");
   execFileSync(process.execPath, [tailwind, "--input", path.join(root, "src/ui/styles/globals.css"), "--output", path.join(outdir, "ui.css"), "--minify"], { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
@@ -38,7 +39,8 @@ if (panelOnly !== -1) {
   // node build.mjs --panel <folder> builds only the panel page into <folder>, leaving dist alone, for the panel tests.
   const out = path.resolve(process.argv[panelOnly + 1]);
   await buildUi(path.join(root, "src/panel/panel.tsx"), out);
-  fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(out, "panel.html"));
+  const html = fs.readFileSync(path.join(root, "src/panel/panel.html"), "utf8");
+  fs.writeFileSync(path.join(out, "panel.html"), html.replace('<script type="module"', "<script"));
 } else if (process.argv.includes("--gallery")) {
   // The gallery builds into dist-gallery, outside dist, so the installer never packs it.
   const out = path.join(root, "dist-gallery");
@@ -54,7 +56,7 @@ if (panelOnly !== -1) {
   await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/engine-worker.ts")], outfile: path.join(dist, "engine-worker.mjs") });
   // Electron loads a sandboxed preload only as CommonJS.
   await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });
-  await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"));
+  await buildUi(path.join(root, "src/panel/panel.tsx"), path.join(dist, "panel"), true);
   fs.copyFileSync(path.join(root, "src/panel/panel.html"), path.join(dist, "panel", "panel.html"));
   fs.copyFileSync(path.join(root, "assets", "icon.png"), path.join(dist, "icon.png"));
   fs.copyFileSync(path.join(root, "assets", "icon.ico"), path.join(dist, "icon.ico"));

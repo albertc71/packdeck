@@ -3,6 +3,7 @@
 import * as React from "react"
 import { LocalViews } from "./local-views"
 
+import { AgentImage, HarnessIcon } from "@/components/harness-icons"
 import { LockIcon, Undo2Icon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -10,11 +11,12 @@ import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
-import { Cap, Note, PanelSwitch } from "./parts"
+import { AgentStepDetail, Cap, Note, PanelSwitch } from "./parts"
 
-type Plugin = { id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
+type Plugin = { manifest?: { reload: string }; logo?: string; id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
 type Operation = { op: string; id?: string; enabled?: boolean; key?: string; value?: string | null; [more: string]: unknown }
-type Checked = { ok: boolean; steps: Array<{ text: string }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+type AgentPreview = { record: Plugin; roots?: string[]; logo?: string; writeLogo?: boolean; folders?: { kind: string; path: string }[]; skills?: Array<{ name: string; folder: string }> }
+type Checked = { ok: boolean; prepared?: { title?: string; operations: Operation[] }; steps: Array<{ text: string; agent?: AgentPreview }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
 type HistorySet = { id: string; at: string; title?: string; summary: string[]; note?: string; touchesSettings: boolean }
 type History = { keep: number; sets: HistorySet[] }
 
@@ -33,6 +35,22 @@ const ORIGINS: Record<string, string> = { "built-in": "Built in", installed: "In
 const message = (error: unknown) => (error as Error)?.message || String(error)
 const when = (at: string) => { const date = new Date(at); return Number.isNaN(date.getTime()) ? at : date.toLocaleString() }
 
+function PickLogo({ name, disabled, choose }: { name: string; disabled: boolean; choose: (logo: string | null) => void }) {
+  const input = React.useRef<HTMLInputElement>(null)
+  return <>
+    <Button variant="outline" size="sm" aria-label={`Choose logo for ${name}`} disabled={disabled} onClick={() => input.current?.click()}>Choose logo</Button>
+    <input ref={input} type="file" accept="image/png,image/webp,image/svg+xml" hidden onChange={(event) => {
+      const file = event.target.files?.[0]
+      event.target.value = ""
+      if (!file) return
+      if (file.size > 256 * 1024) return choose(null)
+      const reader = new FileReader()
+      reader.onloadend = () => choose(typeof reader.result === "string" ? reader.result : null)
+      reader.readAsDataURL(file)
+    }} />
+  </>
+}
+
 export function Plugins() {
   const { state, set, run } = usePanel()
   const [plugins, setPlugins] = React.useState<Plugin[] | null>(null)
@@ -45,6 +63,7 @@ export function Plugins() {
   const [editing, setEditing] = React.useState<{ id: string; text: string } | null>(null)
   const [pasting, setPasting] = React.useState<string | null>(null)
   const [pasteError, setPasteError] = React.useState("")
+  const [reviewing, setReviewing] = React.useState(false)
 
   // The list and History are read again whenever a request ends, since any panel action can change them.
   React.useEffect(() => {
@@ -81,6 +100,7 @@ export function Plugins() {
 
   const staged = (id: string) => ops.find((o) => o.id === id && (o.op === "switch" || (o.op === "set" && o.key === "text")))
   const effective = (plugin: Plugin) => {
+    if (ops.some((o) => o.op === "remove" && o.id === plugin.id)) return false
     const flip = ops.filter((o) => o.op === "switch" && o.id === plugin.id).at(-1)
     return flip ? flip.enabled === true : plugin.enabled
   }
@@ -92,6 +112,15 @@ export function Plugins() {
       return next === plugin.enabled ? rest : [...rest, { op: "switch", id: plugin.id, enabled: next }]
     })
   }
+  const chooseLogo = (id: string, value: string | null) => {
+    setOps((current) => {
+      const rest = current.filter((o) => !(o.op === "set" && o.key === "logo" && o.id === id))
+      if (rest.some((o) => o.op === "add" && o.id === id)) {
+        return rest.map((o) => o.op === "add" && o.id === id ? { ...o, manifest: { ...(o.manifest as object), logo: value } } : o)
+      }
+      return [...rest, { op: "set", id, key: "logo", value }]
+    })
+  }
   const stageCopy = (plugin: Plugin, text: string) => {
     setOps((current) => [...current.filter((o) => !(o.op === "set" && o.id === plugin.id && o.key === "text")), { op: "set", id: plugin.id, key: "text", value: text }])
     setEditing(null)
@@ -99,17 +128,19 @@ export function Plugins() {
   const discard = () => { setOps([]); setTitle(""); setAnswer(null); setEditing(null); setPasting(null); setPasteError("") }
   // The pasted value is checked as written, so a malformed row or an unknown field is refused here and never staged.
   const review = async () => {
+    setReviewing(true)
     try {
       const parsed = JSON.parse(pasting ?? "")
       const pasted = Array.isArray(parsed) ? { operations: parsed } : parsed
       const result: Checked = await request("packdeck.plugins.check", { set: pasted })
       const unreadable = result.refusals.find((item) => item.n === 0)
       if (unreadable) throw new Error(unreadable.text)
-      setOps(pasted.operations)
+      setOps(result.prepared?.operations ?? pasted.operations)
       setTitle(pasted.title ?? "")
       setPasting(null)
       setPasteError("")
     } catch (error) { setPasteError(message(error)) }
+    finally { setReviewing(false) }
   }
   const edit = async (plugin: Plugin) => {
     const kept = ops.find((o) => o.op === "set" && o.id === plugin.id)
@@ -119,7 +150,7 @@ export function Plugins() {
     } catch (error) { setLoadError(message(error)) }
   }
   const apply = () => void run(async () => {
-    const applied = await request("packdeck.plugins.apply", { set: payload, digest: checked?.digest })
+    const applied = await request("packdeck.plugins.apply", { set: checked?.prepared ?? payload, digest: checked?.digest })
     discard()
     return applied
   })
@@ -146,19 +177,27 @@ export function Plugins() {
               {list.map((plugin) => {
                 const on = effective(plugin)
                 const copy = plugin.kind === "prompt"
+                const removing = ops.some((op) => op.id === plugin.id && op.op === "remove")
                 return (
                   <div key={plugin.id} data-plugin={plugin.id} className="flex flex-col gap-2 px-3.5 py-2.5 not-first:border-t">
-                    <div className="flex items-center gap-3">
-                      <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {plugin.origin === "manifest" ? <AgentImage name={plugin.name} logo={plugin.logo} className="size-5" /> : plugin.kind === "agent" ? <HarnessIcon harness={plugin.id.slice(6)} className="size-5" /> : null}
+                      <div className="flex min-w-0 flex-1 basis-36 flex-col">
                         <span className="flex flex-wrap items-center gap-1.5">
                           <b className="font-semibold [overflow-wrap:anywhere]">{plugin.name}</b>
-                          <span className="font-mono text-[11px] text-muted-foreground">{plugin.id}</span>
+                          <span className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{plugin.id}</span>
                           {plugin.locked ? <Badge variant="secondary"><LockIcon className="size-3" />Locked</Badge> : null}
                           {plugin.settings.version && plugin.kind === "prompt" ? <Badge variant="brand">Your copy v{plugin.settings.version}</Badge> : null}
-                          {staged(plugin.id) ? <Badge variant="warning">Staged</Badge> : null}
+                          {removing ? <Badge variant="warning">Remove staged</Badge> : staged(plugin.id) || ops.some((o) => o.id === plugin.id && o.key === "logo") ? <Badge variant="warning">Staged</Badge> : null}
                         </span>
                         <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{ORIGINS[plugin.origin] ?? plugin.origin}{plugin.detail ? ` · ${plugin.detail}` : ""}</span>
                       </div>
+                      {plugin.kind === "agent" ? <div className="flex items-center gap-1.5">
+                        {!removing ? <PickLogo name={plugin.name} disabled={state.busy} choose={(logo) => chooseLogo(plugin.id, logo)} /> : null}
+                        <Button variant="outline" size="sm" aria-label={`${removing ? "Keep" : "Remove"} ${plugin.name}`} disabled={state.busy} onClick={() => setOps((current) => [
+                          ...current.filter((o) => o.id !== plugin.id), ...(removing ? [] : [{ op: "remove", id: plugin.id }]),
+                        ])}>{removing ? "Keep" : "Remove"}</Button>
+                      </div> : null}
                       {copy ? (
                         <Button variant="outline" size="sm" disabled={state.busy} onClick={() => void edit(plugin)}>Edit copy</Button>
                       ) : null}
@@ -167,7 +206,7 @@ export function Plugins() {
                       ) : null}
                       {/* A prompt is edited and a pack is switched through a profile, so neither has a switch of its own. */}
                       {copy || plugin.kind === "pack" ? null : (
-                        <PanelSwitch checked={on} label={`${plugin.name} ${on ? "on" : "off"}`} disabled={state.busy || plugin.locked} onChange={() => toggle(plugin)} />
+                        <PanelSwitch checked={on} label={`${plugin.name} ${on ? "on" : "off"}`} disabled={state.busy || plugin.locked || removing} onChange={() => toggle(plugin)} />
                       )}
                     </div>
                     {editing?.id === plugin.id ? (
@@ -199,7 +238,12 @@ export function Plugins() {
               {checked ? (
                 <>
                   <ol className="flex list-decimal flex-col gap-1 pl-4 text-xs">
-                    {checked.steps.map((step, i) => <li key={i} className="[overflow-wrap:anywhere]">{step.text}</li>)}
+                    {checked.steps.map(({ text, agent }, i) => <li key={i} className="[overflow-wrap:anywhere]">
+                      {text}
+                      {agent ? <AgentStepDetail agent={agent}>
+                        <PickLogo name={agent.record.name} disabled={state.busy} choose={(logo) => chooseLogo(agent.record.id, logo)} />
+                      </AgentStepDetail> : null}
+                    </li>)}
                   </ol>
                   {checked.refusals.map((item) => (
                     <div key={`${item.n}:${item.text}`} role="alert" className="rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]">
@@ -222,11 +266,11 @@ export function Plugins() {
             <Button variant="outline" size="sm" disabled={state.busy} onClick={() => setPasting("")} className="self-start">Paste a change set</Button>
           ) : (
             <div className="flex flex-col gap-2">
-              <Textarea aria-label="Change set" rows={8} placeholder='{"title": "…", "operations": [{"op": "switch", "id": "view:studio", "enabled": false}]}' value={pasting} onChange={(e) => setPasting(e.target.value)} className="font-mono text-xs" />
+              <Textarea aria-label="Change set" disabled={reviewing} rows={8} placeholder='{"title": "…", "operations": [{"op": "switch", "id": "view:studio", "enabled": false}]}' value={pasting} onChange={(e) => setPasting(e.target.value)} className="font-mono text-xs" />
               {pasteError ? <div role="alert" className="text-xs text-destructive-foreground">{pasteError}</div> : null}
               <div className="flex gap-1.5">
-                <Button size="sm" disabled={!pasting.trim()} onClick={() => void review()}>Review set</Button>
-                <Button size="sm" variant="outline" onClick={() => { setPasting(null); setPasteError("") }}>Cancel</Button>
+                <Button size="sm" disabled={reviewing || !pasting.trim()} onClick={() => void review()}>{reviewing ? "Checking…" : "Review set"}</Button>
+                <Button size="sm" variant="outline" disabled={reviewing} onClick={() => { setPasting(null); setPasteError("") }}>Cancel</Button>
               </div>
             </div>
           )}

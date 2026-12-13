@@ -1,8 +1,8 @@
 // The frame around the screens: sidebar and top bar.
 import * as React from "react"
 
-import { HarnessIcon, type HarnessIconKey } from "@/components/harness-icons"
-import { LayersIcon, LibraryIcon, LinkIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { HarnessIcon } from "@/components/harness-icons"
+import { LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, ScanLineIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -17,16 +17,14 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { count, OPEN_DRAFT, RELOAD_AGENTS, shortStep } from "./model"
+import { count, OPEN_DRAFT, shortStep } from "./model"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap, IconButton } from "./parts"
 
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 
-const AGENT_IDS: Record<string, string> = { "Claude Code": "agent:claude", Codex: "agent:codex", Antigravity: "agent:antigravity", "Grok Build": "agent:grok" }
-
 export function PanelSidebar() {
-  const { state, set, profiles, packs, actions } = usePanel()
+  const { state, set, profiles, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
@@ -39,8 +37,6 @@ export function PanelSidebar() {
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
-  const agentIcon = (name: string): HarnessIconKey =>
-    name === "Claude Code" ? "claude" : name === "Codex" ? "codex" : name === "Antigravity" ? "gemini" : "grok"
   return (
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">
@@ -84,15 +80,15 @@ export function PanelSidebar() {
           </nav>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter className="gap-2 border-t border-sidebar-border py-3">
+      <SidebarFooter className="max-h-[42vh] gap-2 overflow-y-auto border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {RELOAD_AGENTS.filter((name) => !off.has(AGENT_IDS[name])).map((name) => {
+        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)))).map(({ id, display: name }) => {
           const hint = state.reload.find((r) => r.agent === name)
           return (
-            <div key={name} title={hint ? name + " · " + hint.step : name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-              <HarnessIcon harness={agentIcon(name)} className="size-4 shrink-0" />
-              <span className="group-data-[collapsible=icon]:hidden">{name}</span>
-              {hint ? <Badge variant="brand" className="ml-auto px-1.5 text-[11px] font-normal group-data-[collapsible=icon]:hidden">{shortStep(hint.step)}</Badge> : null}
+            <div key={id} title={hint ? name + " · " + hint.step : name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
+              <HarnessIcon harness={id} className="size-4 shrink-0" />
+              <span className="min-w-0 truncate group-data-[collapsible=icon]:hidden">{name}</span>
+              {hint ? <Badge variant="brand" className="ml-auto max-w-full px-1.5 text-[11px] font-normal group-data-[collapsible=icon]:hidden"><span className="truncate">{shortStep(hint.step)}</span></Badge> : null}
             </div>
           )
         })}
@@ -131,6 +127,12 @@ export function TopBar() {
           <ScanLineIcon /><span className="max-[1120px]:hidden">Scan skills</span>
         </Button>
         <IconButton label="Refresh" variant="ghost" onClick={actions.refresh} disabled={busy}><RefreshCwIcon /></IconButton>
+        {viewOn(state.data, "ask-packdeck") ? (
+          <Button variant={state.askDock && state.data?.askPanel !== "studio" ? "secondary" : "ghost"} size="sm" aria-label="Ask Packdeck" title="Ask Packdeck (Ctrl+J)"
+            aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
+            <MessageSquareIcon /><span className="max-[1120px]:hidden">Ask Packdeck</span>
+          </Button>
+        ) : null}
         {view !== "studio" && viewOn(state.data, "studio") ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />

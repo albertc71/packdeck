@@ -1,17 +1,17 @@
 // Settings: switching, the agents Packdeck reaches, diagnostics and restoring agent settings.
 import * as React from "react"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { request } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
-
-const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Existing skills and installed-plugin settings", "Start a new conversation"], ["Grok Build", "Full", "Start a new session"]]
 
 function Setting({ title, detail, children }: { title: string; detail: string; children: React.ReactNode }) {
   return (
@@ -33,9 +33,16 @@ const connectNote = (note: string) => note.replace(/; run packdeck account conne
 // link or device code is shown as text to open in your own browser, as the panel opens no page itself. Claude Code
 // uses its installed program's own sign-in. The routes are checked again each time Settings opens.
 function AiConnections() {
-  const { state, set, run, actions } = usePanel()
+  const { state, set, keep, run, actions } = usePanel()
   const signIn = state.signIn
   const [address, setAddress] = React.useState("")
+  React.useLayoutEffect(() => {
+    if (!state.focusConnections) return
+    const section = document.getElementById("ai-connections")
+    section?.focus()
+    section?.scrollIntoView?.({ block: "start" })
+    keep({ focusConnections: false })
+  }, [state.focusConnections, keep])
   React.useEffect(() => { void actions.loadRoutes(true) }, [])
   React.useEffect(() => { setAddress("") }, [signIn?.session])
   const copy = async (text: string, said: string) => {
@@ -130,12 +137,13 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
 }
 
 export function Settings() {
-  const { state, set, run } = usePanel()
+  const { state, set, run, agents } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
   const typedName = state.data?.agentDraftSave === "typed-name"
   const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
+  const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
   const customRoots = state.data?.customSkillRoots ?? []
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
@@ -158,6 +166,12 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
+            <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in AI Studio.">
+              <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place })) }}>
+                <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
+                <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
+              </NativeSelect>
+            </Setting>
             <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
               <Button variant="outline" size="sm" aria-label="Zoom out" disabled={busy || !window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
               <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={busy || !window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>
@@ -229,13 +243,15 @@ export function Settings() {
           <Card size="sm" className="py-0">
             <Table>
               <TableBody>
-                {AGENTS.map(([name, level, step]) => (
-                  <TableRow key={name} className="hover:bg-transparent">
-                    <TableCell className="px-3"><b className="font-semibold">{name}</b></TableCell>
+                {agents.map(({ id, display: name, profile, reload }) => {
+                  const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
+                  const step = reload[0].toUpperCase() + reload.slice(1)
+                  return <TableRow key={id} className="hover:bg-transparent">
+                    <TableCell className="px-3 whitespace-normal"><div className="flex items-center gap-2"><HarnessIcon harness={id} /><b className="font-semibold [overflow-wrap:anywhere]">{name}</b></div></TableCell>
                     <TableCell className="px-3"><Badge variant={level === "Full" ? "success" : "warning"}>{level}</Badge></TableCell>
-                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">{step}</TableCell>
+                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
                   </TableRow>
-                ))}
+                })}
               </TableBody>
             </Table>
           </Card>
@@ -264,7 +280,7 @@ export function Settings() {
         <section ref={restore} className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Restore the settings Packdeck changed, turn off profiles, reset skill switches and return quarantined folders. This also removes hooks and tool servers from generated plugins and clears their approvals. Your library stays intact.">
+            <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved AI Studio copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also removes hooks and tool servers from generated plugins and clears their approvals. Packdeck reports any Codex skill settings it cannot verify and leaves them for a later retry. Your library stays intact.">
               {state.confirmRestore ? (
                 <>
                   <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result })}>Confirm restore</Button>

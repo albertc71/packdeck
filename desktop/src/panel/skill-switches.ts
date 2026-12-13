@@ -1,16 +1,19 @@
-import type { HarnessId, Skill, Snapshot } from "./model"
+import { savedCopyEnabled } from "../../../src/copy-switches.ts"
+import type { HarnessId, Pack, Skill, Snapshot } from "./model"
+import { HARNESSES } from "../../../src/harness-registry.ts"
 
-export const LIBRARY_AGENTS: HarnessId[] = ["claude", "codex", "antigravity", "grok"]
+export const LIBRARY_AGENTS = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => agent.id)
 
 const folderOf = (skill: Pick<Skill, "name" | "relativePath" | "folderName">) =>
   skill.folderName ?? skill.relativePath?.split(/[\\/]/).filter(Boolean).pop() ?? skill.name
 
 // Another skill a library switch also reaches, or whose saved switch holds a skill off, and the agents that applies to.
-export type SkillAgents = { packId: string; name: string; agents: HarnessId[] }
+export type SkillAgents = { packId: string; pack?: Pack; name: string; agents: HarnessId[] }
 // A reached skill also names each copy reached, by its path in its pack.
 export type Reached = SkillAgents & { copies: string[] }
 
 export type SwitchIndex = {
+  agents: HarnessId[]
   (pack: string, name: string, harness?: HarnessId, relativePath?: string): boolean
   // Agents a library switch asked to switch this skill off for that the engine kept on, and whose settings leave it on.
   kept: (pack: string, name: string) => HarnessId[]
@@ -71,7 +74,9 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 //   switch saved for such an installed folder, so Grok's settings decide that name: kept on where they leave it on.
 //   Switching the library skill on takes out an entry Packdeck wrote, never one it did not (grokSettings).
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
-export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
+export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<string, Pack>): SwitchIndex {
+  const active = LIBRARY_AGENTS.filter((id) => !data?.pluginsOff?.includes(`agent:${id}`))
+  const copiesOff = new Set(data?.packs?.flatMap((p) => (p.disabledOnSave ?? []).map((name) => identity(p.id, name))))
   const installed = new Map<string, Map<string, boolean>>()
   for (const item of data?.installed ?? []) {
     if (!item.packId.startsWith("installed:")) continue
@@ -106,12 +111,13 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
   // An installed folder the snapshot no longer lists shows off while a switch for all its agents is saved off.
   const installedOff = new Map<string, Array<string | undefined>>()
   for (const item of data?.switches ?? []) {
-    if (item.enabled) continue
+    if (item.enabled || copiesOff.has(identity(item.packId, item.name))) continue
     const library = !item.packId.startsWith("installed:")
     const key = identity(item.packId, item.name)
     const holder = { packId: item.packId, name: item.name, ...(item.relativePath ? { path: item.relativePath } : {}) }
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
-    const targets = item.harness ? [item.harness] : library ? LIBRARY_AGENTS : [...(settingsAgents.get(item.packId) ?? [])]
+    if (item.harness && data?.pluginsOff?.includes(`agent:${item.harness}`)) continue
+    const targets = item.harness ? [item.harness] : library ? active : [...(settingsAgents.get(item.packId) ?? [])]
     if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
     if (targets.includes("grok")) {
       if (library && grokReads.has(item.name)) heldGrok.add(item.name)
@@ -164,6 +170,7 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
+    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : active).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
     if (pack.startsWith("installed:"))
@@ -173,15 +180,16 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
     if (harness) return !off.get(harness)?.length && !(harness === "grok" && grokSettingsOff(pack, name))
     // The main switch shows Packdeck's own switch: on while some agent has the skill on that no switch asked to turn
     // off, so an agent the engine kept on does not hold it on.
-    return LIBRARY_AGENTS.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
+    return active.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
   }
 
   const offElsewhere = (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) =>
     bySkill([...holders(pack, name, relativePath)].flatMap(([agent, holding]) =>
       holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name) && !cleared?.(holder, agent)).map((skill) => ({ skill, agent }))),
-    ).map(({ packId, name, agents }) => ({ packId, name, agents }))
+    ).map(({ packId, name, agents }) => ({ packId, pack: packs?.get(packId), name, agents }))
 
   const reach = (pack: string, name: string, agents: HarnessId[], enabling: boolean, skip?: (packId: string, path: string) => boolean) => {
+    if (copiesOff.has(identity(pack, name))) return []
     const matched = copies.get(identity(pack, name)) ?? []
     const folders = new Set(matched.length ? matched.map(folderOf) : [name])
     // A library Grok switch the engine holds writes nothing switched off, and switched on takes out only Packdeck's entry.
@@ -196,8 +204,8 @@ export function indexSkillSwitches(data: Snapshot | null): SwitchIndex {
       if (agent === "claude" || (agent === "grok" && grokWrites)) from(byName.get(name), agent)
       if (agent === "antigravity") for (const folder of folders) from(byFolder.get(folder), agent)
     }
-    return bySkill(reached)
+    return bySkill(reached).map((where) => ({ ...where, pack: packs?.get(where.packId) }))
   }
 
-  return Object.assign(lookup, { kept, grokSettingsOff, offElsewhere, reach })
+  return Object.assign(lookup, { agents: active, kept, grokSettingsOff, offElsewhere, reach })
 }

@@ -3,6 +3,7 @@
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import { offlineArgs } from "../platform/offline.ts";
 import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
+import { stallReport } from "./stall-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,7 +14,7 @@ import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { describe, type TestContext, type TestOptions } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
@@ -32,6 +33,8 @@ const fixtures = path.resolve(desktop, "..", "test", "fixtures");
 const shots = process.env.PACKDECK_DESKTOP_SHOTS;
 const windows = process.platform === "win32";
 const packaged = process.env.PACKDECK_DESKTOP_EXE;
+const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
+const parallel = testDisplay && testDisplay === process.env.DISPLAY && !packaged && !shots;
 // A quit has no bound of its own (waitForQuit), so a test's time limit allows this much for each quit it waits on. On a
 // Windows PC with every processor busy and under 1 GB of memory free, one quit took 181 s.
 const QUIT_ROOM_MS = 300_000;
@@ -136,6 +139,56 @@ function loginShell(root: string): NodeJS.ProcessEnv {
   return { SHELL: shell };
 }
 
+// A launch whose app did not open its debugging port, with what the app was waiting on. opened waits for the same app
+// to open its port after all, for up to the time given.
+class StalledLaunch extends Error {
+  readonly opened: (waitMs: number) => Promise<string>;
+  constructor(message: string, opened: (waitMs: number) => Promise<string>) { super(message); this.opened = opened; }
+}
+
+async function stalled(child: ChildProcess, port: number, env: NodeJS.ProcessEnv, startedAt: number): Promise<StalledLaunch> {
+  const waited = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const report = await stallReport(child.pid!, port, env).catch((error: Error) => `What it was waiting on could not be read: ${error.message}`);
+  return new StalledLaunch(`Desktop app did not open its debugging port within ${waited} s${report ? `\n${report}` : ""}`, (waitMs) => debuggerAddress(child, port, env, waitMs));
+}
+
+// Starts watching for the address before its first wait, so a caller that releases a stalled app after calling it
+// cannot miss the address the app then prints.
+async function debuggerAddress(child: ChildProcess, port: number, env: NodeJS.ProcessEnv, waitMs: number): Promise<string> {
+  const startedAt = Date.now();
+  if (port !== 0) {
+    const endpoint = `http://127.0.0.1:${port}`;
+    for (let tries = 0; ; tries++) {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
+      if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) return endpoint;
+      if (tries >= waitMs / 100) throw await stalled(child, port, env, startedAt);
+      await delay(100);
+    }
+  }
+  // Concurrent windows cannot reserve a port by probing it and then closing it. Use the
+  // address Electron bound, as in the gallery, and keep draining stderr after startup.
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => stalled(child, port, env, startedAt).then(finish), waitMs);
+    const exited = () => finish(new Error(`Desktop app exited ${exitOf(child)}`));
+    let pending = "";
+    const read = (chunk: Buffer) => {
+      pending += chunk;
+      const address = pending.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)\r?\n/);
+      if (address) finish(address[1]);
+      else pending = pending.slice(pending.lastIndexOf("\n") + 1);
+    };
+    function finish(result: string | Error) {
+      clearTimeout(timer);
+      child.off("exit", exited);
+      child.stderr!.off("data", read).resume();
+      if (typeof result === "string") resolve(result);
+      else reject(result);
+    }
+    child.once("exit", exited);
+    child.stderr!.on("data", read);
+  });
+}
+
 async function freePort(): Promise<number> {
   const server = net.createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -177,7 +230,8 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
   return root;
 }
 
-async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
+// waitMs is how long the launch waits for the app's debugging port before it reports the app as stalled.
+async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop, waitMs = 30_000): Promise<App> {
   const stops = launched.get(root);
   if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
   // Fail before Electron can fall through to an installed program if the fixture is missing or shadowed.
@@ -187,14 +241,14 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
   fs.accessSync(path.join(bin, windows ? "claude.exe" : "claude"), fs.constants.X_OK);
   assert.equal(findAgy(env)?.command, path.join(bin, windows ? "agy.exe" : "agy"));
   const exe = process.env.PACKDECK_DESKTOP_EXE ?? (createRequire(import.meta.url)("electron") as string);
-  const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [desktop];
-  const port = await freePort();
+  const args = process.env.PACKDECK_DESKTOP_EXE ? [] : [appFolder];
+  const port = parallel ? 0 : await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
   const child = spawn(exe, [...args, ...offlineArgs, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
     env,
-    stdio: "ignore",
+    stdio: parallel ? ["ignore", "ignore", "pipe"] : "ignore",
     detached: !windows,
   });
   let browser: Browser | undefined;
@@ -205,14 +259,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv): Promise<App> {
     await browser?.close().catch(() => undefined);
     return stop();
   });
-  const endpoint = `http://127.0.0.1:${port}`;
-  for (let tries = 0; ; tries++) {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Desktop app exited ${exitOf(child)}`);
-    if (await fetch(`${endpoint}/json/version`).then(() => true, () => false)) break;
-    if (tries === 300) throw new Error("Desktop app did not open its debugging port");
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  browser = await chromium.connectOverCDP(endpoint);
+  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, env, waitMs));
   const named = await browserPid(browser);
   if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
   main = named;
@@ -248,6 +295,17 @@ async function shot(page: Page, name: string): Promise<void> {
 // Search and view controls can stay usable while the engine finishes a request.
 async function idle(page: Page): Promise<void> {
   await page.waitForFunction(() => document.querySelector("#app")?.getAttribute("aria-busy") === "false");
+}
+
+// A theme or window-width change fades colours and slides the sidebar's width, so a picture taken before those
+// transitions end shows the view half-drawn. Two frames pass first, so the change's transitions have started and are
+// listed. Only transitions are awaited: a spinner's endless rotation never finishes.
+async function settled(page: Page): Promise<void> {
+  await idle(page);
+  await page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.all(document.getAnimations().filter((animation) => animation instanceof CSSTransition).map((animation) => animation.finished.catch(() => undefined)));
+  });
 }
 
 async function errorText(page: Page): Promise<string> {
@@ -325,7 +383,16 @@ async function on(page: Page, name: string): Promise<boolean> {
   return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
-test("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+// On a private display, run only independent profiles together. Copy needs exclusive
+// focus, and the quit-during-sign-in check must not share port 1455 with Settings.
+// Register those as ordinary top-level tests, outside the concurrent suite.
+const independent: Array<() => void> = [];
+function journey(name: string, options: TestOptions, check: (t: TestContext) => Promise<void>) {
+  if (parallel) independent.push(() => test(name, options, check));
+  else test(name, options, check);
+}
+
+journey("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const claude = path.join(root, "claude", "settings.json");
@@ -524,7 +591,6 @@ test("desktop window drives every panel action through the shared engine", { tim
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
 // macOS from writing to the person's real clipboard.
-const testDisplay = process.platform === "linux" ? process.env.PACKDECK_TEST_DISPLAY : undefined;
 test("the reader shows a file rendered and raw, and Copy copies its exact text", { timeout: 90_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root), ...(testDisplay ? { DISPLAY: testDisplay, WAYLAND_DISPLAY: "" } : {}) };
@@ -558,7 +624,7 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
 });
 
-test("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
+journey("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
   // The server's close is registered before the folder's cleanup, so it runs first: a cleanup that throws skips every
   // later one, and a server left listening keeps the test process from exiting.
   let hits = 0;
@@ -594,6 +660,37 @@ test("the window loads only the panel's own files and refuses navigation", { tim
   assert.ok(inner, "the inner frame loaded");
   assert.equal(await inner.evaluate(() => typeof (window as any).packdeckRequest), "undefined");
   assert.equal(await page.evaluate(() => typeof (window as any).packdeckRequest), "function");
+});
+
+// GTK's start-up loads GIO's gvfs module, which signs in to the session bus and waits for its answer with no time limit.
+// A stopped session bus holds a launch there with the same signs as launches of these tests that never opened their
+// debugging port.
+const gvfsModule = ["/usr/lib/gio/modules", "/usr/lib64/gio/modules", "/usr/lib/x86_64-linux-gnu/gio/modules", "/usr/lib/aarch64-linux-gnu/gio/modules"]
+  .some((folder) => fs.existsSync(path.join(folder, "libgvfsdbus.so")));
+test("a launch that stalls before its debugging port opens names what Electron's main thread waits on", { skip: process.platform !== "linux" ? "the report reads Linux's /proc" : !gvfsModule && "needs GIO's gvfs module, whose session bus sign-in the test stalls", timeout: 120_000 }, async (t) => {
+  // A session bus that accepts connections and never answers, as a stopped bus does. Its release is registered before
+  // the folder's cleanup, so it runs first even when the test fails, and the app the cleanup stops is not left waiting.
+  const connections = new Set<net.Socket>();
+  const bus = net.createServer((connection) => connections.add(connection));
+  const release = () => { for (const connection of connections) connection.destroy(); bus.close(); };
+  t.after(release);
+  const root = scratchRoot(t);
+  const address = path.join(root, "session-bus");
+  bus.listen(address);
+  await once(bus, "listening");
+  const stalled = await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }, desktop, 5_000).then(() => undefined, (error: unknown) => error);
+  assert.ok(stalled instanceof StalledLaunch, `the launch stalled: ${stalled}`);
+  t.diagnostic(stalled.message);
+  const lines = stalled.message.split("\n");
+  assert.match(lines[0], /^Desktop app did not open its debugging port within \d+\.\d s$/);
+  // glibc's poll() is the poll system call on x86-64 and ppoll on arm64, which has no poll call.
+  assert.ok(lines.some((line) => /^- Its main thread waits in p?poll with no time limit on descriptor \d+, /.test(line) && line.includes(`, a Unix socket connected to ${address}`)), "the report names the stand-in bus as the main thread's wait");
+  assert.ok(lines.some((line) => /^- Its child processes: .*\bzygote\b/.test(line)), "the report lists the zygotes Electron had started");
+  assert.ok(lines.includes(`- The session bus at ${address} did not answer a sign-in within 2 s`), "the report says the bus did not answer");
+  // Once the bus closes, GTK's start-up goes on and the app opens: the wait the report named was what held it.
+  const opened = stalled.opened(60_000);
+  release();
+  await opened;
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
@@ -655,21 +752,21 @@ function savedPonytail(root: string): boolean {
   return fs.existsSync(library) && fs.readdirSync(library, { recursive: true, encoding: "utf8" }).some((file) => file.endsWith(path.join("ponytail", "SKILL.md")));
 }
 
-test("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("quitting waits for a request already sent", { skip: windows && "the slow git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = await quitDuringGit(t, "slow");
   assert.ok(savedPonytail(root), "the pack finished saving before the app quit");
 });
 
 // A stuck command must not keep the app open: the engine kills it at its time limit even though it ignores SIGTERM,
 // the request fails, and the app then quits.
-test("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("quitting during a stuck git command ends at the command's time limit", { skip: windows && "the stuck git comes from the login shell, which is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = await quitDuringGit(t, "hang", { PACKDECK_COMMAND_TIMEOUT_MS: "3000" });
   assert.equal(alive(recordedPid(root, "git.pid")), false, "the stuck git was killed");
   assert.equal(savedPonytail(root), false, "the failed add saved nothing");
 });
 
 // Requests wait for the login-shell PATH lookup, so a shell whose startup stalls must not hold the panel or the quit.
-test("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+journey("a stalled login shell gives way at its deadline and the app still quits", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   fs.writeFileSync(path.join(root, "stall-shell"), "");
@@ -682,8 +779,126 @@ test("a stalled login shell gives way at its deadline and the app still quits", 
   await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
 });
 
+// Quit behaviour: the first reads answer before the lookup does, so a person can quit while the shell still runs.
+test("quitting before the login shell answers stops the shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 60_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  fs.writeFileSync(path.join(root, "stall-shell"), "");
+  const app = await launch(root, env);
+  const shell = recordedPid(root, "shell.pid");
+  assert.equal(alive(shell), true, "the shell was still starting when the app was asked to quit");
+  await quit(t, app);
+  await until("the login shell to end", Date.now() + 3000, () => !alive(shell));
+});
+
+// A copy of the built app whose panel files a test may delay or break.
+function appCopy(root: string): string {
+  const folder = path.join(root, "app");
+  fs.cpSync(path.join(desktop, "dist"), path.join(folder, "dist"), { recursive: true });
+  fs.copyFileSync(path.join(desktop, "package.json"), path.join(folder, "package.json"));
+  return folder;
+}
+
+function panelChunk(folder: string, name: string): string {
+  const panel = path.join(folder, "dist", "panel");
+  const found = fs.readdirSync(panel).filter((file) => file.startsWith(`${name}-`) && file.endsWith(".js"));
+  assert.equal(found.length, 1, `one built file for ${name}`);
+  return path.join(panel, found[0]);
+}
+
+// Holds a built panel file at its first import until the test releases it.
+function holdChunk(file: string, name: string): void {
+  fs.writeFileSync(file, `await new Promise((resolve) => { window.release_${name} = resolve; });\n${fs.readFileSync(file, "utf8")}\nwindow.loaded_${name} = true;\n`);
+}
+
+// Returns once the released file has run and the panel has had two frames to draw what it brought.
+async function releaseChunk(page: Page, name: string): Promise<void> {
+  await page.evaluate((name) => (window as any)[`release_${name}`](), name);
+  await page.waitForFunction((name) => `loaded_${name}` in window, name);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+// Loading on first open must not move the keys a person types: they stay in the palette while its results load.
+test("keys typed while the palette's results load stay in the palette, and Escape closes only it", { skip: packaged && "delays a built file of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  holdChunk(panelChunk(folder, "command-palette"), "palette");
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await page.locator(".inspector-drawer").waitFor();
+
+  const search = page.getByLabel("Command palette search");
+  await page.keyboard.press("Control+k");
+  await page.keyboard.press("Escape");
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+  assert.equal(await page.locator(".inspector-drawer").count(), 1, "Escape closed only the palette");
+
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("By Harness");
+  assert.equal(await page.getByRole("listbox", { name: "Command palette results" }).count(), 0, "the results were still loading");
+  assert.equal(await search.inputValue(), "By Harness");
+  await page.waitForFunction(() => "release_palette" in window);
+  await releaseChunk(page, "palette");
+  await page.getByRole("option", { name: /Switch to By Harness/ }).waitFor();
+  await page.keyboard.press("Enter");
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+});
+
+// Escape dismissed the inspector at once before it loaded on first open, and must still.
+test("Escape dismisses the inspector while its file is still loading", { skip: packaged && "holds a built file of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  const reader = panelChunk(folder, "reader");
+  holdChunk(reader, "reader");
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  const inspect = page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first();
+
+  await inspect.click();
+  await idle(page);
+  await page.waitForFunction(() => "release_reader" in window);
+  await page.keyboard.press("Escape");
+  await releaseChunk(page, "reader");
+  assert.equal(await page.locator(".inspector-drawer").count(), 0, "a dismissed inspector does not open once it loads");
+  await inspect.click();
+  await page.locator(".inspector-drawer").waitFor();
+});
+
+// A screen loaded on first open can fail to load; the panel must say so and stay usable.
+test("a screen whose file cannot load says so and leaves the panel usable", { skip: packaged && "breaks built files of the unpacked app", timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  for (const name of ["reader", "command-palette", "settings"]) fs.rmSync(panelChunk(folder, name));
+  const { page } = await launch(root, env, folder);
+  await addPack(page, path.join(root, "matt"));
+  await tab(page, "Installed");
+  const said = async () => {
+    await page.locator("#messages .error").filter({ hasText: "Packdeck could not load this screen" }).waitFor();
+    await page.getByRole("button", { name: "Dismiss error" }).click();
+  };
+
+  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await said();
+  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+
+  await page.keyboard.press("Control+k");
+  await said();
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+
+  await tab(page, "Settings");
+  await said();
+  await tab(page, "Installed");
+  await page.locator(".skill-card").first().waitFor();
+});
+
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
-test("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
+journey("with a short inherited PATH the app finds git and agent commands through the login shell", { skip: windows && "the login shell is for macOS and Linux", timeout: 120_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = { ...scratch(root, { ...inherited, PATH: "/usr/bin:/bin" }), PACKDECK_REGISTER_CLI: undefined };
   // Only the login shell exposes these logging commands. The inherited stand-ins cannot satisfy the log checks.
@@ -724,7 +939,7 @@ test("with a short inherited PATH the app finds git and agent commands through t
 });
 
 // The approved plan's AI build part puts its steps in the shared request table, so the window's bridge reaches them.
-test("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
+journey("the window's bridge builds, reviews and saves a pack built with AI", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const { page } = await launch(root, env);
@@ -1255,7 +1470,7 @@ test("the window's bridge builds, reviews and saves a pack built with AI", { tim
   assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "library", "built--release-notes", "files", "release-notes", "SKILL.md")));
 });
 
-test("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
+journey("a Packdeck folder that cannot be set up is named by step and code in the panel and the bridge", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const blocker = path.join(root, "blocker");
   fs.writeFileSync(blocker, "");
@@ -1267,7 +1482,7 @@ test("a Packdeck folder that cannot be set up is named by step and code in the p
   }
 });
 
-test("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
+journey("a refused command time limit shows its reason in the panel", { timeout: 60_000 }, async (t) => {
   const root = scratchRoot(t);
   const { page } = await launch(root, { ...scratch(root), PACKDECK_COMMAND_TIMEOUT_MS: "5m" });
   assert.equal(await errorText(page), "PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
@@ -1277,7 +1492,7 @@ test("a refused command time limit shows its reason in the panel", { timeout: 60
 // here waits for its sign-in's refresh, held by this test process, with no network call. Its thread ends cancelled only
 // when the quit stopped it; one left waiting names the lock's limit, or nothing when the app exits first. Its claim on
 // the lock is gone after the quit, so the engine finished its own cleanup before it was stopped.
-test("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+journey("quitting during a running Send stops it at once and applies nothing", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const engine = engineFromEnv(env);
@@ -1398,7 +1613,7 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 });
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
-test("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
+journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-zoom-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1452,7 +1667,39 @@ test("Settings Display zoom controls clamp between 75% and 150%, step on 10% gri
   await quit(t, app2);
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+// approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
+journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-rows-");
+  const env = scratch(root);
+  // Skills in the shared folder give every row a switch for each agent that reads it, and the shared-folder warning.
+  const names = Array.from({ length: 410 }, (_, i) => `review-step-${String(i).padStart(3, "0")}`);
+  for (const name of names) {
+    fs.mkdirSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name), { recursive: true });
+    fs.writeFileSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name, "SKILL.md"), `---\nname: ${name}\ndescription: Check one step of a change before it ships.\n---\n`);
+  }
+  const app = await launch(root, env);
+  const { page } = app;
+  await click(page, "Scan installed agent skills");
+  await tab(page, "Installed");
+  await idle(page);
+  await page.setViewportSize({ width: 720, height: 700 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "Compact List" }).click();
+  // Scroll the way a reader does, one part of a screen at a time, so rows leave from above as others arrive.
+  const list = page.locator(".skill-results");
+  const atEnd = () => list.evaluate((n) => n.scrollTop + n.clientHeight >= n.scrollHeight - 2);
+  for (let turn = 0; turn < 260 && !(await atEnd()); turn++) {
+    await list.evaluate((n) => new Promise<void>((done) => {
+      n.scrollTop += n.clientHeight * 0.7;
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 30)));
+    }));
+  }
+  assert.equal(await atEnd(), true, "the list scrolls to its end");
+  assert.equal(await page.locator("tr[data-skill-key]", { hasText: names.at(-1)! }).count(), 1, "the last skill is drawn");
+  await quit(t, app);
+});
+
+journey("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -1494,6 +1741,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.keyboard.press("Control+f");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "skills-search");
   await page.keyboard.type("ub-mode");
+  await page.locator('#skills-search[aria-busy="false"]').waitFor();
   assert.equal(await page.locator(".skill-card").count(), 1);
   await page.getByRole("button", { name: "Turn off all skills" }).click();
   await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();
@@ -1502,8 +1750,8 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
   assert.equal(await page.getByRole("switch", { name: "Toggle ub-mode" }).getAttribute("aria-checked"), "true");
   await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
-  await idle(page);
-  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  // The first open loads the reader's own file, which waiting for the engine's requests does not cover.
+  await page.locator(".inspector-drawer").waitFor();
   await page.getByRole("tab", { name: "Raw" }).click();
   await page.getByRole("tab", { name: "Files" }).click();
   await page.getByRole("tab", { name: "Agents & Security" }).click();
@@ -1549,7 +1797,8 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await idle(page);
   assert.ok(await page.locator(".inspector-drawer").isVisible());
   await page.keyboard.press("Control+k");
-  assert.ok(await page.locator(".command-palette").isVisible());
+  // The dialog opens at once; its results load on first open.
+  await page.locator(".command-palette").waitFor();
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
   assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");
@@ -1565,10 +1814,12 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
 
   // Ctrl+K Command Palette
   await page.keyboard.press("Control+k");
-  assert.ok(await page.locator(".command-palette").isVisible());
+  const options = page.locator('.command-palette [role="option"]');
+  await options.first().waitFor();
   await shot(page, "skills-hub-command-palette");
   // Arrow keys must bring results beyond the first screen into view.
   await page.keyboard.press("ArrowUp");
+  assert.equal(await options.last().getAttribute("aria-selected"), "true", "ArrowUp from the first result selects the last");
   const highlighted = page.locator('.command-palette [aria-selected="true"]');
   assert.ok(await highlighted.evaluate(node => {
     const list = node.parentElement!.getBoundingClientRect();
@@ -1752,11 +2003,204 @@ async function stageMixInWindow(page: Page): Promise<void> {
   await page.locator("[aria-label=Request]").getByText(/mix v1/).waitFor();
 }
 
+test("Organizer refreshes an audit-only library and restores a checked reply and its route after desktop restart", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const replyFile = path.join(root, "organizer-answer.json");
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
+  programStandIns(root).claude("signed-in");
+  fs.appendFileSync(path.join(programFolder(root), "claude.env"), `CLAUDE_STAND_IN_REPLY_FILE=${windows ? replyFile : shellQuote(replyFile)}\n`);
+  const installed = path.join(env.PACKDECK_CLAUDE_SKILLS!, "ub-mode", "SKILL.md");
+  const duplicate = path.join(env.PACKDECK_CODEX_SKILLS!, "ub-mode", "SKILL.md");
+  fs.mkdirSync(path.dirname(duplicate), { recursive: true });
+  const original = fs.readFileSync(installed, "utf8");
+  const screened = original.replace("name: ub-mode", "name: sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
+  for (const file of [installed, duplicate]) fs.writeFileSync(file, screened);
+  openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!).save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
+  const open = async (page: Page) => {
+    await tab(page, "AI Studio");
+    await click(page, "Organize library");
+    await click(page, "Show request");
+    return page.locator('[aria-label="Library organizer"]');
+  };
+  const duplicates = (view: ReturnType<Page["locator"]>) => view.locator('[aria-label="Duplicates, from fingerprints on this computer"]');
+  const app = await launch(root, env);
+  const view = await open(app.page);
+  await view.getByText("No skill can be sent for tagging right now.", { exact: false }).waitFor();
+  assert.deepEqual(await duplicates(view).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
+  assert.equal(await view.getByRole("button", { name: /Check reply|Send to/ }).count(), 0);
+  for (const file of [installed, duplicate]) fs.writeFileSync(file, original);
+  await click(app.page, "Read the library again");
+  const text = await view.locator('[aria-label="Request text"]').innerText();
+  const id = JSON.parse(text.split("\n").find((line) => line.startsWith('{"id":'))!).id;
+  fs.writeFileSync(replyFile, JSON.stringify({ tags: [{ id, add: ["testing"] }], duplicates: [], drift: [] }));
+  await view.getByRole("button", { name: "Send to Codex", exact: true }).waitFor();
+  await view.getByRole("button", { name: "Other ways to send" }).click();
+  await app.page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
+  const pick = (page: Page) => page.getByRole("checkbox", { name: "Add testing to installed:claude:ub-mode" });
+  await pick(app.page).waitFor();
+  assert.equal(await pick(app.page).getAttribute("aria-checked"), "true");
+  await view.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+  await quit(t, app);
+
+  const restarted = await launch(root, env);
+  const restored = await open(restarted.page);
+  await pick(restarted.page).waitFor();
+  await restored.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+  assert.ok((await sendMenu(restarted.page)).some((row) => row.startsWith("Send to Codex: Ready")));
+  assert.match(await restored.locator('[aria-label="Request text"]').innerText(), /"name":"ub-mode"/);
+  assert.equal(await restored.getByRole("button", { name: "Apply 1 tag", exact: true }).isEnabled(), true);
+  const folder = path.join(env.PACKDECK_HOME!, "organizer-replies");
+  const [saved] = fs.readdirSync(folder);
+  fs.writeFileSync(path.join(folder, saved), "Not a complete saved reply");
+  await click(restarted.page, "Read the library again");
+  await restored.getByRole("status").filter({ hasText: "could not verify the saved reply" }).waitFor();
+  assert.deepEqual(await duplicates(restored).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
+  assert.equal(await restored.getByRole("button", { name: "Check reply", exact: true }).isEnabled(), true);
+  assert.equal(await restored.getByRole("button", { name: /^Apply/ }).count(), 0);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "tags.json")), false);
+});
+
+// Intent: Ask Packdeck changes plugins by talking. Ctrl+J docks it beside every view, a Send through Claude Code keeps
+// the answer and shows its change set on a change card (each operation, the checks, the raw reply folded), Apply
+// changes the plugin list and Undo takes it back, a refused set names its reason, and Settings' Talk panel moves it
+// into an AI Studio thread. Claude Code is the local stand-in.
+test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoes its change card, and moves to AI Studio", { timeout: 240_000 + 2 * CLAUDE_CHECK_MS + 14 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const replyFile = path.join(root, "plan-answer.json");
+  const env: NodeJS.ProcessEnv = { ...scratch(root), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
+  programStandIns(root).claude("signed-in");
+  fs.appendFileSync(path.join(programFolder(root), "claude.env"), `CLAUDE_STAND_IN_REPLY_FILE=${windows ? replyFile : shellQuote(replyFile)}\n`);
+  const engine = engineFromEnv(env);
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  const grokOff = () => engine.plugins.off().includes("route:grok");
+  const app = await launch(root, env);
+  const { page } = app;
+  const dock = page.locator('[aria-label="Ask Packdeck dock"]');
+  const card = dock.locator('[data-testid="ask-change-card"]');
+  const size = page.viewportSize() ?? { width: 1180, height: 760 };
+  const sweep = async (name: string) => {
+    for (const theme of ["light", "dark"] as const) {
+      for (const width of [1040, 760]) {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height: 760 });
+        await settled(page);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${name} ${theme} ${width} does not scroll sideways`);
+        await shot(page, `${name}-${theme}-${width}`);
+      }
+    }
+    await page.emulateMedia({ colorScheme: null });
+    await page.setViewportSize(size);
+  };
+
+  await tab(page, "Library");
+  await idle(page);
+  await sweep("ask-before-skills");
+  await page.keyboard.press("Control+j");
+  await dock.waitFor();
+  for (const view of ["Profiles", "Plugins", "Settings", "AI Studio", "Library"]) {
+    await tab(page, view);
+    assert.equal(await dock.isVisible(), true, `the dock stays beside ${view}`);
+  }
+  await dock.getByLabel("Your message").fill("Stop sending through Grok Build");
+  await dock.getByRole("button", { name: "Show request", exact: true }).click();
+  const request = dock.locator('[aria-label="Request text"]');
+  await request.waitFor();
+  const text = await request.innerText();
+  assert.match(text, /^route:grok \| route \| on \| Grok Build: Send a request through this AI$/m);
+  assert.doesNotMatch(text, /Write a failing test first/, "no skill file leaves");
+  await dock.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
+  await sweep("ask-dock-request");
+  const reply = JSON.stringify({ answer: "Switching off the Grok Build route stops Send through it; copy and paste still work.", changeSet: { title: "Stop sending through Grok Build", operations: [{ op: "switch", id: "route:grok", enabled: false }] } });
+  fs.writeFileSync(replyFile, reply);
+  await dock.getByRole("button", { name: "Send to Claude Code", exact: true }).click();
+  await card.getByRole("button", { name: "Apply", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(JSON.parse(fs.readFileSync(programStandIns(root).record, "utf8")).stdin, text, "Claude Code was given the request on screen");
+  assert.deepEqual(await card.locator('[aria-label="Operations"] li').allInnerTexts(), ["Switch route:grok off"]);
+  assert.match(await card.locator('[aria-label="Checks"]').innerText(), /check passed/);
+  assert.equal(await card.locator("details").getAttribute("open"), null, "the raw reply starts folded");
+  assert.equal(grokOff(), false, "an answer changes nothing");
+  await sweep("ask-dock-change-card");
+  await card.getByRole("button", { name: "Apply", exact: true }).click();
+  await card.getByRole("button", { name: "Undo" }).waitFor();
+  await idle(page);
+  assert.equal(grokOff(), true);
+  await shot(page, "ask-dock-applied");
+  await card.getByRole("button", { name: "Undo" }).click();
+  await card.getByText("Applied, then undone").waitFor();
+  await idle(page);
+  assert.equal(grokOff(), false);
+  await shot(page, "ask-dock-undone");
+
+  // A refused set: its reason, no Apply, and nothing changes.
+  const plugins = JSON.stringify(engine.plugins.list());
+  await dock.getByLabel("Your message").fill("Switch the library off");
+  await dock.getByRole("button", { name: "Show request", exact: true }).click();
+  await dock.locator('[aria-label="Request"] textarea').fill(JSON.stringify({ answer: "This set switches the library off.", changeSet: { title: "Switch the library off", operations: [{ op: "switch", id: "core:library", enabled: false }] } }));
+  await dock.getByRole("button", { name: "Keep reply", exact: true }).click();
+  const refused = dock.locator('[data-testid="ask-change-card"]').last();
+  await refused.locator('[aria-label="Checks"] [role="alert"]').waitFor();
+  assert.equal(await refused.locator('[aria-label="Checks"] [role="alert"]').innerText(), "Refused: operation 1: core:library is locked and is never changed by a set. Nothing changes.");
+  assert.equal(await refused.getByRole("button", { name: "Apply", exact: true }).isDisabled(), true);
+  await refused.scrollIntoViewIfNeeded();
+  await sweep("ask-dock-refused");
+  assert.equal(JSON.stringify(engine.plugins.list()), plugins);
+  await page.keyboard.press("Control+j");
+  await dock.waitFor({ state: "detached" });
+
+  // Ctrl+J does nothing while a confirmation is open.
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Turn off all skills");
+  await page.getByRole("option", { name: /Turn off all skills/ }).click();
+  const confirmation = page.getByRole("dialog", { name: "Turn off all skills?" });
+  await confirmation.waitFor();
+  await page.keyboard.press("Control+j");
+  await idle(page);
+  assert.equal(await dock.count(), 0, "Ctrl+J does nothing while a confirmation is open");
+  await confirmation.getByRole("button", { name: "Cancel" }).click();
+  await confirmation.waitFor({ state: "detached" });
+
+  // Settings' Talk panel moves Ask Packdeck into an AI Studio thread.
+  await tab(page, "Settings");
+  await idle(page);
+  await sweep("ask-settings");
+  await page.getByLabel("Talk panel").selectOption("studio");
+  await idle(page);
+  await tab(page, "Library");
+  await page.keyboard.press("Control+j");
+  const thread = page.locator('#content [aria-label="Ask Packdeck"]');
+  await thread.waitFor();
+  assert.equal(await dock.count(), 0);
+  await idle(page);
+  await sweep("ask-studio-thread");
+
+  // After a restart the Talk panel choice stays, and the conversation shows each answer and what became of its set.
+  await quit(t, app);
+  assert.equal(engineFromEnv(env).status().askPanel, "studio");
+  const reopened = await launch(root, env);
+  await tab(reopened.page, "Library");
+  await reopened.page.keyboard.press("Control+j");
+  const kept = reopened.page.locator('#content [aria-label="Ask Packdeck"]');
+  await kept.waitFor();
+  assert.equal(await reopened.page.locator('[aria-label="Ask Packdeck dock"]').count(), 0);
+  await kept.getByLabel("Choose a conversation").selectOption({ index: 1 });
+  const cards = kept.locator('[data-testid="ask-change-card"]');
+  await cards.nth(1).waitFor();
+  assert.match(await cards.nth(0).innerText(), /Applied, then undone/);
+  // The undecided set is checked again on opening, and its refusal shows when that check answers.
+  await cards.nth(1).locator('[aria-label="Checks"] [role="alert"]').waitFor();
+  assert.equal(await cards.nth(1).locator('[aria-label="Checks"] [role="alert"]').innerText(), "Refused: operation 1: core:library is locked and is never changed by a set. Nothing changes.");
+  assert.equal(grokOff(), false);
+  await idle(reopened.page);
+  await shot(reopened.page, "ask-restart-thread");
+});
+
 // Intent: the AI Studio plan's "quitting stops AI work", for a Send started from the request card: quitting while
 // Claude Code is working on the request ends it and every program it started, and applies nothing.
 // Its two Claude Code checks, the routes' and the Send's, may each wait out Claude Code's own check limit and its stop
 // on a busy PC.
-test("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
+journey("quitting during a Send to Claude Code started from the request card stops Claude Code and what it started", { timeout: 180_000 + 2 * CLAUDE_CHECK_MS + QUIT_ROOM_MS }, async (t) => {
   // Before the scratch folder's cleanup, which fails when the app exited abnormally and so skips later cleanups. A
   // stand-in that cannot be stopped is reported only after the folder's cleanup, so it cannot skip that either.
   const stand: { pid: number; started: string | null }[] = [];
@@ -1796,7 +2240,7 @@ test("quitting during a Send to Claude Code started from the request card stops 
 // Settings disconnects and connects Codex with its sign-in link shown as text. Programs are local stand-ins.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
 // limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
-test("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
+journey("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
@@ -1934,7 +2378,7 @@ test("the window sends and cancels with Claude Code, excludes Antigravity, and c
 });
 
 // PACK-233: a retained Antigravity history must not silently choose a replacement Send route.
-test("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
+journey("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
@@ -1971,7 +2415,7 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Plugins");
-  const local = page.getByRole("region", { name: "Local code views" });
+  const local = page.getByRole("region", { name: "Local code plugins" });
   const press = (action: string) => local.locator(`[data-local-view="${action}"]`).first().click();
   const capture = async (part: string, target: Locator) => {
     for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
@@ -1982,7 +2426,7 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
       await shot(page, `local-${part}-${theme}-${width}`);
     }
   };
-  await local.getByLabel("Local view folder").fill(folder);
+  await local.getByLabel("Local plugin folder").fill(folder);
   await press("add");
   await press("review");
   const field = local.getByLabel("Type yes to allow this code");
@@ -2021,4 +2465,197 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   await page.locator(".inspector-drawer").waitFor();
   assert.equal(cli("deny", id).approved, false);
   assert.equal(cli("inspect", id).enabled, false);
+});
+
+// PACK-201's settings harness: the real worker proposes, the person reads the exact entry and presses Apply.
+test("harness skill switch: approval, preview, Apply and Undo", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 120_000 }, async t => {
+  const { switchPackage, id } = await import("../../test/harness-fixture.ts");
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = switchPackage(root);
+  const orbit = path.join(root, ".orbit");
+  fs.mkdirSync(path.join(orbit, "skills", "release-notes"), { recursive: true });
+  fs.writeFileSync(path.join(orbit, "skills", "release-notes", "SKILL.md"), "---\nname: release-notes\ndescription: Write release notes\n---\nWrite them.\n");
+  const settings = path.join(orbit, "settings.json");
+  const before = '{\n  "theme": "dark",\n  "skills": {\n    "disabled": []\n  }\n}\n';
+  fs.writeFileSync(settings, before);
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
+  const set = path.join(root, "orbit-agent.json");
+  fs.writeFileSync(set, JSON.stringify({ operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", skills: [{ path: "~/.orbit/skills", switch: "quarantine" }], reload: "open a new Orbit session" } }] }));
+  cli("apply", set);
+  const { page } = await launch(root, env);
+  await tab(page, "Plugins");
+  const local = page.getByRole("region", { name: "Local code plugins" });
+  const press = (action: string) => local.locator(`[data-local-view="${action}"]`).first().click();
+  const capture = async (part: string, target: Locator) => {
+    for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await target.scrollIntoViewIfNeeded();
+      assert.equal(await local.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, `switch-${part}-${theme}-${width}`);
+    }
+  };
+  await local.getByLabel("Local plugin folder").fill(folder);
+  await press("add");
+  await press("review");
+  const review = local.getByTestId("local-review");
+  await review.waitFor();
+  assert.ok((await review.innerText()).includes(JSON.stringify(settings)));
+  await local.getByLabel("Type yes to allow this code").pressSequentially("yes");
+  await capture("review", review);
+  await press("apply");
+  await local.locator('[data-local-view="skills"]').waitFor();
+  assert.equal(fs.readFileSync(settings, "utf8"), before);
+  await press("skills");
+  const list = local.getByRole("region", { name: "Skill switches" });
+  await list.waitFor();
+  await press("propose");
+  const preview = local.getByTestId("switch-preview");
+  await preview.or(local.getByRole("alert")).waitFor();
+  assert.equal(await local.getByRole("alert").count(), 0, await local.innerText());
+  assert.equal(await preview.getByLabel("After").innerText(), '    "disabled": ["release-notes"]');
+  assert.equal(fs.readFileSync(settings, "utf8"), before, "a preview writes nothing");
+  await capture("preview", preview);
+  // A script has no person's press, so it cannot apply the shown change.
+  await assert.rejects(page.evaluate(id => (window as any).packdeckLocalView("switch", id), id), /button/);
+  await press("switch");
+  await local.getByRole("alert").waitFor();
+  assert.match(await local.getByRole("alert").innerText(), /Switched release-notes off for Orbit/);
+  assert.equal(fs.readFileSync(settings, "utf8"), before.replace('"disabled": []', '"disabled": ["release-notes"]'));
+  const history = page.getByTestId("plugin-history");
+  await history.getByText(/Switch release-notes off for Orbit/).first().waitFor();
+  await capture("applied", local);
+  await history.getByRole("button", { name: "Undo" }).click();
+  await until("Undo to put the settings back", Date.now() + 30_000, () => fs.readFileSync(settings, "utf8") === before, t.signal);
+});
+
+// Intent: PACK-201 part routes-and-sources, in the real window with the real isolated worker: a code AI route shows
+// the plugin, backend, model and request before Send and sends only to that choice; a link source parser shows its
+// destination before anything is fetched, and a withdrawn parser fetches nothing. Claude Code is a local stand-in,
+// and the link is never fetched: its only fetch here is one the withdrawal refuses first.
+test("an AI route shows its choice before Send, and a link parser its destination before fetching", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 180_000 + 2 * CLAUDE_CHECK_MS + 4 * SHOT_ROOM_MS }, async (t) => {
+  const { codePackage, guest } = await import("../../test/code-fixtures.ts");
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = scratch(root);
+  const programs = programStandIns(root);
+  programs.claude("signed-in");
+  const engine = engineFromEnv(env);
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const route = codePackage(root, "code:by-purpose", "route", [{ backend: "claude-code", model: "sonnet" }], guest(JSON.stringify({ backend: "claude-code", model: "sonnet" })));
+  const source = "https://catalog.example.org/skills.zip";
+  const parser = codePackage(root, "code:catalog", "source", "catalog.example.org", guest(JSON.stringify({ source })));
+  const { page } = await launch(root, env);
+  const cli = (...args: string[]) => JSON.parse(execFileSync(process.execPath, [path.join(desktop, "../src/cli.ts"), "plugins", ...args, "--json"], { env, encoding: "utf8" }));
+  const capture = async (part: string, target: Locator) => {
+    for (const theme of ["light", "dark"] as const) for (const width of [760, 1040]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await target.scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, `${part}-${theme}-${width}`);
+    }
+  };
+  await tab(page, "Plugins");
+  const local = page.getByRole("region", { name: "Local code plugins" });
+  for (const [folder, id, name, says] of [
+    [route, "code:by-purpose", "route-review", /Chooses one of these.*Claude Code sonnet.*never its text/],
+    [parser, "code:catalog", "parser-review", /source on catalog\.example\.org/],
+  ] as const) {
+    await local.getByLabel("Local plugin folder").fill(folder);
+    await local.locator('[data-local-view="add"]').click();
+    const row = local.locator("div.border-t", { hasText: id });
+    await row.locator('[data-local-view="review"]').click();
+    const review = row.getByTestId("local-review");
+    await review.waitFor();
+    assert.match(await review.innerText(), says);
+    await capture(name, review);
+    await review.getByLabel("Type yes to allow this code").pressSequentially("yes");
+    await review.locator('[data-local-view="apply"]').click();
+    await row.locator('[data-local-view="off"]').waitFor();
+    // Only a view has anything to open.
+    assert.equal(await row.locator('[data-local-view="open"]').count(), 0);
+    assert.equal(cli("inspect", id).enabled, true);
+  }
+
+  await stageMixInWindow(page);
+  const card = page.locator("[aria-label=Request]");
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  const choose = async () => {
+    await card.getByRole("button", { name: "Other ways to send" }).click({ timeout: ROUTES_CHECK_MS });
+    await page.getByRole("menuitem", { name: "Choose with code:by-purpose" }).click();
+    const panel = card.getByRole("region", { name: "Route choice" });
+    await panel.waitFor();
+    return panel;
+  };
+  const panel = await choose();
+  assert.match(await panel.innerText(), /Send to Claude Code with model sonnet[\s\S]*code:by-purpose v1\.0\.0 \(sha256 [0-9a-f]{12}[\s\S]*with no tools/);
+  assert.equal(fs.existsSync(`${programs.record}.launches`), false, "choosing starts no program");
+  await capture("route-choice", panel);
+  // Switched off and on again since it was shown: that choice no longer sends.
+  cli("off", "code:by-purpose");
+  cli("on", "code:by-purpose");
+  await panel.getByRole("button", { name: "Send", exact: true }).click();
+  await idle(page);
+  assert.match(await errorText(page), /differs from the one shown/);
+  assert.equal(fs.existsSync(`${programs.record}.launches`), false);
+  await (await choose()).getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText("Sent to Claude Code. The reply was checked as a pasted one would be.").waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(fs.readFileSync(`${programs.record}.launches`, "utf8").trim().split("\n").length, 1);
+  const { args } = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { args: string[] };
+  assert.equal(args[args.indexOf("--model") + 1], "sonnet");
+  assert.notEqual(engine.inspectDraft(mix.id).selection, null);
+
+  // The command line switches the route off while claude is working on the window's Send.
+  await stageMixInWindow(page);
+  const next = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { id: string; kind: string }) => draft.kind === "mix" && draft.id !== mix.id);
+  programs.claude("hang");
+  fs.rmSync(programs.record);
+  await (await choose()).getByRole("button", { name: "Send", exact: true }).click();
+  await until("claude to start", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
+  const running = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  cli("off", "code:by-purpose");
+  await page.getByText("Send stopped: the route plugin's approval changed. Nothing was applied.").first().waitFor({ timeout: ROUTES_CHECK_MS });
+  await until("claude and what it started to stop", Date.now() + ROUTES_CHECK_MS, () => !alive(running.pid) && !alive(running.descendant));
+  assert.equal(engine.inspectDraft(next.id).selection, null);
+  const thread = await page.evaluate((id) => (window as any).packdeckRequest("packdeck.thread.get", { id }), next.id);
+  assert.deepEqual(thread.messages.filter((message: { role: string }) => message.role === "reply"), []);
+
+  await tab(page, "Library");
+  await page.click("#open-add");
+  const form = page.getByRole("form", { name: "New thread" });
+  await form.getByLabel("Link or folder").fill("https://links.example.net/skills/test-first");
+  await form.getByRole("combobox").selectOption("code:catalog");
+  await click(page, "Show destination");
+  const named = form.getByRole("region", { name: "Parser choice" });
+  await named.waitFor();
+  assert.match(await named.innerText(), /Fetch from catalog\.example\.org[\s\S]*code:catalog v1\.0\.0[\s\S]*Nothing has been fetched[\s\S]*https:\/\/catalog\.example\.org\/skills\.zip/);
+  await capture("parser-choice", named);
+  const drafts = async () => (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).length;
+  const before = await drafts();
+  cli("deny", "code:catalog");
+  await named.getByRole("button", { name: "Fetch and review" }).click();
+  await idle(page);
+  assert.match(await errorText(page), /Review this installation/);
+  assert.equal(await drafts(), before);
+  // The withdrawn parser stays chosen: neither the link nor a folder goes to Packdeck until the person says so.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await form.getByRole("option", { name: "code:catalog (not available)" }).waitFor({ state: "attached" });
+  assert.equal(await form.getByRole("combobox").inputValue(), "code:catalog");
+  await click(page, "Show destination");
+  assert.match(await errorText(page), /code:catalog is not available/);
+  await form.getByLabel("Link or folder").fill(path.join(root, "matt"));
+  await click(page, "Show destination");
+  assert.match(await errorText(page), /A parser reads links only/);
+  assert.equal(await drafts(), before);
+  await form.getByRole("combobox").selectOption("");
+  await form.getByRole("button", { name: "Stage for review" }).waitFor();
+});
+
+if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
+  for (const register of independent) register();
 });

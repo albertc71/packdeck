@@ -2,6 +2,7 @@ import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
+import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, sendableAgents, type AgentId } from "./ai-runner.ts";
@@ -104,6 +105,29 @@ function signInSessions(engine: Engine) {
 
 type ReplyKind = "reply" | "security" | "compatibility";
 
+type AskInput = { conversation?: string | null; text: string; library?: boolean; attachment?: string };
+
+function askInput({ conversation, text, library, attachment }: AskInput) {
+  return { conversation: conversation ?? null, text, library: library === true, attachment };
+}
+
+function planInput({ conversation, text }: { conversation?: string | null; text: string }) {
+  return { conversation: conversation ?? null, text };
+}
+
+async function checkAskPreview<T>(operation: () => Promise<T>): Promise<T | { status: "stale-preview"; message: string }> {
+  try { return await operation(); }
+  catch (error) {
+    if (error instanceof AskRequestChanged) return { status: "stale-preview", message: error.message };
+    throw error;
+  }
+}
+
+function needSnapshot(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new PackdeckError("the request needs the snapshot it was shown with");
+  return value;
+}
+
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -115,7 +139,7 @@ function replyText(reply: unknown): string {
 
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
-function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
+function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined, copied = false, revision?: string) {
   const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
@@ -123,13 +147,14 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     kind: shown.kind ?? shown.prompt.id,
     prompt: { id: shown.prompt.id, version: shown.prompt.version },
     sha256: shown.sha256,
+    ...(revision === undefined ? {} : { revision }),
     bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
     text: shown.prompt.text,
     ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,
-    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft }) : [],
+    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft, copied }) : [],
   };
 }
 
@@ -138,9 +163,13 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
 // it to stop, so a wait never holds the quit for the length of a download.
 function importSessions(engine: Engine, counted: Counted) {
   const running = new Map<string, Promise<unknown>>();
+  // An import through a source parser runs the parser before it has a draft id, so a quit stops it here.
+  const choosing = new Map<AbortController, Promise<unknown>>();
   return {
-    start(source: string, entry?: string): Promise<unknown> {
+    start(source: string, entry?: string, parser?: { parser: string; destination: string }): Promise<unknown> {
       return new Promise((resolve, reject) => {
+        const controller = new AbortController();
+        const code = parser ? { ...parser, signal: controller.signal } : undefined;
         let id: string | null = null;
         let settled: Promise<unknown> | undefined;
         // The engine names the draft before its first wait, so this can run before stageImport has returned.
@@ -149,9 +178,11 @@ function importSessions(engine: Engine, counted: Counted) {
           if (settled) running.set(started, settled);
           resolve({ id: started });
           engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
-          engine.threads.add(started, { role: "event", text: "Staging started" });
-        }, entry));
+          engine.threads.add(started, { role: "event", text: parser ? `Staging started with ${parser.parser}` : "Staging started" });
+        }, entry, code));
         settled = done.catch(() => undefined);
+        if (parser) choosing.set(controller, settled);
+        void settled.finally(() => choosing.delete(controller));
         if (id !== null) running.set(id, settled);
         done.then((draft) => {
           // A marketplace link lists its entries instead of staging; nothing was started.
@@ -169,7 +200,8 @@ function importSessions(engine: Engine, counted: Counted) {
     },
     stopAll(): Promise<unknown> {
       for (const id of running.keys()) try { engine.cancelDraft(id); } catch { /* already gone */ }
-      return Promise.allSettled(running.values());
+      for (const controller of choosing.keys()) controller.abort();
+      return Promise.allSettled([...running.values(), ...choosing.values()]);
     },
   };
 }
@@ -222,15 +254,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
-      return { packs: engine.list().packs, installed, pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      return { packs: engine.list().packs, installed, agents: engine.harnesses(), pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
     // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
     "packdeck.plugins.list": () => engine.plugins.list(),
     // What an interrupted plugin write's recovery left alone, said once. The engine process sends it beside the answer of the
     // request that ran the recovery, so no request's data carries it.
     "packdeck.recoveryNotes": () => engine.recoveryNotices(),
-    "packdeck.plugins.check": ({ set }: { set: unknown }) => {
-      try { return engine.plugins.check(set); } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
+    "packdeck.plugins.check": async ({ set }: { set: unknown }) => {
+      try {
+        const prepared = await engine.plugins.prepare(set);
+        return { ...engine.plugins.check(prepared), prepared };
+      } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
     "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),
     "packdeck.plugins.history": () => engine.plugins.history(),
@@ -266,8 +301,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
-    "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
-      engine.read(pack, skill, file, relativePath),
+    "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
+    "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
+      engine.read(pack, skill, file, relativePath, studioKey),
     "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
@@ -276,7 +312,65 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
       return draft;
     },
-    "packdeck.draft.import": ({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
+    // Improve and Fork start a thread on a copy of an existing skill, so the original is never written.
+    "packdeck.draft.improve": ({ pack, skill, relativePath, studioKey, mode, name }: { pack: string; skill: string; relativePath?: string; studioKey?: string; mode: "improve" | "fork"; name?: string }) => {
+      const draft = engine.stageImprove({ pack, skill, relativePath, studioKey, mode, name });
+      engine.threads.create(draft.id, "build", `${mode === "fork" ? "Fork" : "Improve"} ${skill}`);
+      engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
+      return draft;
+    },
+    "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
+    // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
+    // is copied or sent. Nothing changes until the person applies the tags they pick.
+    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
+    "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
+      return tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+        .finally(() => { if (send !== undefined) stages.delete(send); });
+    },
+    // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
+    "packdeck.routes.recent": async () => {
+      const [ask, organizer] = await Promise.allSettled([engine.conversations.routeUses(), Promise.resolve().then(engine.organizerRouteUses)]);
+      return [...(ask.status === "fulfilled" ? ask.value : []), ...(organizer.status === "fulfilled" ? organizer.value : [])];
+    },
+    "packdeck.ask.list": () => engine.conversations.list(),
+    "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
+    "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
+    "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
+    "packdeck.ask.request": async (input: AskInput) => {
+      const { targets: _, ...shown } = await engine.converseRequest(askInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }) };
+    },
+    "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
+    "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
+      checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
+    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
+      checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    // Ask Packdeck: each message is a change-plan request shown whole before it is copied or sent. A reply's change set
+    // changes nothing until the person presses Apply on the check they were shown.
+    "packdeck.plan.request": async (input: { conversation?: string | null; text: string }) => {
+      const shown = await engine.changePlanRequest(planInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "change-plan", draft: "change-plan" }) };
+    },
+    "packdeck.plan.reply": ({ request, reply, ...input }: { conversation?: string | null; text: string; request: string; reply: unknown }) =>
+      checkAskPreview(() => engine.changePlanReply({ ...planInput(input), sha256: request, reply })),
+    "packdeck.plan.send": async ({ agent, request, model, send, ...input }: { conversation?: string | null; text: string; agent: string; request: string; model?: string; send?: string }) =>
+      checkAskPreview(() => tracked("packdeck.plan.send", { agent }, (signal) => engine.changePlanSend({ ...planInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.plan.check": (input: { conversation: string; message: number }) => engine.changePlanCheck(input),
+    "packdeck.plan.decide": (input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) => engine.changePlanDecide(input),
+    "packdeck.plan.undo": (input: { conversation: string; message: number }) => engine.changePlanUndo(input),
+    "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.draft.import": ({ source, entry, parser, destination }: { source: string; entry?: string; parser?: string; destination?: string }) => {
+      if (parser === undefined && destination !== undefined) throw new PackdeckError("a destination goes with the parser that named it");
+      return imports.start(source, entry, parser === undefined ? undefined : { parser, destination: destination ?? "" });
+    },
+    // Approved code plugins, and what a route or source parser among them chooses, shown before anything is sent.
+    "packdeck.code.list": () => engine.codePlugins(),
+    "packdeck.source.choose": ({ source, parser }: { source: string; parser: string }) => tracked("packdeck.source.choose", {}, (signal) => engine.sourceChoice(source, parser, signal)),
+    "packdeck.route.choose": ({ id, route, text, fix, review }: { id: string; route: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) =>
+      tracked("packdeck.route.choose", {}, (signal) => engine.routeChoice(id, { route, text, fix, review, signal })),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
       // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
@@ -296,11 +390,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
-      const message = requestMessage(request, ask, engine.threads.get(id)?.kind);
+      const kind = engine.threads.get(id)?.kind;
+      const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
+      const message = requestMessage(request, ask, kind, copied, (request as { revision?: string }).revision);
       if (message) engine.threads.add(id, message);
       return request;
     },
-    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply)),
+    "packdeck.draft.validate": ({ id, reply, revise, request, revision, text }: { id: string; reply: unknown; revise?: boolean; request?: string; revision?: string; text?: string }) => keepReply(id, "reply", reply, () => {
+      return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, revision, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});
+    }),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
       engine.threads.ensure(id);
@@ -340,20 +438,21 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // names the Send for packdeck.send.cancel and packdeck.send.status. The reply is kept on the thread as a pasted
     // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
     // which the draft list reads as the route used last.
-    "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
+    "packdeck.send": async ({ id, agent, route, destination, request, revision, text, fix, revise, review, model, send }: { id: string; agent?: string; route?: string; destination?: string; request: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       engine.threads.ensure(id);
-      const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent;
       const kind: ReplyKind = review ?? "reply";
       let reply: string | null = null;
       try {
-        const result = await tracked("packdeck.send", { agent }, (signal) => engine.send(id, {
-          agent, sha256: request, text, fix, review, model, signal,
+        const result = await tracked("packdeck.send", { agent, route }, (signal) => engine.send(id, {
+          agent, route, destination, sha256: request, revision, text, fix, revise, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
         }), send);
         engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true });
-        engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model}); the reply was checked`, route: result.send.route });
+        if (route !== undefined) label = result.send.route === "claude-code" ? AGENT_LABELS.claude : AGENT_LABELS.codex;
+        engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model})${route === undefined ? "" : `, chosen by ${route}`}; the reply was checked`, route: result.send.route });
         return result;
       } catch (error) {
         if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error) });

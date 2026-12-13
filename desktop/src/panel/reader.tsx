@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -14,7 +14,6 @@ import {
   frontMatter,
   grokOnly,
   agentList,
-  HARNESS_LABELS,
   inProfile,
   installedPackInfo,
   packName,
@@ -24,9 +23,8 @@ import {
   tagBadgeClass,
   type HarnessId,
 } from "./model"
-import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
-import { LIBRARY_AGENTS } from "./skill-switches"
+import { usePanel, viewOn, type InspectorTab } from "./panel-state"
+import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -108,9 +106,13 @@ const TABS: Array<[InspectorTab, string]> = [
 const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
 
 export function Reader() {
+  const { labels } = usePanel()
   const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
   const r = state.reader
   const [tagDraft, setTagDraft] = React.useState("")
+  const showTags = Boolean(r && state.inspectorTab === "tags")
+  const allLibraryTags = React.useMemo(() => showTags
+    ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : [], [showTags, tags])
   // Each showing of a file in the inspector is a visit of its own. A Copy result belongs to the visit it was made on, and
   // only the latest Copy shows one: a write that finishes after the person left the file, even if they came back to it,
   // or after a later Copy started, shows nothing.
@@ -126,6 +128,7 @@ export function Reader() {
     const timer = window.setTimeout(() => setCopyResult(null), 2000)
     return () => window.clearTimeout(timer)
   }, [copyStatus, copyResult])
+  const [copyName, setCopyName] = React.useState("")
 
   if (!r) return null
 
@@ -136,15 +139,14 @@ export function Reader() {
   const raw = state.inspectorTab === "raw" || !isMarkdown
   const holders = profiles.filter((q) => inProfile(q, r.pack, r.skill))
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
-  const offFor = LIBRARY_AGENTS.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
+  const offFor = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
-  const allLibraryTags = [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b))
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
-  const reach = librarySkill ? enabled.reach(r.pack, r.skill, LIBRARY_AGENTS, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
   const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
   const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
@@ -200,7 +202,7 @@ export function Reader() {
               {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
               <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</DialogTitle>
               {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
-              {p?.builtWithAi ? <Badge variant="brand" title={`Written by an AI from Packdeck's ${p.builtWithAi.prompt} prompt, version ${p.builtWithAi.promptVersion}`}>Built with AI</Badge> : null}
+              {p?.builtWithAi ? <Badge variant="brand" title={builtTitle(p.builtWithAi)}>{builtLabel(p.builtWithAi)}</Badge> : null}
               {r.draft ? <Badge variant="secondary">Draft, not saved</Badge> : null}
               {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             </div>
@@ -216,6 +218,22 @@ export function Reader() {
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
+            {r.draft || !viewOn(state.data, "studio") ? null : (
+              <>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve", undefined, r.studioKey)}>
+                  <SparklesIcon data-icon="inline-start" />Improve with AI
+                </Button>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork", undefined, r.studioKey)}>
+                  Fork
+                </Button>
+                {state.copyFailed && state.copyFailed.studioKey === r.studioKey && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill && state.copyFailed.relativePath === (installedMatch?.relativePath ?? r.relativePath) ? (
+                  <form className="flex items-center gap-1.5" aria-label="Name the copy" onSubmit={(e) => { e.preventDefault(); const f = state.copyFailed!; actions.improve(f.pack, f.skill, f.relativePath, f.mode, copyName.trim(), f.studioKey) }}>
+                    <Input aria-label="Name for the copy" placeholder="a-new-name" className="h-8 w-40 text-xs" value={copyName} onChange={(e) => setCopyName(e.target.value)} />
+                    <Button type="submit" size="sm" disabled={busy || !copyName.trim()}>Copy under this name</Button>
+                  </form>
+                ) : null}
+              </>
+            )}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
               {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
               <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>
@@ -304,7 +322,7 @@ export function Reader() {
                 {installedMatch ? (
                   <div className="flex flex-col gap-1.5">
                     {installedMatch.states.map((st) => {
-                      const label = HARNESS_LABELS[st.harness] ?? st.harness
+                      const label = labels[st.harness] ?? st.harness
                       const isOn = st.status === "on" || st.status === "custom-external"
                       return (
                         <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
@@ -334,8 +352,8 @@ export function Reader() {
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : offFor.length === LIBRARY_AGENTS.length ? "Packdeck switched it off"
-                        : offFor.length ? `Off for ${offFor.map((id) => HARNESS_LABELS[id]).join(", ")}. Profiles decide for other agents.`
+                        : offFor.length === enabled.agents.length ? "Packdeck switched it off"
+                        : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
                         : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
                         : "No Packdeck switch: profiles decide"}
@@ -343,7 +361,7 @@ export function Reader() {
                     {kept.length || grokSettings || elsewhere.length ? (
                       <div className="inspector-switch-notes mt-1 text-foreground">
                         {[
-                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where.packId)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
+                          ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
                           ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
                           ...(grokSettings === "off-external" ? [`Grok stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
                           ...(grokSettings === "off-packdeck" ? [`Off for Grok by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),

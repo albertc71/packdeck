@@ -9,10 +9,17 @@ The README gives the ten-minute limit and how to stop a Send. Each reply is limi
 | Reply | Limit |
 | --- | --- |
 | Mix | 64 KB |
+| Ask or Ask Packdeck | 64 KB |
 | Build or fix | 1 MB |
 | Review | 256 KB |
 
 - Provider errors are shown by their error code, such as `invalid_grant`, never by the provider's own words, which could repeat a token.
+
+## Code routes
+
+A [local code plugin](plugins.md#local-code-plugins) of the route kind picks the backend and model for one Send from the choices its manifest declares, knowing only whether the request builds, fixes, reviews or mixes. In the desktop app, choose it from the Send menu; the choice is shown with the plugin's version, backend, model and request before **Send**. In the command line, `packdeck request <draft-id> --route code:<name>` (with the request's own options) shows the choice. For a build, fix or review request it prints the prompt, then the command that sends it: `packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value>`, again with the same options. For a mix request, and with `--json`, it prints JSON holding the request and, under `route`, the choice; send with the same command, taking `--request` from `sha256` and `--destination` from `route.destination`.
+
+The destination value binds the draft, the request, the plugin installation and approval, and the chosen backend and model, so a change to any of them refuses the Send and you read the choice again. The call is the same single, tool-free call a Send with `--agent` makes, under the same limits and checks, with no other backend tried if it fails. A reply that names another model than the chosen one is refused and applies nothing; a dated release of the chosen model, or for a family name such as `sonnet` a version of that family, counts as the chosen one. The backend's own switch in Plugins still applies. Antigravity and Grok Build are never offered to a route. A request that asks for changes to a built draft, and the questions of **Ask** and the organizer, take no code route.
 
 ## What a Send records
 

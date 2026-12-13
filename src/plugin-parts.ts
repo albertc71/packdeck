@@ -446,6 +446,7 @@ interface RootContext {
 // and a file it does not keep is neither read nor counted, and a part that names one to run is refused, so a part or
 // folder left out cannot spend the root's limit and leave a kept part without its files.
 export interface Keeps {
+  declarationsOnly?: boolean;
   declares: (config: string) => boolean;
   takes: (file: string) => boolean;
 }
@@ -504,6 +505,7 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
   const references = tokens.filter((token) => token.includes(ROOT_MARK));
   const named = namedUnderRoot(tokens);
   const refuse = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null });
+  if (context.keeps.declarationsOnly) return refuse("only declaration paths were requested");
   const unresolved = references.find((token) => {
     if (!rootReference(token)) return true;
     const relative = underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, ""));

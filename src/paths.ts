@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
+import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -39,7 +39,7 @@ export function harnessesForRoot(rootId: string): HarnessId[] {
 }
 
 export function configHarnessesForRoot(packId: string): HarnessId[] {
-  if (!packId.startsWith("installed:")) return ["claude", "codex", "antigravity", "grok"];
+  if (!packId.startsWith("installed:")) return HARNESSES.filter((spec) => spec.profile !== "none").map((spec) => spec.id);
   const rootId = packId.slice("installed:".length);
   return rootConfigHarnesses(rootId);
 }
@@ -50,7 +50,7 @@ export function skillRootMeta(skill: { packId: string; rootId?: string; harnesse
   configHarnesses: HarnessId[];
 } {
   const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : ["claude", "codex", "antigravity", "grok"]);
+  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : configHarnessesForRoot(skill.packId));
   const configHarnesses = configHarnessesForRoot(skill.packId);
   return { rootId, harnesses, configHarnesses };
 }
@@ -75,6 +75,7 @@ export function pathsOverlap(a: string, b: string): boolean {
 
 export function defaultHomes(home = os.homedir()): Homes {
   return {
+    userHome: home,
     packdeck: path.join(home, ".packdeck"),
     claude: path.join(home, ".claude"),
     codex: path.join(home, ".codex"),
@@ -105,6 +106,7 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     return fallbackPath;
   };
   return {
+    userHome: fallback,
     packdeck: env.PACKDECK_HOME ?? base.packdeck,
     claude,
     codex,
@@ -181,6 +183,44 @@ export function routeLeaf(target: string, within: string, watch?: RouteWatch): f
     }
   }
   return leaf;
+}
+
+export function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null): boolean {
+  return !!after && before.ino !== 0n && before.dev === after.dev && before.ino === after.ino && before.mode === after.mode &&
+    before.nlink === after.nlink && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
+}
+
+const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+function plainReader(file: string, boundary: string, seen: fs.BigIntStats) {
+  if (!seen.isFile()) throw new Error("the skill file is not a plain file");
+  const fd = fs.openSync(file, OPEN_PLAIN);
+  const check = () => {
+    if (!sameEntry(seen, fs.fstatSync(fd, { bigint: true })) || !sameEntry(seen, routeLeaf(file, boundary))) {
+      throw new Error("the skill file changed while being read");
+    }
+  };
+  return { fd, check };
+}
+
+export function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => T): T {
+  const { fd, check } = plainReader(file, boundary, seen);
+  try {
+    check();
+    const value = read(fd);
+    check();
+    return value;
+  } finally { fs.closeSync(fd); }
+}
+
+export async function readPlainYielding<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => Promise<T>): Promise<T> {
+  const { fd, check } = plainReader(file, boundary, seen);
+  try {
+    check();
+    const value = await read(fd);
+    check();
+    return value;
+  } finally { fs.closeSync(fd); }
 }
 
 // True only when nothing is at target as seen from within: lstat finds no entry there, and the nearest folder on the

@@ -8,17 +8,11 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
 
-![A skill switched off for one agent, the Review profile stacked onto Daily, and the Ctrl+K command palette, recorded with v0.1.0](docs/media/teaser.gif)
+<p align="center">
+  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub in the desktop app, switching between All Skills, By Harness / Pack, a filter by agent and the compact list" width="760">
+</p>
 
-The teaser shows the v0.1.0 controls; the screenshots below show the current ones.
-
-| Skills hub | Profiles |
-| --- | --- |
-| ![The Skills hub showing four filters, skill cards and per-agent status](docs/media/screenshot-skills-hub.png) | ![The Profiles view with the Daily profile switched on and its pack listed](docs/media/screenshot-profiles.png) |
-| **Inspector drawer** | **Ctrl+K command palette** |
-| ![The Inspector drawer showing a skill file rendered beside the Skills hub](docs/media/screenshot-inspector.png) | ![The command palette searching for review across skills, profiles and actions](docs/media/screenshot-command-palette.png) |
-| **Skills hub, dark theme** | |
-| ![The Skills hub in the dark theme](docs/media/screenshot-skills-hub-dark.png) | |
+Each feature has its own clip under [What it does](#what-it-does).
 
 ## Requirements
 
@@ -38,14 +32,17 @@ cd packdeck
 ### The packdeck command
 
 ```text
+npm ci --omit=dev                           # installs the SVG reader for the command
 npm link                                    # puts the packdeck command on your PATH
 packdeck scan                               # lists the skills your agents already have
 packdeck add <github-link-or-folder>        # adds a pack of skills and prints its id
 packdeck profile create <profile>
 packdeck profile add <profile> --pack <id>
 packdeck on <profile>                       # switches the profile's skills on
-packdeck restore                            # puts back every settings change Packdeck made
+packdeck restore                            # restores agent settings; reports entries it could not verify
 ```
+
+If you ran `npm link` in an earlier copy, run it again so the command starts faster.
 
 ### The desktop app
 
@@ -56,6 +53,54 @@ npm start
 ```
 
 The app and the command share one library, so a profile you make in one shows in the other. [desktop/README.md](desktop/README.md) says how to build its installers.
+
+## What it does
+
+Each clip was recorded in the desktop app with sample skills, profiles and packs, in a scratch home folder.
+
+- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By Harness / Pack, as a card grid or a compact list. Profile pills and filters sit above it.
+
+  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
+
+- **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
+
+  <img src="docs/media/clip-switch-agent.webp" alt="A skill's Claude Code chip switched off and back on, with the reload notice above the skill cards" width="760">
+
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or single skills, and Packdeck names the skill when two profiles that are on hold it.
+
+  <img src="docs/media/clip-profiles.webp" alt="The Profiles view turning the Daily profile on, then Review, with a notice that test-first is in both profiles" width="760">
+
+- **Batch switching.** Tick several skills and Enable or Disable them together from the batch toolbar. A skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
+
+  <img src="docs/media/clip-batch.webp" alt="Three skills ticked, the batch toolbar above the hub, and the batch Disable turning them off" width="760">
+
+- **Inspector drawer.** Open a skill to read its files, rendered, beside the hub.
+
+  <img src="docs/media/clip-inspector.webp" alt="A plan-first skill opened in the inspector drawer, showing its rendered SKILL.md beside the hub" width="760">
+
+- **Command palette.** Ctrl+K searches skills, packs, profiles and actions, and runs an action or switches a profile from the results.
+
+  <img src="docs/media/clip-palette.webp" alt="The command palette with review typed in, listing a profile, skills and a pack" width="760">
+
+- **Add a pack from a link or folder.** Add link or folder opens AI Studio's review. Check choices runs the checks on the chosen skills, and Save to library then adds them.
+
+  <img src="docs/media/clip-add-folder.webp" alt="A local folder pasted into the review field, with its skills, zero blockers and the Save to library button" width="760">
+
+- **AI Studio.** Writes a request for a new skill or plugin, shows it in full for copying into your own AI app, and checks the reply once you paste it. Send is described in [AI routes and Send](#ai-routes-and-send).
+
+  <img src="docs/media/clip-ai-studio.webp" alt="A build-skill thread with the request typed in, Make request pressed and the full request shown with Copy prompt" width="760">
+
+- **Plugins.** Lists what Packdeck is made of, its locked core and local views. Switch a view off, press Apply, and History lists the change with Undo.
+
+  <img src="docs/media/clip-plugins.webp" alt="The Plugins view with the locked core, the local views list and the change card" width="760">
+
+- **Settings.** Zoom, switches such as Batch switch library skills, extra skill folders and each agent's connection, and Restore settings, which puts Packdeck's settings changes back.
+
+  <img src="docs/media/clip-settings.webp" alt="The Settings view with its display and switch rows and the agent list below" width="760">
+
+## Keys
+
+Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the current view when Skills is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
 
 ## Reference
 
@@ -91,7 +136,7 @@ The `packdeck` command and the desktop app share the same engine.
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists every harness Packdeck knows (the eight Infinitary harnesses plus Cursor), whether its own folder is found on this computer (Packdeck does not look for the program), the skill folders it reads and, for each, whether a skill is switched off through the harness's settings or by moving the folder. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
+`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
 
 Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
@@ -128,13 +173,15 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 
 `packdeck restore`:
 
-- first withdraws every [local code view](docs/plugins.md#local-code-views) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
-- puts Packdeck's settings entries back;
+- first withdraws every [local code plugin](docs/plugins.md#local-code-plugins) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
+- puts Packdeck's settings entries back, reporting unverified Codex skill entries it leaves in place for a later retry;
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
+- preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
 - restores quarantined folders and links from `~/.packdeck/disabled`;
 - turns saved profiles off;
-- releases individual skill switches;
+- releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
+- puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
 - takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
 
@@ -153,7 +200,8 @@ Its window has:
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
 - Quick Profile Pills;
-- a command palette for finding skills, packs, profiles and actions with Ctrl+K.
+- a command palette for finding skills, packs, profiles and actions with Ctrl+K;
+- [Ask Packdeck](#ask-packdeck), opened with Ctrl+J or the top bar's Ask Packdeck button, docked beside every view or, with Settings' **Talk panel** set to **Thread in AI Studio**, as a thread there.
 
 Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
 
@@ -170,17 +218,19 @@ The app can add and remove packs, scan existing skills, toggle installed skills 
 Before removing a pack:
 
 - remove its members from profiles;
-- if Packdeck manages an individual skill switch from that pack, restore settings.
+- if Packdeck manages an agent settings switch for a skill from that pack, restore settings.
 
 ### AI Studio
 
-AI Studio does three things:
+AI Studio includes [Ask](#ask), a private conversation, [Ask Packdeck](#ask-packdeck) when Settings puts it there, and the [Library Organizer](#improve-fork-and-the-library-organizer) for reviewing duplicates, drift and suggested tags. From the Inspector, [Improve and Fork](#improve-fork-and-the-library-organizer) start a copy without changing the original.
+
+These actions start draft threads:
 
 - builds a skill or plugin with AI;
 - reviews a link or local folder (**Add link or folder**); a local folder is a full path or one starting with `~` for your home folder;
 - mixes a profile (Mix with AI, beside New profile).
 
-Each is a thread. A thread:
+Each draft thread:
 
 1. shows the whole request before Copy prompt;
 2. takes the pasted reply;
@@ -192,7 +242,7 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the route used last, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise requests are copied only. Antigravity is not a Send route.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, and the reply is kept on the thread and checked as a pasted one. Revise can use Claude Code, Codex or Grok Build. Antigravity is disabled.
 
 Settings lists each agent's route under AI connections:
 
@@ -207,7 +257,9 @@ For isolated command, desktop and native package checks, see [Platform checks an
 
 The repository's `npm test` includes tests of the desktop panel that build it, so run `npm install` in `desktop` as well as in this folder before running it.
 
-`npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change it.
+`npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change it. This limit counts files: on Linux and macOS, independent commands in the timeout tests can wait out their deadlines together.
+
+On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces when `Xvfb`, `xauth`, `setpriv`, `unshare`, `mount` and GNU `timeout` 9.5 or later are installed and unprivileged user namespaces are allowed, and skips that check otherwise.
 
 ## Commands
 
@@ -250,7 +302,7 @@ packdeck parts deny <part-id>
 packdeck restore
 ```
 
-For [local WebAssembly views](docs/plugins.md#local-code-views), only the Linux x64 desktop can approve and open code. The CLI can inspect, pause, resume or revoke it.
+For [local code plugins](docs/plugins.md#local-code-plugins), views, skill switches, AI routes and link source parsers written in WebAssembly, only the Linux x64 desktop can approve code. The CLI can inspect, pause, resume or revoke it, and can use an approved route or parser.
 
 Installed skills and status:
 
@@ -265,14 +317,16 @@ Drafts: importing, mixing and building with AI:
 
 ```text
 packdeck stage import <public-link-or-owner/repo> [--entry <name>]
+packdeck stage import <public-link> --source code:<name> [--destination <value>]
 packdeck stage folder <folder>
 packdeck stage mix --name <name> --profile <profile> [--profile <profile> ...]
 packdeck stage build --text <request> [--for <agent,agent>] [--kind skill|plugin]
 packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
-packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility]
+packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility] [--route code:<name>]
 packdeck send <draft-id> --agent codex|grok|claude --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
+packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value> [--text <request> | --fix | --review security|compatibility]
 packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
 packdeck confirm <draft-id>
@@ -459,6 +513,8 @@ This mark keeps an agent from saving its own draft as one of its ordinary steps;
 
 Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` lists it, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole, applies in one step and can undo with `packdeck plugins undo`.
 
+To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins.md#adding-an-agent). The preview lists its folders and discovered skills. Choose a logo or keep the letter tile, then press Apply.
+
 [Plugins](docs/plugins.md) gives the list, the operations, what each switch does, what Undo restores and when it cannot.
 
 ## Plugin parts
@@ -541,7 +597,27 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | A build draft's build, fix and review requests | Yes |
 | An import's review requests | Yes |
 | An import's own request | No: it is a list of choices with no prompt to send |
-| AI Studio's revise requests | No: they are copied and pasted only |
+| AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
+| AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| AI Studio's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Ask Packdeck's request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+
+### Ask
+
+Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, unless you untick it, a list of your skills (each name, tags and a short description, with paths and credentials screened out); a Send or a pasted reply keeps the question and the answer on this computer until you press Delete conversation, in a folder only your account can open, beside the sign-ins in Packdeck's accounts folder and never in the library. If that folder is a link or other accounts can open it, Ask reads, writes and deletes nothing and says why. Forget history keeps the thread but leaves what was said so far out of every later request. **Attach a skill** includes readable text files from one selected skill for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck requires a fresh preview. Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. Ask does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes; **Keep as is** dismisses the suggestion. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
+
+### Ask Packdeck
+
+Ask Packdeck changes the [plugin list](#plugins) by talking. Ctrl+J (Command+J on macOS) or the top bar's **Ask Packdeck** button opens it docked beside every view, and closes it again; in a window 1100 px wide or less it floats over the right of the view instead; with Settings' **Talk panel** set to **Thread in AI Studio**, it opens as a thread in AI Studio instead. Its conversations are kept with Ask's, in the same private folder, and each lists only its own.
+
+Each message is a request you read whole before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format; it holds no skill file, and local paths are screened out and possible credentials refused as in Ask. The reply is an answer in plain text and at most one change set, within 64 KB; any other reply is refused and nothing is kept.
+
+The change set shows on a change card under the answer: each step of the plugin list's check, with an Agent's folders and the skills found there, and the raw reply folded. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside; a refused set names the reason for each refused operation, offers no Apply and changes nothing. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History. Packdeck makes one call with no tools, so the AI never changes anything itself: only your press does. A set may add or remove an [Agent](docs/plugins.md#adding-an-agent) too. Packdeck fetches a logo link in a reply once, when the reply arrives, with the same checks as the Plugins view, and keeps the image with the answer; the card shows it, and a link it could not fetch shows as a letter tile. Later checks and Apply use that kept image and never reach the link again.
+
+### Improve, Fork and the Library Organizer
+
+- **Improve with AI** and **Fork** in the desktop Inspector copy an installed or library skill into a build draft named `<name>-improved` or `<name>-fork`. The original is never written; the thread shows a side-by-side diff against the original's files, naming changed line endings and showing both sides whole, each 500 lines at a time, when a file is too long to line up, and Save adds the result as a new local `built:` pack, switched off without changing any harness settings. Adding the copy to a profile keeps it off until you enable it. Enabling it for one harness makes it available only to that harness in the profile. If the files still match the copy Packdeck prepared, the pack says **Local copy**. If a reply changed them, **Built with AI** credits the reply that produced the saved version, not reviews, earlier versions or byte-identical replies. Packdeck records the verified request digest for a pasted Revise without attributing it to a provider.
+- **Organize library** in AI Studio sends one line per skill (an id local to the request, name, agents, tags, description of at most 160 characters with local paths removed, and a 16-hex fingerprint) for one batch of at most 300 skills and 100 KB; Previous batch and Next batch choose which batch is tagged, and the offline audit below scans the library independently. Packdeck names any installed root it could not scan completely and continues with the other roots. A skill with a link or an unreadable or oversized file gets no fingerprint and is left out of the audit. One scan of the skill's files supplies both the fingerprint and a separate exact local revision, within limits of 8 MiB read, depth 8 and 2,000 entries. A skill left out of the audit can still be tagged when that revision fits. A skill whose revision cannot be read in full is left out of tagging too; the request shows how many were left out. No skill file leaves. Packdeck first shows an offline audit: the same fingerprint is a duplicate, the same name with different fingerprints is drift. Only keys from the reviewed request are accepted. File-heavy skills can make batches smaller so Packdeck can recheck the selected files just before saving a reply or applying tags. A checked reply stays with that exact batch when you change batches or restart. An audit update outside the batch does not invalidate the reply. If Packdeck cannot verify a saved reply, it shows a warning and still shows the audit and the new request. Nothing is tagged until you press Apply for the tags you left ticked.
 
 ### Sending a request
 
@@ -586,6 +662,8 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | `packdeck account list` | Shows each connected account's email and expiry, never a token |
 | `packdeck account disconnect <id>` | Removes a connected account |
 
+A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import; each shows what it chose before anything is sent or fetched.
+
 [AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code program is run.
 
 ## Homes
@@ -605,6 +683,7 @@ These variables point Packdeck at other folders:
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
+- The `packdeck` command keeps Node's compiled code in `compile-cache` under the Packdeck home so it starts sooner. You can delete that folder; the next command makes it again.
 
 ### Command time limits
 
@@ -658,3 +737,11 @@ try {
 ```
 
 The child lowers its own process integrity before reading either fixture. Windows does not deny reads by default, so this check says nothing about unlabeled files, provider startup, or provider hook discovery. A passing probe does not qualify a subscription connection.
+
+## Files
+
+`src` holds the engine and the `packdeck` command (`cli.ts`). `desktop` holds the Electron app: its panel code is in `desktop/src/panel`, and `desktop/scripts/media` records the release media from a scratch home. `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers. `docs` holds the pages linked above and the media in `docs/media`; `test` holds the tests that `npm test` runs.
+
+## License
+
+[MIT](LICENSE)

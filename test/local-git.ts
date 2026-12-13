@@ -94,7 +94,7 @@ export function githubCertificate() {
 // every platform.
 export type FixtureServer = { sent: number; connections?: net.Socket[]; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; heldExpired?: number; beforeTeardown?: () => Promise<void>; beforeTeardownError?: string; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
 
-function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
+export function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
   const running = new Set<Promise<unknown>>();
   // http-backend starts upload-pack and pack-objects, which keep the repository open, so a

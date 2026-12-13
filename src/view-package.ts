@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { frame, maxModule } from "../runner/protocol.ts";
+import { templates } from "./harness-switch.ts";
+import { checkLink, privateName } from "./net-guard.ts";
 import { builtins } from "./plugins.ts";
 import { PackdeckError } from "./store.ts";
 
@@ -30,21 +32,61 @@ export function bounded(file: string, limit: number) {
 
 export const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const manifestLimit = 4096;
-const names = ["manifest.json", "view.wasm"];
+export const kinds = ["view", "route", "source", "harness"] as const;
+export type Kind = typeof kinds[number];
+const moduleName = (point: Kind) => `${point}.wasm`;
+
+// A route may name only these backends, and only models spelled as each provider's own: no other program,
+// address or alias can stand behind one of these choices.
+const models = {
+  codex: /^gpt-[0-9][a-z0-9.-]{0,60}$/,
+  "claude-code": /^(?:opus|sonnet|haiku|fable|claude-(?:opus|sonnet|haiku|fable)-[0-9][a-z0-9-]{0,60})$/,
+};
+export type Choice = { backend: keyof typeof models; model: string };
+
+// Each point has one fixed permission and one kind of destination; the manifest says nothing else.
+const expected = "Expected a compact v1 view, route, source or harness manifest, with no other fields";
+function contractOf(point: unknown, destination: unknown, template: unknown) {
+  const invalid = () => new PackdeckError(expected);
+  if (point === "view" && destination === "library") return { point, permissions: ["skills:status"], destination };
+  if (point === "route" && Array.isArray(destination) && destination.length >= 1 && destination.length <= 8) {
+    const choices = destination.map((choice): Choice => {
+      const { backend, model } = (choice ?? {}) as Record<string, unknown>;
+      if (typeof backend !== "string" || !Object.hasOwn(models, backend) || typeof model !== "string" || !models[backend as keyof typeof models].test(model)) {
+        throw new PackdeckError("A route may offer only Codex gpt models and Claude Code Claude models");
+      }
+      return { backend: backend as keyof typeof models, model };
+    });
+    if (new Set(choices.map((choice) => JSON.stringify(choice))).size !== choices.length) throw invalid();
+    return { point, permissions: ["request:purpose"], destination: choices };
+  }
+  if (point === "source" && typeof destination === "string") {
+    if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(destination) ||
+        checkLink(`https://${destination}`).hostname !== destination || privateName(destination)) throw new PackdeckError("A source parser names one public host");
+    return { point, permissions: ["link:public"], destination };
+  }
+  if (point === "harness" && typeof destination === "string" && /^agent:[a-z][a-z0-9-]{0,47}$/.test(destination) && typeof template === "string" && Object.hasOwn(templates, template)) {
+    return { point, permissions: ["skill:switch"], destination, template };
+  }
+  throw invalid();
+}
+
 function check(origin: string, installation: string, manifest: Buffer, module: Buffer) {
   if (typeof origin !== "string" || origin.length > 4096 || !path.isAbsolute(origin) || path.resolve(origin) !== origin ||
       typeof installation !== "string" || !/^[a-f0-9-]{36}$/.test(installation) || manifest.length > manifestLimit || module.length > maxModule ||
       !module.subarray(0, 8).equals(Buffer.of(0, 97, 115, 109, 1, 0, 0, 0))) throw new PackdeckError("Invalid local WebAssembly package");
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(manifest);
-  const { id, version } = JSON.parse(text);
+  const { id, version, point, destination, template } = JSON.parse(text);
   slug(id);
-  const contract = { schema: 1, id, version, point: "view", permissions: ["skills:status"], destination: "library" };
+  const contract = { schema: 1, id: id as string, version: version as string, ...contractOf(point, destination, template) };
   // Canonical bytes exclude duplicate keys, aliases, additional privileges and ambiguous encodings.
   if (typeof version !== "string" || !/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(version) ||
-      text !== JSON.stringify(contract)) throw new PackdeckError("Expected the compact v1 skill status view manifest, with no other fields");
-  const digest = hash(Buffer.concat([Buffer.from("Packdeck package v1\0"), frame(Buffer.from(names[0])), frame(manifest), frame(Buffer.from(names[1])), frame(module)]));
+      text !== JSON.stringify(contract)) throw new PackdeckError(expected);
+  const digest = hash(Buffer.concat([Buffer.from("Packdeck package v1\0"), frame(Buffer.from("manifest.json")), frame(manifest), frame(Buffer.from(moduleName(contract.point as Kind))), frame(module)]));
   return { contract, digest, module, origin, installation };
 }
+
+const only = "Choose a folder holding only manifest.json and the view.wasm, route.wasm, source.wasm or harness.wasm its manifest names, without links";
 
 export function copyPackage(origin: string) {
   if (typeof origin !== "string" || !path.isAbsolute(origin) || path.resolve(origin) !== origin || fs.realpathSync.native(origin) !== origin) {
@@ -55,20 +97,23 @@ export function copyPackage(origin: string) {
   const entries: string[] = [];
   try {
     for (let item; (item = dir.readSync());) {
-      if (entries.length >= 2 || !item.isFile()) throw new PackdeckError("Choose only manifest.json and view.wasm, without links");
+      if (entries.length >= 2 || !item.isFile()) throw new PackdeckError(only);
       entries.push(item.name);
     }
   } finally { dir.closeSync(); }
-  if (JSON.stringify(entries.sort()) !== JSON.stringify(names)) throw new PackdeckError("Expected manifest.json and view.wasm only");
-  const manifest = bounded(path.join(origin, names[0]), manifestLimit).bytes;
-  const module = bounded(path.join(origin, names[1]), maxModule).bytes;
+  const point = kinds.find((kind) => JSON.stringify([...entries].sort()) === JSON.stringify(["manifest.json", moduleName(kind)].sort()));
+  if (!point) throw new PackdeckError(only);
+  const manifest = bounded(path.join(origin, "manifest.json"), manifestLimit).bytes;
+  const module = bounded(path.join(origin, moduleName(point)), maxModule).bytes;
   const after = fs.lstatSync(origin, { bigint: true });
   if (!before.isDirectory() || before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs || fs.realpathSync.native(origin) !== origin) {
     throw new PackdeckError("Package changed during import");
   }
   const installation = randomUUID();
   const { contract } = check(origin, installation, manifest, module);
-  return { id: contract.id as string, data: encode(origin, installation, manifest, module) };
+  if (contract.point !== point) throw new PackdeckError(only);
+  const { destination, template } = contract as { destination: unknown; template?: string };
+  return { id: contract.id as string, destination: destination as string, template, data: encode(origin, installation, manifest, module) };
 }
 
 function encode(origin: string, installation: string, manifest: Buffer, module: Buffer) {

@@ -6,9 +6,25 @@ import test, { type TestContext } from "node:test";
 import { indexSkillSwitches } from "../desktop/src/panel/skill-switches.ts";
 import type { HarnessId, InstalledSkill, HarnessSkillStateKind } from "../desktop/src/panel/model.ts";
 import { openEngine } from "../src/engine.ts";
+import { nestedSkillParents } from "../src/harness-state.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { packDir } from "../src/paths.ts";
-import { loadPack, savePack } from "../src/store.ts";
+import { discoverSkills } from "../src/skills.ts";
+import { INSTALLED_AUTHOR, loadPack, savePack } from "../src/store.ts";
+import type { SkillRecord } from "../src/types.ts";
+import { chooseFilter, setup, waitForDom, waitForResults } from "./panel-setup.ts";
+
+// A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
+function canLinkFiles(t: TestContext, root: string): boolean {
+  try {
+    fs.symlinkSync(path.join(root, "missing"), path.join(root, "link-probe"), "file");
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.diagnostic("this account cannot make file links, so no case holds a linked pack.json");
+    return false;
+  }
+}
 
 function library(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reads-"));
@@ -96,16 +112,7 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ids = ["owner/repo", "installed:codex"];
   const queries = [...ids, "local-a", "", ".", "..", "a\\b", "installed--codex", "owner__repo"];
-  // A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
-  const probe = path.join(root, "link-probe");
-  let fileLinks = true;
-  try {
-    fs.symlinkSync(path.join(root, "missing"), probe, "file");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-    fileLinks = false;
-    t.diagnostic("this account cannot make file links, so no arrangement holds a linked pack.json");
-  }
+  const fileLinks = canLinkFiles(t, root);
   const ownFolder = (["none", "saved", "other-pack", "linked-folder", "linked-file"] as const).filter((state) => fileLinks || state !== "linked-file");
   const renamedCopy = ["none", "saved", "linked-folder"] as const;
   let made = 0;
@@ -284,4 +291,893 @@ test("every combination of per-agent, whole-skill, other-pack and installed swit
             assert.equal(enabled(packId, "tidy-up", undefined, "skills/tidy-up"), false, "another skill's switch");
           }
   assert.equal(cases, scopes.length ** agents.length * scopes.length * elsewhere.length * 2 * grokEntries.length * 2);
+});
+
+function randomIndex(seed: number) {
+  return (n: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 0x100000000) * n);
+  };
+}
+
+function writeSkill(directory: string, name: string, author = "Review team") {
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "SKILL.md"),
+    `---\nname: ${name}\nauthor: ${author}\ndescription: Review changes in ${path.basename(directory)}.\n---\n\n# ${name}\nCheck the affected callers before merging.\n`);
+}
+
+type ExpectedSkill = {
+  key: string; pack: string; folder: string; name: string; label: string; installed: boolean; on: boolean;
+};
+
+async function largePanel(t: TestContext, audits = 58) {
+  const skills: ExpectedSkill[] = [];
+  const add = (pack: string, folder: string, name: string, label = `Toggle ${name}`) =>
+    skills.push({ key: `${pack}:${folder}`, pack, folder, name, label, installed: pack === "installed:codex", on: true });
+  for (let i = 0; i < audits; i++) {
+    const name = `audit-${String(i).padStart(3, "0")}`;
+    add("installed:codex", name, name);
+  }
+  // The Codex copies share a name but switch independently. The library copies also share three agents' switches.
+  add("installed:codex", "first-copy", "tdd");
+  add("installed:codex", "second-copy", "tdd");
+  add("matt", "skills/grill-with-docs", "grill-with-docs");
+  add("matt", "skills/tdd", "tdd", "Toggle tdd, also tdd in pstack for Claude, Antigravity and Grok");
+  add("pstack", "skills/blast-radius", "blast-radius");
+  add("pstack", "skills/tdd", "tdd", "Toggle tdd, also tdd in matt for Claude, Antigravity and Grok");
+
+  type Snapshot = ReturnType<ReturnType<typeof createPanelRequests>["packdeck.snapshot"]>;
+  let snapshot!: Snapshot;
+  const panel = await setup(t, (name, result) => {
+    if (name === "packdeck.snapshot") snapshot = result;
+    return result;
+  }, (dir) => {
+    const root = path.join(dir, "codex", "skills");
+    for (const skill of skills) if (skill.installed) writeSkill(path.join(root, skill.folder), skill.name);
+    return { homes: {
+      packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"),
+      gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"),
+      skillRoots: [{ id: "codex", path: root, harnesses: ["codex"], configHarnesses: ["codex"] }],
+    } };
+  });
+  const { doc, dom } = panel;
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const request = dom.window.packdeckRequest;
+  dom.window.packdeckRequest = (name: string, input?: unknown) => {
+    calls.push({ name, input: structuredClone(input) });
+    return request(name, input);
+  };
+
+  // Supply layout before navigation so mounting the entire catalog even once is observable.
+  const prototype = dom.window.HTMLDivElement.prototype;
+  let width = 650, top = 0;
+  let widthOnScroll: number | undefined;
+  Object.defineProperties(prototype, {
+    clientWidth: { get() { return this.classList.contains("skill-results") ? width : 0; } },
+    clientHeight: { get() { return this.classList.contains("skill-results") ? 300 : 0; } },
+    scrollTop: {
+      get() { return this.classList.contains("skill-results") ? top : 0; },
+      set(value: number) {
+        if (!this.classList.contains("skill-results")) return;
+        top = value;
+        if (widthOnScroll !== undefined) {
+          width = widthOnScroll;
+          widthOnScroll = undefined;
+        }
+      },
+    },
+  });
+  const results = () => doc.querySelector<HTMLElement>(".skill-results")!;
+  const rows = () => [...results().querySelectorAll<HTMLElement>("[data-skill-key]")];
+  const table = () => results().querySelector<HTMLElement>('[role="table"], table');
+  const idle = () => waitForDom(doc, "the panel to finish its request", () => doc.querySelector('#app[aria-busy="false"]'));
+  const search = async (query: string) => {
+    const input = doc.querySelector<HTMLInputElement>("#skills-search")!;
+    input.focus();
+    panel.type(input, query);
+    await waitForResults(doc);
+    assert.equal(input.value, query);
+  };
+  const scroll = async (row: number, offset = 0) => {
+    const node = results();
+    const grid = node.querySelector<HTMLElement>('[role="row"]');
+    const stride = grid ? parseFloat(grid.style.height) + 12 : parseFloat(table()!.style.getPropertyValue("--skill-height"));
+    assert.ok(stride > 0);
+    node.scrollTop = (row - 1) * stride + 14 + offset;
+    node.dispatchEvent(new dom.window.Event("scroll"));
+    await waitForDom(doc, `visual row ${row}`, () => node.querySelector(`[aria-rowindex="${row}"]`));
+  };
+  const resize = (value: number, nextWidth?: number) => {
+    width = value;
+    widthOnScroll = nextWidth;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+  };
+  return { ...panel, skills, calls, snapshot: () => snapshot, results, rows, table, idle, search, scroll, resize };
+}
+
+type LargePanel = Awaited<ReturnType<typeof largePanel>>;
+
+function verifyRows(panel: LargePanel, expected: ExpectedSkill[], grid: boolean, context: string) {
+  const { rows, table, snapshot, doc } = panel;
+  const visible = rows();
+  assert.equal(doc.querySelector("#messages .error")?.textContent ?? "", "", context);
+  assert.equal(visible.length > 0, expected.length > 0, context);
+  assert.ok(visible.length <= 14, `${context}: only viewport and overscan`);
+  if (!expected.length) {
+    assert.match(panel.results().textContent!, /No skills match your search or filters/);
+    return;
+  }
+  const columns = grid ? 2 : 1;
+  assert.equal(table()?.getAttribute("aria-rowcount"), String(Math.ceil(expected.length / columns)), context);
+  const keys = new Set<string>();
+  for (const row of visible) {
+    const key = row.dataset.skillKey!;
+    assert.ok(!keys.has(key), `${context}: duplicate ${key}`);
+    keys.add(key);
+    const index = Number(row.closest("[aria-rowindex]")?.getAttribute("aria-rowindex"));
+    const cell = row.closest('[role="cell"]');
+    const column = grid ? [...cell!.parentElement!.children].indexOf(cell!) : 0;
+    const skill = expected[(index - 1) * columns + column];
+    assert.equal(key, skill?.key, `${context}: row ${index}, column ${column}`);
+    assert.equal(row.querySelector('[data-focus-key^="skill-inspect:"]')?.textContent, skill.name, context);
+    const master = row.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    assert.equal(master.getAttribute("aria-label"), skill.label, context);
+    assert.equal(master.getAttribute("aria-checked"), String(skill.on), context);
+    const engine = snapshot();
+    if (skill.installed) {
+      const copy = engine.installed.find((entry) => entry.key === key);
+      assert.equal(copy?.name, skill.name, context);
+      assert.equal(copy?.relativePath, skill.folder, context);
+      assert.equal(copy?.states[0].status, skill.on ? "on" : "off-packdeck", context);
+      const agent = row.querySelector('button[aria-pressed]')!;
+      assert.equal(agent.getAttribute("aria-pressed"), String(skill.on), context);
+      assert.equal(agent.getAttribute("aria-label"), `Toggle ${skill.name} for Codex: currently Codex ${skill.on ? "on" : "off"}`, context);
+    } else {
+      const pack = engine.packs.find((entry) => entry.id === skill.pack);
+      assert.equal(pack?.skills.find((entry) => entry.relativePath === skill.folder)?.name, skill.name, context);
+      assert.equal(engine.switches.some((s) => s.packId === skill.pack && s.name === skill.name && !s.enabled), !skill.on, context);
+    }
+  }
+}
+
+// The request names one displayed identity. Its advertised scope can include same-name copies or a shared folder.
+async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) {
+  const skill = panel.skills.find((s) => s.key === row.dataset.skillKey)!;
+  const enabled = !skill.on;
+  const expected = skill.installed
+    ? { name: "packdeck.installed.toggle", input: { pack: skill.pack, path: skill.folder, enabled, ...(agent ? { harness: "codex" } : {}) } }
+    : { name: "packdeck.skill.switch", input: { pack: skill.pack, name: skill.name, enabled } };
+  const start = panel.calls.length;
+  row.querySelector<HTMLButtonElement>(agent ? 'button[aria-pressed]' : 'button[role="switch"]')!.click();
+  await panel.idle();
+  const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.draft.list"].includes(name));
+  assert.deepEqual(writes, [expected], skill.key);
+  skill.on = enabled;
+}
+
+// approved plan: faster lists. Reordering and recycling must preserve the identity and scope advertised by each label.
+test("seeded browsing and sorting send each switch request for the displayed skill at its labelled scope and no other target", async (t) => {
+  const panel = await largePanel(t);
+  const { nav, doc, button, skills, rows, requests, idle, search, scroll } = panel;
+  const random = randomIndex(0x5464af);
+  const tagged = new Set(["installed:codex:audit-005", "installed:codex:second-copy", "matt:skills/tdd"]);
+  requests["packdeck.tags.batch"]({ keys: [...tagged], add: ["review"] });
+  button("Refresh").click();
+  await idle();
+  nav("skills");
+  let grid = true;
+  let query = "", agent = "all", source = "all", status = "all", tag = "all";
+  function expected() {
+    const sharedOff = skills.some((s) => !s.installed && s.name === "tdd" && !s.on);
+    return skills.filter((s) => {
+      if (query && !s.name.includes(query) && !s.folder.includes(query)) return false;
+      if (agent === "claude" && s.installed) return false;
+      if (source !== "all" && source !== (s.installed ? "installed" : "local")) return false;
+      if (tag !== "all" && tagged.has(s.key) !== (tag === "review")) return false;
+      const shared = !s.installed && s.name === "tdd" && sharedOff;
+      if (status === "on") return s.on && !(agent === "claude" && shared);
+      if (status === "off") return !s.on || (agent !== "codex" && shared);
+      return status === "all";
+    });
+  }
+  const verify = (step: string) => verifyRows(panel, expected(), grid, step);
+  async function clear() {
+    if (query || [agent, source, status, tag].some((value) => value !== "all")) {
+      button("Clear filters").click();
+      await waitForResults(doc);
+    }
+    query = "";
+    agent = source = status = tag = "all";
+    assert.equal(doc.querySelector<HTMLInputElement>("#skills-search")!.value, "");
+  }
+  verify("initial");
+  await scroll(14);
+  const retained = () => rows().map((row) => row.dataset.skillKey).filter((key) => key?.match(/:audit-02[678]$/));
+  assert.deepEqual(retained(), ["installed:codex:audit-026", "installed:codex:audit-027", "installed:codex:audit-028"]);
+  // One renamed folder passes two neighbours. The other now ties with a neighbour, so its path decides the order.
+  for (const [folder, name] of [["audit-028", "audit-026"], ["audit-026", "audit-027"]] as const) {
+    writeSkill(path.join(panel.dir, "codex", "skills", folder), name);
+    const copy = skills.find((s) => s.folder === folder)!;
+    copy.name = name;
+    copy.label = `Toggle ${name}`;
+  }
+  const installed = skills.filter((s) => s.installed);
+  installed.sort((a, b) => a.name.localeCompare(b.name) || a.folder.localeCompare(b.folder));
+  skills.splice(0, installed.length, ...installed);
+  button("Refresh").click();
+  await idle();
+  assert.deepEqual(retained(), ["installed:codex:audit-028", "installed:codex:audit-026", "installed:codex:audit-027"]);
+  verify("refreshed names and order");
+  for (const [folder, perAgent] of [["audit-026", false], ["audit-027", true]] as const) {
+    await clickSwitch(panel, rows().find((row) => row.dataset.skillKey === `installed:codex:${folder}`)!, perAgent);
+    verify(`reordered ${folder}`);
+    assert.deepEqual(panel.snapshot().installed.filter((s) => s.states[0].status !== "on").map((s) => s.relativePath),
+      installed.filter((s) => !s.on).map((s) => s.folder));
+  }
+  await search(query = "tdd");
+  verify("same name in four places");
+  for (const [key, perAgent] of [["installed:codex:second-copy", true], ["matt:skills/tdd", false],
+    ["installed:codex:first-copy", false], ["pstack:skills/tdd", false], ["matt:skills/tdd", false]] as const) {
+    await clickSwitch(panel, rows().find((row) => row.dataset.skillKey === key)!, perAgent);
+    verify(key);
+  }
+
+  const pick = (values: string[]) => values[random(values.length)]!;
+  for (let sequence = 0; sequence < 12; sequence++) {
+    await clear();
+    verify(`sequence ${sequence}`);
+    const operations = ["scroll", "search", "clear", "agent", "source", "status", "tag", "layout", "master", "individual"];
+    for (let step = 0; step < 18; step++) {
+      const op = operations.length ? operations.splice(random(operations.length), 1)[0]!
+        : pick(["search", "scroll", "layout", "master", "individual", "clear", "status"]);
+      const message = `sequence ${sequence}, step ${step}, ${op}`;
+      if ((!expected().length && ["scroll", "master", "individual"].includes(op)) ||
+          (op === "individual" && !rows().some((row) => row.querySelector("button[aria-pressed]")))) {
+        await clear();
+        verify(`${message} after clear`);
+      }
+      switch (op) {
+        case "search": await search(query = pick(["audit-0", "tdd", "second-copy", "audit-012", "absent-query", ""])); break;
+        case "clear": await clear(); break;
+        case "agent": chooseFilter(doc, "Filter by agent", agent = pick(["codex", "claude", "all"])); break;
+        case "source": chooseFilter(doc, "Filter by source", source = pick(["local", "installed", "github", "all"])); break;
+        case "status": chooseFilter(doc, "Filter by status", status = pick(["off", "on", "external-off", "quarantined", "all"])); break;
+        case "tag": chooseFilter(doc, "Filter by tag", tag = pick(["review", "__untagged__", "all"])); break;
+        case "layout": button(grid ? "Compact List" : "Card Grid").click(); grid = !grid; break;
+        case "scroll": await scroll(1 + random(Math.ceil(expected().length / (grid ? 2 : 1)))); break;
+        default: {
+          const perAgent = op === "individual";
+          if (perAgent && !rows().some((row) => row.querySelector("button[aria-pressed]"))) await scroll(1);
+          const choices = rows().filter((row) => !perAgent || row.querySelector("button[aria-pressed]"));
+          assert.ok(choices.length, message);
+          await clickSwitch(panel, choices[random(choices.length)]!, perAgent);
+        }
+      }
+      verify(message);
+    }
+  }
+});
+
+// approved plan: faster lists. The first paint, not just the settled view, must have bounded DOM size.
+test("both layouts mount a window, expose visual row numbers and reach every skill", async (t) => {
+  const panel = await largePanel(t);
+  const { nav, doc, dom, button, skills, rows, table, scroll, search, results, resize } = panel;
+  const firstMount = new dom.window.MutationObserver(() => {});
+  firstMount.observe(doc, { childList: true, subtree: true });
+  nav("skills");
+  const mounted = new Set<Element>();
+  for (const change of firstMount.takeRecords()) {
+    for (const node of [...change.addedNodes, ...change.removedNodes]) {
+      if (!(node instanceof dom.window.Element)) continue;
+      if (node.matches("[data-skill-key]")) mounted.add(node);
+      for (const row of node.querySelectorAll("[data-skill-key]")) mounted.add(row);
+    }
+  }
+  firstMount.disconnect();
+  assert.ok(mounted.size > 0 && mounted.size <= 8, "no initial full mount");
+  resize(960);
+  await waitForDom(doc, "three columns", () => table()?.getAttribute("aria-rowcount") === "22");
+  assert.equal(rows()[2].closest('[role="row"]')?.getAttribute("aria-rowindex"), "1");
+  resize(650);
+  await waitForDom(doc, "two columns", () => table()?.getAttribute("aria-rowcount") === "32");
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const count = grid ? 32 : 64;
+    assert.equal(table()?.getAttribute("aria-rowcount"), String(count));
+    if (grid) assert.equal(table()?.getAttribute("role"), "table");
+    else {
+      assert.equal(table()?.tagName, "TABLE");
+      assert.equal(table()?.style.tableLayout, "fixed");
+      assert.equal(table()?.querySelectorAll("colgroup col").length, 4);
+      assert.ok(table()?.querySelector("tr[aria-hidden=true]"));
+    }
+    const seen = new Set<string>();
+    for (let row = 1; row <= count; row += 2) {
+      await scroll(row);
+      verifyRows(panel, skills, grid, `row ${row}`);
+      for (const item of rows()) seen.add(item.dataset.skillKey!);
+    }
+    await scroll(count);
+    for (const item of rows()) seen.add(item.dataset.skillKey!);
+    assert.deepEqual(seen, new Set(skills.map((skill) => skill.key)));
+    await search("AUDIT-007");
+    assert.deepEqual(rows().map((row) => row.dataset.skillKey), ["installed:codex:audit-007"]);
+    assert.equal(results().scrollTop, 0);
+    await search("");
+    await scroll(count);
+    chooseFilter(doc, "Filter by source", "local");
+    assert.deepEqual(rows().map((row) => row.dataset.skillKey), [
+      "matt:skills/grill-with-docs", "matt:skills/tdd", "pstack:skills/blast-radius", "pstack:skills/tdd",
+    ]);
+    chooseFilter(doc, "Filter by source", "all");
+  }
+});
+
+// approved plan: faster lists. A taller card outside the viewport must leave a partially visible row in place.
+test("refreshing the first tag preserves the first visible skill and its partial row offset", async (t) => {
+  const { nav, scroll, results, requests, button, idle } = await largePanel(t);
+  nav("skills");
+  await scroll(21, 37);
+  function firstVisible() {
+    const top = results().scrollTop - 14;
+    const row = [...results().querySelectorAll<HTMLElement>('[role="row"]')]
+      .find((row) => parseFloat(row.style.top) + parseFloat(row.style.height) > top)!;
+    return {
+      key: row.querySelector<HTMLElement>("[data-skill-key]")!.dataset.skillKey,
+      offset: top - parseFloat(row.style.top),
+    };
+  }
+  assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
+  const before = results().scrollTop;
+  requests["packdeck.tags.set"]({ key: "matt:skills/grill-with-docs", tags: ["review"] });
+  button("Refresh").click();
+  await idle();
+  assert.equal(results().scrollTop - before, 20 * (20 + 6));
+  assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
+});
+
+// approved plan: faster lists. The focused skill stays in place while a window resize arrives in several steps.
+test("a second width during scroll correction keeps the focused card at its original offset", async (t) => {
+  const { doc, nav, scroll, results, resize, table } = await largePanel(t);
+  resize(960);
+  nav("skills");
+  await scroll(12, 23);
+  const agent = () => results().querySelector<HTMLButtonElement>('[data-focus-key="skill-agent:codex:installed:codex:audit-033"]')!;
+  agent().focus();
+  resize(650, 520);
+  await waitForDom(doc, "the final single-column layout", () => table()?.getAttribute("aria-rowcount") === "64");
+  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
+  assert.ok(doc.activeElement === agent());
+  assert.equal(row.getAttribute("aria-rowindex"), "34");
+  assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
+});
+
+// approved plan: faster lists. The two cards in this row split across different rows at three columns.
+test("grid reflow keeps the exact focused control and anchors the focused or inspected card", async (t) => {
+  const { doc, nav, scroll, results, resize, table, button, type, idle } = await largePanel(t);
+  nav("skills");
+  await scroll(17, 23);
+  const key = "skill-agent:codex:installed:codex:audit-033";
+  const agent = () => results().querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!;
+  assert.equal(agent().closest("[aria-rowindex]")?.getAttribute("aria-rowindex"), "17");
+  agent().focus();
+  // A shrinking scroll range can change the DOM position before ResizeObserver reports the new width.
+  results().scrollTop = 0;
+  resize(960);
+  await waitForDom(doc, "three columns after reflow", () => table()?.getAttribute("aria-rowcount") === "22");
+  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
+  assert.equal(row.getAttribute("aria-rowindex"), "12");
+  assert.ok(doc.activeElement === agent(), "the exact Codex button regains focus");
+  assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
+
+  // Opening from the palette leaves no list control focused. On returning to two columns, 034 splits from 033.
+  const opener = button("Open command palette");
+  opener.focus();
+  opener.click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "audit-034");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-034");
+  resize(650);
+  await waitForDom(doc, "two columns behind the inspector", () => table()?.getAttribute("aria-rowcount") === "32");
+  const inspected = results().querySelector('[data-skill-key="installed:codex:audit-034"]')!.closest<HTMLElement>("[aria-rowindex]")!;
+  assert.equal(inspected.getAttribute("aria-rowindex"), "18");
+  assert.equal(results().scrollTop - 14 - parseFloat(inspected.style.top), 23);
+});
+
+// approved plan: faster lists. At these widths each badge takes a separate 20px line with a 4px gap.
+test("narrow cards and compact cells wrap all tags and reserve their full height", async (t) => {
+  const { nav, rows, requests, button, idle, table } = await largePanel(t);
+  const tags = ["documentation-review", "cross-platform-tests", "backward-compatibility", "deployment-readiness"];
+  requests["packdeck.tags.set"]({ key: "installed:codex:audit-000", tags });
+  button("Refresh").click();
+  await idle();
+  nav("skills");
+  const wrapped = 4 * 20 + 3 * 4;
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const badges = [...rows()[0].querySelectorAll('[data-slot="badge"]')];
+    assert.deepEqual(badges.map((badge) => badge.textContent), tags);
+    assert.ok(badges[0].parentElement!.classList.contains("flex-wrap"));
+    const height = grid ? rows()[0].closest<HTMLElement>('[role="row"]')!.style.height
+      : table()!.style.getPropertyValue("--skill-height");
+    assert.equal(parseFloat(height), grid ? 159 + 6 + wrapped : 18 + 20 + 6 + wrapped + 18);
+  }
+});
+
+// approved plan: faster lists. A disabled switch can lose focus to body while the replacement snapshot is pending.
+test("focus, adjacent tab stops and the inspector trigger survive distant scrolling in both layouts", async (t) => {
+  const panel = await largePanel(t);
+  const { doc, nav, button, results, scroll, holdSnapshot, idle } = panel;
+  nav("skills");
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const second = results().querySelector<HTMLElement>('[aria-rowindex="2"]')!;
+    const toggle = second.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    toggle.focus();
+    await scroll(grid ? 32 : 64);
+    assert.ok(toggle.isConnected && doc.activeElement === toggle);
+    for (const index of [1, 3]) assert.ok(results().querySelector(`[aria-rowindex="${index}"] button`));
+    assert.ok(!results().querySelector('[aria-rowindex="10"]'));
+
+    const release = holdSnapshot();
+    try {
+      toggle.click();
+      assert.ok(toggle.disabled);
+      doc.body.tabIndex = -1;
+      doc.body.focus();
+      assert.ok(doc.activeElement === doc.body);
+      await scroll(15);
+      assert.ok(toggle.isConnected, "the disabled button is still mounted");
+    } finally { release(); }
+    await idle();
+    assert.ok(doc.activeElement === toggle && !toggle.disabled);
+    assert.equal(toggle.getAttribute("aria-checked"), "false");
+
+    const title = second.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!;
+    title.focus();
+    title.click();
+    await idle();
+    assert.ok(doc.querySelector(".inspector-drawer"));
+    await scroll(25);
+    assert.ok(title.isConnected);
+    button("Close inspector").click();
+    await waitForDom(doc, "the inspector to close", () => !doc.querySelector(".inspector-drawer"));
+    assert.ok(title.isConnected);
+    assert.ok(doc.activeElement === title, "closing returns focus to the original row");
+  }
+
+  // A palette result has no focused row to keep it mounted. Only the inspector key identifies this copy.
+  const opener = button("Open command palette");
+  opener.focus();
+  opener.click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  const inspected = () => results().querySelector('[data-skill-key="installed:codex:audit-047"]');
+  assert.ok(!inspected());
+  panel.type(input, "audit-047");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.ok(inspected());
+  await scroll(1);
+  assert.ok(inspected());
+});
+
+// approved plan: faster lists. A switch changed outside the panel must be fresh before the reader accepts a write.
+test("the inspector shows the file during refresh and reverses an outside switch on the next press", async (t) => {
+  const { doc, nav, requests, calls, rows, search, holdSnapshot, idle } = await largePanel(t);
+  nav("skills");
+  await search("grill-with-docs");
+  assert.equal(rows()[0].querySelector('[role="switch"]')?.getAttribute("aria-checked"), "true");
+  requests["packdeck.skill.switch"]({ pack: "matt", name: "grill-with-docs", enabled: false });
+  const release = holdSnapshot();
+  const start = calls.length;
+  const toggle = () => doc.querySelector<HTMLButtonElement>('.inspector-drawer [role="switch"]')!;
+  try {
+    rows()[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await waitForDom(doc, "file text before the snapshot answers", () =>
+      doc.querySelector(".inspector-drawer")?.textContent?.includes("Read the docs, then ask what is still unclear."));
+    assert.ok(toggle().disabled, "the pending snapshot locks the inspector switch");
+  } finally { release(); }
+  await idle();
+  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => name !== "packdeck.read"),
+    ["packdeck.snapshot", "packdeck.draft.list"]);
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  toggle().click();
+  await idle();
+  assert.deepEqual(calls.slice(start).filter(({ name }) => name === "packdeck.skill.switch"), [
+    { name: "packdeck.skill.switch", input: { pack: "matt", name: "grill-with-docs", enabled: true } },
+  ]);
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+});
+
+// approved plan: faster lists. A late refresh failure must not replace a successful file read with an error.
+test("the inspector retains its text if the snapshot after reading fails", async (t) => {
+  let fail = false;
+  const { doc, nav } = await setup(t, (name, result) => {
+    if (fail && name === "packdeck.snapshot") throw new Error("Snapshot unavailable");
+    return result;
+  });
+  nav("skills");
+  fail = true;
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-inspect:matt:skills/grill-with-docs"]')!.click();
+  await waitForDom(doc, "the failed refresh to settle", () => doc.querySelector('#app[aria-busy="false"]'));
+  assert.match(doc.querySelector("#messages")!.textContent!, /Snapshot unavailable/);
+  assert.match(doc.querySelector(".inspector-drawer")!.textContent!, /Read the docs, then ask what is still unclear\./);
+});
+
+// React replaces the root props object on a render even if all attributes keep their previous values.
+function rowProps(row: HTMLElement) {
+  const key = Object.keys(row).find((name) => name.startsWith("__reactProps$"));
+  assert.ok(key, "React attached props to the skill root");
+  return Reflect.get(row, key);
+}
+
+// approved plan: faster lists. The lock belongs to controls, so unrelated rows should not render even transiently.
+test("an independent switch renders one row and inspecting it leaves other rows untouched in both layouts", async (t) => {
+  const panel = await largePanel(t);
+  const { nav, rows, doc, dom, results, button } = panel;
+  nav("skills");
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const before = rows();
+    await waitForDom(doc, "the mounted descriptions", () => before.every((row) => row.querySelector('[title^="Review changes in "]')));
+    const controls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>("[data-focus-key]")]);
+    const props = before.map(rowProps);
+    const rendered = () => rows().filter((row, i) => rowProps(row) !== props[i]).map((row) => row.dataset.skillKey);
+    const changed = new Set<string>();
+    const observer = new dom.window.MutationObserver((records) => {
+      for (const { target } of records) {
+        const element = target instanceof dom.window.Element ? target : target.parentElement;
+        changed.add(element?.closest<HTMLElement>("[data-skill-key]")?.dataset.skillKey ?? "outside row");
+      }
+    });
+    observer.observe(results(), { subtree: true, characterData: true, childList: true, attributeFilter: ["aria-checked", "aria-pressed", "aria-label"] });
+    const switched = clickSwitch(panel, before[0], false);
+    assert.ok(controls.every((control) => control.matches(':disabled, [aria-disabled="true"], [data-disabled]')),
+      "the pending switch disables controls on every row");
+    await switched;
+    await Promise.resolve();
+    observer.disconnect();
+    assert.deepEqual([...changed], ["installed:codex:audit-000"]);
+    assert.deepEqual(rendered(), ["installed:codex:audit-000"]);
+    assert.ok(before.every((row, index) => row === rows()[index]), "unchanged controls stay mounted");
+    assert.ok(controls.every((control) => control.isConnected && !control.matches(':disabled, [aria-disabled="true"], [data-disabled]')));
+    verifyRows(panel, panel.skills, grid, "after switch");
+    before[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await panel.idle();
+    assert.deepEqual(rendered().filter((key) => key !== "installed:codex:audit-000"), []);
+    button("Close inspector").click();
+    await waitForDom(doc, "the inspector to close", () => !doc.querySelector(".inspector-drawer"));
+    assert.deepEqual(rendered().filter((key) => key !== "installed:codex:audit-000"), []);
+    assert.ok(controls.every((control) => control.isConnected));
+  }
+});
+
+// approved plan: faster lists. Enter before the deferred commit must never activate an earlier command.
+test("palette caps broad matches and immediate Enter opens the newly typed skill", async (t) => {
+  const { doc, button, type, idle, calls } = await largePanel(t);
+  button("Open command palette").click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  const options = () => [...doc.querySelectorAll('.command-palette [role="option"]')];
+  assert.equal(options().length, 20);
+  type(input, "audit");
+  await waitForResults(doc);
+  assert.equal(options().length, 25);
+  assert.equal(options()[0].querySelector(".font-semibold")?.textContent, "audit-000");
+  const start = calls.length;
+  type(input, "audit-047");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.ok(!doc.querySelector(".command-palette"));
+  assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-047");
+  assert.deepEqual(calls.slice(start).filter(({ name }) => name === "packdeck.read"), [
+    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047", studioKey: undefined } },
+    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047", file: "SKILL.md", studioKey: undefined } },
+  ]);
+});
+
+// approved plan: faster lists. An empty previous ranking would swallow the first arrow if it supplied the count.
+test("typing, ArrowDown and Enter in one turn opens the second current palette match", async (t) => {
+  const { doc, button, type, idle } = await largePanel(t);
+  button("Open command palette").click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "no-such-command");
+  await waitForResults(doc);
+  assert.equal(doc.querySelectorAll('.command-palette [role="option"]').length, 0);
+  type(input, "audit-04");
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await idle();
+  assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-041");
+});
+
+// approved plan: faster lists. The pointer can still be over the previous results when the input changes.
+test("a stale palette option cannot change the new highlight or activate its old command", async (t) => {
+  const { doc, button, type } = await largePanel(t);
+  button("Open command palette").click();
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  type(input, "audit");
+  await waitForResults(doc);
+  const stale = doc.querySelectorAll<HTMLButtonElement>('.command-palette [role="option"] button')[3];
+  type(input, "audit-04");
+  stale.dispatchEvent(new doc.defaultView!.MouseEvent("mousemove", { bubbles: true }));
+  stale.click();
+  await waitForResults(doc);
+  assert.equal(doc.querySelector('.command-palette [aria-selected="true"] .font-semibold')?.textContent, "audit-040");
+  assert.ok(!doc.querySelector(".inspector-drawer"));
+});
+
+// approved plan: faster lists. Report individual edits so a slow deletion cannot hide in an average.
+test("report Skills, query and palette times with 400 skills", async (t) => {
+  const { nav, rows, search, button, doc, table, requests, idle, type } = await largePanel(t, 394);
+  const times: string[] = [];
+  const record = (what: string, start: number) => times.push(`${what} ${(performance.now() - start).toFixed(1)}`);
+  let start = performance.now();
+  nav("skills");
+  record("Skills", start);
+  assert.equal(table()?.getAttribute("aria-rowcount"), "200");
+  for (const layout of ["Compact List", "Card Grid"]) {
+    const control = button(layout);
+    start = performance.now();
+    control.click();
+    record(layout, start);
+    assert.equal(control.getAttribute("aria-pressed"), "true");
+  }
+  const query = "audit-319";
+  for (let i = 1; i <= query.length; i++) {
+    start = performance.now();
+    await search(query.slice(0, i));
+    record(`search +${query[i - 1]}`, start);
+  }
+  assert.deepEqual(rows().map((row) => row.dataset.skillKey), ["installed:codex:audit-319"]);
+  const open = rows()[0].querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!;
+  start = performance.now();
+  open.click();
+  await waitForDom(doc, "audit-319 file text", () =>
+    doc.querySelector(".inspector-drawer")?.textContent?.includes("Review changes in audit-319."));
+  record("inspector text", start);
+  await idle();
+  record("inspector ready", start);
+  button("Close inspector").click();
+  for (let i = query.length - 1; i >= 0; i--) {
+    start = performance.now();
+    await search(query.slice(0, i));
+    record(`search delete ${query[i]}`, start);
+  }
+  assert.equal(table()?.getAttribute("aria-rowcount"), "200");
+  start = performance.now();
+  requests["packdeck.snapshot"]();
+  record("snapshot request", start);
+  const shortcut = button("Open command palette");
+  start = performance.now();
+  shortcut.click();
+  record("palette", start);
+  assert.equal(doc.querySelectorAll('.command-palette [role="option"]').length, 20);
+  const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  for (let i = 1; i <= query.length; i++) {
+    start = performance.now();
+    type(input, query.slice(0, i));
+    await waitForResults(doc);
+    record(`palette +${query[i - 1]}`, start);
+  }
+  assert.equal(doc.querySelector('.command-palette [aria-selected="true"] .font-semibold')?.textContent, query);
+  t.diagnostic(`400 skills, jsdom times in ms, not input-to-paint. ${times.join(", ")}`);
+});
+
+// approved plan: faster lists. A skill folder is marked as holding other skills exactly when it is
+// the root folder, or it is a real folder (not a link) with another skill somewhere inside it,
+// whatever order the folders are found in.
+test("nested parents match the rule on every subset of a tree of real folders and links", (t) => {
+  const { root } = library(t);
+  const base = path.join(root, "installed");
+  const folders = [".", "a", "a-b", "a b", "a/child", "a/child/deep", "s", "s-other", "links"];
+  for (const folder of folders) {
+    writeSkill(path.join(base, folder), folder === "." ? "root" : path.basename(folder));
+  }
+  const target = path.join(root, "external");
+  writeSkill(target, "linked-parent");
+  writeSkill(path.join(target, "nested"), "linked-child");
+  fs.symlinkSync(target, path.join(base, "links", "external"), "junction");
+  const pool = discoverSkills(base, "installed:codex", "local", true);
+  assert.deepEqual(pool.map((skill) => skill.relativePath).sort(),
+    [...folders, "links/external", "links/external/nested"].sort());
+  const expected = (skills: SkillRecord[]) => {
+    const parents = new Set<string>();
+    for (const skill of skills) {
+      const rel = skill.relativePath ?? path.basename(skill.directory);
+      const key = `${skill.packId}:${rel}`;
+      if (rel === ".") parents.add(key);
+      else if (!skill.isSymlink) {
+        for (const other of skills) {
+          const child = path.relative(skill.directory, other.directory);
+          if (child && child !== ".." && !child.startsWith(".." + path.sep) && !path.isAbsolute(child)) {
+            parents.add(key);
+            break;
+          }
+        }
+      }
+    }
+    return parents;
+  };
+  assert.deepEqual([...nestedSkillParents(pool)].sort(), [
+    "installed:codex:.", "installed:codex:a", "installed:codex:a/child", "installed:codex:links",
+  ]);
+  const n = pool.length;
+  let cases = 0;
+  function check(skills: SkillRecord[]) {
+    const parents = [...expected(skills)];
+    assert.deepEqual([...nestedSkillParents(skills)], parents, `folder set ${cases}`);
+    cases++;
+  }
+  for (let mask = 0; mask < 2 ** n; mask++) {
+    const subset = pool.filter((_, i) => (mask & (1 << i)) !== 0);
+    for (const ordered of [subset, [...subset].reverse()]) {
+      check(ordered);
+      for (const copy of ordered) {
+        check([{ ...copy, packId: "installed:agents", relativePath: undefined }, ...ordered]);
+      }
+    }
+  }
+  // Each candidate for duplication belongs to exactly half the subsets in each order.
+  assert.equal(cases, 2 * (2 ** n + n * 2 ** (n - 1)));
+});
+
+// approved plan: faster lists. Resolving a linked ancestor must preserve the first visit and suppress the loop.
+test("discovery preserves linked paths, field fallbacks and one visit per real directory", (t) => {
+  const { root } = library(t);
+  const base = path.join(root, "catalog"), outside = path.join(root, "tools");
+  writeSkill(path.join(base, "plain"), "audit", "'Quality team' # owner");
+  writeSkill(outside, "lint");
+  writeSkill(path.join(outside, "more", "check"), "review");
+  const invalid = path.join(base, "fallback");
+  fs.mkdirSync(invalid);
+  fs.writeFileSync(path.join(invalid, "SKILL.md"), "---\nname: first\nname: second\nauthor: [one, two]\n---\n");
+  fs.symlinkSync(outside, path.join(base, "linked"), "junction");
+  fs.symlinkSync(base, path.join(outside, "more", "back"), "junction");
+  const read = (links: boolean) => discoverSkills(base, "local-tools", "Local", links).map((skill) =>
+    [skill.name, skill.author, skill.relativePath, skill.isSymlink, skill.symlinkTarget]);
+  const plain = [
+    ["audit", "Quality team", "plain", false, undefined],
+    ["fallback", "Local", "fallback", false, undefined],
+  ];
+  assert.deepEqual(read(false), plain);
+  assert.deepEqual(read(true), [
+    ...plain,
+    ["lint", "Review team", "linked", true, fs.realpathSync(outside)],
+    ["review", "Review team", "linked/more/check", true, fs.realpathSync(path.join(outside, "more", "check"))],
+  ]);
+});
+
+// approved plan: faster lists, snapshot in 40 ms or less. A scan may reuse what it parsed and saved last
+// time, but an edited SKILL.md must still show at once.
+test("a scan leaves an unchanged pack record alone and picks up a same-size edit with an old timestamp", (t) => {
+  const { root, home } = library(t);
+  const installed = path.join(root, "installed");
+  const skill = path.join(installed, "audit", "SKILL.md");
+  writeSkill(path.dirname(skill), "audit");
+  const engine = openEngine({ home, registerWithCli: false, allowRoots: [root], homes: {
+    packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
+    gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+    skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
+  } });
+  const names = () => engine.installed().map((item) => item.name);
+  const record = path.join(packDir(home, "installed:codex"), "pack.json");
+  const then = new Date("2026-01-01T00:00:00Z");
+  assert.deepEqual(names(), ["audit"]);
+  fs.utimesSync(record, then, then);
+  fs.utimesSync(skill, then, then);
+  assert.deepEqual(names(), ["audit"]);
+  assert.equal(fs.statSync(record).mtimeMs, then.getTime());
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace("name: audit", "name: adopt"));
+  fs.utimesSync(skill, then, then);
+  assert.deepEqual(names(), ["adopt"]);
+  assert.deepEqual(loadPack(home, "installed:codex")?.skills.map((item) => item.name), ["adopt"]);
+});
+
+// approved plan: faster lists. Whatever a scan reuses from the last one, it shows and saves what is on disk now.
+test("after any seeded run of skill and record changes, a scan shows and saves what is on disk", (t) => {
+  const { root, home } = library(t);
+  const installed = path.join(root, "installed");
+  fs.mkdirSync(installed);
+  const engine = openEngine({ home, registerWithCli: false, allowRoots: [root], homes: {
+    packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
+    gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+    skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
+  } });
+  const record = path.join(packDir(home, "installed:codex"), "pack.json");
+  const fileLinks = canLinkFiles(t, root);
+  const random = randomIndex(0x1df75f);
+  const then = new Date("2026-01-01T00:00:00Z");
+  const model = new Map<string, { name: string; author: string }>();
+  // Equal lengths, so an edit can keep a file's size.
+  const words = ["audit", "adopt", "build", "check", "merge"];
+  const write = (folder: string) => {
+    const { name, author } = model.get(folder)!;
+    writeSkill(path.join(installed, folder), name, author);
+    fs.utimesSync(path.join(installed, folder, "SKILL.md"), then, then);
+  };
+  const add = () => {
+    const folder = ["one", "two", "six", "ten"][random(4)];
+    model.set(folder, { name: words[random(words.length)], author: words[random(words.length)] });
+    write(folder);
+  };
+  const sorted = (items: { folder: string; name: string; author: string }[]) =>
+    items.map((item) => `${item.folder} ${item.name} ${item.author}`).sort();
+  const shown = (items: { directory: string; name: string; author: string }[]) =>
+    sorted(items.map((item) => ({ folder: path.basename(item.directory), name: item.name, author: item.author })));
+  for (let run = 0; run < 400; run++) {
+    const folders = [...model.keys()];
+    const folder = folders[random(folders.length)];
+    const change = random(7);
+    if (change === 0 || !folder) add();
+    else if (change === 1) { model.get(folder)!.name = words[random(words.length)]; write(folder); }
+    else if (change === 2) { model.get(folder)!.author = words[random(words.length)]; write(folder); }
+    else if (change === 3) { model.delete(folder); fs.rmSync(path.join(installed, folder), { recursive: true }); }
+    else if (change === 4 && fs.existsSync(record)) {
+      fs.writeFileSync(record, fs.readFileSync(record, "utf8").replace(/"author": "./, '"author": "~'));
+      fs.utimesSync(record, then, then);
+    } else if (change === 5 && fileLinks && fs.existsSync(record)) {
+      const copy = path.join(root, "record-copy.json");
+      fs.renameSync(record, copy);
+      fs.symlinkSync(copy, record);
+      // A scan refuses a linked record and leaves it for the person to sort out.
+      assert.throws(() => engine.installed(), /conflicts with an existing library folder/, `step ${run}`);
+      fs.rmSync(record);
+      fs.renameSync(copy, record);
+    }
+    const expected = sorted([...model].map(([folder, skill]) => ({ folder, ...skill })));
+    assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
+    if (model.size === 0) {
+      assert.equal(fs.existsSync(record), false, `step ${run}`);
+      continue;
+    }
+    assert.ok(fs.lstatSync(record).isFile(), `step ${run}`);
+    const saved = loadPack(home, "installed:codex")!;
+    assert.equal(saved.author, INSTALLED_AUTHOR, `step ${run}`);
+    assert.deepEqual(shown(saved.skills), expected, `step ${run}`);
+    fs.utimesSync(record, then, then);
+    assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
+    assert.equal(fs.statSync(record).mtimeMs, then.getTime(), `step ${run} rewrote an unchanged record`);
+  }
+});
+
+// approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
+test("a seven-agent folder reserves space for every switch and the shared warning in both layouts", async (t) => {
+  const { doc, nav, button } = await setup(t, undefined, (dir) => {
+    const root = path.join(dir, "shared");
+    writeSkill(path.join(root, "check-api"), "check-api");
+    return { homes: {
+      packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"),
+      gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), pi: path.join(dir, "pi"),
+      skillRoots: [{ id: "agents", path: root, harnesses: ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"],
+        configHarnesses: ["codex", "grok", "pi"] }],
+    } };
+  });
+  nav("skills");
+  const results = doc.querySelector<HTMLElement>(".skill-results")!;
+  Object.defineProperties(results, {
+    clientWidth: { value: 520 }, clientHeight: { value: 260 }, scrollTop: { value: 0, writable: true },
+  });
+  results.dispatchEvent(new doc.defaultView!.Event("scroll"));
+  await waitForDom(doc, "the measured five-row window", () =>
+    results.querySelector('[aria-rowcount="5"]') && results.querySelectorAll("[data-skill-key]").length < 5);
+  for (const grid of [true, false]) {
+    if (!grid) button("Compact List").click();
+    const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api"]')!;
+    assert.deepEqual([...shared.querySelectorAll("button[aria-pressed]")].map((node) => node.querySelector(".truncate")?.textContent), [
+      "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
+    ]);
+    assert.match(shared.textContent!, /Disabling marked agents moves a shared folder\./);
+    const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
+      : results.querySelector("table")!.style.getPropertyValue("--skill-height");
+    const before = height();
+    // A warning icon widens four of the seven switches, so the list's 177px agent column needs six 24px lines of them
+    // with 4px between, inside the row's 18px of padding.
+    assert.ok(parseFloat(before) >= (grid ? 200 : 6 * 24 + 5 * 4 + 18));
+    chooseFilter(doc, "Filter by source", "local");
+    assert.ok(!shared.isConnected);
+    assert.equal(height(), before);
+    chooseFilter(doc, "Filter by source", "all");
+  }
 });

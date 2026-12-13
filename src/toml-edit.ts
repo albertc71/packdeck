@@ -1,6 +1,8 @@
 /**
  * Codex keeps comments in its TOML settings; a rewrite would drop them.
  */
+import fs from "node:fs";
+import path from "node:path";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
   const newline = lineEnding(text);
@@ -299,9 +301,7 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
 
 export function skillsConfigValue(text: string, skillPath: string): string {
   const match = findSkillConfig(text, skillPath);
-  if (!match) return "absent";
-  const assignment = findAssignment(text.slice(match.headerEnd, match.end), "enabled");
-  return assignment?.raw.match(/^(true|false)(?=[ \t#]|$)/)?.[1] ?? "true";
+  return match ? match.enabled?.value ?? "true" : "absent";
 }
 
 export function upsertSkillsConfig(text: string, skillPath: string, enabled: boolean | null): string {
@@ -312,9 +312,12 @@ export function upsertSkillsConfig(text: string, skillPath: string, enabled: boo
   if (!match) {
     return appendBlock(normalized, ["[[skills.config]]", `path = ${quoteToml(skillPath)}`, `enabled = ${enabled}`], newline);
   }
+  if (match.enabled) {
+    const { start, value } = match.enabled;
+    return normalized.slice(0, start) + String(enabled) + normalized.slice(start + value.length);
+  }
   const blockNewline = lineEnding(normalized.slice(match.start, match.headerEnd));
-  const body = upsertAssignment(normalized.slice(match.headerEnd, match.end), "enabled", String(enabled), blockNewline);
-  return normalized.slice(0, match.headerEnd) + body + normalized.slice(match.end);
+  return normalized.slice(0, match.headerEnd) + `enabled = ${enabled}${blockNewline}` + normalized.slice(match.headerEnd);
 }
 
 function lineEnding(text: string): string {
@@ -357,7 +360,7 @@ function normalizedHeader(line: string): string | null {
 }
 
 const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
-const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]]/;
+const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]{}]/;
 type MultilineQuote = keyof typeof multilineEnd | null;
 
 // A line is part of a value, not a table header or a key, while a multiline string or an array is still open.
@@ -377,9 +380,9 @@ function lexAfter(line: string, lex: Lex): Lex {
       if (!token[0].startsWith("\\")) quote = null;
     } else if (token[0] === '"""' || token[0] === "'''") {
       quote = token[0];
-    } else if (token[0] === "[") {
+    } else if (token[0] === "[" || token[0] === "{") {
       depth += 1;
-    } else if (token[0] === "]") {
+    } else if (token[0] === "]" || token[0] === "}") {
       depth = Math.max(0, depth - 1);
     }
   }
@@ -443,10 +446,33 @@ function findAssignment(body: string, key: string): { start: number; end: number
   return null;
 }
 
+// Every table header and key assignment outside multiline values, for a reader that must refuse whatever it does not
+// recognise. keys is null for a line that is neither, and valueStart indexes the text.
+export function* tomlStatements(text: string): IterableIterator<{ header: string } | { keys: string[] | null; valueStart: number }> {
+  let lex: Lex = { quote: null, depth: 0 };
+  let start = 0;
+  for (const line of text.split("\n")) {
+    if (!inValue(lex)) {
+      const header = normalizedHeader(line);
+      if (header !== null) yield { header };
+      else if (!/^\uFEFF?[ \t]*(?:#[^\r]*)?\r?$/.test(line)) {
+        const found = keyLine.exec(line);
+        const keys = found ? Array.from(found[1].matchAll(headerKey), ([key]) => keyName(key)) : null;
+        yield { keys: keys?.every((key) => key !== null) ? keys : null, valueStart: start + (found?.[0].length ?? 0) };
+        lex = lexAfter(line, lex);
+      }
+    }
+    else lex = lexAfter(line, lex);
+    start += line.length + 1;
+  }
+}
+
+const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
+
 // The array boundary and item reader must agree on which brackets and quotes are data.
 const arrayToken = /"""|'''|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|\[|\]/g;
 
-function readTomlValue(text: string, start: number): string {
+export function readTomlValue(text: string, start: number): string {
   const rest = text.slice(start);
   if (rest.startsWith("[")) {
     let depth = 0;
@@ -466,13 +492,73 @@ function parseStringArray(raw: string): { value: string; spelling: string }[] {
     .map((spelling) => ({ value: unquote(spelling), spelling }));
 }
 
-function findSkillConfig(text: string, skillPath: string): TableBlock | null {
-  for (const block of tableBlocks(text)) {
-    if (block.header !== "[[skills.config]]") continue;
-    const assignment = findAssignment(text.slice(block.headerEnd, block.end), "path");
-    if (assignment && pathsEqual(unquote(assignment.raw), skillPath)) return block;
+export class CodexSkillConfigError extends Error {}
+
+const assignmentLine = new RegExp(String.raw`^\uFEFF?(${headerPath})=[ \t]*`);
+
+function* statementLines(text: string) {
+  let lex: Lex = { quote: null, depth: 0 };
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const end = Math.min(start + line.length + 1, text.length);
+    if (!inValue(lex)) yield { line, start, end };
+    lex = lexAfter(line, lex);
+    start = end;
   }
-  return null;
+}
+
+type SkillConfigBlock = { start: number; headerEnd: number; end: number; path?: string; enabled?: { value: string; start: number } };
+
+function findSkillConfig(text: string, skillPath: string): SkillConfigBlock | null {
+  const unverified = () => new CodexSkillConfigError("the Codex skills configuration could not be checked for this file");
+  const keys = (dotted: string) => Array.from(dotted.matchAll(headerKey), ([key]) => {
+    try { return unquote(key); } catch { throw unverified(); }
+  });
+  let match: SkillConfigBlock | null = null;
+  let block: SkillConfigBlock | undefined;
+  let table: string[] = [];
+  const finish = (end: number) => {
+    if (!block) return;
+    if (block.path === undefined) throw unverified();
+    if (pathsEqual(block.path, skillPath)) {
+      if (match) throw new CodexSkillConfigError("more than one Codex setting names this skill file");
+      match = { ...block, end };
+    }
+  };
+  for (const { line, start, end } of statementLines(text)) {
+    const header = headerLine.exec(line);
+    if (header) {
+      finish(start);
+      block = undefined;
+      table = keys(header[1] ?? header[2]);
+      if (table[0] === "skills" && table[1] === "config") {
+        if (!header[1] || table.length !== 2) throw unverified();
+        block = { start, headerEnd: end, end: text.length };
+      } else if (table[0] === "skills" && table.length === 1 && header[1]) throw unverified();
+      continue;
+    }
+    const assignment = assignmentLine.exec(line);
+    if (!assignment) continue;
+    const key = keys(assignment[1]);
+    if (!block) {
+      const full = [...table, ...key];
+      // Appending an array table would conflict with an inline or dotted definition of the same setting.
+      if (full[0] === "skills" && (full.length === 1 || full[1] === "config")) throw unverified();
+      continue;
+    }
+    const raw = line.slice(assignment[0].length).trimEnd();
+    if (key[0] === "path") {
+      const literal = raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
+      if (!literal || key.length !== 1 || block.path !== undefined) throw unverified();
+      try { block.path = unquote(literal); } catch { throw unverified(); }
+    } else if (key[0] === "enabled") {
+      const value = /^(true|false)[ \t]*(?:#.*)?$/.exec(raw)?.[1];
+      if (!value || key.length !== 1 || block.enabled) throw unverified();
+      block.enabled = { value, start: start + assignment[0].length };
+    }
+  }
+  finish(text.length);
+  return match;
 }
 
 function unquote(literal: string): string {
@@ -505,7 +591,13 @@ function quoteToml(value: string, preferLiteral = true): string {
 }
 
 function pathsEqual(left: string, right: string): boolean {
-  return left.replaceAll("\\", "/").toLowerCase() === right.replaceAll("\\", "/").toLowerCase();
+  if (left === right) return true;
+  if (!path.isAbsolute(left) || !path.isAbsolute(right) || path.normalize(left).toLowerCase() !== path.normalize(right).toLowerCase()) return false;
+  // Path spelling is only a lookup hint: even a Windows or macOS folder may distinguish case.
+  const options = { bigint: true, throwIfNoEntry: false } as const;
+  const first = fs.statSync(left, options);
+  const second = fs.statSync(right, options);
+  return !!first?.isFile() && !!second?.isFile() && first.ino !== 0n && first.dev === second.dev && first.ino === second.ino;
 }
 
 // Puts one key's value back exactly as it was written, every other byte of the file untouched; text unchanged when

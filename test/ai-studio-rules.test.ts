@@ -87,27 +87,27 @@ test("a revise reply writes a file only inside a skill folder the request showed
 // PACK-233: Antigravity is excluded even when stale route data says it is ready; the other routes retain their rules.
 // Bound: every built-in prompt, draft kind, route state and last route (or none).
 test("Send excludes Antigravity for every request and route state", () => {
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send"];
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize", "change-plan"];
   const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
   const states = ["ready", "off", "not set up"];
   let cases = 0;
   for (const prompt of prompts) {
-    for (const draft of ["build", "import", "mix"]) {
+    for (const draft of ["build", "import", "mix", "converse", "organize", "change-plan"]) {
       const current = sendableAgents({ prompt, draft });
       assert.ok(!current.includes("antigravity"));
-      const sendable = prompt === "revise" ? current : [...current, "antigravity"];
+      const sendable = [...current, "antigravity"];
       for (let mask = 0; mask < states.length ** agents.length; mask++) {
         const routes = agents.map(([agent, label, route], i) => ({ agent, label, route, state: states[Math.floor(mask / states.length ** i) % states.length], model: null }));
-        const allowed = (agent: string) => prompt !== "revise" && agent !== "antigravity";
+        const allowed = (agent: string) => agent !== "antigravity";
         const ready = routes.filter((r) => r.state === "ready" && allowed(r.agent));
         for (const last of [undefined, ...agents.map(([, , route]) => route)]) {
-          const offered = sendRoutes({ ask: {}, sendable }, routes, last);
+          const offered = sendRoutes({ ask: {}, sendable }, routes, last ? [last] : []);
           const where = JSON.stringify({ prompt, draft, states: routes.map((r) => r.state), last });
           assert.deepEqual(offered.map((r) => r.agent).sort(), ready.map((r) => r.agent).sort(), where);
           const named = ready.find((r) => r.route === last) ?? ready[0];
           assert.equal(offered[0]?.agent, named?.agent, where);
-          assert.deepEqual(sendRoutes({ sendable }, routes, last), [], `a request with no ask has no Send: ${where}`);
-          const menu = sendMenu({ ask: {}, sendable }, routes, last);
+          assert.deepEqual(sendRoutes({ sendable }, routes, last ? [last] : []), [], `a request with no ask has no Send: ${where}`);
+          const menu = sendMenu({ ask: {}, sendable }, routes, last ? [last] : []);
           if (!ready.length) assert.deepEqual(menu, [], `no ready route, no menu: ${where}`);
           else {
             assert.deepEqual(menu.map((r) => r.agent).sort(), agents.map(([agent]) => agent).filter((agent) => agent !== "antigravity").sort(), `the menu lists supported routes: ${where}`);
@@ -119,5 +119,20 @@ test("Send excludes Antigravity for every request and route state", () => {
       }
     }
   }
-  assert.equal(cases, 8 * 3 * 81 * 5);
+  assert.equal(cases, 11 * 6 * 81 * 5);
+});
+
+test("the split Send falls back to the next remembered route when newer routes are unavailable or ineligible", () => {
+  const routes = [
+    { agent: "codex", label: "Codex", route: "codex", state: "ready", model: null },
+    { agent: "grok", label: "Grok Build", route: "grok", state: "off", model: null },
+    { agent: "claude", label: "Claude Code", route: "claude-code", state: "ready", model: null },
+    { agent: "antigravity", label: "Antigravity", route: "antigravity", state: "ready", model: null },
+  ];
+  const history = ["antigravity", "grok", "claude-code", "codex"];
+  for (const kind of ["converse", "organize"]) {
+    const message = { ask: {}, sendable: sendableAgents({ prompt: kind, draft: kind }) };
+    assert.equal(sendRoutes(message, routes, history)[0]?.route, "claude-code");
+    assert.equal(sendMenu(message, routes, history).find((row) => row.last)?.route, "claude-code");
+  }
 });
