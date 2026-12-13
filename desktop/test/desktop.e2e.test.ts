@@ -1667,6 +1667,38 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   await quit(t, app2);
 });
 
+// approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
+journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-rows-");
+  const env = scratch(root);
+  // Skills in the shared folder give every row a switch for each agent that reads it, and the shared-folder warning.
+  const names = Array.from({ length: 410 }, (_, i) => `review-step-${String(i).padStart(3, "0")}`);
+  for (const name of names) {
+    fs.mkdirSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name), { recursive: true });
+    fs.writeFileSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name, "SKILL.md"), `---\nname: ${name}\ndescription: Check one step of a change before it ships.\n---\n`);
+  }
+  const app = await launch(root, env);
+  const { page } = app;
+  await click(page, "Scan installed agent skills");
+  await tab(page, "Installed");
+  await idle(page);
+  await page.setViewportSize({ width: 720, height: 700 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "Compact List" }).click();
+  // Scroll the way a reader does, one part of a screen at a time, so rows leave from above as others arrive.
+  const list = page.locator(".skill-results");
+  const atEnd = () => list.evaluate((n) => n.scrollTop + n.clientHeight >= n.scrollHeight - 2);
+  for (let turn = 0; turn < 260 && !(await atEnd()); turn++) {
+    await list.evaluate((n) => new Promise<void>((done) => {
+      n.scrollTop += n.clientHeight * 0.7;
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 30)));
+    }));
+  }
+  assert.equal(await atEnd(), true, "the list scrolls to its end");
+  assert.equal(await page.locator("tr[data-skill-key]", { hasText: names.at(-1)! }).count(), 1, "the last skill is drawn");
+  await quit(t, app);
+});
+
 journey("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
@@ -1709,6 +1741,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   await page.keyboard.press("Control+f");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "skills-search");
   await page.keyboard.type("ub-mode");
+  await page.locator('#skills-search[aria-busy="false"]').waitFor();
   assert.equal(await page.locator(".skill-card").count(), 1);
   await page.getByRole("button", { name: "Turn off all skills" }).click();
   await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();

@@ -1,162 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { Script } from 'node:vm';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { JSDOM } from 'jsdom';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
-import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from '../src/claude-code.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const fixtures = path.join(root, 'test', 'fixtures');
-// The tests drive the panel the app ships, built once for this file by the build step that writes dist/panel, into a
-// scratch folder so a desktop build or end-to-end run going on at the same time keeps its own dist.
-const panel = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-build-'));
-process.on('exit', () => fs.rmSync(panel, { recursive: true, force: true }));
-execFileSync(process.execPath, [path.join(root, 'desktop', 'build.mjs'), '--panel', panel], { stdio: ['ignore', 'ignore', 'inherit'] });
-// Share the compiled bundle, not the window or its React state, across panel launches.
-const panelScript = new Script(fs.readFileSync(path.join(panel, 'panel.js'), 'utf8'), { filename: 'panel.js' });
-const panelHtml = fs.readFileSync(path.join(panel, 'panel.html'), 'utf8');
-const tick = () => new Promise(resolve => setImmediate(resolve));
-// A check that an element is gone compares presence, assert.ok(!element), never the element itself: a failing
-// assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
-// fiber, so the process grows until memory runs out instead of reporting the failure.
-
-function panelWindow(t: import('node:test').TestContext) {
-  const dom = new JSDOM(panelHtml, { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
-  if (!dom.window.requestAnimationFrame) {
-    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
-  }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
-  const pending = new Set<Promise<unknown>>();
-  const errors: unknown[] = [];
-  // React reports uncaught render failures to the window instead of rejecting the bridge call.
-  dom.window.reportError = (error: unknown) => { errors.push(error); };
-  dom.window.addEventListener('error', event => errors.push(event.error ?? event.message));
-  t.after(async () => {
-    try {
-      // Route discovery can outlive the last assertion. Closing JSDOM first removes document,
-      // making Base UI skip its client-only ref hooks during the final render.
-      while (pending.size) {
-        await Promise.allSettled(pending);
-        await tick();
-      }
-    } finally {
-      dom.window.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-    if (errors.length) throw new AggregateError(errors, 'Uncaught panel errors');
-  });
-  const mount = (dispatch: (name: keyof ReturnType<typeof createPanelRequests>, input: never) => Promise<unknown>) => {
-    dom.window.packdeckRequest = (name: Parameters<typeof dispatch>[0], input: never) => {
-      const call = dispatch(name, input);
-      pending.add(call);
-      return call.finally(() => pending.delete(call));
-    };
-    panelScript.runInContext(dom.getInternalVMContext());
-  };
-  return { dir, dom, mount };
-}
-
-type Answer = (name: string, result: any, input: any) => any;
-async function setup(t: import('node:test').TestContext, answer: Answer = (_name, result) => result, engine: (dir: string) => Partial<EngineOptions> = () => ({})) {
-  // Node runs after hooks in registration order. Release test holds before panelWindow drains
-  // the bridge, even when an assertion prevented the normal release or Cancel click.
-  let releaseSnapshot: (() => void) | undefined;
-  let stop: (() => Promise<unknown>) | undefined;
-  t.after(async () => {
-    releaseSnapshot?.();
-    if (!t.passed) await stop?.();
-  });
-  const { dir, dom, mount } = panelWindow(t);
-  const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
-  for (const [home, file, fixture] of [[homes.claude, 'settings.json', 'claude-settings.json'], [homes.codex, 'config.toml', 'codex-config.toml'], [homes.gemini, 'config.json', 'gemini-config.json'], [homes.gemini, 'skills.json', 'gemini-skills.json'], [homes.grok, 'config.toml', 'grok-config.toml']]) {
-    fs.mkdirSync(home, { recursive: true }); fs.copyFileSync(path.join(fixtures, 'settings', fixture), path.join(home, file));
-  }
-  const pack = path.join(dir, 'matt'); fs.cpSync(path.join(fixtures, 'matt'), pack, { recursive: true });
-  fs.copyFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), path.join(pack, 'skills', 'tdd', 'settings.json'));
-  const service = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...engine(dir) });
-  const requests = createPanelRequests(service);
-  requests['packdeck.add']({ source: pack, folders: [] });
-  requests['packdeck.add']({ source: path.join(fixtures, 'pstack'), folders: [] });
-  stop = requests['packdeck.stop-ai'];
-  let snapshotGate: Promise<void> | undefined;
-  const dispatch = async (name: keyof typeof requests, input: never) => {
-    const result = answer(name, requests[name](input), input);
-    if (name === 'packdeck.snapshot' && snapshotGate) await snapshotGate;
-    return result;
-  };
-  const holdSnapshot = () => {
-    assert.equal(snapshotGate, undefined);
-    snapshotGate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
-    return () => { snapshotGate = undefined; releaseSnapshot?.(); };
-  };
-  mount(dispatch);
-  const doc = dom.window.document;
-  // React draws the first screen on a timer, then asks for the first snapshot.
-  for (let i = 0; !doc.querySelector('#app[aria-busy=false] #content button'); i++) {
-    assert.ok(i < 500, 'The panel draws its first screen');
-    await new Promise(resolve => setTimeout(resolve, 2));
-  }
-  // Buttons are found by their visible text, or by their accessible name when they show only an icon.
-  const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
-  const nav = (view: string) => {
-    const target = view === 'library' || view === 'installed' ? 'skills' : view;
-    const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
-    assert.ok(found, `Section ${view} exists`);
-    found.click();
-    if (view === 'library') {
-      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By Harness / Pack');
-      packsBtn?.click();
-    } else if (view === 'installed') {
-      const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');
-      allBtn?.click();
-    }
-  };
-  const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
-  // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
-  // browser does for a keypress; setting input.value directly would look like no change to React.
-  const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
-    const proto = input.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
-    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  };
-  // AI Studio reads a thread and its draft after each answer, outside the busy request; this waits for what it draws.
-  // The limit is wall time, not a count of timer turns: a turn lasts about 16 ms on Windows and 1 ms on Linux. It is the
-  // longest the routes check may take to answer, which runs the Claude Code stand-in: its own limit, then the wait for
-  // its stop to be confirmed, after which the launcher is ended.
-  const until = async (what: string, ready: () => unknown, within = CHECK_TIMEOUT_MS + 2 * STOP_CONFIRM_MS) => {
-    for (const end = Date.now() + within; !ready();) { assert.ok(Date.now() < end, what); await new Promise(resolve => setTimeout(resolve, 2)); }
-  };
-  // Add link or folder with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
-  const stage = async (source: string) => {
-    button('Add link or folder').click();
-    type(doc.querySelector<HTMLInputElement>('#input-source')!, source);
-    button('Stage for review').click();
-    await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
-  };
-  return { dir, service, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
-}
-
-function chooseFilter(doc: Document, label: string, value: string) {
-  const select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
-  assert.ok(select && !select.disabled, `${label} is available`);
-  select.focus();
-  select.value = value;
-  assert.equal(select.value, value, `${label} offers ${value}`);
-  select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
-  return select;
-}
+import { chooseFilter, fixtures, panel, panelWindow, root, setup, tick, type Answer, waitForResults } from './panel-setup.ts';
 
 test('first profile is a single keyboard-cancellable form and Add skills opens the full library for it', async t => {
   const { requests, doc, nav, button, row, type, tick } = await setup(t);
@@ -205,12 +58,14 @@ test('clear filters resets search and every skill filter, and the palette can op
   doc.body.dispatchEvent(find);
   assert.ok(find.defaultPrevented && doc.activeElement === search);
   type(search, 'missing');
+  await waitForResults(doc);
   chooseFilter(doc, 'Filter by agent', 'claude');
   chooseFilter(doc, 'Filter by status', 'off');
   chooseFilter(doc, 'Filter by source', 'github');
   chooseFilter(doc, 'Filter by tag', '__untagged__');
   assert.equal(doc.querySelectorAll('.skill-card').length, 0);
   button('Clear filters').click();
+  await waitForResults(doc);
   assert.equal(search.value, '');
   assert.ok(total > 0);
   assert.equal(doc.querySelectorAll('.skill-card').length, total);
@@ -220,6 +75,7 @@ test('clear filters resets search and every skill filter, and the palette can op
   type(doc.querySelector<HTMLInputElement>('#input-search')!, 'missing');
   button('Open command palette').click();
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'pstack');
+  await waitForResults(doc);
   const pack = [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role=option] button')].find(node => node.textContent?.startsWith('pstack'));
   assert.ok(pack);
   pack.click();
@@ -471,10 +327,10 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   card('skills/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const batchNote = 'Also switches 1 copy not selected: library skills switch every copy with their name in their pack.';
   assert.ok(doc.querySelector('.batch-toolbar')!.textContent!.includes(batchNote));
-  type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'skills/plan-first'); await tick();
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'skills/plan-first'); await waitForResults(doc);
   assert.ok(!card('extra/plan-first'), 'the search hides the second copy');
   assert.ok(doc.querySelector('.batch-toolbar')!.textContent!.includes(batchNote));
-  type(doc.querySelector<HTMLInputElement>('#skills-search')!, ''); await tick();
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, ''); await waitForResults(doc);
   card('extra/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   assert.ok(!doc.querySelector('.batch-toolbar')!.textContent!.includes('Also switches'));
   button('Clear').click();
@@ -722,6 +578,7 @@ test('a library Grok switch the engine holds shows Grok off while Grok settings 
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
   button('Open command palette').click();
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'tdd');
+  await waitForResults(doc);
   const found = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes('matt'));
   assert.match(found!.textContent!, /Off/);
   assert.doesNotMatch(found!.textContent!, /kept on/, 'the palette does not say Grok runs it');
@@ -816,6 +673,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   assert.equal(card('matt').querySelector('button[role="switch"]')!.getAttribute('aria-checked'), 'false');
   button('Open command palette').click();
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'tdd');
+  await waitForResults(doc);
   const found = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes('matt'));
   assert.match(found!.textContent!, /Grok kept on/, 'the palette says Grok still runs it');
 });
@@ -1374,6 +1232,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   // Search + filter state preserved across slide-over Inspector open/close
   const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
   type(search, 'blast-radius');
+  await waitForResults(doc);
   assert.equal(doc.querySelectorAll('.skill-card').length, 1);
 
   // Open slide-over Inspector drawer and add tag
@@ -1391,6 +1250,7 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
   assert.ok(!doc.querySelector('.inspector-drawer'));
   assert.equal(doc.querySelector<HTMLInputElement>('#skills-search')!.value, 'blast-radius');
   type(search, '');
+  await waitForResults(doc);
 
   // Filter by Untagged vs tagged
   chooseFilter(doc, 'Filter by tag', 'testing');
@@ -1693,6 +1553,7 @@ test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settin
   for (const [title, pressed] of [['Ask AI about your library', 'Ask'], ['Ask AI: build a skill', 'Build skill'], ['Ask AI: build a plugin', 'Build plugin'], ['Add link or folder', 'Review link or folder'], ['Mix profile with AI', 'Mix profile']]) {
     doc.defaultView!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
     type(doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!, title);
+    await waitForResults(doc);
     const item = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes(title));
     assert.ok(item, `${title} is in the palette`);
     item.click();
@@ -1701,6 +1562,7 @@ test('Ctrl+K offers the AI Studio entries, each opening its composer, and Settin
   }
   button('Open command palette').click();
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'AI connections');
+  await waitForResults(doc);
   doc.querySelector<HTMLButtonElement>('.command-palette [role=option] button')!.click();
   assert.ok(doc.activeElement === doc.getElementById('ai-connections'));
   await until('the routes are read', () => doc.querySelectorAll('[aria-label="AI connections"] tr').length > 1 && !doc.querySelector('[aria-label="AI connections"] [role=status]'));

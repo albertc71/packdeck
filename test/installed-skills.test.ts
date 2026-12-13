@@ -141,6 +141,59 @@ test("per-harness toggling isolates harnesses, preserves external off on restore
   assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/);
 });
 
+// approved plan: faster lists change no status. The inventory asks for real paths only when Codex's settings hold
+// an array table, and a linked skill may be listed there by either spelling.
+test("a skill switched off in Codex's settings shows off, by its own path or by its linked folder's real one", (t) => {
+  const { root, homes, engine } = setup(t);
+  const codexRoot = homes.skillRoots.find((r) => r.id === "codex")!.path;
+  writeSkill(path.join(codexRoot, "release-notes"), "release-notes");
+  writeSkill(path.join(codexRoot, "code-review"), "code-review");
+  writeSkill(path.join(root, "team-skills", "triage"), "triage");
+  fs.symlinkSync(path.join(root, "team-skills", "triage"), path.join(codexRoot, "triage"), process.platform === "win32" ? "junction" : "dir");
+  const read = () => Object.fromEntries(engine.installed().filter((s) => s.packId === "installed:codex")
+    .map((s) => [s.name, s.states.find((state) => state.harness === "codex")!.status]));
+  const config = path.join(homes.codex, "config.toml");
+
+  fs.writeFileSync(config, 'model = "gpt-5"\n\n[history]\npersistence = "none"\n');
+  assert.deepEqual(read(), { "code-review": "on", "release-notes": "on", triage: "on" });
+
+  for (const listed of [path.join(codexRoot, "release-notes", "SKILL.md"), fs.realpathSync(path.join(codexRoot, "triage", "SKILL.md"))]) {
+    fs.appendFileSync(config, `\n[[skills.config]]\npath = '${listed}'\nenabled = false\n`);
+  }
+  assert.deepEqual(read(), { "code-review": "on", "release-notes": "off-external", triage: "off-external" });
+});
+
+// approved plan: faster lists keep every switch on its own skill. Switching moves the folder the scan recorded.
+test("a shared folder that becomes a link between two skills' reads is recorded as a link", (t) => {
+  const { root, homes, engine } = setup(t);
+  const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
+  const shared = path.join(cursorRoot, "shared");
+  const moved = path.join(root, "team-skills");
+  writeSkill(path.join(shared, "alpha"), "alpha");
+  writeSkill(path.join(shared, "beta"), "beta");
+
+  const open = fs.openSync;
+  const swap = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === path.join(shared, "beta", "SKILL.md") && !fs.existsSync(moved)) {
+      fs.renameSync(shared, moved);
+      fs.symlinkSync(moved, shared, process.platform === "win32" ? "junction" : "dir");
+    }
+    return open(...args);
+  });
+  const found = engine.scan();
+  swap.mock.restore();
+  assert.equal(found.find((skill) => skill.name === "beta")!.isSymlink, true);
+});
+
+// approved plan: faster lists change no status.
+test("a Codex settings table no skill consults cannot fail the inventory", (t) => {
+  const { homes, engine } = setup(t);
+  const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
+  writeSkill(path.join(claudeRoot, "release-notes"), "release-notes");
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), '["bad\\q"]\n');
+  assert.deepEqual(engine.installed().map((s) => s.name), ["release-notes"]);
+});
+
 test("legacy switches.json entries without harness or relativePath become per-harness offs for the harnesses left off when one is enabled", (t) => {
   const { homes, engine } = setup(t);
   const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
