@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 
 // Intent (PACK-91's approved plan, Grok Build part): Packdeck removes or replaces only a Grok plugin folder it
 // published itself, confines every write to Grok's own plugins folder, puts the previous folder back when a switch
@@ -118,12 +119,13 @@ test("the Pi settings home is written through the engine the command line and th
   const piHome = path.join(root, "elsewhere", "pi-agent");
   const home = path.join(root, "home");
   t.mock.method(os, "homedir", () => home);
-  const engine = engineFromEnv({ PI_CODING_AGENT_DIR: piHome, PACKDECK_GEMINI_HOME: path.join(home, "gemini") });
+  const engine = engineFromEnv({ ...fileOnlyEnv(home), PI_CODING_AGENT_DIR: piHome, PACKDECK_GEMINI_HOME: path.join(home, "gemini") });
   const folder = path.join(home, ".agents", "skills", "tdd");
   fs.mkdirSync(path.dirname(folder), { recursive: true });
   fs.cpSync(skillFixture, folder, { recursive: true });
   engine.scan();
-  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "pi", enabled: false });
+  const report = engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "pi", enabled: false });
+  assert.deepEqual(report.commands, [], "a Pi settings test must not register plugins with installed agents");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(piHome, "settings.json"), "utf8")).skills, [`-${folder}`]);
   engine.restore();
   assert.equal(fs.existsSync(path.join(piHome, "settings.json")), false);
