@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export function parseConcurrency(value) {
@@ -20,9 +20,14 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     console.error(error.message);
     process.exit(1);
   }
+  // Node sorts the CLI's expanded paths again. Absolute names sort before test/…
+  // from the project root, letting the long suites start while short ones can
+  // still fill the other slots. Order is only a hint, never a discovery filter.
+  const early = new Set(["command-timeout.test.ts", "fetch-any-link.test.ts", "panel-interactions.test.ts", "plugin-parts.test.ts", "staged-transactions.test.ts"]);
+  const prioritize = relative(process.cwd(), import.meta.dirname) === "test";
   const files = readdirSync(import.meta.dirname, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-    .map((entry) => join(import.meta.dirname, entry.name))
+    .map(({ name }) => join(prioritize && !early.has(name) ? "test" : import.meta.dirname, name))
     .sort();
   const cache = process.env.NODE_COMPILE_CACHE === undefined ? mkdtempSync(join(tmpdir(), "packdeck-compile-")) : undefined;
   try {
