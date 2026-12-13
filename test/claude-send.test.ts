@@ -1,5 +1,5 @@
 // Intent: the approved plan's part 2 (Send through the installed Claude Code with tools off): Packdeck runs the
-// person's claude once per Send with -p --output-format json --tools "" --setting-sources "" --strict-mcp-config
+// person's claude once per Send with -p --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config
 // --no-session-persistence and the built-in Send prompt, the request on standard input, in an empty scratch folder,
 // with auto memory off and no API key, token or cloud-provider switch; it checks the program has --tools and is
 // signed in to a Claude plan, tells the person to sign in inside Claude Code when not, and Cancel ends the child.
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
-import { CHECK_TIMEOUT_MS, installedClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
+import { CHECK_TIMEOUT_MS, installedClaude, sendWithClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
 import { standInPath } from "./agent-env.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -115,7 +115,7 @@ test("a Claude Code Send runs claude once with tools, settings and tool servers 
 
   const run = JSON.parse(fs.readFileSync(record, "utf8")) as { args: string[]; env: Record<string, string>; cwd: string; cwdEntries: string[]; stdin: string };
   assert.equal(fs.readFileSync(`${record}.launches`, "utf8").trim().split("\n").length, 1);
-  assert.deepEqual(run.args, ["-p", "--output-format", "json", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
+  assert.deepEqual(run.args, ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--model", "sonnet", "--system-prompt", getPrompt("send").text]);
   assert.equal(run.stdin, shown.prompt!.text);
   assert.deepEqual(run.cwdEntries, []);
   assert.equal(fs.existsSync(run.cwd), false);
@@ -153,6 +153,7 @@ async function assertRouteOff(t: import("node:test").TestContext, cases: Array<[
 test("the Claude Code route is off, with the fix named, when claude is missing, has no --tools, is signed out, is signed in with an API key or does not confirm a Claude plan sign-in, and Send refuses before running it", async (t) => {
   const cases: Array<[string, RegExp]> = [
     ["no-tools-flag", /this Claude Code has no --tools, which a Send with tools off needs; update Claude Code/],
+    ["no-partial-flag", /this Claude Code has no --include-partial-messages, which a Send with tools off needs; update Claude Code/],
     ["signed-out", /Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/],
     ["api-key", /Claude Code is signed in with api_key rather than a Claude plan; Send uses only a Claude plan sign-in/],
   ];
@@ -529,4 +530,179 @@ test("a Claude Code Send works when Packdeck's accounts folder cannot be used, w
   const shown = engine.draftRequest(mix.id, "Only testing skills");
   const sent = await engine.send(mix.id, { agent: "claude", sha256: shown.sha256!, text: "Only testing skills" });
   assert.deepEqual(sent.draft.selection, ["S1"]);
+});
+
+// Intent: PACK-163, show the AI's reply while a Send runs. The Claude Code route reads stream-json, passes each text
+// delta on as it arrives, and still checks only the result line.
+function streamed(t: import("node:test").TestContext, mode: string, maxOutputBytes: number) {
+  const { record } = scratch(t, mode);
+  const claude = { command: [process.execPath, "--experimental-strip-types", "--no-warnings", standIn], env: { ...process.env, CLAUDE_STAND_IN: mode, CLAUDE_STAND_IN_RECORD: record } };
+  const seen: Array<[string, string]> = [];
+  let settled = false;
+  const sending = sendWithClaude(claude, { system: "s", request: "r", model: "sonnet", maxOutputBytes, signal: new AbortController().signal, onText: (text, kind) => { assert.equal(settled, false, "text after the Send ended"); seen.push([kind, text]); } });
+  void sending.then(() => { settled = true; }, () => { settled = true; });
+  return { seen, sending };
+}
+
+test("a Claude Code Send passes each piece of its reply on while it streams, whole across characters the stream cuts in two, and returns the result line as the reply", async (t) => {
+  const { seen, sending } = streamed(t, "streams-multibyte", 4096);
+  const reply = await sending;
+  assert.deepEqual(seen, [["reply", "héllo "], ["reply", "日本語 "], ["reply", "🙂"]]);
+  assert.equal(reply.text, "héllo 日本語 🙂");
+});
+
+test("a Claude Code Send shows the pieces it streamed but returns the result line, which is not always their text", async (t) => {
+  const { seen, sending } = streamed(t, "streams-differs", 4096);
+  const reply = await sending;
+  assert.deepEqual(seen, [["reply", "draft "], ["reply", "text"]]);
+  assert.equal(reply.text, "final text");
+});
+
+test("a Claude Code stream that ends cleanly without a result line is refused, whatever text it showed", async (t) => {
+  const { seen, sending } = streamed(t, "streams-no-result", 4096);
+  await assert.rejects(sending, /Claude Code/);
+  assert.equal(seen.length, 2);
+});
+
+// The reply is 21 bytes in 3 pieces; the stream around it is many times that, which the cap must not count.
+test("the reply cap counts the reply's bytes as they arrive, not the bytes of the stream around them", async (t) => {
+  assert.equal((await streamed(t, "streams-multibyte", 21).sending).text, "héllo 日本語 🙂");
+  const over = streamed(t, "streams-multibyte", 20);
+  await assert.rejects(over.sending, /20 bytes/);
+});
+
+// 800 thinking events of 2,000 bytes are over 1.6 MB of stream, past the megabyte a whole stream was once limited to.
+test("a reply within its cap is accepted however much thinking surrounds it, and oversized text deltas are refused even when the final result is short", async (t) => {
+  const flood = streamed(t, "streams-thinking-flood", 64);
+  assert.equal((await flood.sending).text, "ok");
+  assert.equal(flood.seen.filter(([kind]) => kind === "thinking").length, 800);
+  const oversized = streamed(t, "streams-oversized", 64);
+  await assert.rejects(oversized.sending, /64 bytes/);
+  assert.deepEqual(oversized.seen, [["reply", "x".repeat(40)]]);
+  // The over-cap delta follows the result and has no line break after it.
+  await assert.rejects(streamed(t, "streams-oversized-last", 64).sending, /64 bytes/);
+});
+
+// Intent: PACK-163, packdeck.send.status gives the reply and thinking by offset, with their sizes; a stopped Send's
+// text and thinking are kept as a reply never checked.
+test("packdeck.send.status gives reply and thinking by offset across polls, and a cancelled Send keeps both as a reply never checked", { timeout: 150_000 }, async (t) => {
+  const { engine, record } = scratch(t, "streams-thinking-hang");
+  const requests = createPanelRequests(engine);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
+  const settled = assert.rejects(sending, /Send cancelled/);
+  let end = { reply: 0, thinking: 0 };
+  const got = { reply: "", thinking: "" };
+  let last = { replyBytes: 0, thinkingBytes: 0 };
+  const deadline = Date.now() + 100_000;
+  while (got.reply !== '{"selection":["S1"],') {
+    assert.ok(Date.now() < deadline, `no live text, got ${JSON.stringify(got)}`);
+    const read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+    got.reply += read.reply;
+    got.thinking += read.thinking;
+    end = read.end;
+    last = read;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(got.thinking, "hmm 🤔 ");
+  assert.deepEqual(end, { reply: got.reply.length, thinking: got.thinking.length });
+  assert.deepEqual([last.replyBytes, last.thinkingBytes], [Buffer.byteLength(got.reply), Buffer.byteLength(got.thinking)]);
+  const again = requests["packdeck.send.status"]({ send: "send-1", since: end });
+  assert.deepEqual([again.reply, again.thinking], ["", ""]);
+  const run = JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number };
+  endAfter(t, run.pid);
+  requests["packdeck.send.cancel"]({ send: "send-1" });
+  await settled;
+  const replies = engine.threads.get(mix.id)!.messages.filter((m) => m.role === "reply");
+  assert.deepEqual(replies.map((m) => m.role === "reply" ? [m.text, m.thinking, m.accepted, m.partial] : null), [['{"selection":["S1"],', "hmm 🤔 ", false, true]]);
+  assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// A wait that ends with the Send or the test, so a Send that never shows what is waited for fails the test instead of
+// leaving timers running.
+async function waitFor(t: import("node:test").TestContext, sending: Promise<unknown>, done: () => boolean) {
+  let ended = false;
+  void sending.then(() => { ended = true; }, () => { ended = true; });
+  while (!done()) {
+    assert.ok(!ended && !t.signal.aborted, "the Send ended, or the test was stopped, before what was waited for");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+// Intent: PACK-163, each status read gives only what came after the offsets passed, in whole characters, up to the
+// byte caps: the reply's is the Send's own, thinking's is 256 KiB, and a field that is full takes nothing more.
+// A mix draft's reply is capped at 64 KiB.
+const MIX_REPLY_BYTES = 64 * 1024;
+test("packdeck.send.status gives each new piece once, in whole characters, up to the reply and thinking byte caps", { timeout: 150_000 }, async (t) => {
+  const { engine, record } = scratch(t, "streams-gated");
+  const requests = createPanelRequests(engine);
+  const mix = mixDraft(engine);
+  const shown = engine.draftRequest(mix.id, "Only testing skills");
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
+  const settled = assert.rejects(sending, new RegExp(`over ${MIX_REPLY_BYTES} bytes`));
+  t.after(() => { requests["packdeck.send.cancel"]({ send: "send-1" }); });
+  let steps = 0;
+  const write = (kind: "reply" | "thinking", text: string) => {
+    fs.writeFileSync(`${record}.tmp`, JSON.stringify({ delta: [kind, text] }));
+    fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  };
+  let end = { reply: 0, thinking: 0 };
+  const next = async () => {
+    let read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+    await waitFor(t, sending, () => {
+      read = requests["packdeck.send.status"]({ send: "send-1", since: end });
+      return Boolean(read.reply || read.thinking);
+    });
+    end = read.end;
+    return read;
+  };
+  const filler = "t".repeat(256 * 1024 - 4);
+  write("thinking", filler);
+  assert.equal((await next()).thinking, filler);
+  // é takes two of the four bytes left, so 🙂 does not fit and the x after it is not let in either.
+  write("thinking", "é🙂");
+  const atCap = await next();
+  assert.deepEqual([atCap.thinking, atCap.thinkingBytes], ["é", 256 * 1024 - 2]);
+  write("thinking", "x");
+  write("reply", "héllo ");
+  const first = await next();
+  assert.deepEqual([first.reply, first.thinking, first.replyBytes], ["héllo ", "", 7]);
+  // The second line is cut inside its first multi-byte character, and the rest follows only after a read.
+  fs.writeFileSync(`${record}.tmp`, JSON.stringify({ delta: ["reply", "日"], cut: ["reply", "本語 🙂"] }));
+  fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  const head = await next();
+  assert.deepEqual([head.reply, head.replyBytes], ["日", 10]);
+  fs.writeFileSync(`${record}.tmp`, JSON.stringify({ rest: true }));
+  fs.renameSync(`${record}.tmp`, `${record}.step-${steps++}`);
+  const second = await next();
+  assert.deepEqual([second.reply, second.thinking, second.replyBytes], ["本語 🙂", "", 21]);
+  const past = requests["packdeck.send.status"]({ send: "send-1", since: { reply: end.reply + 100, thinking: end.thinking + 100 } });
+  assert.deepEqual([past.reply, past.thinking], ["", ""]);
+  const rest = "a".repeat(MIX_REPLY_BYTES - 21 - 4) + "🙂";
+  write("reply", rest);
+  const full = await next();
+  assert.deepEqual([full.reply === rest, full.replyBytes], [true, MIX_REPLY_BYTES]);
+  assert.deepEqual(full.end, { reply: "héllo 日本語 🙂".length + rest.length, thinking: filler.length + 1 });
+  write("reply", "!");
+  await settled;
+});
+
+test("a Send cancelled after only thinking keeps that thinking as a reply never checked, and one cancelled before any text keeps nothing", { timeout: 150_000 }, async (t) => {
+  for (const [mode, kept] of [["streams-thinking-only-hang", [["", "hmm 🤔 ", false, true]]], ["hang", []]] as const) {
+    const { engine, record } = scratch(t, mode);
+    const requests = createPanelRequests(engine);
+    const mix = mixDraft(engine);
+    const shown = engine.draftRequest(mix.id, "Only testing skills");
+    const sending = requests["packdeck.send"]({ id: mix.id, agent: "claude", request: shown.sha256!, text: "Only testing skills", send: "send-1" });
+    const settled = assert.rejects(sending, /Send cancelled/);
+    t.after(() => { requests["packdeck.send.cancel"]({ send: "send-1" }); });
+    await waitFor(t, sending, () => fs.existsSync(record) && fs.readFileSync(record, "utf8") !== "");
+    if (mode !== "hang") await waitFor(t, sending, () => Boolean(requests["packdeck.send.status"]({ send: "send-1" }).thinking));
+    endAfter(t, (JSON.parse(fs.readFileSync(record, "utf8")) as { pid: number }).pid);
+    requests["packdeck.send.cancel"]({ send: "send-1" });
+    await settled;
+    const replies = engine.threads.get(mix.id)!.messages.filter((m) => m.role === "reply");
+    assert.deepEqual(replies.map((m) => m.role === "reply" ? [m.text, m.thinking, m.accepted, m.partial] : null), kept, mode);
+  }
 });

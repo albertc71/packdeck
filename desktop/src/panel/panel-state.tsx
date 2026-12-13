@@ -10,7 +10,7 @@ import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
-export type View = "profiles" | "skills" | "studio" | "plugins" | "settings"
+export type View = "profiles" | "skills" | "studio" | "live" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
@@ -71,6 +71,8 @@ export type State = {
   routesError: string
   // The Sends running now, by draft: a Send runs beside other work, so it keeps its own state, not the busy flag.
   sending: Record<string, Sending>
+  // How each draft's newest Send ended, for the card that sent it: whether the reply was checked, or why not.
+  sent: Record<string, SentOutcome>
   // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
   // null until the engine answers with the link or code.
   signIn: SignIn | null
@@ -117,7 +119,10 @@ export type PlanRequest = { sha256: string; bytes: number; history: number; drop
 type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
-export type Sending = { send: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null }
+export type Sending = { send: string; request: string; kind: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
+  // What the route has written so far, shown while the Send runs; end is where the next status read starts.
+  reply: string; thinking: string; end: { reply: number; thinking: number } }
+export type SentOutcome = { request: string; label: string; checked: boolean; text: string }
 export type SignIn = {
   route: string; label: string; session: string | null; portBusy: boolean; cancelling: boolean
   event: null | { event: "link"; url: string; paste: boolean } | { event: "device-code"; url: string; code: string; expiresIn: number }
@@ -132,7 +137,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
-  routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
+  routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
   plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
 }
@@ -380,12 +385,23 @@ function usePanelState() {
     catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updatePlan])
 
-  const beginSend = (id: string, route: SendRoute) => {
+  const beginSend = (id: string, route: SendRoute, requestHash = "", kind = "") => {
     const send = `send-${Date.now()}-${++sendCount.current}`
     const startedAt = Date.now()
-    set((s) => ({ error: "", notice: "", sending: { ...s.sending, [id]: { send, label: route.label, model: route.model, startedAt, cancelling: false, stage: null } } }))
+    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, kind, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 } } } }))
+    let reading = false
+    let end = { reply: 0, thinking: 0 }
     const poll = setInterval(() => {
-      request("packdeck.send.status", { send }).then(({ stage }) => set((s) => (s.sending[id]?.send === send ? { sending: { ...s.sending, [id]: { ...s.sending[id], stage } } } : {})), () => undefined)
+      if (reading) return
+      reading = true
+      request("packdeck.send.status", { send, since: end }).then((answer) => {
+        end = answer.end
+        set((s) => {
+          const now = s.sending[id]
+          if (now?.send !== send) return {}
+          return { sending: { ...s.sending, [id]: { ...now, stage: answer.stage, reply: now.reply + answer.reply, thinking: now.thinking + answer.thinking, end: answer.end } } }
+        })
+      }, () => undefined).finally(() => { reading = false })
     }, 400)
     const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
     return { send, stopPolling }
@@ -648,8 +664,8 @@ function usePanelState() {
     // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
     // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
     // With code, a route plugin chose the backend and model; the engine takes its destination in place of the agent.
-    send: async (id: string, message: { sha256: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
-      const { send, stopPolling } = beginSend(id, route)
+    send: async (id: string, message: { sha256: string; kind?: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
+      const { send, stopPolling } = beginSend(id, route, message.sha256, message.kind ?? "")
       const done: Partial<State> = {}
       let checked = false
       try {
@@ -666,7 +682,8 @@ function usePanelState() {
       } finally {
         stopPolling()
         try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
-        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest } })
+        const text = done.error || done.notice || ""
+        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest, sent: { ...s.sent, [id]: { request: message.sha256, label: route.label, checked, text } } } })
       }
       return checked
     },

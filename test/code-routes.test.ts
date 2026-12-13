@@ -269,6 +269,15 @@ test("a failed or differently named reply puts no provider text in the error or 
     out.writeHead(200, { "content-type": "text/event-stream" });
     out.end(codexEvents(mixReply).replaceAll(`,"model":"gpt-6.1-terra"`, "").replace(`"delta":`, `"response":{"model":"${marker}"},"delta":`));
   };
+  // A stream that delivers text deltas first and only names another model on completion: packdeck.send must not leak
+  // the streamed partial text into thread history when the code route withholds onReply.
+  const lateWrongModel: Answer = (_seen, out) => {
+    out.writeHead(200, { "content-type": "text/event-stream" });
+    const stream = codexEvents(mixReply);
+    const needle = `"model":"gpt-6.1-terra"`;
+    const last = stream.lastIndexOf(needle);
+    out.end(stream.slice(0, last) + `"model":"${marker}"` + stream.slice(last + needle.length));
+  };
   const failed = { model: marker, status: "failed", error: { code: "server_error" } };
   for (const [answer, told] of [
     [events("response.failed", failed), /error: server_error/],
@@ -276,6 +285,7 @@ test("a failed or differently named reply puts no provider text in the error or 
     [events("response.done", failed), /error: server_error/],
     [events("response.created", { model: marker }), /another model answered/],
     [beside, /another model answered/],
+    [lateWrongModel, /another model answered/],
   ] as const) {
     const { engine, mix, setAnswer } = await setup(t);
     setAnswer(answer);
@@ -283,7 +293,9 @@ test("a failed or differently named reply puts no provider text in the error or 
     const shown = await choose(engine, draft);
     const panel = createPanelRequests(engine);
     await assert.rejects(panel["packdeck.send"]({ id: draft.id, route: id, destination: shown.destination, request: draft.sha256, text: instruction }), (error: Error) => told.test(error.message) && !error.message.includes(marker));
-    const thread = JSON.stringify(panel["packdeck.thread.get"]({ id: draft.id }));
+    const messages = panel["packdeck.thread.get"]({ id: draft.id }).messages;
+    assert.equal(messages.filter((m) => m.role === "reply").length, 0, "a refused code-route Send keeps no partial reply in thread history");
+    const thread = JSON.stringify(messages);
     assert.match(thread, told);
     assert.doesNotMatch(thread, new RegExp(marker));
   }

@@ -694,8 +694,8 @@ test("a launch that stalls before its debugging port opens names what Electron's
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
-async function until(what: string, deadline: number, done: () => boolean, signal?: AbortSignal): Promise<void> {
-  while (!done()) {
+async function until(what: string, deadline: number, done: () => boolean | Promise<boolean>, signal?: AbortSignal): Promise<void> {
+  while (!(await done())) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
     await delay(50, undefined, { signal });
   }
@@ -2790,4 +2790,147 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
 
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
+});
+
+// Intent: PACK-163 in the real window, the reply shows while a Send runs: under its request by default, with the
+// sidebar and thread row saying Sending, in both themes at the two minimum widths; Settings can move it to a Live tab;
+// and Cancel keeps the text written so far as a reply never checked. The program is a stand-in that streams one piece.
+test("the window shows a running Send's reply as it is written, in the thread or a Live tab, and Cancel keeps it as never checked", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("streams-then-hang");
+  const engine = engineFromEnv({ ...inherited, ...env });
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const { page } = await launch(root, env);
+  await stageMixInWindow(page);
+  await page.getByRole("button", { name: "Send to Claude Code" }).click();
+  const live = page.locator('[aria-label="Live reply"]');
+  await live.waitFor({ timeout: 60_000 });
+  await until("the first piece shows", Date.now() + 30_000, async () => (await live.textContent()) === '{"selection":["S1"],');
+  assert.match(await page.locator('#nav [data-focus-key="nav:studio"]').innerText(), /Sending/);
+  assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [1040, 760]) {
+      await page.setViewportSize({ width, height: 700 });
+      assert.equal(await live.isVisible(), true, `${colorScheme} ${width}`);
+      await live.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(500);
+      await shot(page, `live-reply-thread-${colorScheme}-${width}`);
+    }
+  }
+  await page.setViewportSize({ width: 1040, height: 700 });
+  await page.emulateMedia({ colorScheme: "light" });
+
+  await tab(page, "Settings");
+  await page.getByRole("radio", { name: "In a Live tab" }).or(page.getByRole("button", { name: "In a Live tab" })).first().click();
+  await page.locator('#nav [data-focus-key="nav:live"]').click();
+  await live.waitFor({ timeout: 30_000 });
+  assert.equal(await live.textContent(), '{"selection":["S1"],');
+  await shot(page, "live-reply-tab");
+  await page.locator('[aria-label^="Live Send for"]').getByRole("button", { name: "Cancel" }).click();
+  await page.getByText(/No Send is running/).waitFor({ timeout: 30_000 });
+  await tab(page, "AI Studio");
+  await page.locator('[aria-label="Thread history"]').getByText(/Partial reply, never checked/).waitFor({ timeout: 30_000 });
+  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
+});
+
+// Intent: PACK-163 in the real window, a build Send's reply shows while it is written and ends checked: thinking folded,
+// the files listed with a Raw reply switch, the place held while more arrives, the thread found again by the AI Studio
+// item, the rail's mark at 760 px, both themes at both minimum widths, a Live tab chosen in Settings, and History
+// keeping the thinking. The program is a stand-in that writes each piece when the test asks.
+test("the window shows a build Send's reply as it is written, holds the reader's place, and keeps it with its thinking once checked", { timeout: 600_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
+  const programs = programStandIns(root, env);
+  programs.claude("streams-gated");
+  const { page } = await launch(root, env);
+  let steps = 0;
+  const write = (value: object) => {
+    fs.writeFileSync(`${programs.record}.tmp`, JSON.stringify(value));
+    fs.renameSync(`${programs.record}.tmp`, `${programs.record}.step-${steps++}`);
+  };
+  const thinking = "Planning one file for release notes.";
+  const body = "---\nname: release-notes\ndescription: Writes release notes from the git log.\n---\n\n" + "Group the git log by change type.\n".repeat(60);
+  const reply = JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: body }] });
+  const cut = reply.indexOf("Group the git log") + 900;
+
+  await tab(page, "AI Studio");
+  await click(page, "Build skill");
+  await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
+  await click(page, "Make request");
+  await page.getByRole("button", { name: "Send to Claude Code" }).click();
+  write({ delta: ["thinking", thinking] });
+  write({ delta: ["reply", reply.slice(0, cut)] });
+  const file = page.locator('[aria-label="Live text of release-notes/SKILL.md"]');
+  await file.waitFor({ timeout: 60_000 });
+  const thought = page.locator('details:has([aria-label="Live thinking"])');
+  assert.equal(await thought.getAttribute("open"), null, "thinking is folded");
+  assert.match((await page.locator('[aria-label="Files in the reply"]').textContent())!, /release-notes\/SKILL\.md.*writing/);
+
+  await tab(page, "Profiles");
+  await tab(page, "AI Studio");
+  await file.waitFor({ timeout: 30_000 });
+  assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
+
+  const rail = page.locator('#nav [role=img][aria-label="Sending"]');
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [1040, 760]) {
+      await page.setViewportSize({ width, height: 700 });
+      await file.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(500);
+      assert.equal(await rail.isVisible(), width === 760, `the rail mark at ${width}`);
+      if (width === 760) {
+        const mark = (await rail.boundingBox())!;
+        const item = (await page.locator('#nav [data-focus-key="nav:studio"]').boundingBox())!;
+        assert.ok(mark.width > 0 && mark.x >= item.x && mark.x + mark.width <= item.x + item.width + 1 && mark.y >= item.y - 1, `the mark sits on the AI Studio item: ${JSON.stringify({ mark, item })}`);
+      }
+      await shot(page, `live-build-thread-${colorScheme}-${width}`);
+    }
+  }
+  await page.setViewportSize({ width: 1040, height: 700 });
+  await page.emulateMedia({ colorScheme: "light" });
+
+  // Scrolled up, the file holds its place while more arrives; Jump to latest returns to the newest line.
+  await file.evaluate((box) => { box.scrollTop = 0; });
+  const jump = page.getByRole("button", { name: "Jump to latest" });
+  await jump.waitFor({ timeout: 30_000 });
+  const before = (await file.textContent())!.length;
+  write({ delta: ["reply", reply.slice(cut, cut + 400)] });
+  await until("more of the file to arrive", Date.now() + 30_000, async () => (await file.textContent())!.length > before);
+  assert.equal(await file.evaluate((box) => box.scrollTop), 0, "the place is held");
+  await shot(page, "live-build-held");
+  await jump.click();
+  assert.ok(await file.evaluate((box) => box.scrollHeight - box.scrollTop - box.clientHeight <= 24), "back at the newest line");
+
+  await page.getByRole("checkbox", { name: "Raw reply" }).check();
+  assert.equal(await page.locator('[aria-label="Live reply"]').textContent(), reply.slice(0, cut + 400));
+  await shot(page, "live-build-raw");
+
+  await tab(page, "Settings");
+  await page.getByRole("radio", { name: "In a Live tab" }).click();
+  await page.locator('#nav [data-focus-key="nav:live"]').click();
+  await file.waitFor({ timeout: 30_000 });
+  assert.equal(await thought.getAttribute("open"), null, "thinking is folded in the Live tab");
+  await shot(page, "live-build-tab");
+
+  write({ delta: ["reply", reply.slice(cut + 400)] });
+  write({ result: reply });
+  await page.getByText(/No Send is running/).waitFor({ timeout: 60_000 });
+  await tab(page, "AI Studio");
+  await page.locator('[aria-label="Send result"]').getByText("Sent to Claude Code · reply checked · build-skill request").waitFor({ timeout: 30_000 });
+  const history = page.locator('[aria-label="Thread history"]');
+  await history.getByText("Reply checked", { exact: true }).click();
+  const kept = history.locator('details:has(> summary:text-is("Thinking"))');
+  assert.equal(await kept.getAttribute("open"), null, "History keeps the thinking folded");
+  await kept.locator("summary").click();
+  assert.equal(await kept.locator("pre").textContent(), thinking);
+  await shot(page, "live-build-history");
 });
