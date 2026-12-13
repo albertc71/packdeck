@@ -15,9 +15,12 @@ type Props = {
   disabled?: boolean
   onSend: (route: SendRoute) => void
   onCopy: () => void
+  // Approved route plugins, each of which names a destination before anything is sent.
+  codeRoutes?: readonly string[]
+  onChoose?: (route: string) => void
 }
 
-export function SendControls({ message, routes, routesError, recentRoutes, sending, disabled, onSend, onCopy }: Props) {
+export function SendControls({ message, routes, routesError, recentRoutes, sending, disabled, onSend, onCopy, codeRoutes = [], onChoose }: Props) {
   const offered = sendRoutes(message, routes, recentRoutes)
   const choose = recentRoutes[0] === "antigravity"
   const menu = sendMenu(message, routes, recentRoutes)
@@ -36,6 +39,8 @@ export function SendControls({ message, routes, routesError, recentRoutes, sendi
                   <span className="text-xs text-muted-foreground">{menuState(route)}</span>
                 </DropdownMenuItem>
               ))}
+              {codeRoutes.length ? <DropdownMenuSeparator /> : null}
+              {codeRoutes.map((route) => <DropdownMenuItem key={route} disabled={disabled} onClick={() => onChoose?.(route)}>{`Choose with ${route}`}</DropdownMenuItem>)}
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={onCopy}><CopyIcon />Copy prompt instead</DropdownMenuItem>
             </DropdownMenuContent>
