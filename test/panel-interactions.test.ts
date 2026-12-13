@@ -3081,7 +3081,7 @@ test('late reader error after navigation and late fingerprint reply after Hide a
     for (const release of releaseReads.splice(0)) release();
     for (let i = 0; i < 4; i++) await tick();
     assert.equal(doc.querySelector('.inspector-drawer'), null, 'inspector remains closed after navigation');
-    assert.equal(doc.querySelector('[role="alert"]')?.textContent?.includes('late read failure') ?? false, false, 'late reader error dropped after navigation');
+    assert.equal(doc.querySelector('#messages .error')?.textContent?.includes('late read failure') ?? false, false, 'late reader error dropped after navigation');
 
     // In Settings, start fingerprint inspection and click Hide before it replies; late reply must not reopen it.
     nav('settings');

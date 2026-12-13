@@ -69,7 +69,6 @@ const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
 
 export function Studio() {
   const { state, actions } = usePanel()
-  const busy = state.busy
   const rows = state.drafts.map((d) => (
     <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
   ))
