@@ -140,6 +140,17 @@ test.skip("an Antigravity Send runs agy acp once in Packdeck's own folder, with 
   }]);
 });
 
+// Intent: PACK-163, the reply and the AI's thinking show while the program writes them; only the reply is checked.
+test.skip("an Antigravity Send passes its message and thought chunks on as they arrive and checks only the message", async (t) => {
+  const { engine } = setUp(t, { thought: 5 });
+  const { mix, shown } = mixDraft(engine);
+  const seen: Array<[string, string]> = [];
+  const sent = await engine.send(mix.id, { agent: "antigravity", sha256: shown.sha256!, text: "Only testing skills", onText: (text, kind) => seen.push([kind, text]) });
+  assert.deepEqual(seen.filter(([kind]) => kind === "thinking"), [["thinking", "ttttt"]]);
+  assert.equal(seen.filter(([kind]) => kind === "reply").map(([, text]) => text).join(""), REPLY);
+  assert.deepEqual(sent.draft.selection, ["S1"]);
+});
+
 // Bounded check over every built-in prompt and an unknown one, against every draft kind and an unknown one:
 // Antigravity takes exactly the four allowed pairs, and refuses every other before the program starts.
 test.skip("Antigravity takes only build-skill, build-plugin and fix-findings of a build draft and mix of a mix draft", async (t) => {

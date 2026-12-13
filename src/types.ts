@@ -188,3 +188,7 @@ export interface CommandRunner {
   // home, when given, is the agent home Packdeck checked for this command: the command acts there.
   run(command: string, args: string[], home?: string): CommandResult;
 }
+
+// Text a Send's route has written so far, for showing while the Send runs. Display only: the reply that is checked
+// and kept is the one the route returns when it finishes. thinking is what a route sends of the AI's own reasoning.
+export type OnText = (text: string, kind: "reply" | "thinking") => void;

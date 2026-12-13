@@ -269,6 +269,9 @@ export interface PackdeckSettings {
   withdrawBeforeRemoval?: "off" | "on";
   // Where Ask Packdeck opens: "dock", the default, is not written; "studio" opens it as a thread in AI Studio.
   askPanel?: "dock" | "studio";
+  // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
+  // the Live tab.
+  liveReply?: "thread" | "tab";
 }
 
 export function loadSettings(home: string): PackdeckSettings {
@@ -283,6 +286,7 @@ export function loadSettings(home: string): PackdeckSettings {
     agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
     askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
+    liveReply: saved?.liveReply === "tab" ? "tab" : "thread",
   };
 }
 
@@ -294,6 +298,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
     ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
+    ...(settings.liveReply === "tab" ? { liveReply: "tab" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
 }

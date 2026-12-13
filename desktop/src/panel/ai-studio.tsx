@@ -25,7 +25,7 @@ import { Ask } from "./ask"
 import { AskPackdeck } from "./ask-packdeck"
 import { Organizer } from "./organizer"
 import { SendControls } from "./send-controls"
-import { SendProgress } from "./send-progress"
+import { draftSending, SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 
@@ -53,7 +53,7 @@ type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id:
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
 type Message = RequestMessage
-  | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string }
+  | { role: "reply"; at: number; kind: "reply" | "security" | "compatibility"; text: string; accepted: boolean; error?: string; thinking?: string; partial?: true }
   | { role: "event"; at: number; text: string }
 type Thread = { id: string; kind: DraftSummary["kind"]; title: string; closed?: { how: string; text: string }; messages: Message[] }
 type Finding = { rule: string; severity: "blocker" | "warning"; file: string | null; line: number | null; message: string; blocking?: boolean; source?: "ai" }
@@ -70,7 +70,7 @@ const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
 export function Studio() {
   const { state, actions } = usePanel()
   const rows = state.drafts.map((d) => (
-    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
+    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={state.sending[d.id] ? `Sending · ${statusLine(d)}` : statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
   ))
   return (
     <>
@@ -89,14 +89,14 @@ export function Studio() {
         <div className="mb-3 hidden items-center gap-2 max-[900px]:flex">
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
-              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span><ChevronDownIcon data-icon="inline-end" />
+              Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span>{draftSending(state).length ? <span className="text-[11px] text-muted-foreground">Sending</span> : null}<ChevronDownIcon data-icon="inline-end" />
             </DropdownMenuTrigger>
             <DropdownMenuContent className="w-72">
               <DropdownMenuItem onClick={() => actions.studio()}><PlusIcon />New thread</DropdownMenuItem>
               {state.drafts.map((d) => (
                 <DropdownMenuItem key={d.id} onClick={() => actions.openThread(d.id)} className="flex-col items-start gap-0">
                   <span className="max-w-full font-semibold [overflow-wrap:anywhere]">{d.title || KIND_LABEL[d.kind]}</span>
-                  <span className="max-w-full text-xs text-muted-foreground">{statusLine(d)}</span>
+                  <span className="max-w-full text-xs text-muted-foreground">{state.sending[d.id] ? `Sending · ${statusLine(d)}` : statusLine(d)}</span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -300,9 +300,12 @@ function ThreadView({ id }: { id: string }) {
   const checks: Checks | null = preview?.checks ?? null
   // The request waiting for a paste: a build's first or a mix's until a reply is checked, else the one asked for.
   const pasteFor = asking ?? (summary.status === "waiting" && lastRequest && summary.kind !== "import" ? lastRequest.kind : null)
-  const shown = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
-  const sending = state.sending[id]
-  const progress = sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)} /> : null
+  const asked = pasteFor ? [...messages].reverse().find((m): m is RequestMessage => m.role === "request" && m.kind === pasteFor) : undefined
+  // A running Send belongs to the request it carried, found by its digest, however the person came back to the thread.
+  // That Send's result stays under the same request after the paste controls go.
+  const sendRequest = state.sending[id]?.request ?? state.sent[id]?.request
+  const sentMessage = sendRequest ? messages.find((m): m is RequestMessage => m.role === "request" && m.sha256 === sendRequest) : undefined
+  const shown = state.sending[id] && sentMessage ? sentMessage : asked
 
   const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
     await request("packdeck.draft.request", { id, ...input })
@@ -338,7 +341,9 @@ function ThreadView({ id }: { id: string }) {
         </Card>
       ) : null}
 
-      {shown ? <RequestCard id={id} message={shown} progress={progress} onChecked={() => setAsking(null)} /> : progress}
+      {/* Only the checked request is put away: another one asked for while its Send ran stays chosen. */}
+      {shown ? <RequestCard id={id} message={shown} onChecked={() => setAsking((now) => (now === shown.kind ? null : now))} /> : null}
+      {sentMessage ? <SendCard id={id} request={sentMessage.sha256} of={shown?.sha256 !== sentMessage.sha256 ? sentMessage.prompt.id : undefined} /> : null}
 
       {summary.kind === "mix" && open && draft && !shown ? <MixAsk onAsk={(text) => ask({ text }, "mix")} busy={busy} /> : null}
 
@@ -370,7 +375,9 @@ function ThreadView({ id }: { id: string }) {
                 {m.role === "request" ? (
                   <details><summary className="cursor-pointer">{`Request ${m.prompt.id} v${m.prompt.version} · ${bytes(m.bytes)} · sha256 ${m.sha256.slice(0, 12)}…`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
                 ) : m.role === "reply" ? (
-                  <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                  <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : m.partial ? `Partial ${m.kind === "reply" ? "reply" : `AI ${m.kind} review`}, never checked: ${m.error ?? ""}` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary>
+                    {m.thinking ? <details className="mt-1.5"><summary className="cursor-pointer text-muted-foreground">Thinking</summary><pre className="mt-1.5 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.thinking}</pre></details> : null}
+                    <pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
                 ) : <span className="text-muted-foreground">{m.text}</span>}
               </li>
             ))}
@@ -382,7 +389,7 @@ function ThreadView({ id }: { id: string }) {
 }
 
 // The request exactly as it leaves: its prompt and version, size, digest, the files it carries and its whole text.
-function RequestCard({ id, message, progress, onChecked }: { id: string; message: RequestMessage; progress: React.ReactNode; onChecked: () => void }) {
+function RequestCard({ id, message, onChecked }: { id: string; message: RequestMessage; onChecked: () => void }) {
   const { state, set, run, actions, recentRoutes } = usePanel()
   // The pasted text belongs to the request it was pasted for: it is read only while that digest and revision are shown,
   // so a refreshed request never renders, or checks, an earlier reply.
@@ -436,7 +443,6 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
             send({ agent: routeChoice.agent, label: routeLabel(routeChoice.backend), route: routeChoice.backend, state: "ready", model: routeChoice.model }, { route: routeChoice.plugin.id, destination: routeChoice.destination })
           }} />
       ) : null}
-      {progress}
       <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${message.sha256}`}</div>
       <div className="text-xs">
         <b>What leaves: </b>
