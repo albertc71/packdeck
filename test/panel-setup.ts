@@ -25,7 +25,7 @@ export const tick = () => new Promise(resolve => setImmediate(resolve));
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
-function panelWindow(t: import('node:test').TestContext) {
+export function panelWindow(t: import('node:test').TestContext) {
   const dom = new JSDOM(panelHtml, { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
   if (!dom.window.requestAnimationFrame) {
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;

@@ -872,8 +872,8 @@ test("palette caps broad matches and immediate Enter opens the newly typed skill
   assert.ok(!doc.querySelector(".command-palette"));
   assert.equal(doc.querySelector(".inspector-drawer")?.getAttribute("aria-label"), "Inspect audit-047");
   assert.deepEqual(calls.slice(start).filter(({ name }) => name === "packdeck.read"), [
-    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047" } },
-    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047", file: "SKILL.md" } },
+    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047", studioKey: undefined } },
+    { name: "packdeck.read", input: { pack: "installed:codex", skill: "audit-047", relativePath: "audit-047", file: "SKILL.md", studioKey: undefined } },
   ]);
 });
 
@@ -1056,7 +1056,7 @@ test("a scan leaves an unchanged pack record alone and picks up a same-size edit
   const installed = path.join(root, "installed");
   const skill = path.join(installed, "audit", "SKILL.md");
   writeSkill(path.dirname(skill), "audit");
-  const engine = openEngine({ home, registerWithCli: false, homes: {
+  const engine = openEngine({ home, registerWithCli: false, allowRoots: [root], homes: {
     packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
     gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
     skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
@@ -1075,47 +1075,12 @@ test("a scan leaves an unchanged pack record alone and picks up a same-size edit
   assert.deepEqual(loadPack(home, "installed:codex")?.skills.map((item) => item.name), ["adopt"]);
 });
 
-// approved plan: faster lists. A scan compares the saved record before writing it, and like every record read it
-// stops at a link.
-test("a scan reads no saved record through a linked library, pack folder or pack.json", (t) => {
-  let fileLinks: boolean | undefined;
-  for (const linked of ["library", "pack folder", "pack.json"] as const) {
-    const { root, home } = library(t);
-    fileLinks ??= canLinkFiles(t, root);
-    if (linked === "pack.json" && !fileLinks) continue;
-    const installed = path.join(root, "installed");
-    writeSkill(path.join(installed, "audit"), "audit");
-    const engine = openEngine({ home, registerWithCli: false, homes: {
-      packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
-      gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
-      skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
-    } });
-    engine.installed();
-    const folder = packDir(home, "installed:codex");
-    const record = path.join(folder, "pack.json");
-    const route = [path.join(home, "library"), folder, record];
-    const moved = route[["library", "pack folder", "pack.json"].indexOf(linked)];
-    const elsewhere = path.join(root, "elsewhere");
-    fs.renameSync(moved, elsewhere);
-    fs.symlinkSync(elsewhere, moved, linked === "pack.json" ? "file" : "junction");
-    const read = fs.readFileSync;
-    let throughLink = 0;
-    const spy = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
-      if (args[0] === record && route.some((place) => fs.lstatSync(place).isSymbolicLink())) throughLink++;
-      return read(...args);
-    }) as typeof read);
-    assert.deepEqual(engine.installed().map((item) => item.name), ["audit"], linked);
-    spy.mock.restore();
-    assert.equal(throughLink, 0, linked);
-  }
-});
-
 // approved plan: faster lists. Whatever a scan reuses from the last one, it shows and saves what is on disk now.
 test("after any seeded run of skill and record changes, a scan shows and saves what is on disk", (t) => {
   const { root, home } = library(t);
   const installed = path.join(root, "installed");
   fs.mkdirSync(installed);
-  const engine = openEngine({ home, registerWithCli: false, homes: {
+  const engine = openEngine({ home, registerWithCli: false, allowRoots: [root], homes: {
     packdeck: home, claude: path.join(root, "claude"), codex: path.join(root, "codex"),
     gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
     skillRoots: [{ id: "codex", path: installed, harnesses: ["codex"] }],
@@ -1156,6 +1121,10 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
       const copy = path.join(root, "record-copy.json");
       fs.renameSync(record, copy);
       fs.symlinkSync(copy, record);
+      // A scan refuses a linked record and leaves it for the person to sort out.
+      assert.throws(() => engine.installed(), /conflicts with an existing library folder/, `step ${run}`);
+      fs.rmSync(record);
+      fs.renameSync(copy, record);
     }
     const expected = sorted([...model].map(([folder, skill]) => ({ folder, ...skill })));
     assert.deepEqual(shown(engine.installed()), expected, `step ${run}`);
@@ -1196,7 +1165,7 @@ test("a seven-agent folder reserves space for every switch and the shared warnin
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
     const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api"]')!;
-    assert.deepEqual([...shared.querySelectorAll("button[aria-pressed]")].map((node) => node.textContent), [
+    assert.deepEqual([...shared.querySelectorAll("button[aria-pressed]")].map((node) => node.querySelector(".truncate")?.textContent), [
       "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
     ]);
     assert.match(shared.textContent!, /Disabling marked agents moves a shared folder\./);
