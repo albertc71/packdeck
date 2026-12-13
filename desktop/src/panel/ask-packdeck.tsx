@@ -12,7 +12,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { usePanel, type ChangeOperation, type Checked, type PlanMessage, type PlanRecord } from "./panel-state"
+import { usePanel, type ChangeOperation, type ChangeSet, type Checked, type PlanMessage, type PlanRecord } from "./panel-state"
 import { AgentStepDetail, Cap, Note, type AgentStep } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
@@ -39,29 +39,68 @@ const OUTCOME: Record<NonNullable<PlanRecord["decision"]>, string> = {
   unconfirmed: "Apply pressed; the outcome was not recorded. Check Plugins and its History.",
 }
 
+// The engine's check of an undecided set, read again whenever the library may have changed; Apply sends its digest, so
+// what applies is what the card shows. A decided set is not checked again.
+export function useFreshCheck(open: boolean, name: string, input: Record<string, unknown>): { fresh: Checked | null; checkError: string } {
+  const { state } = usePanel()
+  const [fresh, setFresh] = React.useState<Checked | null>(null)
+  const [checkError, setCheckError] = React.useState("")
+  const asked = JSON.stringify(input)
+  React.useEffect(() => {
+    if (!open || state.busy) return
+    let live = true
+    request(name, JSON.parse(asked)).then(
+      (result: Checked) => { if (live) { setFresh(result); setCheckError("") } },
+      (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)) } })
+    return () => { live = false }
+  }, [open, name, asked, state.data, state.busy])
+  return { fresh: open ? fresh : null, checkError }
+}
+
+// A change card's operations and checks. A passed check lists its own steps: an open card those of the check its Apply
+// binds, a decided one those kept when the set arrived (keptWhen says when). A refused or unchecked set has none, so
+// the card lists the set's operations instead.
+export function SetChecks({ set, kept, open, fresh, checkError, keptWhen }: { set: ChangeSet; kept: PlanRecord["checked"]; open: boolean; fresh: Checked | null; checkError: string; keptWhen: string }) {
+  const refusals = open ? fresh?.refusals ?? [] : kept.refusals
+  const ok = open ? fresh?.ok === true : kept.ok
+  const refusedAt = new Map(refusals.filter((item) => item.n > 0).map((item) => [item.n, item.text]))
+  const steps: Array<{ text: string; agent?: AgentStep }> | null = ok ? (open ? fresh!.steps : kept.steps.map((text) => ({ text }))) : null
+  return (
+    <>
+      <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
+        {steps ? steps.map((step, i) => (
+          <li key={i} className="[overflow-wrap:anywhere]">
+            {step.text}
+            {step.agent ? <AgentStepDetail agent={step.agent} /> : null}
+          </li>
+        )) : set.operations.map((op, i) => (
+          <li key={i} className="[overflow-wrap:anywhere]">
+            {operationText(op)}
+            {refusedAt.has(i + 1) ? <span className="text-destructive-foreground">{` · refused: ${refusedAt.get(i + 1)}`}</span> : null}
+          </li>
+        ))}
+      </ol>
+      <section aria-label="Checks" className="flex flex-col gap-1.5">
+        <Cap>Checks</Cap>
+        {open && !fresh && !checkError ? <Note>Checking…</Note> : null}
+        {checkError ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`The set could not be checked: ${checkError}`}</div> : null}
+        {refusals.filter((item) => item.n === 0).map((item) => <div key={item.text} role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{item.text}</div>)}
+        {(open ? fresh !== null : true) ? (ok
+          ? <Note brand>{open ? "The plugin list's check passed. The whole set applies in one step when you press Apply." : `The plugin list's check passed ${keptWhen}.`}</Note>
+          : <div role="alert" className="rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Refused: ${refusals.map((item) => item.n ? `operation ${item.n}: ${item.text}` : item.text).join("; ")}. Nothing changes.`}</div>) : null}
+        {open && fresh ? fresh.dependents.map((d) => <Note key={d.id}><span className="font-mono">{d.id}</span> is still held by {d.heldBy.join(", ")}</Note>) : null}
+        {(open ? fresh?.touchesSettings : kept.touchesSettings) ? <Note>This changes what an agent reads. Undo puts every file Packdeck changed back; agent commands it ran are not run backwards.</Note> : null}
+        {(open ? fresh?.note : kept.note) ? <Note>{open ? fresh?.note : kept.note}</Note> : null}
+      </section>
+    </>
+  )
+}
+
 function ChangeCard({ conversation, index, message, plan }: { conversation: string; index: number; message: PlanMessage; plan: PlanRecord }) {
   const { state, run, actions } = usePanel()
   const sending = Boolean(state.sending.plan)
   const open = !plan.decision
-  // An undecided set is checked again whenever the library may have changed, and Apply sends that check's digest, so
-  // what applies is what the card shows.
-  const [fresh, setFresh] = React.useState<Checked | null>(null)
-  const [checkError, setCheckError] = React.useState("")
-  React.useEffect(() => {
-    if (!open || state.busy) return
-    let live = true
-    request("packdeck.plan.check", { conversation, message: index }).then(
-      (result: Checked) => { if (live) { setFresh(result); setCheckError("") } },
-      (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)) } })
-    return () => { live = false }
-  }, [open, conversation, index, state.data, state.busy])
-  const shown = open ? fresh : null
-  const refusals = open ? shown?.refusals ?? [] : plan.checked.refusals
-  const ok = open ? shown?.ok === true : plan.checked.ok
-  const refusedAt = new Map(refusals.filter((item) => item.n > 0).map((item) => [item.n, item.text]))
-  // A passed check lists its own steps: an open card those of the check its Apply binds, a decided one those kept when
-  // the answer arrived. A refused or unchecked set has none, so the card lists the set's operations instead.
-  const steps: Array<{ text: string; agent?: AgentStep }> | null = ok ? (open ? shown!.steps : plan.checked.steps.map((text) => ({ text }))) : null
+  const { fresh: shown, checkError } = useFreshCheck(open, "packdeck.plan.check", { conversation, message: index })
   const decide = (decision: "apply" | "discard") => void run(async () => {
     const result = await request("packdeck.plan.decide", { conversation, message: index, decision, ...(decision === "apply" ? { digest: shown!.digest } : {}) })
     actions.updatePlan({ current: result.conversation })
@@ -78,31 +117,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
         <b className="min-w-0 flex-1 basis-40 font-semibold [overflow-wrap:anywhere]">{plan.set.title || "Change set"}</b>
         {plan.decision ? <Badge variant={plan.decision === "applied" ? "success" : "secondary"}>{plan.decision === "unconfirmed" ? "Not recorded" : OUTCOME[plan.decision]}</Badge> : null}
       </div>
-      <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
-        {steps ? steps.map((step, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {step.text}
-            {step.agent ? <AgentStepDetail agent={step.agent} /> : null}
-          </li>
-        )) : plan.set.operations.map((op, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {operationText(op)}
-            {refusedAt.has(i + 1) ? <span className="text-destructive-foreground">{` · refused: ${refusedAt.get(i + 1)}`}</span> : null}
-          </li>
-        ))}
-      </ol>
-      <section aria-label="Checks" className="flex flex-col gap-1.5">
-        <Cap>Checks</Cap>
-        {open && !shown && !checkError ? <Note>Checking…</Note> : null}
-        {checkError ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`The set could not be checked: ${checkError}`}</div> : null}
-        {refusals.filter((item) => item.n === 0).map((item) => <div key={item.text} role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{item.text}</div>)}
-        {(open ? shown !== null : true) ? (ok
-          ? <Note brand>{open ? "The plugin list's check passed. The whole set applies in one step when you press Apply." : "The plugin list's check passed when the answer arrived."}</Note>
-          : <div role="alert" className="rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Refused: ${refusals.map((item) => item.n ? `operation ${item.n}: ${item.text}` : item.text).join("; ")}. Nothing changes.`}</div>) : null}
-        {open && shown ? shown.dependents.map((d) => <Note key={d.id}><span className="font-mono">{d.id}</span> is still held by {d.heldBy.join(", ")}</Note>) : null}
-        {(open ? shown?.touchesSettings : plan.checked.touchesSettings) ? <Note>This changes what an agent reads. Undo puts every file Packdeck changed back; agent commands it ran are not run backwards.</Note> : null}
-        {(open ? shown?.note : plan.checked.note) ? <Note>{open ? shown?.note : plan.checked.note}</Note> : null}
-      </section>
+      <SetChecks set={plan.set} kept={plan.checked} open={open} fresh={shown} checkError={checkError} keptWhen="when the answer arrived" />
       {message.reply !== undefined ? (
         <details className="text-xs">
           <summary className="cursor-pointer">Raw reply</summary>
@@ -111,7 +126,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
       ) : null}
       {open ? (
         <div className="flex gap-1.5">
-          <Button size="sm" disabled={state.busy || sending || !ok || !shown} onClick={() => decide("apply")}>Apply</Button>
+          <Button size="sm" disabled={state.busy || sending || shown?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
           <Button size="sm" variant="outline" disabled={state.busy || sending} onClick={() => decide("discard")}>Discard</Button>
         </div>
       ) : plan.decision === "applied" ? (
