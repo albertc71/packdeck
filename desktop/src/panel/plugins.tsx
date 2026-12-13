@@ -1,5 +1,5 @@
 // Plugins: the one list of what Packdeck is made of, a change card that checks a set of operations as a whole before it
-// applies, and History with Undo of the newest set.
+// applies (and shows the sets the person's coding agent staged), and History with Undo of the newest set.
 import * as React from "react"
 import { LocalViews } from "./local-views"
 
@@ -12,6 +12,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 import { AgentStepDetail, Cap, Note, PanelSwitch } from "./parts"
+import { StagedSets, useStagedSets } from "./staged-sets"
 
 type Plugin = { manifest?: { reload: string }; logo?: string; id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
 type Operation = { op: string; id?: string; enabled?: boolean; key?: string; value?: string | null; [more: string]: unknown }
@@ -64,6 +65,8 @@ export function Plugins() {
   const [pasting, setPasting] = React.useState<string | null>(null)
   const [pasteError, setPasteError] = React.useState("")
   const [reviewing, setReviewing] = React.useState(false)
+  const stagedSets = useStagedSets()
+  const waiting = (stagedSets.list ?? []).filter((item) => !item.decision).length
 
   // The list and History are read again whenever a request ends, since any panel action can change them.
   React.useEffect(() => {
@@ -161,6 +164,13 @@ export function Plugins() {
   return (
     <div className="flex min-h-0 w-full flex-1 overflow-auto max-[900px]:flex-col">
       <div className="flex min-w-0 flex-1 flex-col gap-4 p-[18px]" data-testid="plugin-list">
+        {/* A narrow window puts the change card below the whole list, so a set the agent staged is pointed to here. */}
+        {waiting > 0 ? (
+          <div className="hidden items-center gap-2 rounded-lg border bg-card p-3 text-xs max-[900px]:flex">
+            <span className="min-w-0 flex-1">{waiting === 1 ? "Your coding agent staged a set that waits for you on the change card." : `Your coding agent staged ${waiting} sets that wait for you on the change card.`}</span>
+            <Button variant="outline" size="sm" onClick={() => document.querySelector('[data-testid="staged-sets"]')?.scrollIntoView({ block: "start" })}>Review</Button>
+          </div>
+        ) : null}
         <LocalViews />
         {loadError ? <Note>{loadError}</Note> : null}
         {loadError || historyError ? (
@@ -228,6 +238,7 @@ export function Plugins() {
       <aside className="flex w-[340px] shrink-0 flex-col gap-4 overflow-auto border-l p-[18px] max-[900px]:w-auto max-[900px]:border-t max-[900px]:border-l-0" aria-label="Change card and History">
         <section aria-label="Change card" data-testid="change-card" className="flex flex-col gap-2.5">
           <Cap>Change card</Cap>
+          <StagedSets {...stagedSets} />
           {ops.length === 0 && pasting === null ? (
             <Note>Switch something to stage a change. Nothing is written until you press Apply.</Note>
           ) : null}
