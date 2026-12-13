@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -13,6 +14,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
+import { createRunner } from "../src/ai-runner.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
@@ -1156,6 +1158,217 @@ test("a store opened earlier refuses to read once a folder above it is replaced 
 // Intent: the approved plan's "one refresh per account at a time" and its recorded Send: when removing a lock's
 // leftovers fails after the holder finished, the call still reports what it did, or the error it ended with,
 // and the lock is already released, so the next holder is not kept waiting.
+test("cleanup preserves unrelated files in a retired account lock directory", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  connected(accountsHome, homes.packdeck, "grok");
+  let unrelated = "";
+  const store = openAccounts(accountsHome, homes.packdeck, { cleanup: (target) => {
+    if (!path.basename(target).startsWith(".retired-")) return;
+    unrelated = path.join(target, "recovery-note.txt");
+    fs.writeFileSync(unrelated, "Keep for manual inspection.");
+  } });
+  assert.equal(await store.withLock("grok", undefined, async () => "saved"), "saved");
+  assert.ok(unrelated);
+  assert.equal(fs.readFileSync(unrelated, "utf8"), "Keep for manual inspection.");
+  assert.equal(fs.existsSync(path.join(accountsHome, "grok.lock")), false);
+});
+
+test("Ask can read a private transcript while earlier holders clean up their lock markers", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const markers: string[] = [];
+  let inspectTranscript = false;
+  let removed = 0;
+  const files = openAccounts(accountsHome, homes.packdeck, {
+    cleanup: (target) => {
+      if (!inspectTranscript && path.basename(target).startsWith(".conversations-recovery-")) {
+        markers.push(target);
+        throw new Error("marker cleanup deferred to the next read");
+      }
+    },
+    checking: (target) => {
+      if (!inspectTranscript || path.basename(target) !== "release-checklist.json") return;
+      const marker = markers.shift();
+      if (marker) { fs.unlinkSync(marker); removed++; }
+    },
+  }).privateFiles("conversations");
+  const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
+  await files.locked(undefined, () => files.write(transcript.name, transcript.text));
+  // A previous holder can finish and release its lock while its marker removal still races a privacy read.
+  for (let i = 0; i < 2; i++) await files.locked(undefined, () => files.read([transcript.name]));
+  assert.equal(markers.length, 3);
+  inspectTranscript = true;
+  assert.deepEqual(await files.locked(undefined, () => files.read([transcript.name])), [transcript]);
+  assert.ok(removed > 0, "a previous holder really removed its marker during the transcript inspection");
+});
+
+test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
+  const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  await second.write(transcript.name, transcript.text);
+  const waiting = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const first = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: () => {
+    waiting.resolve();
+    return resume.promise;
+  } }).privateFiles("conversations");
+  const opening = first.locked(undefined, () => first.read([transcript.name]));
+  try {
+    await Promise.race([waiting.promise, opening.then(() => assert.fail("the first opener did not pause in setup"))]);
+    assert.deepEqual(await second.locked(undefined, () => second.read([transcript.name])), [transcript]);
+  } finally {
+    resume.resolve();
+    await opening;
+  }
+  assert.deepEqual(await opening, [transcript]);
+  assert.deepEqual(fs.readdirSync(accountsHome).filter((file) => file.includes("private-locks")), ["private-locks"]);
+});
+
+test("Ask history and capacity scans survive Windows first-use candidate cleanup", { skip: process.platform !== "win32" }, async (t) => {
+  const orders = ["capacity", "history"].flatMap((scan) => ["open", "entry"].map((boundary) => ({ scan, boundary })));
+  for (const { scan, boundary } of orders) await t.test(`${scan}: cleanup during ${boundary}`, async (order) => {
+    const { homes, accountsHome } = scratch(order);
+    const folder = path.join(accountsHome, "conversations");
+    const name = "release-checklist.json";
+    const text = '{"question":"Where is the release checklist?","answer":"Open the Skills view."}';
+    const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+    await files.write(name, text);
+    const waiting = Promise.withResolvers<string>();
+    const resume = Promise.withResolvers<void>();
+    const removed = Promise.withResolvers<void>();
+    const behind = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: (candidate) => {
+      waiting.resolve(candidate);
+      return resume.promise;
+    } }).privateFiles("conversations");
+    const losing = behind.locked(undefined, () => behind.read([name]));
+    let overlapped = false;
+    try {
+      const candidate = await Promise.race([waiting.promise, losing.then(() => assert.fail("the losing opener did not pause"))]);
+      const remove = fs.rmdirSync;
+      order.mock.method(fs, "rmdirSync", (...args: Parameters<typeof remove>) => {
+        remove(...args);
+        if (args[0] === candidate) removed.resolve();
+      });
+      const opendir = fs.promises.opendir;
+      const releaseDuringScan = async () => {
+        if (overlapped) return;
+        const before = fs.statSync(accountsHome, { bigint: true });
+        resume.resolve();
+        await Promise.race([removed.promise, once(AbortSignal.timeout(15_000), "abort").then(() => assert.fail("the first-use candidate remained"))]);
+        const after = fs.statSync(accountsHome, { bigint: true });
+        assert.notEqual(after.mtimeNs, before.mtimeNs);
+        overlapped = true;
+      };
+      order.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+        const opened = await opendir(...args);
+        if (args[0] === folder) {
+          // Hold the scan at each await through which another caller's cleanup can interleave.
+          if (boundary === "open") await releaseDuringScan();
+          else {
+            const read = opened.read.bind(opened);
+            order.mock.method(opened, "read", async () => {
+              const entry = await read();
+              await releaseDuringScan();
+              return entry;
+            });
+          }
+        }
+        return opened;
+      });
+      const matches = (file: string) => file === name;
+      if (scan === "capacity") assert.equal(await files.locked(undefined, () => files.count(matches, 100)), 1);
+      else assert.deepEqual(await files.locked(undefined, () => files.readPrefixes(matches, 100, 256)), [text]);
+      assert.equal(overlapped, true);
+    } finally {
+      resume.resolve();
+      await losing;
+    }
+    assert.deepEqual(await losing, [{ name, text }]);
+  });
+});
+
+test("Ask refuses a Windows history scan if the accounts folder stops being private", { skip: process.platform !== "win32" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  const name = "release-checklist.json";
+  const text = '{"question":"Where is the release checklist?","answer":"Open the Skills view."}';
+  await files.locked(undefined, () => files.write(name, text));
+  const readHistory = () => files.readPrefixes((file) => file === name, 100, 256);
+  const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
+  const opendir = fs.promises.opendir;
+  let widen = true;
+  let changedAccess = false;
+  let readsWhileShared = 0;
+  let privateReads = 0;
+  t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof opendir>) => {
+    const opened = await opendir(...args);
+    if (args[0] === path.join(accountsHome, "conversations")) {
+      const read = opened.read.bind(opened);
+      t.mock.method(opened, "read", () => {
+        // Record a premature read without letting the test enumerate while access is widened.
+        if (widen && changedAccess) {
+          readsWhileShared++;
+          return Promise.resolve(null);
+        }
+        privateReads++;
+        return read();
+      });
+      if (widen) {
+        // Change the real descriptor of the disposable accounts folder after the first privacy check.
+        assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)"], { windowsHide: true }).status, 0);
+        changedAccess = true;
+      }
+    }
+    return opened;
+  });
+  await files.locked(undefined, async () => {
+    try {
+      await assert.rejects(readHistory(), /the accounts folder .* can be opened by other accounts/);
+      assert.equal(changedAccess, true);
+      assert.equal(readsWhileShared, 0, "Ask attempted to enumerate history while the accounts folder was shared");
+    } finally {
+      // Lock retirement itself requires the accounts folder to be private.
+      widen = false;
+      if (changedAccess) assert.equal(spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0"], { windowsHide: true }).status, 0);
+    }
+  });
+  assert.deepEqual(await files.locked(undefined, readHistory), [text]);
+  assert.ok(privateReads > 0, "with the private descriptor restored the same scan can read its entries");
+});
+
+test("Ask refuses a replacement Windows private lock parent during first-use setup", { skip: process.platform !== "win32" }, async (t) => {
+  const { root, homes, accountsHome } = scratch(t);
+  const outside = path.join(root, "notes");
+  const published = path.join(accountsHome, "private-locks");
+  fs.mkdirSync(outside);
+  const checklist = path.join(outside, "checklist.md");
+  fs.writeFileSync(checklist, "Review the release notes.\n");
+  const replacement = openAccounts(accountsHome, homes.packdeck, { preparingPrivateLock: () => {
+    fs.symlinkSync(outside, published, "junction");
+  } }).privateFiles("conversations");
+  await assert.rejects(replacement.locked(undefined, async () => assert.fail("an unverified parent let Ask enter")), /private locks folder .* changed after it was checked/);
+  assert.equal(fs.lstatSync(published).isSymbolicLink(), true);
+  assert.deepEqual(fs.readdirSync(outside), ["checklist.md"]);
+  assert.equal(fs.readFileSync(checklist, "utf8"), "Review the release notes.\n");
+  assert.deepEqual(fs.readdirSync(accountsHome), ["private-locks"]);
+});
+
+test("a refused private operation leaves a replacement lock and its owner untouched", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const files = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+  const active = path.join(accountsHome, "private-locks", "conversations.lock");
+  const original = path.join(accountsHome, "held-for-inspection");
+  const notice = JSON.stringify({ pid: process.pid, token: "replacement" });
+  await assert.rejects(files.locked(undefined, async () => {
+    fs.renameSync(active, original);
+    fs.mkdirSync(active, { mode: 0o700 });
+    fs.writeFileSync(path.join(active, "owner.json"), notice, { mode: 0o600 });
+    throw new Error("the private operation was refused");
+  }), /^Error: the private operation was refused$/);
+  assert.equal(fs.readFileSync(path.join(active, "owner.json"), "utf8"), notice);
+  assert.notEqual(fs.readFileSync(path.join(original, "owner.json"), "utf8"), notice);
+});
+
 test("a failure removing a lock's leftovers neither changes the call's outcome nor keeps the lock", async (t) => {
   const { homes, accountsHome } = scratch(t);
   const failing = openAccounts(accountsHome, homes.packdeck, { cleanup: () => { throw new Error("EBUSY: resource busy or locked"); } });
@@ -1371,6 +1584,27 @@ test("a disconnect waits for a running refresh, so the refresh cannot write the 
   assert.equal(fresh.refresh, "rt_codex_2");
   assert.deepEqual(await removing, { disconnected: "codex" });
   assert.equal(store.read("codex"), null);
+});
+
+test("Cancel during account privacy checks prevents Codex and Grok Send before dispatch", { skip: process.platform !== "win32" && process.platform !== "darwin" && "privacy checks run a subprocess on Windows and macOS" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const provider = await providerStandIn({});
+  t.after(provider.close);
+  for (const route of ["codex", "grok"] as const) {
+    connected(accountsHome, homes.packdeck, route);
+    const controller = new AbortController();
+    const store = openAccounts(accountsHome, homes.packdeck, { checking: (target) => {
+      if (target === path.join(accountsHome, `${route}.json`)) setImmediate(() => controller.abort());
+    } });
+    let reachedDispatch = false;
+    const backend = createRunner({ accounts: () => store, endpoints: provider.endpoints }).backend(route);
+    await assert.rejects(backend.send({
+      system: "Reply with a skill plan.", request: "Draft a skill for preparing release notes.", signal: controller.signal,
+      beforeCall: () => { reachedDispatch = true; },
+    }), /Send cancelled/);
+    assert.equal(reachedDispatch, false, `${route} reached dispatch before Cancel`);
+  }
+  assert.deepEqual(provider.seen, []);
 });
 
 test("a Send stopped while its sign-in refreshes says the Send timed out, and the refreshed sign-in is not half written", async (t) => {
@@ -1658,4 +1892,23 @@ test("the panel reports a taken ChatGPT return port, quitting stops a running Se
   await assert.rejects(requests["packdeck.account.connect.wait"]({ session: grok.session }), /sign-in cancelled/);
   assert.ok(Date.now() - stoppedAt < 2000);
   assert.equal((engine.inspectDraft(mix.id) as { selection: unknown }).selection, null);
+});
+
+// Concurrent refresh creates lock directories beside the account, not inside the file being read.
+test("Linux account reads tolerate competing lock claims but not shared permissions", { skip: process.platform !== "linux" }, async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const saved = connected(accountsHome, homes.packdeck, "grok");
+  let claims = 0;
+  const store = openAccounts(accountsHome, homes.packdeck, {
+    checking(target) {
+      if (target === accountsHome && claims < 3) {
+        fs.mkdtempSync(path.join(accountsHome, ".grok-"));
+        claims++;
+      }
+    },
+  });
+  assert.deepEqual(await store.readYielding("grok"), saved);
+  assert.ok(claims > 0);
+  fs.chmodSync(accountsHome, 0o750);
+  await assert.rejects(store.readYielding("grok"), /can be opened by other users/);
 });

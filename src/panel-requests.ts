@@ -2,6 +2,7 @@ import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { EFFECTS } from "./apply.ts";
+import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, sendableAgents, type AgentId } from "./ai-runner.ts";
@@ -104,6 +105,25 @@ function signInSessions(engine: Engine) {
 
 type ReplyKind = "reply" | "security" | "compatibility";
 
+type AskInput = { conversation?: string | null; text: string; library?: boolean; attachment?: string };
+
+function askInput({ conversation, text, library, attachment }: AskInput) {
+  return { conversation: conversation ?? null, text, library: library === true, attachment };
+}
+
+async function checkAskPreview<T>(operation: () => Promise<T>): Promise<T | { status: "stale-preview"; message: string }> {
+  try { return await operation(); }
+  catch (error) {
+    if (error instanceof AskRequestChanged) return { status: "stale-preview", message: error.message };
+    throw error;
+  }
+}
+
+function needSnapshot(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new PackdeckError("the request needs the snapshot it was shown with");
+  return value;
+}
+
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -115,7 +135,7 @@ function replyText(reply: unknown): string {
 
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
-function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined) {
+function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined, copied = false, revision?: string) {
   const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
@@ -123,13 +143,14 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     kind: shown.kind ?? shown.prompt.id,
     prompt: { id: shown.prompt.id, version: shown.prompt.version },
     sha256: shown.sha256,
+    ...(revision === undefined ? {} : { revision }),
     bytes: Buffer.byteLength(shown.prompt.text, "utf8"),
     text: shown.prompt.text,
     ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,
-    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft }) : [],
+    sendable: draft ? sendableAgents({ prompt: shown.prompt.id, draft, copied }) : [],
   };
 }
 
@@ -269,8 +290,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
-    "packdeck.read": ({ pack, skill, file, relativePath }: { pack: string; skill: string; file?: string; relativePath?: string }) =>
-      engine.read(pack, skill, file, relativePath),
+    "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
+      engine.read(pack, skill, file, relativePath, studioKey),
     "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
@@ -279,7 +300,43 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
       return draft;
     },
-    "packdeck.draft.import": ({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
+    // Improve and Fork start a thread on a copy of an existing skill, so the original is never written.
+    "packdeck.draft.improve": ({ pack, skill, relativePath, studioKey, mode, name }: { pack: string; skill: string; relativePath?: string; studioKey?: string; mode: "improve" | "fork"; name?: string }) => {
+      const draft = engine.stageImprove({ pack, skill, relativePath, studioKey, mode, name });
+      engine.threads.create(draft.id, "build", `${mode === "fork" ? "Fork" : "Improve"} ${skill}`);
+      engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
+      return draft;
+    },
+    "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
+    // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
+    // is copied or sent. Nothing changes until the person applies the tags they pick.
+    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
+    "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
+      return tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+        .finally(() => { if (send !== undefined) stages.delete(send); });
+    },
+    // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
+    "packdeck.routes.recent": async () => {
+      const [ask, organizer] = await Promise.allSettled([engine.conversations.routeUses(), Promise.resolve().then(engine.organizerRouteUses)]);
+      return [...(ask.status === "fulfilled" ? ask.value : []), ...(organizer.status === "fulfilled" ? organizer.value : [])];
+    },
+    "packdeck.ask.list": () => engine.conversations.list(),
+    "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
+    "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
+    "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
+    "packdeck.ask.request": async (input: AskInput) => {
+      const { targets: _, ...shown } = await engine.converseRequest(askInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }) };
+    },
+    "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
+    "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
+      checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
+    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
+      checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.draft.import":({ source, entry }: { source: string; entry?: string }) => imports.start(source, entry),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
     "packdeck.draft.folder": ({ path }: { path: string }) => {
       // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
@@ -299,11 +356,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
-      const message = requestMessage(request, ask, engine.threads.get(id)?.kind);
+      const kind = engine.threads.get(id)?.kind;
+      const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
+      const message = requestMessage(request, ask, kind, copied, (request as { revision?: string }).revision);
       if (message) engine.threads.add(id, message);
       return request;
     },
-    "packdeck.draft.validate": ({ id, reply }: { id: string; reply: unknown }) => keepReply(id, "reply", reply, () => engine.validateDraft(id, reply)),
+    "packdeck.draft.validate": ({ id, reply, revise, request, revision, text }: { id: string; reply: unknown; revise?: boolean; request?: string; revision?: string; text?: string }) => keepReply(id, "reply", reply, () => {
+      return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, revision, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});
+    }),
     "packdeck.draft.check": ({ id, review }: { id: string; review?: { kind: "security" | "compatibility"; reply: unknown } }) => {
       if (review) return keepReply(id, review.kind, review.reply, () => engine.check(id, review));
       engine.threads.ensure(id);
@@ -343,7 +404,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // names the Send for packdeck.send.cancel and packdeck.send.status. The reply is kept on the thread as a pasted
     // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
     // which the draft list reads as the route used last.
-    "packdeck.send": async ({ id, agent, request, text, fix, review, model, send }: { id: string; agent: string; request: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
+    "packdeck.send": async ({ id, agent, request, revision, text, fix, revise, review, model, send }: { id: string; agent: string; request: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
       if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       engine.threads.ensure(id);
       const label = AGENT_LABELS[agent as AgentId] ?? agent;
@@ -351,7 +412,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let reply: string | null = null;
       try {
         const result = await tracked("packdeck.send", { agent }, (signal) => engine.send(id, {
-          agent, sha256: request, text, fix, review, model, signal,
+          agent, sha256: request, revision, text, fix, revise, review, model, signal,
           onStage: (stage) => { if (send !== undefined) stages.set(send, stage); },
           onReply: (text) => { reply = text; },
         }), send);
