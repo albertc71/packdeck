@@ -2122,24 +2122,20 @@ test('a staged set waits on the Plugins change card, and its Apply applies only 
   // The profile changes after the card was drawn, so the check on screen is no longer what Apply would do.
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'grill-with-docs' });
   const apply = press('Apply');
-  // Every time Apply is switched on from here: only once, when the check of the profile as it reads now has arrived,
-  // never in a render between the refusal and that check.
-  // A record whose old value is not null is the disabled attribute being removed.
-  let switchedOn = 0;
-  const watch = new dom.window.MutationObserver(records => { switchedOn += records.filter(record => record.oldValue !== null).length; });
-  watch.observe(apply, { attributes: true, attributeFilter: ['disabled'], attributeOldValue: true });
+  // After the refusal, Apply is pressed again the moment it is switched on, as a quick second click would be. By then
+  // it must carry the check of the profile as it reads now, so that press applies the set.
+  let refusal: string | null = null;
+  const watch = new dom.window.MutationObserver(() => {
+    const shown = doc.querySelector('#messages .error');
+    if (refusal === null && shown && !apply.disabled) { refusal = shown.textContent; apply.click(); }
+  });
+  watch.observe(apply, { attributes: true, attributeFilter: ['disabled'] });
   t.after(() => watch.disconnect());
   apply.click();
-  await until('Apply is refused', () => doc.querySelector('#messages .error'));
-  assert.match(doc.querySelector('#messages .error')!.textContent!, /differs from what was shown, so nothing changed/);
-  assert.deepEqual(members(), ['grill-with-docs']);
-  assert.equal(requests['packdeck.plugins.history']().sets.length, 0);
-  await until('the card offers Apply on the check as it reads now', () => card() && !press('Apply').disabled && /Waiting for you/.test(card()!.textContent!));
+  await until('the set is applied by the press that followed the refusal', () => /Applied/.test(card()?.textContent ?? '') && !press('Undo').disabled);
   watch.disconnect();
-  assert.equal(press('Apply'), apply);
-  assert.equal(switchedOn, 1, 'Apply was switched on only once the new check arrived');
-  press('Apply').click();
-  await until('the set is applied', () => /Applied/.test(card()?.textContent ?? '') && !press('Undo').disabled);
+  assert.match(refusal ?? '', /differs from what was shown, so nothing changed/);
+  assert.equal(requests['packdeck.plugins.history']().sets.length, 1, 'the refused press applied nothing');
   assert.deepEqual(members(), ['grill-with-docs', 'tdd']);
   press('Undo').click();
   await until('the set is undone', () => /Applied, then undone/.test(card()?.textContent ?? ''));
