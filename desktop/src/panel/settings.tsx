@@ -1,6 +1,7 @@
 // Settings: switching, the agents Packdeck reaches, diagnostics and restoring agent settings.
 import * as React from "react"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -10,8 +11,6 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { request } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
-
-const AGENTS = [["Claude Code", "Full", "Run /reload-plugins"], ["Codex", "Full", "Start a new session"], ["Antigravity", "Existing skills and installed-plugin settings", "Start a new conversation"], ["Grok Build", "Full", "Start a new session"]]
 
 function Setting({ title, detail, children }: { title: string; detail: string; children: React.ReactNode }) {
   return (
@@ -130,7 +129,7 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
 }
 
 export function Settings() {
-  const { state, set, run } = usePanel()
+  const { state, set, run, agents } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
@@ -229,13 +228,15 @@ export function Settings() {
           <Card size="sm" className="py-0">
             <Table>
               <TableBody>
-                {AGENTS.map(([name, level, step]) => (
-                  <TableRow key={name} className="hover:bg-transparent">
-                    <TableCell className="px-3"><b className="font-semibold">{name}</b></TableCell>
+                {agents.map(({ id, display: name, profile, reload }) => {
+                  const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
+                  const step = reload[0].toUpperCase() + reload.slice(1)
+                  return <TableRow key={id} className="hover:bg-transparent">
+                    <TableCell className="px-3 whitespace-normal"><div className="flex items-center gap-2"><HarnessIcon harness={id} /><b className="font-semibold [overflow-wrap:anywhere]">{name}</b></div></TableCell>
                     <TableCell className="px-3"><Badge variant={level === "Full" ? "success" : "warning"}>{level}</Badge></TableCell>
-                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">{step}</TableCell>
+                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
                   </TableRow>
-                ))}
+                })}
               </TableBody>
             </Table>
           </Card>

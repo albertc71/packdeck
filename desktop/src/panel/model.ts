@@ -1,9 +1,10 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
-import { LIBRARY_AGENTS, type Reached, type SwitchIndex } from "./skill-switches"
-import { harnessIconKeyFromPackId, type HarnessIconKey } from "@/components/harness-icons"
+import type { Reached, SwitchIndex } from "./skill-switches"
+import { HARNESSES } from "../../../src/harness-registry"
+import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-export type HarnessId = "claude" | "codex" | "antigravity" | "grok" | "cursor" | "pi" | "copilot" | "kimi" | "opencode" | "custom"
+export type HarnessId = string
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
 export type HarnessSkillState = {
   harness: HarnessId
@@ -34,6 +35,8 @@ export type CustomSkillRoot = { id: string; path: string }
 export type Skill = { name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 // builtWithAi is set only when Packdeck saved a build draft: an AI wrote the pack's files from Packdeck's build prompt.
 export type Pack = {
+  agent?: AgentIdentity
+  sourceHarness?: HarnessIconKey
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; skills: Skill[]
   builtWithAi?: { kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string }
 }
@@ -41,6 +44,7 @@ export type Member = { packId: string; skillName?: string; relativePath?: string
 export type Profile = { name: string; on: boolean; members: Member[] }
 export type Clash = { name: string; profiles: string[] }
 export type Snapshot = {
+  agents?: AgentIdentity[]
   packs: Pack[]
   installed?: InstalledSkill[]
   profiles: Profile[]
@@ -85,18 +89,7 @@ export function timeLeft(expires: number | null, now = Date.now()): string {
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h left` : `${minutes} min left`
 }
 
-export const HARNESS_LABELS: Record<HarnessId, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  antigravity: "Antigravity",
-  grok: "Grok",
-  cursor: "Cursor",
-  pi: "Pi",
-  copilot: "Copilot",
-  kimi: "Kimi",
-  opencode: "OpenCode",
-  custom: "Custom",
-}
+export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
 
 declare global {
   interface Window {
@@ -114,17 +107,13 @@ export const request = (name: string, input?: unknown) => window.packdeckRequest
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 
-// The engine reports each agent's reload step as "Agent: run …" or "Agent: start a …", and the four agents Packdeck
-// switches get a chip each. Other lines it starts with an agent's name, such as a Codex plugin it cannot manage,
-// are long warnings that go to the plain notice, where they wrap.
-export const RELOAD_AGENTS = ["Claude Code", "Codex", "Antigravity", "Grok Build"]
-export function report(result: any): { reload: Reload[]; notice: string } {
+// Match the complete hint: warnings that also start with an agent name need room to wrap.
+export function report(result: any, agents: AgentIdentity[] = HARNESSES): { reload: Reload[]; notice: string } {
   const value = result?.report ?? result
   const reload: Reload[] = [], lines: string[] = []
   for (const effect of (value?.effects ?? []) as string[]) {
-    const agent = RELOAD_AGENTS.find((name) => effect.startsWith(`${name}: `))
-    const step = agent && effect.slice(agent.length + 2)
-    if (agent && step && /^(?:run |start a )/.test(step)) reload.push({ agent, step })
+    const agent = agents.find(({ display, reload }) => effect === `${display}: ${reload}`)
+    if (agent) reload.push({ agent: agent.display, step: agent.reload })
     else lines.push(effect)
   }
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
@@ -134,39 +123,42 @@ export function report(result: any): { reload: Reload[]; notice: string } {
 }
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
-export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok"
+export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok" && (pack.sourceHarness ?? "grok") === "grok"
 
-const INSTALLED_PACK_META: Record<string, { title: string; dotFolder: string; aliases: string }> = {
-  "installed:claude": { title: "Claude Code", dotFolder: "~/.claude/skills", aliases: "claude .claude .claude/skills" },
-  "installed:codex": { title: "Codex", dotFolder: "~/.codex/skills", aliases: "codex .codex .codex/skills" },
-  "installed:gemini": { title: "Antigravity", dotFolder: "~/.gemini/config/skills", aliases: "antigravity gemini .gemini .gemini/config/skills" },
-  "installed:grok": { title: "Grok Build", dotFolder: "~/.grok/skills", aliases: "grok .grok .grok/skills" },
-  "installed:agents": { title: "Shared agents", dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
-  "installed:cursor": { title: "Cursor", dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
-  "installed:cursor-system": { title: "Cursor (system)", dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
-  "installed:copilot": { title: "GitHub Copilot CLI", dotFolder: "~/.copilot/skills", aliases: "copilot github" },
-  "installed:kimi": { title: "Kimi Code CLI", dotFolder: "~/.kimi/skills", aliases: "kimi" },
-  "installed:kimi-code": { title: "Kimi Code CLI", dotFolder: "~/.kimi-code/skills", aliases: "kimi" },
-  "installed:config-agents": { title: "Shared agents", dotFolder: "~/.config/agents/skills", aliases: "agents shared .config/agents" },
-  "installed:opencode": { title: "OpenCode", dotFolder: "~/.config/opencode/skills", aliases: "opencode" },
-  "installed:pi": { title: "Pi", dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
+const INSTALLED_PACK_META: Record<string, { dotFolder: string; aliases: string }> = {
+  "installed:claude": { dotFolder: "~/.claude/skills", aliases: "claude .claude .claude/skills" },
+  "installed:codex": { dotFolder: "~/.codex/skills", aliases: "codex .codex .codex/skills" },
+  "installed:gemini": { dotFolder: "~/.gemini/config/skills", aliases: "antigravity gemini .gemini .gemini/config/skills" },
+  "installed:grok": { dotFolder: "~/.grok/skills", aliases: "grok .grok .grok/skills" },
+  "installed:agents": { dotFolder: "~/.agents/skills", aliases: "agents shared .agents .agents/skills" },
+  "installed:cursor": { dotFolder: "~/.cursor/skills", aliases: "cursor .cursor .cursor/skills" },
+  "installed:cursor-system": { dotFolder: "~/.cursor/skills-cursor", aliases: "cursor system .cursor .cursor/skills-cursor" },
+  "installed:copilot": { dotFolder: "~/.copilot/skills", aliases: "copilot github" },
+  "installed:kimi": { dotFolder: "~/.kimi/skills", aliases: "kimi" },
+  "installed:kimi-code": { dotFolder: "~/.kimi-code/skills", aliases: "kimi" },
+  "installed:config-agents": { dotFolder: "~/.config/agents/skills", aliases: "agents shared .config/agents" },
+  "installed:opencode": { dotFolder: "~/.config/opencode/skills", aliases: "opencode" },
+  "installed:pi": { dotFolder: "~/.pi/agent/skills", aliases: "pi .pi .pi/agent/skills" },
 }
 
-export function installedPackInfo(pack: Pick<Pack, "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
+export function installedPackInfo(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): { title: string; compactPath: string; searchText: string } | null {
   if (!pack.id.startsWith("installed:")) return null
   const known = INSTALLED_PACK_META[pack.id]
   if (known) {
     const normalizedSource = pack.source.replace(/\\/g, "/").replace(/\/+$/, "")
     const suffix = known.dotFolder.slice(1)
     const compactPath = normalizedSource.endsWith(suffix) ? known.dotFolder : pack.source
+    const key = pack.sourceHarness ?? harnessIconKeyFromPackId(pack.id)
+    const agent = pack.agent ?? HARNESSES.find(({ id }) => id === key)
+    const title = (agent?.display ?? "Shared agents") + (pack.id === "installed:cursor-system" ? " (system)" : "")
     return {
-      title: known.title,
+      title,
       compactPath,
-      searchText: `${pack.id} ${known.title} ${known.dotFolder} ${known.aliases} ${pack.source}`.toLowerCase(),
+      searchText: `${pack.id} ${title} ${known.dotFolder} ${known.aliases} ${pack.source}`.toLowerCase(),
     }
   }
   const parts = pack.source.replace(/[\\/]+$/, "").split(/[\\/]/)
-  const basename = parts[parts.length - 1] || "Custom folder"
+  const basename = pack.agent?.display || parts[parts.length - 1] || "Custom folder"
   return {
     title: basename,
     compactPath: pack.source,
@@ -222,13 +214,13 @@ export function switchedCopies(pack: Pack | undefined, name: string): number {
   return counts.get(name) ?? 1
 }
 
-export function packTitle(pack: Pick<Pack, "id" | "author" | "source">): string {
+export function packTitle(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): string {
   return installedPackInfo(pack)?.title ?? pack.id
 }
 
 // How the panel names a pack in a sentence: an installed folder by its agent's title.
-export function packName(packId: string): string {
-  return installedPackInfo({ id: packId, author: "", source: "" })?.title ?? packId
+export function packName({ packId, pack }: { packId: string; pack?: Pack }): string {
+  return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
 
 const wordList = (words: string[]) =>
@@ -237,9 +229,9 @@ const wordList = (words: string[]) =>
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 
 // Another skill as a person reads it: its name and the pack it is in.
-export const skillIn = (where: { packId: string; name: string }) => `${where.name} in ${packName(where.packId)}`
+export const skillIn = (where: { packId: string; pack?: Pack; name: string }) => `${where.name} in ${packName(where)}`
 
-export function packSearchHaystack(pack: Pick<Pack, "id" | "author" | "source">): string {
+export function packSearchHaystack(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "author" | "source">): string {
   const info = installedPackInfo(pack)
   return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
 }
@@ -351,7 +343,7 @@ export function buildCatalogSkills(
       folderName: item.folderName,
       sourceKind: "installed",
       sourceLabel: info?.title ?? item.rootId,
-      sourceHarness: harnessIconKeyFromPackId(item.packId),
+      sourceHarness: pack.sourceHarness ?? pack.agent?.id ?? harnessIconKeyFromPackId(item.packId),
       compactPath: info ? `${info.compactPath}/${item.relativePath}` : item.directory,
       harnesses: item.harnesses,
       states: item.states,
@@ -380,7 +372,7 @@ export function buildCatalogSkills(
       const kept = pack.libraryOnly ? [] : enabled.kept(pack.id, skill.name)
       const grokSettings = pack.libraryOnly ? undefined : enabled.grokSettingsOff(pack.id, skill.name)
       const elsewhere = pack.libraryOnly ? [] : enabled.offElsewhere(pack.id, skill.name, skill.relativePath)
-      const states: HarnessSkillState[] = LIBRARY_AGENTS.map((h) => {
+      const states: HarnessSkillState[] = enabled.agents.map((h) => {
         const on = enabled(pack.id, skill.name, h, skill.relativePath)
         const holders = elsewhere.filter((where) => where.agents.includes(h)).map(skillIn)
         const settings = h === "grok" && !holders.length ? grokSettings : undefined
@@ -407,7 +399,7 @@ export function buildCatalogSkills(
         sourceLabel: isGithub ? pack.author : "Local",
         sourceHarness: null,
         compactPath: `${pack.id}/${skill.relativePath ?? skill.name}`,
-        harnesses: LIBRARY_AGENTS,
+        harnesses: enabled.agents,
         states,
         system: Boolean(skill.system),
         quarantined: false,
@@ -417,7 +409,7 @@ export function buildCatalogSkills(
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),
-        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, LIBRARY_AGENTS, !isOn),
+        reach: pack.libraryOnly ? [] : enabled.reach(pack.id, skill.name, enabled.agents, !isOn),
         kept,
         pack,
         skill,

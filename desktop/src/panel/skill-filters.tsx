@@ -4,7 +4,7 @@ import { XIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
-import { HARNESS_LABELS, type CatalogSkill, type HarnessId } from "./model"
+import { type CatalogSkill, type HarnessId } from "./model"
 import { usePanel, type InstalledStatusFilter, type SkillsSourceFilter } from "./panel-state"
 
 export function FilterSelect<T extends string>({ label, focusKey, value, options, onChange }: {
@@ -68,7 +68,7 @@ function tagValue(tag: string) {
 }
 
 export function useSkillFilters(catalog: CatalogSkill[]) {
-  const { state, set } = usePanel()
+  const { state, set, labels } = usePanel()
   const { installedHarness: agent, installedStatus: status, installedSearch: search, skillsSource: source, skillsTag: tag } = state
   const query = search.trim().toLowerCase()
   const filtered = React.useMemo(() => catalog.filter((item) => {
@@ -78,9 +78,9 @@ export function useSkillFilters(catalog: CatalogSkill[]) {
     if (tag === "__untagged__" && item.tags.length > 0) return false
     if (tag !== "all" && tag !== "__untagged__" && !item.tags.some((t) => tagValue(t) === tag)) return false
     if (!query) return true
-    return [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses]
+    return [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
       .join(" ").toLowerCase().includes(query)
-  }), [catalog, source, agent, status, tag, query])
+  }), [catalog, source, agent, status, tag, query, labels])
 
   const active = Boolean(search || agent !== "all" || source !== "all" || status !== "all" || tag !== "all")
   const clear = () => set({ installedSearch: "", installedHarness: "all", skillsSource: "all", installedStatus: "all", skillsTag: "all" })
@@ -88,7 +88,7 @@ export function useSkillFilters(catalog: CatalogSkill[]) {
 }
 
 export function SkillFilters({ catalog }: { catalog: CatalogSkill[] }) {
-  const { state, set } = usePanel()
+  const { state, set, labels } = usePanel()
   const { installedHarness: agent, skillsTag: tag } = state
   // Count across the catalog. Status reflects the chosen agent, as a skill can be on for one and off for another.
   const { agents, sources, tags, untagged } = React.useMemo(() => {
@@ -121,7 +121,7 @@ export function SkillFilters({ catalog }: { catalog: CatalogSkill[] }) {
   return (
     <div role="group" aria-label="Skill filters" className="filters grid min-w-0 max-w-[580px] flex-1 grid-cols-4 gap-1.5 max-[710px]:grid-cols-2 [&>div]:w-full">
       <FilterSelect label="Filter by agent" focusKey="skills-harness" value={agent}
-        options={[["all", "All agents"], ...Object.entries(HARNESS_LABELS)
+        options={[["all", "All agents"], ...Object.entries(labels)
           .filter(([id]) => agents.has(id) || id === agent)
           .map(([id, name]): [string, string, number] => [id, name, agents.get(id) ?? 0])]}
         onChange={(installedHarness) => set({ installedHarness })} />
