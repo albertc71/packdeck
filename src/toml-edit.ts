@@ -446,10 +446,33 @@ function findAssignment(body: string, key: string): { start: number; end: number
   return null;
 }
 
+// Every table header and key assignment outside multiline values, for a reader that must refuse whatever it does not
+// recognise. keys is null for a line that is neither, and valueStart indexes the text.
+export function* tomlStatements(text: string): IterableIterator<{ header: string } | { keys: string[] | null; valueStart: number }> {
+  let lex: Lex = { quote: null, depth: 0 };
+  let start = 0;
+  for (const line of text.split("\n")) {
+    if (!inValue(lex)) {
+      const header = normalizedHeader(line);
+      if (header !== null) yield { header };
+      else if (!/^\uFEFF?[ \t]*(?:#[^\r]*)?\r?$/.test(line)) {
+        const found = keyLine.exec(line);
+        const keys = found ? Array.from(found[1].matchAll(headerKey), ([key]) => keyName(key)) : null;
+        yield { keys: keys?.every((key) => key !== null) ? keys : null, valueStart: start + (found?.[0].length ?? 0) };
+        lex = lexAfter(line, lex);
+      }
+    }
+    else lex = lexAfter(line, lex);
+    start += line.length + 1;
+  }
+}
+
+const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
+
 // The array boundary and item reader must agree on which brackets and quotes are data.
 const arrayToken = /"""|'''|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|\[|\]/g;
 
-function readTomlValue(text: string, start: number): string {
+export function readTomlValue(text: string, start: number): string {
   const rest = text.slice(start);
   if (rest.startsWith("[")) {
     let depth = 0;
