@@ -15,6 +15,7 @@ import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../s
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { CHECK_TIMEOUT_MS, installedClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
+import { standInPath } from "./agent-env.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -259,15 +260,22 @@ test("cancelling a Claude Code Send after claude answered in full and exited, wh
 
 // Intent: Cancel ends the child; when Packdeck cannot confirm it did, it says so and still exits, rather than hanging
 // the terminal.
-test("packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended", { skip: (process.platform === "win32" || spawnSync("python3", ["--version"]).status !== 0) && "needs macOS or Linux and python3", timeout: 90_000 }, async (t) => {
+test("packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended", { skip: process.platform === "win32" && "needs macOS or Linux", timeout: 90_000 }, async (t) => {
+  // A python3 shim may itself need a shell or other tools absent from the restricted PATH.
+  const python = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" });
+  if (python.status !== 0) return t.skip("needs python3");
+  const interpreter = python.stdout.trimEnd();
+  assert.ok(path.isAbsolute(interpreter));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types --no-warnings "${standIn}" "$@"\n`, { mode: 0o755 });
+  fs.accessSync(path.join(bin, "claude"), fs.constants.X_OK);
+  fs.symlinkSync(interpreter, path.join(bin, "python3"));
   const record = path.join(root, "claude-run.json");
   const env = {
-    ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}`, CLAUDE_STAND_IN: "group-cannot-stop", CLAUDE_STAND_IN_RECORD: record,
+    ...process.env, HOME: path.join(root, "home"), PATH: standInPath(bin), CLAUDE_STAND_IN: "group-cannot-stop", CLAUDE_STAND_IN_RECORD: record,
     PACKDECK_HOME: path.join(root, "library"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"),
     PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"),
     PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"), PACKDECK_REGISTER_CLI: "0",
