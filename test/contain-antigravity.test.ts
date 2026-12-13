@@ -76,9 +76,9 @@ test("stale desktop route data never offers Antigravity or substitutes it as the
   const stale = { agent: "antigravity", route: "antigravity", label: "Antigravity", state: "ready", model: null };
   const codex = { agent: "codex", route: "codex", label: "Codex", state: "ready", model: "gpt-6.1-terra" };
   const request = { ask: {}, sendable: ["antigravity", "codex"] };
-  assert.deepEqual(sendRoutes(request, [stale], "antigravity"), []);
-  assert.deepEqual(sendRoutes(request, [stale, codex], "antigravity"), [codex]);
-  assert.deepEqual(sendMenu(request, [stale, codex], "antigravity").map(({ route }) => route), ["codex"]);
+  assert.deepEqual(sendRoutes(request, [stale], ["antigravity"]), []);
+  assert.deepEqual(sendRoutes(request, [stale, codex], ["antigravity"]), [codex]);
+  assert.deepEqual(sendMenu(request, [stale, codex], ["antigravity"]).map(({ route }) => route), ["codex"]);
   assert.equal(routeLabel("antigravity"), "Antigravity");
 });
 

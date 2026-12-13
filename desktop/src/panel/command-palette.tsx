@@ -85,6 +85,15 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       run: () => { close(); actions.startCreate() },
     },
     {
+      id: "action:ai-ask",
+      kind: "action",
+      title: "Ask AI about your library",
+      subtitle: "Preview a question with your skill list or an attached skill",
+      badge: "AI Studio",
+      icon: <SparklesIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); actions.studio("ask") },
+    },
+    {
       id: "action:ai-build-skill",
       kind: "action",
       title: "Ask AI: build a skill",
@@ -205,7 +214,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
 
   for (const skill of catalog) {
     allItems.push({
-      id: `skill:${skill.key}`,
+      id: `skill:${skill.skill.studioKey ?? skill.key}`,
       kind: "skill",
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
@@ -214,7 +223,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, setActiveInd
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); actions.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key) },
+      run: () => { close(); actions.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key, skill.skill.studioKey) },
     })
   }
 
