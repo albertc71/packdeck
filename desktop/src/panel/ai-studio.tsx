@@ -69,9 +69,8 @@ const WORKS = { yes: "Works", partial: "Partly", no: "Does not work" } as const
 
 export function Studio() {
   const { state, actions } = usePanel()
-  const busy = state.busy
   const rows = state.drafts.map((d) => (
-    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} disabled={busy} onSelect={() => actions.openThread(d.id)} />
+    <Row key={d.id} selected={state.thread === d.id} title={d.title || KIND_LABEL[d.kind]} sub={statusLine(d)} focusKey={`thread:${d.id}`} onSelect={() => actions.openThread(d.id)} />
   ))
   return (
     <>
@@ -80,7 +79,7 @@ export function Studio() {
         <ListPane head={
           <div className="flex items-center gap-2">
             <Cap>Threads</Cap>
-            <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" disabled={busy} onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
+            <Button variant="outline" size="sm" className="ml-auto" data-focus-key="new-thread" onClick={() => actions.studio()}><PlusIcon data-icon="inline-start" />New thread</Button>
           </div>
         }>
           {rows.length ? <Rows label="Threads" shows="threads">{rows}</Rows> : <div className="p-3"><Note>Your drafts and replies will appear here.</Note></div>}
@@ -89,7 +88,7 @@ export function Studio() {
       <div className="detail flex min-h-0 min-w-0 flex-1 flex-col overflow-auto px-[18px] py-3.5">
         <div className="mb-3 hidden items-center gap-2 max-[900px]:flex">
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="outline" size="sm" disabled={busy} />}>
+            <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
               Threads<span className="font-mono text-[11px] text-muted-foreground">{state.drafts.length}</span><ChevronDownIcon data-icon="inline-end" />
             </DropdownMenuTrigger>
             <DropdownMenuContent className="w-72">
@@ -137,7 +136,7 @@ function Composer() {
     if (started?.kind === "catalog") { setCatalog(started); return }
     setCatalog(null)
     set({ thread: started.id })
-  })
+  }, "Staging link for review")
   const submit = () => {
     if (mode === "build-skill" || mode === "build-plugin") {
       void run(async () => {
@@ -146,14 +145,14 @@ function Composer() {
         const draft = await request("packdeck.draft.build", { text: words, agents, kind: mode === "build-skill" ? "skill" : "plugin" })
         await request("packdeck.draft.request", { id: draft.id })
         set({ thread: draft.id })
-      })
+      }, mode === "build-skill" ? "Creating skill request" : "Creating plugin request")
     } else if (mode === "review") {
       const link = source.trim()
       if (!link) { set({ error: "Paste a link or a folder path." }); return }
       if (reading && LOCAL_PATH.test(link)) { set({ error: "A parser reads links only. Choose Packdeck to review a folder." }); return }
       if (unavailable) { set({ error: `${reading} is not available. Choose how to read the link.` }); return }
-      if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) })
-      else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) })
+      if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) }, "Staging folder for review")
+      else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) }, "Checking link parser")
       else stageLink(link)
     } else {
       void run(async () => {
@@ -161,14 +160,14 @@ function Composer() {
         const draft = await request("packdeck.draft.mix", { name: mixName.trim(), profiles: mixFrom })
         if (words.trim()) await request("packdeck.draft.request", { id: draft.id, text: words })
         set({ thread: draft.id })
-      })
+      }, "Staging profile mix")
     }
   }
   const building = mode === "build-skill" || mode === "build-plugin"
   const modes = (
     <div role="group" aria-label="What to start" className="flex flex-wrap gap-1.5">
         {COMPOSE.filter(([id]) => (id !== "mix" || mixOn) && (id !== "plan" || planOn)).map(([id, label, Icon]) => (
-          <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} disabled={busy} onClick={() => set({ compose: id })}>
+          <Button key={id} type="button" variant="outline" size="sm" className="aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground" aria-pressed={mode === id} data-focus-key={`compose:${id}`} onClick={() => set({ compose: id })}>
             <Icon data-icon="inline-start" />{label}
           </Button>
         ))}
@@ -308,13 +307,13 @@ function ThreadView({ id }: { id: string }) {
   const ask = (input: Record<string, unknown>, kind: string) => void run(async () => {
     await request("packdeck.draft.request", { id, ...input })
     setAsking(kind)
-  })
+  }, "Preparing AI request")
   // Saving adds files to the library, so descriptions read before it are forgotten, as Scan does. A build sends the
   // hash of the preview on screen, so the engine refuses Save if another reply was checked after the person reviewed.
   const save = () => void run(async () => {
     const result = await request("packdeck.draft.confirm", summary.kind === "build" ? { id, hash: preview?.hash } : { id })
     forgetDescriptions(); setSaved(result)
-  })
+  }, summary.kind === "mix" ? "Saving profile" : "Saving to library")
 
   return (
     <div className="flex max-w-[860px] flex-col gap-3.5">
@@ -324,9 +323,9 @@ function ThreadView({ id }: { id: string }) {
           <div className="sub text-xs text-muted-foreground">{statusLine(summary)}</div>
         </div>
         {open && summary.status !== "staging" && summary.status !== "cancelling" ? (
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.cancel", { id }))}><XIcon data-icon="inline-start" />Cancel draft</Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.cancel", { id }), "Cancelling draft")}><XIcon data-icon="inline-start" />Cancel draft</Button>
         ) : null}
-        <Button variant="outline" size="sm" aria-label="Delete thread" disabled={busy} onClick={() => void run(async () => { await request("packdeck.thread.delete", { id }); set({ thread: "" }) })}>
+        <Button variant="outline" size="sm" aria-label="Delete thread" disabled={busy} onClick={() => void run(async () => { await request("packdeck.thread.delete", { id }); set({ thread: "" }) }, "Deleting thread")}>
           <Trash2Icon data-icon="inline-start" />Delete
         </Button>
       </div>
@@ -406,7 +405,7 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
     const choice: RouteChoice = await request("packdeck.route.choose", { id, route, ...message.ask })
     if (choice.request !== message.sha256) throw new Error("The request changed since it was shown. Show it again.")
     setRouteChoice(choice)
-  })
+  }, "Checking AI route")
   const copy = async () => {
     try { await navigator.clipboard.writeText(message.text); set({ notice: "Copied the request. Paste the AI's whole reply below." }) }
     catch (error) { set({ error: (error as Error)?.message || String(error) }) }
@@ -418,7 +417,7 @@ function RequestCard({ id, message, progress, onChecked }: { id: string; message
     else await request("packdeck.draft.validate", { id, reply, revise: message.ask?.revise === true, request: message.sha256, revision: message.revision, text: message.ask?.text })
     setReply("")
     onChecked()
-  })
+  }, "Checking AI reply")
   return (
     <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -501,7 +500,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         <Cap>Review</Cap>
         <Badge variant={checks.blockers ? "warning" : "success"}>{count(checks.blockers, "blocker")}</Badge>
         <Badge variant="secondary">{count(checks.warnings, "warning")}</Badge>
-        {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
+        {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
       </div>
       {kind === "import" ? (
         <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
@@ -566,7 +565,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
             </label>
           ))}
           {kind !== "build" && !choicesChecked ? (
-            <div><Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.validate", { id, reply: { selection: chosen } }))}>Check choices</Button></div>
+            <div><Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.validate", { id, reply: { selection: chosen } }), "Checking draft choices")}>Check choices</Button></div>
           ) : null}
         </fieldset>
       ) : null}
@@ -612,7 +611,7 @@ function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | nu
     <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
       <b>{text}</b>
       {saved?.id && profiles.length ? (
-        <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void run(() => request("packdeck.profile.add", { name: profile, pack: saved.id })) }}>
+        <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void run(() => request("packdeck.profile.add", { name: profile, pack: saved.id }), `Adding ${saved.id} to ${profile}`) }}>
           <NativeSelect size="sm" aria-label="Profile to add to" value={profile} onChange={(e) => setProfile(e.target.value)}>
             {profiles.map((p) => <NativeSelectOption key={p.name} value={p.name}>{p.name}</NativeSelectOption>)}
           </NativeSelect>
@@ -620,7 +619,7 @@ function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | nu
         </form>
       ) : null}
       {saved?.id ? (
-        <div><Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "skills", skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
+        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
       ) : null}
     </Card>
   )
