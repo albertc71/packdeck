@@ -12,25 +12,11 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
 import { count, request } from "./model"
-import { usePanel, type ChangeOperation, type ChangeSet, type Checked, type PlanMessage, type PlanRecord } from "./panel-state"
-import { AgentStepDetail, Cap, Note, type AgentStep } from "./parts"
+import { usePanel, type PlanMessage, type PlanRecord } from "./panel-state"
+import { Cap, Note } from "./parts"
 import { SendControls } from "./send-controls"
 import { SendProgress } from "./send-progress"
-
-// One operation in plain words, from the set itself, so a refused operation is still listed.
-export function operationText(op: ChangeOperation): string {
-  switch (op.op) {
-    case "switch": return `Switch ${op.id} ${op.enabled ? "on" : "off"}`
-    case "set":
-      // A kept set holds the image fetched when the reply arrived, or null where a link could not be fetched.
-      if (op.key === "logo") return op.value?.startsWith("data:image/") ? `Change the logo of ${op.id}` : `Give ${op.id} a letter tile`
-      return op.value === null ? `Go back to the built-in text of ${op.id}` : `Keep your own text for ${op.id} (${count([...op.value].length, "character")})`
-    case "add": return `Add ${op.id}${op.manifest ? ` (${op.manifest.name})` : op.draft ? ` from draft ${op.draft}` : ""}`
-    case "remove": return `Remove ${op.id}`
-    case "add-member": return `Add ${op.pack}${op.skill ? `/${op.skill}` : ""} to ${op.profile}`
-    case "remove-member": return `Remove ${op.pack}${op.skill ? `/${op.skill}` : ""} from ${op.profile}`
-  }
-}
+import { SetChecks, useFreshCheck } from "./set-checks"
 
 const OUTCOME: Record<NonNullable<PlanRecord["decision"]>, string> = {
   applied: "Applied",
@@ -39,75 +25,11 @@ const OUTCOME: Record<NonNullable<PlanRecord["decision"]>, string> = {
   unconfirmed: "Apply pressed; the outcome was not recorded. Check Plugins and its History.",
 }
 
-// The engine's check of an undecided set, read again whenever the library may have changed: after a request, and when
-// the window comes back into focus, since a command or an agent can change it from outside. Apply sends its digest, so
-// what applies is what the card shows. A decided set is not checked again.
-export function useFreshCheck(open: boolean, name: string, input: Record<string, unknown>): { fresh: Checked | null; checkError: string } {
-  const { state } = usePanel()
-  const [fresh, setFresh] = React.useState<Checked | null>(null)
-  const [checkError, setCheckError] = React.useState("")
-  const [focused, setFocused] = React.useState(0)
-  const asked = JSON.stringify(input)
-  React.useEffect(() => {
-    const again = () => setFocused((n) => n + 1)
-    window.addEventListener("focus", again)
-    return () => window.removeEventListener("focus", again)
-  }, [])
-  React.useEffect(() => {
-    if (!open || state.busy) return
-    let live = true
-    request(name, JSON.parse(asked)).then(
-      (result: Checked) => { if (live) { setFresh(result); setCheckError("") } },
-      (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)) } })
-    return () => { live = false }
-  }, [open, name, asked, state.data, state.busy, focused])
-  return { fresh: open ? fresh : null, checkError }
-}
-
-// A change card's operations and checks. A passed check lists its own steps: an open card those of the check its Apply
-// binds, a decided one those kept when the set arrived (keptWhen says when). A refused or unchecked set has none, so
-// the card lists the set's operations instead.
-export function SetChecks({ set, kept, open, fresh, checkError, keptWhen }: { set: ChangeSet; kept: PlanRecord["checked"]; open: boolean; fresh: Checked | null; checkError: string; keptWhen: string }) {
-  const refusals = open ? fresh?.refusals ?? [] : kept.refusals
-  const ok = open ? fresh?.ok === true : kept.ok
-  const refusedAt = new Map(refusals.filter((item) => item.n > 0).map((item) => [item.n, item.text]))
-  const steps: Array<{ text: string; agent?: AgentStep }> | null = ok ? (open ? fresh!.steps : kept.steps.map((text) => ({ text }))) : null
-  return (
-    <>
-      <ol aria-label="Operations" className="flex list-decimal flex-col gap-1 pl-4 text-xs">
-        {steps ? steps.map((step, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {step.text}
-            {step.agent ? <AgentStepDetail agent={step.agent} /> : null}
-          </li>
-        )) : set.operations.map((op, i) => (
-          <li key={i} className="[overflow-wrap:anywhere]">
-            {operationText(op)}
-            {refusedAt.has(i + 1) ? <span className="text-destructive-foreground">{` · refused: ${refusedAt.get(i + 1)}`}</span> : null}
-          </li>
-        ))}
-      </ol>
-      <section aria-label="Checks" className="flex flex-col gap-1.5">
-        <Cap>Checks</Cap>
-        {open && !fresh && !checkError ? <Note>Checking…</Note> : null}
-        {checkError ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`The set could not be checked: ${checkError}`}</div> : null}
-        {refusals.filter((item) => item.n === 0).map((item) => <div key={item.text} role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{item.text}</div>)}
-        {(open ? fresh !== null : true) ? (ok
-          ? <Note brand>{open ? "The plugin list's check passed. The whole set applies in one step when you press Apply." : `The plugin list's check passed ${keptWhen}.`}</Note>
-          : <div role="alert" className="rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Refused: ${refusals.map((item) => item.n ? `operation ${item.n}: ${item.text}` : item.text).join("; ")}. Nothing changes.`}</div>) : null}
-        {open && fresh ? fresh.dependents.map((d) => <Note key={d.id}><span className="font-mono">{d.id}</span> is still held by {d.heldBy.join(", ")}</Note>) : null}
-        {(open ? fresh?.touchesSettings : kept.touchesSettings) ? <Note>This changes what an agent reads. Undo puts every file Packdeck changed back; agent commands it ran are not run backwards.</Note> : null}
-        {(open ? fresh?.note : kept.note) ? <Note>{open ? fresh?.note : kept.note}</Note> : null}
-      </section>
-    </>
-  )
-}
-
 function ChangeCard({ conversation, index, message, plan }: { conversation: string; index: number; message: PlanMessage; plan: PlanRecord }) {
   const { state, run, actions } = usePanel()
   const sending = Boolean(state.sending.plan)
   const open = !plan.decision
-  const { fresh: shown, checkError } = useFreshCheck(open, "packdeck.plan.check", { conversation, message: index })
+  const { fresh: shown, checking, checkError } = useFreshCheck(open, "packdeck.plan.check", { conversation, message: index })
   const decide = (decision: "apply" | "discard") => void run(async () => {
     const result = await request("packdeck.plan.decide", { conversation, message: index, decision, ...(decision === "apply" ? { digest: shown!.digest } : {}) })
     actions.updatePlan({ current: result.conversation })
@@ -133,7 +55,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
       ) : null}
       {open ? (
         <div className="flex gap-1.5">
-          <Button size="sm" disabled={state.busy || sending || shown?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
+          <Button size="sm" disabled={state.busy || sending || checking || shown?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
           <Button size="sm" variant="outline" disabled={state.busy || sending} onClick={() => decide("discard")}>Discard</Button>
         </div>
       ) : plan.decision === "applied" ? (

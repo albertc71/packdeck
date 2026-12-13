@@ -8,10 +8,10 @@ import { Undo2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
-import { SetChecks, useFreshCheck } from "./ask-packdeck"
 import { request } from "./model"
 import { usePanel, type ChangeSet, type PlanRecord } from "./panel-state"
 import { Note } from "./parts"
+import { SetChecks, useFreshCheck } from "./set-checks"
 
 export type StagedSet = { id: string; at: string; agentMade: true; name: string; file: string; set: ChangeSet; checked: PlanRecord["checked"]; decision?: "applied" | "undone" | "unconfirmed"; decidedAt?: string; history?: string }
 
@@ -44,7 +44,7 @@ export function useStagedSets(): { list: StagedSet[] | null; error: string } {
 function StagedCard({ item }: { item: StagedSet }) {
   const { state, run } = usePanel()
   const open = !item.decision
-  const { fresh, checkError } = useFreshCheck(open, "packdeck.plugins.staged.check", { id: item.id })
+  const { fresh, checking, checkError } = useFreshCheck(open, "packdeck.plugins.staged.check", { id: item.id })
   const title = item.set.title || item.name
   const outcome = (result: { applied?: { effects?: string[]; commands?: unknown[] }; undone?: { effects?: string[]; commands?: unknown[] }; warning?: string }) => {
     const done = result.applied ?? result.undone
@@ -68,7 +68,7 @@ function StagedCard({ item }: { item: StagedSet }) {
       </details>
       {open ? (
         <div className="flex gap-1.5">
-          <Button size="sm" disabled={state.busy || fresh?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
+          <Button size="sm" disabled={state.busy || checking || fresh?.ok !== true} onClick={() => decide("apply")}>Apply</Button>
           <Button size="sm" variant="outline" disabled={state.busy} onClick={() => decide("discard")}>Discard</Button>
         </div>
       ) : (
