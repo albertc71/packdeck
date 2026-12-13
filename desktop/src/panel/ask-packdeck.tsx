@@ -39,13 +39,20 @@ const OUTCOME: Record<NonNullable<PlanRecord["decision"]>, string> = {
   unconfirmed: "Apply pressed; the outcome was not recorded. Check Plugins and its History.",
 }
 
-// The engine's check of an undecided set, read again whenever the library may have changed; Apply sends its digest, so
+// The engine's check of an undecided set, read again whenever the library may have changed: after a request, and when
+// the window comes back into focus, since a command or an agent can change it from outside. Apply sends its digest, so
 // what applies is what the card shows. A decided set is not checked again.
 export function useFreshCheck(open: boolean, name: string, input: Record<string, unknown>): { fresh: Checked | null; checkError: string } {
   const { state } = usePanel()
   const [fresh, setFresh] = React.useState<Checked | null>(null)
   const [checkError, setCheckError] = React.useState("")
+  const [focused, setFocused] = React.useState(0)
   const asked = JSON.stringify(input)
+  React.useEffect(() => {
+    const again = () => setFocused((n) => n + 1)
+    window.addEventListener("focus", again)
+    return () => window.removeEventListener("focus", again)
+  }, [])
   React.useEffect(() => {
     if (!open || state.busy) return
     let live = true
@@ -53,7 +60,7 @@ export function useFreshCheck(open: boolean, name: string, input: Record<string,
       (result: Checked) => { if (live) { setFresh(result); setCheckError("") } },
       (error: unknown) => { if (live) { setFresh(null); setCheckError((error as Error)?.message || String(error)) } })
     return () => { live = false }
-  }, [open, name, asked, state.data, state.busy])
+  }, [open, name, asked, state.data, state.busy, focused])
   return { fresh: open ? fresh : null, checkError }
 }
 
