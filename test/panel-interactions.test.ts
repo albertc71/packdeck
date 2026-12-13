@@ -2974,24 +2974,25 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
 // Intent: PACK-246 item 2 — one Refresh button replaces Scan skills and the unlabeled refresh icon,
 // rescans agent skill folders, and keeps the current screen.
 test('single Refresh button replaces Scan skills and rescans agent skill folders', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-refresh-scan-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const claudeSkills = path.join(dir, 'claude-skills');
-  fs.mkdirSync(claudeSkills, { recursive: true });
+  let claudeSkills = '';
   let scanCalls = 0;
   const { doc, button, nav, until } = await setup(t, (name, result) => {
     if (name === 'packdeck.scan') scanCalls++;
     return result;
-  }, () => ({
-    homes: {
-      packdeck: path.join(dir, 'packdeck'),
-      claude: path.join(dir, 'claude'),
-      codex: path.join(dir, 'codex'),
-      gemini: path.join(dir, 'gemini'),
-      grok: path.join(dir, 'grok'),
-      skillRoots: [{ id: 'claude', path: claudeSkills, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
-    },
-  }));
+  }, (dir) => {
+    claudeSkills = path.join(dir, 'claude-skills');
+    fs.mkdirSync(claudeSkills, { recursive: true });
+    return {
+      homes: {
+        packdeck: path.join(dir, 'packdeck'),
+        claude: path.join(dir, 'claude'),
+        codex: path.join(dir, 'codex'),
+        gemini: path.join(dir, 'gemini'),
+        grok: path.join(dir, 'grok'),
+        skillRoots: [{ id: 'claude', path: claudeSkills, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
+      },
+    };
+  });
 
   const topButtons = [...doc.querySelectorAll<HTMLButtonElement>('#top button')];
   assert.equal(topButtons.filter(b => /scan/i.test(b.textContent ?? '') || /scan/i.test(b.getAttribute('aria-label') ?? '')).length, 0, 'no Scan skills button in top bar');
@@ -3013,21 +3014,21 @@ test('single Refresh button replaces Scan skills and rescans agent skill folders
 // Intent: PACK-246 item 3 — Skills mode button reads By agent / pack and Command Palette uses agent
 // instead of Harness, matching the sidebar and All agents filter.
 test('Skills mode button reads By agent / pack and Command Palette uses agent wording', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-agent-wording-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const claudeSkills = path.join(dir, 'claude-skills');
-  fs.mkdirSync(path.join(claudeSkills, 'commit-message'), { recursive: true });
-  fs.writeFileSync(path.join(claudeSkills, 'commit-message', 'SKILL.md'), '---\nname: commit-message\ndescription: Writes commit messages.\n---\n# commit-message\n');
-  const { doc, dom, button, nav, type, until } = await setup(t, undefined, () => ({
-    homes: {
-      packdeck: path.join(dir, 'packdeck'),
-      claude: path.join(dir, 'claude'),
-      codex: path.join(dir, 'codex'),
-      gemini: path.join(dir, 'gemini'),
-      grok: path.join(dir, 'grok'),
-      skillRoots: [{ id: 'claude', path: claudeSkills, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
-    },
-  }));
+  const { doc, dom, button, nav, type, until } = await setup(t, undefined, (dir) => {
+    const claudeSkills = path.join(dir, 'claude-skills');
+    fs.mkdirSync(path.join(claudeSkills, 'commit-message'), { recursive: true });
+    fs.writeFileSync(path.join(claudeSkills, 'commit-message', 'SKILL.md'), '---\nname: commit-message\ndescription: Writes commit messages.\n---\n# commit-message\n');
+    return {
+      homes: {
+        packdeck: path.join(dir, 'packdeck'),
+        claude: path.join(dir, 'claude'),
+        codex: path.join(dir, 'codex'),
+        gemini: path.join(dir, 'gemini'),
+        grok: path.join(dir, 'grok'),
+        skillRoots: [{ id: 'claude', path: claudeSkills, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
+      },
+    };
+  });
   button('Refresh').click();
   await until('scan finishes', () => doc.querySelector('#app[aria-busy=false]'));
 
