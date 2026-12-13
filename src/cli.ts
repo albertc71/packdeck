@@ -11,6 +11,7 @@ import type { SignInEvent } from "./sign-in.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
+import { STAGED_LIMITS } from "./staged-sets.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
 const asJson = process.argv.includes("--json");
@@ -447,6 +448,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (!checked.ok) process.exitCode = 1;
       return;
     }
+    if (action === "stage") {
+      const file = required(rest[1], "plugins stage needs a change set file");
+      const staged = await engine.stagedSets.stage({ name: file, text: readChangeSetText(file) });
+      const expires = new Date(Date.parse(staged.at) + STAGED_LIMITS.lifetimeMs).toISOString();
+      emit({ staged: staged.id, title: staged.set.title ?? null, steps: staged.checked.steps, ...(staged.checked.note ? { note: staged.checked.note } : {}), expires, changed: false });
+      if (!asJson) console.error("Nothing has changed yet. The set waits on the change card in Packdeck's Plugins view until the person presses Apply there, and Undo there takes it back. It expires after a day.");
+      return;
+    }
     if (action === "history") {
       emit(engine.plugins.history());
       return;
@@ -457,7 +466,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(undone);
       return;
     }
-    throw new PackdeckError("plugins needs list, inspect <code:id>, deny <code:id>, on <id>, off <id>, check <file>, apply <file>, history or undo");
+    throw new PackdeckError("plugins needs list, inspect <code:id>, deny <code:id>, on <id>, off <id>, check <file>, stage <file>, apply <file>, history or undo");
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
     const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
@@ -519,16 +528,19 @@ function signInEvent(event: SignInEvent): void {
 }
 
 // A change set file is JSON of at most 512 KB, read whole before anything is checked.
-function readChangeSetFile(file: string): unknown {
-  let text: string;
+function readChangeSetText(file: string): string {
   try {
     const size = fs.statSync(file).size;
     if (size > 512 * 1024) throw new PackdeckError("the change set file is over 512 KB");
-    text = fs.readFileSync(file, "utf8");
+    return fs.readFileSync(file, "utf8");
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
     throw new PackdeckError(`cannot read the change set file (${(error as NodeJS.ErrnoException).code ?? "error"})`);
   }
+}
+
+function readChangeSetFile(file: string): unknown {
+  const text = readChangeSetText(file);
   try {
     return JSON.parse(text);
   } catch {
