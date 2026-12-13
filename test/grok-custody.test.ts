@@ -8,6 +8,7 @@ import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 
 // Intent (review of the Grok part): Packdeck changes Grok's settings only for plugin folders and list entries it owns,
 // keeps a person's edit across switches and restore, offers a switch only where its own entry decides the skill, and
@@ -132,7 +133,7 @@ test("switching a Pi skill back on removes the entry however its folder was spel
   const piHome = path.join(root, "pi-agent");
   const home = path.join(root, "home");
   t.mock.method(os, "homedir", () => home);
-  const engine = engineFromEnv({ PI_CODING_AGENT_DIR: piHome, PACKDECK_GEMINI_HOME: path.join(home, "gemini") });
+  const engine = engineFromEnv({ ...fileOnlyEnv(home), PI_CODING_AGENT_DIR: piHome, PACKDECK_GEMINI_HOME: path.join(home, "gemini") });
   const folder = path.join(home, ".agents", "skills", "tdd");
   fs.mkdirSync(path.dirname(folder), { recursive: true });
   fs.cpSync(skillFixture, folder, { recursive: true });
@@ -142,7 +143,8 @@ test("switching a Pi skill back on removes the entry however its folder was spel
   engine.scan();
   const state = () => engine.installed({ harness: "pi" }).find((entry) => entry.relativePath === "tdd")?.states.find((item) => item.harness === "pi");
   assert.match(state()?.status ?? "", /^off/);
-  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "pi", enabled: true });
+  const report = engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", harness: "pi", enabled: true });
+  assert.deepEqual(report.commands, [], "a Pi settings test must not register plugins with installed agents");
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(piHome, "settings.json"), "utf8")).skills, ["+keep"]);
   assert.equal(state()?.status, "on");
 });

@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, "test", "fixtures");
@@ -22,25 +23,27 @@ function makeSkill(dir: string, name: string): void {
   );
 }
 
+function packEnv(dir: string) {
+  return {
+    ...fileOnlyEnv(dir),
+    PACKDECK_HOME: path.join(dir, "packdeck"),
+    PACKDECK_CLAUDE_HOME: path.join(dir, "claude"),
+    PACKDECK_CODEX_HOME: path.join(dir, "codex"),
+    PACKDECK_GEMINI_HOME: path.join(dir, "gemini"),
+    PACKDECK_GROK_HOME: path.join(dir, "grok"),
+    PACKDECK_CLAUDE_SKILLS: path.join(dir, "skills", "claude"),
+    PACKDECK_AGENTS_SKILLS: path.join(dir, "skills", "agents"),
+    PACKDECK_GROK_SKILLS: path.join(dir, "skills", "grok"),
+    PACKDECK_CODEX_SKILLS: path.join(dir, "skills", "codex"),
+    PACKDECK_GEMINI_SKILLS: path.join(dir, "skills", "gemini"),
+    PACKDECK_CURSOR_SKILLS: path.join(dir, "skills", "cursor"),
+    PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "skills", "cursor-system"),
+    PACKDECK_PI_SKILLS: path.join(dir, "skills", "pi"),
+  };
+}
+
 function setupEnv(dir: string) {
-  const homes = homesFromEnv(
-    {
-      PACKDECK_HOME: path.join(dir, "packdeck"),
-      PACKDECK_CLAUDE_HOME: path.join(dir, "claude"),
-      PACKDECK_CODEX_HOME: path.join(dir, "codex"),
-      PACKDECK_GEMINI_HOME: path.join(dir, "gemini"),
-      PACKDECK_GROK_HOME: path.join(dir, "grok"),
-      PACKDECK_CLAUDE_SKILLS: path.join(dir, "skills", "claude"),
-      PACKDECK_AGENTS_SKILLS: path.join(dir, "skills", "agents"),
-      PACKDECK_GROK_SKILLS: path.join(dir, "skills", "grok"),
-      PACKDECK_CODEX_SKILLS: path.join(dir, "skills", "codex"),
-      PACKDECK_GEMINI_SKILLS: path.join(dir, "skills", "gemini"),
-      PACKDECK_CURSOR_SKILLS: path.join(dir, "skills", "cursor"),
-      PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "skills", "cursor-system"),
-      PACKDECK_PI_SKILLS: path.join(dir, "skills", "pi"),
-    },
-    dir,
-  );
+  const homes = homesFromEnv(packEnv(dir), dir);
   for (const [home, file, fixture] of [
     [homes.claude, "settings.json", "claude-settings.json"],
     [homes.codex, "config.toml", "codex-config.toml"],
@@ -55,8 +58,8 @@ function setupEnv(dir: string) {
   return homes;
 }
 
-// Intent: PART-81 Part 1 — atomic packdeck.pack.switch, CLI pack on|off, .system protection, and .grok lossless quarantine.
-test("packSwitch toggles installed:grok via lossless quarantine, protects .system skills, and works via CLI and panel-requests", (t) => {
+// Pack switches must exercise settings writes without running the computer's agent programs.
+test("packSwitch toggles installed:grok via settings, protects .system skills, and works via CLI and panel-requests", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pack-switch-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = setupEnv(dir);
@@ -68,7 +71,6 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
   engine.scan();
 
-  // Grok pack off/on via packSwitch
   engine.packSwitch("installed:grok", false);
   let inv = engine.installed({ harness: "grok" });
   // Grok switches by name in its own config, so the folders stay where they are.
@@ -85,7 +87,6 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
   engine.restore();
   assert.equal(fs.readFileSync(grokConfig, "utf8"), fs.readFileSync(path.join(fixtures, "settings", "grok-config.toml"), "utf8"));
 
-  // Codex pack off protects .system skill
   engine.packSwitch("installed:codex", false);
   const codexInv = engine.installed({ harness: "codex" });
   const cOne = codexInv.find((i) => i.name === "c-one")!;
@@ -94,32 +95,19 @@ test("packSwitch toggles installed:grok via lossless quarantine, protects .syste
   assert.equal(cOne.states[0].status, "quarantined");
   assert.equal(sysOne.states[0].status, "on");
 
-  // panel-requests packdeck.pack.switch
   const requests = createPanelRequests(engine);
   requests["packdeck.pack.switch"]({ pack: "installed:codex", enabled: true });
   assert.equal(engine.installed({ harness: "codex" }).find((i) => i.name === "c-one")!.states[0].status, "on");
 
-  // CLI pack on|off
-  const env = {
-    ...process.env,
-    PACKDECK_HOME: homes.packdeck,
-    PACKDECK_CLAUDE_HOME: homes.claude,
-    PACKDECK_CODEX_HOME: homes.codex,
-    PACKDECK_GEMINI_HOME: homes.gemini,
-    PACKDECK_GROK_HOME: homes.grok,
-    PACKDECK_CLAUDE_SKILLS: path.join(dir, "skills", "claude"),
-    PACKDECK_AGENTS_SKILLS: path.join(dir, "skills", "agents"),
-    PACKDECK_GROK_SKILLS: path.join(dir, "skills", "grok"),
-    PACKDECK_CODEX_SKILLS: path.join(dir, "skills", "codex"),
-    PACKDECK_GEMINI_SKILLS: path.join(dir, "skills", "gemini"),
-    PACKDECK_CURSOR_SKILLS: path.join(dir, "skills", "cursor"),
-    PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "skills", "cursor-system"),
-    PACKDECK_PI_SKILLS: path.join(dir, "skills", "pi"),
+  const env = packEnv(dir);
+  const switchPack = (action: "off" | "on") => {
+    const output = execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", action, "installed:grok", "--json"], { env, encoding: "utf8" });
+    assert.deepEqual(JSON.parse(output).commands, [], `pack ${action} must not register plugins with installed agents`);
   };
-  execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", "off", "installed:grok", "--json"], { env, encoding: "utf8" });
+  switchPack("off");
   assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), true);
   assert.ok(tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled").some((item) => item.value === "g-two"));
-  execFileSync(process.execPath, ["--experimental-strip-types", cli, "pack", "on", "installed:grok", "--json"], { env, encoding: "utf8" });
+  switchPack("on");
   assert.equal(fs.existsSync(path.join(dir, "skills", "grok", "g-two")), true);
   assert.deepEqual(tomlStringArrayItems(fs.readFileSync(grokConfig, "utf8"), "skills", "disabled"), []);
 });
