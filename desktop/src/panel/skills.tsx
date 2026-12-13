@@ -445,6 +445,7 @@ function BatchToolbar({
         className="flex items-center gap-1"
         onSubmit={(e) => {
           e.preventDefault()
+          if (busy) return
           const tags = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tags.length) return
           actions.batchTags([...selected], { add: tags })

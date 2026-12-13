@@ -58,7 +58,7 @@ The app and the command share one library, so a profile you make in one shows in
 
 Each clip was recorded in the desktop app with sample skills, profiles and packs, in a scratch home folder.
 
-- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By Harness / Pack, as a card grid or a compact list. Profile pills and filters sit above it.
+- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By agent / pack, as a card grid or a compact list. Profile pills and filters sit above it.
 
   <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
 

@@ -41,7 +41,7 @@ export function Organizer() {
     const reply = next.reply ?? null
     set((s) => reply ? receivedOrganizerReply(s.organizerSelections, next, reply) : { organizer: { shown: next, reply, picked: [] } })
     if (shown?.snapshot !== next.snapshot || shown.sha256 !== next.sha256 || shown.page !== next.page) setPasted("")
-  })
+  }, "Preparing organizer request")
   const stale = (error: unknown) => {
     if (/library changed|batch \d+ does not exist/.test((error as Error)?.message ?? "")) {
       set({ organizer: null })
@@ -58,7 +58,7 @@ export function Organizer() {
     if (!pasted.trim()) throw new Error("Paste the AI's reply first.")
     take(await request("packdeck.organize.check", { reply: pasted, request: shown!.sha256, snapshot: shown!.snapshot, page: shown!.page }).catch(stale))
     setPasted("")
-  })
+  }, "Checking organizer reply")
   const apply = () => void run(async () => {
     const byKey = new Map<string, string[]>()
     for (const { key, tag } of picked) byKey.set(key, [...(byKey.get(key) ?? []), tag])
@@ -66,7 +66,7 @@ export function Organizer() {
     // The tags changed the library's request, so it is read again before another review.
     set({ organizer: null })
     return { effects: [`Added ${count(picked.length, "tag")} to ${count(byKey.size, "skill")}.`], applied: result.applied }
-  })
+  }, "Applying organizer tags")
   const groups = (title: string, items: Group[], from: string) => (
     <section aria-label={title} className="flex flex-col gap-1">
       <Cap>{title}</Cap>
