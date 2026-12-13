@@ -9,7 +9,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, fixtures, panel, root, setup, tick, type Answer, waitForResults } from './panel-setup.ts';
+import { chooseFilter, fixtures, panel, panelWindow, root, setup, tick, type Answer, waitForResults } from './panel-setup.ts';
 
 test('first profile is a single keyboard-cancellable form and Add skills opens the full library for it', async t => {
   const { requests, doc, nav, button, row, type, tick } = await setup(t);
