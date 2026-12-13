@@ -82,7 +82,7 @@ function check(origin: string, installation: string, manifest: Buffer, module: B
   // Canonical bytes exclude duplicate keys, aliases, additional privileges and ambiguous encodings.
   if (typeof version !== "string" || !/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(version) ||
       text !== JSON.stringify(contract)) throw new PackdeckError(expected);
-  const digest = hash(Buffer.concat([Buffer.from("Packdeck package v1\0"), frame(Buffer.from("manifest.json")), frame(manifest), frame(Buffer.from(moduleName(contract.point))), frame(module)]));
+  const digest = hash(Buffer.concat([Buffer.from("Packdeck package v1\0"), frame(Buffer.from("manifest.json")), frame(manifest), frame(Buffer.from(moduleName(contract.point as Kind))), frame(module)]));
   return { contract, digest, module, origin, installation };
 }
 
