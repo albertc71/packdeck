@@ -16,11 +16,30 @@ function generator(seed: number) {
 // The shapes real replies take: ASCII, accented letters, CJK, emoji above U+FFFF, and a line break.
 const PARTS = ["a", "word ", "héllo", "日本語", "🙂", "\n", "{\"k\":1}", "😀🙂"];
 
-test("reading a Send's live text by offsets joins back to exactly the text the route sent, for every read schedule", () => {
+// Independent oracle for the cap rule: stop before the first code point whose UTF-8 bytes exceed cap, and accept no
+// later characters once stopped.
+function expectedKeep(pieces: string[], cap: number): { text: string; bytes: number } {
+  let text = "";
+  let bytes = 0;
+  for (const piece of pieces) {
+    for (const ch of piece) {
+      const len = Buffer.byteLength(ch, "utf8");
+      if (bytes + len > cap) return { text, bytes };
+      text += ch;
+      bytes += len;
+    }
+  }
+  return { text, bytes };
+}
+
+test("reading a Send's live text by UTF-16 offsets joins back to the exact capped UTF-8 prefix, for every read schedule and cap", () => {
   const next = generator(163);
   for (let round = 0; round < 300; round += 1) {
-    const live = liveText(1000000, 1000000);
-    const sent = { reply: "", thinking: "" };
+    // Mix tight caps (0..80 bytes) with uncapped runs (1,000,000 bytes) so both capped and uncapped schedules are hit.
+    const replyCap = round % 3 === 0 ? 1_000_000 : next(81);
+    const thinkingCap = round % 4 === 0 ? 1_000_000 : next(49);
+    const live = liveText(replyCap, thinkingCap);
+    const sent = { reply: [] as string[], thinking: [] as string[] };
     const got = { reply: "", thinking: "" };
     let end = { reply: 0, thinking: 0 };
     const steps = 1 + next(40);
@@ -29,7 +48,7 @@ test("reading a Send's live text by offsets joins back to exactly the text the r
         const kind = next(4) === 0 ? "thinking" : "reply";
         let piece = "";
         for (let n = next(4); n >= 0; n -= 1) piece += PARTS[next(PARTS.length)];
-        sent[kind] += piece;
+        sent[kind].push(piece);
         live.push(piece, kind);
       } else {
         const read = live.read(end);
@@ -41,8 +60,13 @@ test("reading a Send's live text by offsets joins back to exactly the text the r
     const last = live.read(end);
     got.reply += last.reply;
     got.thinking += last.thinking;
-    assert.deepEqual(got, sent, `round ${round}`);
-    assert.deepEqual(last.end, { reply: sent.reply.length, thinking: sent.thinking.length });
+    const expectReply = expectedKeep(sent.reply, replyCap);
+    const expectThinking = expectedKeep(sent.thinking, thinkingCap);
+    assert.deepEqual(got, { reply: expectReply.text, thinking: expectThinking.text }, `round ${round} (caps ${replyCap}/${thinkingCap})`);
+    assert.deepEqual(last.end, { reply: expectReply.text.length, thinking: expectThinking.text.length }, `round ${round} UTF-16 end`);
+    assert.equal(last.replyBytes, expectReply.bytes, `round ${round} reply bytes`);
+    assert.equal(last.thinkingBytes, expectThinking.bytes, `round ${round} thinking bytes`);
+    assert.ok(last.replyBytes <= replyCap && last.thinkingBytes <= thinkingCap, `round ${round} within caps`);
   }
 });
 

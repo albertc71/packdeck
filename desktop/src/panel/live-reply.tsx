@@ -3,18 +3,15 @@
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
-import { Spinner } from "@/components/ui/spinner"
 
 import { liveFiles } from "./live-files"
 import { usePanel, type Sending } from "./panel-state"
 import { Note } from "./parts"
+import { SendProgress } from "./send-progress"
 
-const STAGES: Record<NonNullable<Sending["stage"]> | "writing", string> = {
-  starting: "Checking the route and sign-in",
-  waiting: "Request sent, waiting for the reply",
-  writing: "Writing the reply",
-  checking: "Checking the reply as a pasted one would be",
-}
+// Draft-thread Sends only: Ask, Ask Packdeck and Organizer share state.sending under their own non-draft keys.
+export const draftSending = (state: { sending: Record<string, Sending>; drafts: Array<{ id: string }> }) =>
+  Object.keys(state.sending).filter((id) => state.drafts.some((d) => d.id === id))
 
 const NEAR_END = 24
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
@@ -96,24 +93,6 @@ function LiveText({ sending }: { sending: Sending }) {
   )
 }
 
-// A running Send: where it went, the model, how long it has run and the stage the engine reports.
-function Progress({ sending, onCancel, children }: { sending: Sending; onCancel: () => void; children?: React.ReactNode }) {
-  const [now, setNow] = React.useState(Date.now())
-  React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
-  const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
-  return (
-    <div role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
-      <Spinner className="size-4" />
-      <span className="min-w-0 flex-1">
-        <b className="font-semibold">{`Sending to ${sending.label}`}</b>
-        {` · ${sending.model ?? `${sending.label} chooses the model`} · ${seconds} s · ${sending.cancelling ? "Cancelling…" : STAGES[sending.stage === "waiting" && (sending.reply || sending.thinking) ? "writing" : sending.stage ?? "starting"]}`}
-      </span>
-      <Button variant="outline" size="sm" data-focus-key="cancel-send" disabled={sending.cancelling} onClick={onCancel}>Cancel</Button>
-      {children}
-    </div>
-  )
-}
-
 // The card of one request's Send. Under a request it shows only that request's Send, running or ended; in the Live
 // tab it shows the draft's running Send whichever request it carries and a way to its thread.
 export function SendCard({ id, request, of, live }: { id: string; request?: string; of?: string; live?: boolean }) {
@@ -122,9 +101,9 @@ export function SendCard({ id, request, of, live }: { id: string; request?: stri
   if (sending && (live || sending.request === request)) {
     return (
       <div className="flex flex-col gap-2">
-        <Progress sending={sending} onCancel={() => actions.cancelSend(id)}>
+        <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)}>
           {live ? <Button variant="outline" size="sm" onClick={() => actions.openThread(id)}>Open thread</Button> : null}
-        </Progress>
+        </SendProgress>
         {live || state.data?.liveReply !== "tab" ? (sending.reply || sending.thinking ? <LiveText sending={sending} /> : live ? <Note>Waiting for the first words.</Note> : null) : null}
       </div>
     )
@@ -140,11 +119,11 @@ export function SendCard({ id, request, of, live }: { id: string; request?: stri
   )
 }
 
-// Every Send running now, by draft, with its text as it is written. A Send that ends leaves the tab; its reply stays
-// on its thread.
+// Every draft Send running now, by draft, with its text as it is written. A Send that ends leaves the tab; its reply
+// stays on its thread.
 export function Live() {
   const { state } = usePanel()
-  const running = Object.keys(state.sending)
+  const running = draftSending(state)
   return (
     <div className="min-h-0 flex-1 overflow-auto px-[18px] pt-3.5 pb-5">
       <div className="flex max-w-[760px] flex-col gap-3.5">

@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/sidebar"
 
 import { count, OPEN_DRAFT, shortStep } from "./model"
+import { draftSending } from "./live-reply"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap } from "./parts"
 
@@ -26,7 +27,7 @@ const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 export function PanelSidebar() {
   const { state, set, profiles, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
-  const running = Object.keys(state.sending)
+  const running = draftSending(state)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
@@ -35,7 +36,7 @@ export function PanelSidebar() {
     ["skills", "Skills", LibraryIcon, totalSkills],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
-    ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, Object.keys(state.sending).length || ""] as [View, string, React.ComponentType, number | ""]] : []),
+    ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, running.length || ""] as [View, string, React.ComponentType, number | ""]] : []),
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
@@ -69,7 +70,7 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 && state.drafts.some((d) => d.id === running[0]) ? actions.openThread(running[0]) : actions.go(id))}
+                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>

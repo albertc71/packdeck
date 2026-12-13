@@ -1963,6 +1963,30 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
 });
 
+// Intent: PACK-311 review, Ask Sends share state.sending under non-draft keys and must not appear as broken Draft rows
+// in the Live tab or show draft Sending indicators on AI Studio.
+test('a running Ask Send stays out of the Live tab and draft Sending indicators', async t => {
+  const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
+  nav('settings');
+  await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
+  button('In a Live tab').click();
+  await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
+  nav('studio');
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
+  button('Show request').click();
+  await until('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  button('Send to Claude Code').click();
+  await until('the Ask Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
+  assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"] .count')?.textContent ?? '', '', 'Live tab badge ignores non-draft Sends');
+  nav('live');
+  await until('the Live tab stays empty for non-draft Sends', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
+  assert.ok(!doc.querySelector('[aria-label="Live Send for draft"]'), 'no broken Draft card is drawn for Ask');
+  nav('studio');
+  button('Cancel').click();
+  await until('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
+});
+
 // Intent: a cancelled Send whose stop Packdeck could not confirm says so instead of "Nothing was applied", as a program
 // may still run. The engine's own unconfirmed stop needs a process group it cannot end (macOS and Linux only), so the
 // Send answers here with the engine's StopNotConfirmed words after Cancel.

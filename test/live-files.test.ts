@@ -27,4 +27,9 @@ test("the files list is found by the top-level key, not by the first bracket or 
   assert.deepEqual(liveFiles('{"files":[{"path":"skills/a/SKILL.md","text":"x"},{"path":"skills/a/b'), [{ path: "skills/a/SKILL.md", text: "x", bytes: 1, done: true }]);
   assert.equal(liveFiles('{"description":"the files [one"'), null);
   assert.equal(liveFiles('{"selection":["S1"],"note":"files"'), null);
+  assert.deepEqual(
+    liveFiles('\n  ```json\n{"files":[{"path":"skills/a/SKILL.md","text":"ok"}]}\n```'),
+    [{ path: "skills/a/SKILL.md", text: "ok", bytes: 2, done: true }],
+    "leading whitespace before a fenced JSON reply is skipped",
+  );
 });
