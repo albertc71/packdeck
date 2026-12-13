@@ -272,6 +272,8 @@ function yamlValue(first: string, rest: string[]): string {
 }
 
 export type CatalogSkill = {
+  searchText: string
+  signature: string
   key: string
   name: string
   packId: string
@@ -302,6 +304,31 @@ export type CatalogSkill = {
   skill: Skill
 }
 
+// Row sizing and rendering must agree on the exact labels that take up space.
+export function skillSwitchText(item: CatalogSkill) {
+  if (!item.canToggle) return "Locked"
+  const toggleable = item.states.filter((s) => s.canToggle)
+  const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
+  return on > 0 && on < toggleable.length ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"
+}
+
+export function sharedSwitchText(pack: string, copies: number, reach: Reached[]) {
+  if (copies < 2 && !reach.length) return ""
+  const samePack = reach.some((where) => where.packId === pack)
+  const more = !reach.length ? "" : samePack ? count(reach.length, "other skill") : count(new Set(reach.map((where) => where.packId)).size, "other pack")
+  return [copies > 1 ? `All ${copies} copies` : "", more ? `${copies > 1 ? "" : samePack ? "Also " : "Also in "}${more}` : ""]
+    .filter(Boolean).join(" + ")
+}
+
+export function agentStatusText(status: HarnessSkillStateKind) {
+  return status === "off-packdeck" ? "off"
+    : status === "off-external" ? "external off"
+    : status === "custom-external" ? "custom"
+    : status
+}
+
+export const SHARED_FOLDER_WARNING = "Disabling marked agents moves a shared folder."
+
 export function skillTagKey(packId: string, name: string, relativePath?: string): string {
   return `${packId}:${relativePath ?? name}`
 }
@@ -326,9 +353,19 @@ export function buildCatalogSkills(
   installed: InstalledSkill[],
   enabled: SwitchIndex,
   tagsMap: Record<string, string[]>,
+  labels: Record<string, string> = HARNESS_LABELS,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
+  function add(item: Omit<CatalogSkill, "signature" | "searchText">) {
+    // The row reads its own fields (including states), the installed path and the AI badge.
+    // Including pack.skills here would serialize all siblings for every copy.
+    const { pack, skill, installed, ...fields } = item
+    const signature = JSON.stringify([fields, pack.builtWithAi, installed?.relativePath, Boolean(installed), skill.studioKey, item.states.map((state) => labels[state.harness])])
+    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
+      .join(" ").toLowerCase()
+    out.push({ ...item, signature, searchText })
+  }
 
   for (const item of installed) {
     const pack = packMap.get(item.packId) ?? {
@@ -342,7 +379,7 @@ export function buildCatalogSkills(
     const isOn = toggleable.length > 0
       ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
       : item.states.some((s) => s.status === "on")
-    out.push({
+    add({
       key: item.key,
       name: item.name,
       packId: item.packId,
@@ -396,7 +433,7 @@ export function buildCatalogSkills(
           mode: "config",
         }
       })
-      out.push({
+      add({
         key,
         name: skill.name,
         packId: pack.id,
@@ -429,9 +466,12 @@ export function buildCatalogSkills(
 }
 
 export function fuzzyScore(query: string, target: string): number {
-  const q = query.trim().toLowerCase()
+  return fuzzyScoreLowercase(query.trim().toLowerCase(), target.toLowerCase())
+}
+
+// The palette normalizes the query once per ranking and both targets once per item.
+export function fuzzyScoreLowercase(q: string, t: string): number {
   if (!q) return 1
-  const t = target.toLowerCase()
   if (t === q) return 1000
   if (t.startsWith(q)) return 500 - (t.length - q.length)
   const idx = t.indexOf(q)

@@ -67,9 +67,9 @@ function tagValue(tag: string) {
   return id === "all" || id === "__untagged__" || id.startsWith("#") ? `#${id}` : id
 }
 
-export function useSkillFilters(catalog: CatalogSkill[]) {
-  const { state, set, labels } = usePanel()
-  const { installedHarness: agent, installedStatus: status, installedSearch: search, skillsSource: source, skillsTag: tag } = state
+export function useSkillFilters(catalog: CatalogSkill[], search: string, setSearch: (value: string) => void) {
+  const { state, set } = usePanel()
+  const { installedHarness: agent, installedStatus: status, skillsSource: source, skillsTag: tag } = state
   const query = search.trim().toLowerCase()
   const filtered = React.useMemo(() => catalog.filter((item) => {
     if (source !== "all" && item.sourceKind !== source) return false
@@ -77,17 +77,18 @@ export function useSkillFilters(catalog: CatalogSkill[]) {
     if (!hasStatus(item, agent, status)) return false
     if (tag === "__untagged__" && item.tags.length > 0) return false
     if (tag !== "all" && tag !== "__untagged__" && !item.tags.some((t) => tagValue(t) === tag)) return false
-    if (!query) return true
-    return [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
-      .join(" ").toLowerCase().includes(query)
-  }), [catalog, source, agent, status, tag, query, labels])
+    return !query || item.searchText.includes(query)
+  }), [catalog, source, agent, status, tag, query])
 
   const active = Boolean(search || agent !== "all" || source !== "all" || status !== "all" || tag !== "all")
-  const clear = () => set({ installedSearch: "", installedHarness: "all", skillsSource: "all", installedStatus: "all", skillsTag: "all" })
-  return { filtered, active, clear }
+  const clear = () => {
+    setSearch("")
+    set({ installedHarness: "all", skillsSource: "all", installedStatus: "all", skillsTag: "all" })
+  }
+  return { filtered, active, clear, filters: JSON.stringify([query, agent, source, status, tag]) }
 }
 
-export function SkillFilters({ catalog }: { catalog: CatalogSkill[] }) {
+export const SkillFilters = React.memo(function SkillFilters({ catalog }: { catalog: CatalogSkill[] }) {
   const { state, set, labels } = usePanel()
   const { installedHarness: agent, skillsTag: tag } = state
   // Count across the catalog. Status reflects the chosen agent, as a skill can be on for one and off for another.
@@ -136,4 +137,4 @@ export function SkillFilters({ catalog }: { catalog: CatalogSkill[] }) {
         onChange={(skillsTag) => set({ skillsTag })} />
     </div>
   )
-}
+})
