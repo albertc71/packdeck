@@ -3117,7 +3117,7 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
   let gateScan = false;
   let releaseScan: (() => void) | undefined;
   let snapCount = 0;
-  const { doc, button, nav, tick, until } = await setup(t, async (name, result, input) => {
+  const { doc, requests, button, nav, tick, until } = await setup(t, async (name, result, input) => {
     if (gateReads && name === 'packdeck.read' && input?.file && (input.skill === 'tdd' || input.skill === 'grill-with-docs')) {
       await new Promise<void>(resolve => {
         const list = readGates.get(input.skill) ?? [];
@@ -3138,6 +3138,11 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
   });
 
   try {
+    requests['packdeck.profile.create']({ name: 'Daily' });
+    requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
+    button('Refresh').click();
+    await until('Daily profile ready', () => doc.querySelector('.list [aria-label="Switch Daily"]'), 2000);
+
     nav('installed');
     // Let background descriptions settle before gating reads.
     for (let i = 0; i < 6; i++) await tick();
@@ -3184,6 +3189,24 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
     releaseScan!();
     releaseScan = undefined;
     await until('Refresh finishes cleanly', () => doc.querySelector('#app[aria-busy=false]'), 2000);
+
+    // 3. An already-in-flight pre-write idle snapshot settling after a write finishes must not overwrite post-write state.
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    gateReads = false;
+    gateSnap = true;
+    inspectOf('tdd').click();
+    await until('pre-write idle snapshot in flight', () => releaseSnaps.length > 0, 2000);
+    const stalePreWriteSnap = releaseSnaps.shift()!;
+    gateSnap = false;
+    // Start and finish a write (Daily: off -> on) while the pre-write idle snapshot is still pending.
+    const pill = doc.querySelector<HTMLButtonElement>('[data-focus-key="quick-profile:Daily"]')!;
+    assert.equal(pill.getAttribute('aria-pressed'), 'false');
+    pill.click();
+    await until('Daily write finishes', () => doc.querySelector<HTMLButtonElement>('[data-focus-key="quick-profile:Daily"]')?.getAttribute('aria-pressed') === 'true' && doc.querySelector('#app[aria-busy=false]'), 2000);
+    // Now release the stale pre-write snapshot; post-write state (Daily on) must stay intact.
+    stalePreWriteSnap();
+    for (let i = 0; i < 6; i++) await tick();
+    assert.equal(doc.querySelector<HTMLButtonElement>('[data-focus-key="quick-profile:Daily"]')?.getAttribute('aria-pressed'), 'true', 'stale pre-write idle snapshot does not overwrite post-write state');
   } finally {
     gateReads = false;
     gateSnap = false;
