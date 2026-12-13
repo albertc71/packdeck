@@ -3,13 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { insideSource, packDir, skillLinkName } from "./paths.ts";
+import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
 import { checkImportSlot, checkPackSlot, describePack, loadPacks, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
-import { attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
+import { declaredPartTargets, partConfigName, attachReview, buildReport, clashFindings, describeBlockers, scanTree, type CheckReport, type EmbeddedDeclaration } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { pluginEffects } from "./plugins.ts";
 import { promptVersions } from "./prompts.ts";
@@ -18,7 +18,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
+import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -1163,6 +1163,153 @@ export function skillFileOf(choices: { code: string; folder: string }[], relativ
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   return owner !== undefined && chosen.includes(owner.code);
+}
+
+export type StudioSource = { root: string; standalone: boolean; skills?: string[]; held?: string[]; subpath?: string; gitId?: string };
+
+// Read declaration paths, never the programs they name. The local declaration budget is
+// independent of the selected skill's content budget, including for sibling declarations.
+export function studioOwnership(root: string, boundary: string, pack?: StudioSource) {
+  const source = pack?.root ?? boundary;
+  const refused = new PackdeckError("could not verify which files belong to this skill");
+  const local = (file: string) => path.relative(source, file).split(path.sep).join("/");
+  const folder = local(root);
+  if (folder === ".." || folder.startsWith("../") || path.isAbsolute(folder) || !routeLeaf(root, boundary)?.isDirectory()) throw refused;
+  const subpath = pack?.subpath ?? "";
+  if (subpath && (local(path.resolve(source, subpath)) !== subpath || (folder !== subpath && !folder.startsWith(`${subpath}/`)))) throw refused;
+  const sourceTops = [subpath];
+  const seen = new Map<string, fs.BigIntStats | null>();
+  const configs = new Map<string, string>();
+  let remaining = 128 * 1024;
+  const config = (file: string) => {
+    if (seen.has(file)) return;
+    if (seen.size >= 2048) throw refused;
+    const stat = routeLeaf(file, boundary);
+    seen.set(file, stat);
+    if (!stat && missingPlainly(file, boundary)) return;
+    if (!stat?.isFile() || stat.nlink !== 1n || stat.size > remaining) throw refused;
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const count = readPlain(file, boundary, stat, (fd) => fs.readSync(fd, bytes, 0, bytes.length, null));
+    if (count !== bytes.length - 1) throw refused;
+    remaining -= count;
+    const text = bytes.toString("utf8", 0, count);
+    if (path.basename(file) === "plugin.json") {
+      let manifest: unknown;
+      try { manifest = JSON.parse(text); } catch { throw refused; }
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw refused;
+    }
+    configs.set(local(file), text);
+  };
+  const ancestors = new Set<string>();
+  for (let at = path.resolve(root), depth = 0; ; at = path.dirname(at)) {
+    if (++depth > 64) throw refused;
+    ancestors.add(at);
+    // Older Git packs stored the source folder only as a suffix of their id. Apply
+    // exclusions at every matching ancestor rather than guessing where the repo name ends.
+    if (pack?.subpath === undefined && pack?.gitId?.endsWith(`/${local(at)}`)) sourceTops.push(local(at));
+    for (const file of [...MANIFESTS, "hooks/hooks.json", ".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json"]) config(path.join(at, file));
+    if (at === path.resolve(source)) break;
+  }
+  const targets = declaredPartTargets(configs);
+  let entries = 0;
+  const reader = new class extends PackReader {
+    override read(file: string) {
+      config(file);
+      const text = configs.get(local(file));
+      return text === undefined ? null : Buffer.from(text);
+    }
+    override list(dir: string) {
+      const stat = routeLeaf(dir, boundary);
+      if (!stat && missingPlainly(dir, boundary)) return [];
+      if (!stat?.isDirectory() || local(dir).split("/").length > 64) throw refused;
+      const prior = seen.get(dir);
+      if (prior !== undefined && (!prior || !sameEntry(prior, stat))) throw refused;
+      seen.set(dir, stat);
+      const listing = fs.opendirSync(dir);
+      const children: fs.Dirent[] = [];
+      try {
+        if (!sameEntry(stat, routeLeaf(dir, boundary))) throw refused;
+        for (let item = listing.readSync(); item; item = listing.readSync()) {
+          if (++entries > 512 || item.isSymbolicLink()) throw refused;
+          children.push(item);
+        }
+      } finally { listing.closeSync(); }
+      return children;
+    }
+  }(source);
+  const named = new Set<string>();
+  const inspect = (base: string, skills: string[], skillsOnly: boolean) => {
+    const files = skills.map((dir) => path.relative(base, path.join(dir, "SKILL.md")).split(path.sep).join("/"));
+    const parts = readPluginParts("studio", base, source, reader, files, skillsOnly, {
+      declarationsOnly: true, declares: () => false, takes: () => true,
+    });
+    for (const file of [...parts.skills, ...parts.commands, ...parts.agents]) {
+      if (!file.written || file.unreadable.length) throw refused;
+    }
+    for (const file of parts.declarations) targets.add(local(path.join(base, file)));
+    for (const part of [...parts.hooks, ...parts.servers]) {
+      for (const file of part.named) named.add(local(path.join(base, file)));
+    }
+  };
+  // Only an enclosing root can name a file here. Group declarations by their own
+  // nearest manifest, including loose ancestor skills whose own folder is their root.
+  const plugin = pluginRootOf(source, root, reader);
+  const groups = new Map<string, string[]>();
+  if (plugin) groups.set(plugin, []);
+  // Installed trees have no saved declaration inventory. Only an enclosing plugin
+  // can give sibling skills a common launch root, so never walk unrelated installs.
+  const installedSkills = () => {
+    const skills = new Set<string>();
+    let outer: string | undefined;
+    for (const dir of ancestors) {
+      if (MANIFESTS.some((name) => configs.has(local(path.join(dir, name))))) {
+        groups.set(dir, []);
+        outer = dir;
+      }
+      if (dir !== root && reader.read(path.join(dir, "SKILL.md"))) skills.add(dir);
+    }
+    const visit = (dir: string) => {
+      for (const entry of reader.list(dir)) {
+        if (entry.isDirectory()) visit(path.join(dir, entry.name));
+        else if (entry.name === "SKILL.md") skills.add(dir);
+      }
+    };
+    if (outer) {
+      if (pack?.held?.some((dir) => dir === outer || dir.startsWith(outer + path.sep))) throw refused;
+      visit(outer);
+    }
+    return skills;
+  };
+  for (const dir of pack?.skills ?? installedSkills()) {
+    if (dir === root || (!plugin && !ancestors.has(dir))) continue;
+    const base = pluginRootOf(source, dir, reader);
+    if (base && ancestors.has(base)) {
+      if (!groups.has(base)) groups.set(base, []);
+      groups.get(base)!.push(dir);
+    } else if (!base && ancestors.has(dir)) inspect(dir, [dir], true);
+  }
+  for (const [base, skills] of groups) inspect(base, skills, false);
+  const entryPoint = (text: string) => {
+    const file = path.join(root, "SKILL.md");
+    configs.set(local(file), text);
+    seen.set(file, routeLeaf(file, boundary));
+    inspect(plugin ?? root, [root], true);
+  };
+  const choices = [{ code: "selected", folder }];
+  const owns = (file: string, directory: boolean) => {
+    const relative = local(file);
+    if (partConfigName(path.basename(file))) return false;
+    for (let at = relative; ; at = path.posix.dirname(at)) {
+      if (targets.has(at) || (named.has(at) && file !== path.join(root, "SKILL.md"))) return false;
+      if (at === ".") break;
+    }
+    if (directory && ["SKILL.md", ...MANIFESTS].some((entry) => routeLeaf(path.join(file, entry), boundary))) return false;
+    return sourceTops.every((top) => skillFileOf(choices, directory ? `${relative}/` : relative, ["selected"], targets, pack?.standalone, top));
+  };
+  const verify = () => {
+    for (const [file, stat] of seen) if (stat ? !sameEntry(stat, routeLeaf(file, boundary)) : !missingPlainly(file, boundary)) throw refused;
+  };
+  return { owns, verify, entryPoint };
 }
 
 function importRecord(draft: ImportDraft, dir: string, target: string) {

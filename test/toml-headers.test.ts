@@ -84,6 +84,21 @@ test("Codex switches the selected skill under a spaced, commented array header",
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
+test("Codex changes the existing quoted path key's setting rather than adding a second entry", (t) => {
+  const { engine, homes, pack } = setup(t);
+  const skill = pack.skills.find(({ name }) => name === "tdd")!;
+  const target = JSON.stringify(path.join(skill.directory, "SKILL.md"));
+  const instruction = 'developer_instructions = """\n[skills]\nconfig = []\n"""\n';
+  const before = `${instruction}\n[[skills.config]]\n"path" = ${target}\n'enabled' = true # Keep neighboring settings\n`;
+  const file = writeConfig(homes.codex, before);
+  engine.skillSwitch("tdd", false, pack.id);
+  const saved = fs.readFileSync(file, "utf8");
+  assert.ok(saved.startsWith(before.replace("= true #", "= false #")));
+  assert.equal(saved.match(/^\[\[skills\.config\]\]/gm)?.length, 1);
+  engine.restore();
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
 test("Grok switches a skill off inside decorated tables, leaving their headers and comments as written", (t) => {
   const { engine, homes, pack } = setup(t);
   const fixture = settingsFixture("grok-config.toml", "\n");
