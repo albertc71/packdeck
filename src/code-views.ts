@@ -8,7 +8,7 @@ import { affected, assertHarnessOn, bindHarness, harnessSkills, readRecords, rea
 import { homesFromEnv } from "./paths.ts";
 import type { Homes } from "./types.ts";
 import { loadPacks, loadProfiles, PackdeckError } from "./store.ts";
-import { bounded, copyPackage, hash, installed, slug } from "./view-package.ts";
+import { bounded, copyPackage, hash, installed, slug, type Kind } from "./view-package.ts";
 
 const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 const revoked = "Code off. Review this installation again in Plugins.";
@@ -114,7 +114,15 @@ function summaries(home: string) {
   return result;
 }
 
-type Invoke = typeof import("../runner/client.ts").invoke;
+export type Invoke = typeof import("../runner/client.ts").invoke;
+// One run's own authority: verify throws once the person's yes no longer covers it, and is called while holding the
+// library lock, before anything is done with the result; watch reports that as soon as it can be seen.
+export interface CodeRun {
+  scope: Scope;
+  generation: string;
+  verify: () => void;
+  watch: (withdrawn: () => void) => () => void;
+}
 export function codeViews(folder: string, environment: () => Homes = () => homesFromEnv(process.env)) {
   const home = path.resolve(folder);
   const homes = () => ({ ...environment(), packdeck: home });
@@ -209,61 +217,15 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     if (!rows.some(row => row.enabled !== null)) throw new PackdeckError(rows.find(row => row.problem)?.problem ?? `${binding.name} has no skills to switch`);
     return rows;
   }
-  // One worker at a time per library. prepare runs under the lock before launch, accept under it after the worker ends.
-  async function work<C extends { input: Buffer; verify: () => void }, T>(id: string, point: "view" | "harness", invoke: Invoke, signal: AbortSignal,
-      prepare: (check: () => void) => C, accept: (value: object, run: C) => T) {
-    const op = uuid();
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    if (signal.aborted) throw stale();
-    const run = lock(() => {
-      const { module, generation, scope } = authorize(id);
-      if (scope.point !== point) throw new PackdeckError(point === "view" ? "This plugin switches a setting; choose a skill instead" : "This plugin shows a view and switches nothing");
-      const context = prepare(() => {
-        if (controller.signal.aborted) throw stale();
-        authorize(id, generation);
-      });
-      if (exists(active(home))) {
-        const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
-        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
-        try { process.kill(owner.pid, 0); throw new PackdeckError("A local plugin is already running"); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-      }
-      publish(active(home), JSON.stringify({ pid: process.pid, op }));
-      const result = invoke(module, point, BigInt(`0x${generation.slice(0, 16)}`) || 1n, context.input, controller.signal,
-        send => lock(() => { context.verify(); send(); }));
-      return { context, generation, result };
-    });
-    signal.addEventListener("abort", cancel, { once: true });
-    // The CLI changes the ticket under the same lock. Poll for prompt worker
-    // cancellation; correctness never depends on this interval winning a race.
-    const timer = setInterval(() => {
-      try { if (JSON.parse(bounded(grant(id), 65536).bytes.toString()).generation !== run.generation) cancel(); }
-      catch { cancel(); }
-    }, 25);
-    try {
-      const value = await run.result;
-      return lock(() => {
-        run.context.verify();
-        return accept(value, run.context);
-      });
-    } finally {
-      clearInterval(timer);
-      signal.removeEventListener("abort", cancel);
-      // No other writer retires the marker of a live process. A busy
-      // library must not leave this process permanently marked as running.
-      if (exists(active(home)) && JSON.parse(bounded(active(home), 256).bytes.toString()).op === op) fs.unlinkSync(active(home));
-    }
-  }
   // Runs the approved code for one skill and returns the change it may make, to be applied by a person's later press.
   async function propose(id: string, approved: string, row: { ref: string; name: string; directory: string }, invoke: Invoke, signal: AbortSignal) {
-    return work(id, "harness", invoke, signal, check => {
+    return run(id, "harness", () => {
       const { scope } = authorize(id, approved);
       const binding = scope.binding!;
       const settings = readSettings(binding.file);
       const entry = switchEntry(settings.text, binding.template, row.name);
       const { form } = templates[binding.template];
-      const input = Buffer.from(JSON.stringify({ skill: row.ref, current: entry.enabled, desired: !entry.enabled, field: form === "list" ? "member" : "boolean" }));
+      const input = { skill: row.ref, current: entry.enabled, desired: !entry.enabled, field: form === "list" ? "member" : "boolean" };
       // Everything that was read for the preview must still be what is there.
       const unchanged = () => {
         const now = readSettings(binding.file);
@@ -275,8 +237,8 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
         unchanged();
         if (!harnessSkills(homes(), binding).some(skill => !skill.problem && skill.name === row.name && skill.directory === row.directory)) throw new PackdeckError(`${row.name} moved or changed; choose it again`);
       };
-      return { input, binding, settings, entry, form, unchanged, still, verify() { check(); still(); } };
-    }, (value, { binding, settings, entry, form, unchanged, still }) => {
+      return { input, unchanged: () => { still(); return true; }, state: { binding, settings, entry, form, unchanged, still } };
+    }, invoke, signal, (value, { state: { binding, settings, entry, form, unchanged, still } }) => {
       const enabled = !entry.enabled;
       // Exactly the one matching change, written one way; any other skill, state or field is refused.
       const expected = form === "list" ? { skill: row.ref, member: !enabled } : { skill: row.ref, value: enabled };
@@ -335,7 +297,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
         if (exists(file(pkg.id))) throw new PackdeckError("Duplicate ID. Remove the old installation before replacing it.");
         if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local plugins");
         // A switch for a harness the host cannot bind is refused before anything is kept.
-        if (pkg.destination !== "library") bindHarness(homes(), pkg.destination, pkg.template as Template);
+        if (pkg.template !== undefined) bindHarness(homes(), pkg.destination, pkg.template as Template);
         forget(home, pkg.id);
         publish(file(pkg.id), pkg.data);
         return info(pkg.id);
@@ -379,29 +341,25 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
         });
       } };
     }),
-    async open(id: string, invoke: Invoke, signal: AbortSignal) {
-      return work(id, "view", invoke, signal, check => {
+    open(id: string, invoke: Invoke, signal: AbortSignal) {
+      return run(id, "view", () => {
         const skills = summaries(home);
         const rows = skills.map(({ enabled }) => ({ id: uuid(), enabled }));
-        const input = Buffer.from(JSON.stringify({ rows }));
-        return { input, rows, skills, verify() {
-          check();
-          if (JSON.stringify(summaries(home)) !== JSON.stringify(skills)) throw stale();
-        } };
-      }, (value, run) => {
+        return { input: { rows }, unchanged: () => JSON.stringify(summaries(home)) === JSON.stringify(skills), state: { rows, skills } };
+      }, invoke, signal, (value, { state, verify }) => {
         const { rows } = value as { rows?: unknown };
-        if (!Array.isArray(rows) || rows.length > run.rows.length || Object.keys(value).length !== 1) throw stale();
+        if (!Array.isArray(rows) || rows.length > state.rows.length || Object.keys(value).length !== 1) throw stale();
         const seen = new Set<string>();
         const items = rows.map(row => {
-          const i = run.rows.findIndex(item => item.id === row?.id);
-          if (i < 0 || seen.has(row.id) || JSON.stringify(row) !== JSON.stringify(run.rows[i])) throw new PackdeckError("Invalid view row");
+          const i = state.rows.findIndex(item => item.id === row?.id);
+          if (i < 0 || seen.has(row.id) || JSON.stringify(row) !== JSON.stringify(state.rows[i])) throw new PackdeckError("Invalid view row");
           seen.add(row.id);
-          return { ...row, name: run.skills[i].name };
+          return { ...row, name: state.skills[i].name };
         });
         return { items, navigate: (key: string) => lock(() => {
-          run.verify();
+          verify();
           if (!seen.has(key) || !loadPlugins(home).plugins.find(p => p.id === "view:inspector")?.enabled) throw stale();
-          return run.skills[run.rows.findIndex(row => row.id === key)];
+          return state.skills[state.rows.findIndex(row => row.id === key)];
         }) };
       });
     },
@@ -422,5 +380,63 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
         },
       };
     }),
+    run,
   };
+  // The one way approved code runs: an enabled installation of this point, its input built under the library lock,
+  // dispatched only while that same approval stands, and its result read only if it still does.
+  async function run<S, T>(id: string, point: Kind, prepare: (scope: Scope) => { input: object; unchanged?: () => boolean; state: S },
+      invoke: Invoke, signal: AbortSignal, accept: (value: object, run: CodeRun & { state: S }) => T): Promise<T> {
+    const op = uuid();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    if (signal.aborted) throw stale();
+    const started = lock(() => {
+      const { module, scope, generation } = authorize(id);
+      if (scope.point !== point) {
+        throw new PackdeckError(point === "view" && scope.point === "harness" ? "This plugin switches a setting; choose a skill instead"
+          : point === "harness" && scope.point === "view" ? "This plugin shows a view and switches nothing" : `${id} is not a ${point} plugin`);
+      }
+      const { input, unchanged, state } = prepare(scope);
+      function verify() {
+        if (controller.signal.aborted) throw stale();
+        authorize(id, generation);
+        if (unchanged && !unchanged()) throw stale();
+      }
+      if (exists(active(home))) {
+        const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
+        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
+        try { process.kill(owner.pid, 0); throw new PackdeckError("A local plugin is already running"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+      publish(active(home), JSON.stringify({ pid: process.pid, op }));
+      const result = invoke(module, point, BigInt(`0x${generation.slice(0, 16)}`) || 1n, Buffer.from(JSON.stringify(input)), controller.signal,
+        send => lock(() => { verify(); send(); }));
+      return { scope, generation, verify, state, result };
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    const unwatch = watch(id, started.generation, cancel);
+    const { scope, generation, verify, state } = started;
+    try {
+      const value = await started.result;
+      return lock(() => {
+        verify();
+        return accept(value, { scope, generation, verify, state, watch: (withdrawn) => watch(id, generation, withdrawn) });
+      });
+    } finally {
+      unwatch();
+      signal.removeEventListener("abort", cancel);
+      // No other writer retires the marker of a live process. A busy
+      // library must not leave this process permanently marked as running.
+      if (exists(active(home)) && JSON.parse(bounded(active(home), 256).bytes.toString()).op === op) fs.unlinkSync(active(home));
+    }
+  }
+  // The CLI changes the ticket under the same lock. Poll for prompt cancellation;
+  // correctness never depends on this interval winning a race.
+  function watch(id: string, generation: string, withdrawn: () => void) {
+    const timer = setInterval(() => {
+      try { if (JSON.parse(bounded(grant(id), 65536).bytes.toString()).generation !== generation) withdrawn(); }
+      catch { withdrawn(); }
+    }, 25);
+    return () => clearInterval(timer);
+  }
 }
