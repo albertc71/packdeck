@@ -307,6 +307,42 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.threads.create(draft.id, "build", text.trim().split(/\r?\n/)[0] ?? "");
       return draft;
     },
+    // Improve and Fork start a thread on a copy of an existing skill, so the original is never written.
+    "packdeck.draft.improve": ({ pack, skill, relativePath, studioKey, mode, name }: { pack: string; skill: string; relativePath?: string; studioKey?: string; mode: "improve" | "fork"; name?: string }) => {
+      const draft = engine.stageImprove({ pack, skill, relativePath, studioKey, mode, name });
+      engine.threads.create(draft.id, "build", `${mode === "fork" ? "Fork" : "Improve"} ${skill}`);
+      engine.threads.add(draft.id, { role: "event", text: `Copied ${skill} to ${draft.preview?.name ?? "a new skill"}; the original is untouched` });
+      return draft;
+    },
+    "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
+    // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
+    // is copied or sent. Nothing changes until the person applies the tags they pick.
+    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
+    "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
+    "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
+      return tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
+        .finally(() => { if (send !== undefined) stages.delete(send); });
+    },
+    // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
+    "packdeck.routes.recent": async () => {
+      const [ask, organizer] = await Promise.allSettled([engine.conversations.routeUses(), Promise.resolve().then(engine.organizerRouteUses)]);
+      return [...(ask.status === "fulfilled" ? ask.value : []), ...(organizer.status === "fulfilled" ? organizer.value : [])];
+    },
+    "packdeck.ask.list": () => engine.conversations.list(),
+    "packdeck.ask.get": ({ id }: { id: string }) => engine.conversations.get(id),
+    "packdeck.ask.forget": ({ id }: { id: string }) => engine.conversations.forget(id),
+    "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
+    "packdeck.ask.request": async (input: AskInput) => {
+      const { targets: _, ...shown } = await engine.converseRequest(askInput(input));
+      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }) };
+    },
+    "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
+    "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
+      checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
+    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
+      checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
+        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.draft.import": ({ source, entry, parser, destination }: { source: string; entry?: string; parser?: string; destination?: string }) => {
       if (parser === undefined && destination !== undefined) throw new PackdeckError("a destination goes with the parser that named it");
       return imports.start(source, entry, parser === undefined ? undefined : { parser, destination: destination ?? "" });
