@@ -259,10 +259,12 @@ const SkillResults = React.memo(function SkillResults({
   const body: React.ReactNode[] = []
   if (!grid) {
     // Pins can leave several gaps. Keep the keyed rows as siblings as each gap opens and closes.
+    // Chromium can draw a kept table row at its previous height, which holds a list short of its last
+    // skill, so a gap of another size is a new row.
     let next = 0
     const spaceTo = (row: number) => {
       if (row > next) body.push(
-        <tr key={`gap-${next}`} aria-hidden="true"><td colSpan={4} className="p-0" style={{ height: (row - next) * height }} /></tr>
+        <tr key={`gap-${next}-${row}`} aria-hidden="true"><td colSpan={4} className="p-0" style={{ height: (row - next) * height }} /></tr>
       )
     }
     for (const row of rows) {

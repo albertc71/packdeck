@@ -62,8 +62,9 @@ function agentBox(item: CatalogSkill, state: HarnessSkillState, labels: Record<s
   const name = labels[state.harness] ?? state.harness
   const status = agentStatusText(state.status)
   if (item.installed && state.canToggle) {
-    // The button's borders, padding, icon and gap add 30px to its medium-weight label.
-    return [30 + text(state.status === "on" ? name : `${name} ${status}`, 11, 500), 24]
+    // The button's borders, padding, icon and gap add 30px to its medium-weight label, and a warning icon 16px more.
+    const warning = movesSharedFolder(state) ? 16 : 0
+    return [30 + warning + text(state.status === "on" ? name : `${name} ${status}`, 11, 500), 24]
   }
   const suffix = item.kept.includes(state.harness) ? "kept on" : state.status === "on" ? "" : status
   return [26 + text(name, 11) + (state.canToggle ? 0 : 16) + (suffix ? 4 + text(suffix, 11) : 0), 20]
