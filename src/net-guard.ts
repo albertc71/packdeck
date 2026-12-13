@@ -117,6 +117,9 @@ async function systemLookup(host: string): Promise<ResolvedAddress[]> {
 }
 
 export async function resolvePublic(url: URL, network: NetworkOptions = {}, signal?: AbortSignal): Promise<ResolvedAddress> {
+  // Racing the lookup against an abort that already happened would still start it and send the
+  // hostname to the resolver, so a stage cancelled before this point stops here instead.
+  if (signal?.aborted) throw stopReason(signal);
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (net.isIP(host)) return { address: host, family: net.isIPv6(host) ? 6 : 4 };
   let addresses: ResolvedAddress[];
