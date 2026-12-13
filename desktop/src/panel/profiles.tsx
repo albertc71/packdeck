@@ -177,14 +177,14 @@ export function Profiles() {
                   <div className="flex flex-wrap gap-2 p-3.5">
                     {(pack?.skills ?? []).map((s) => (
                       <Button
-                        key={s.name}
+                        key={s.studioKey ?? s.name}
                         variant="outline"
                         size="xs"
                         className={`h-auto min-h-7 max-w-full font-normal whitespace-normal [overflow-wrap:anywhere] text-left ${clashIn(p.name, s.name) ? "border-warning-border text-warning-foreground" : ""}`}
                         aria-label={`Read ${s.name}`}
                         data-focus-key={`profile-reader:${p.name}:${s.packId}:${s.name}`}
                         disabled={busy}
-                        onClick={() => actions.openReader(s.packId, s.name, s.relativePath)}
+                        onClick={() => actions.openReader(s.packId, s.name, s.relativePath, "rendered", undefined, s.studioKey)}
                       >
                         <FileIcon data-icon="inline-start" />{s.name}
                       </Button>

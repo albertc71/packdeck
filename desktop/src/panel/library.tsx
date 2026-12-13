@@ -105,12 +105,12 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
   React.useLayoutEffect(() => {
-    wantMany(p.libraryOnly ? [] : skills.map((s) => ({ pack: p.id, skill: s.name, relativePath: s.relativePath })))
+    wantMany(p.libraryOnly ? [] : skills.map((s) => ({ pack: p.id, skill: s.name, relativePath: s.relativePath, studioKey: s.studioKey })))
     return () => wantMany([])
   }, [p.id, p.libraryOnly, skills, generation, wantMany])
   const memberNames = new Set(target ? memberSkills(target).map((s) => s.name) : [])
   const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
-  const switched = state.data?.switches.some((s) => s.packId === p.id)
+  const switched = state.data?.switches.some((s) => s.packId === p.id && !p.disabledOnSave?.includes(s.name))
   let add: React.ReactNode
   if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
@@ -186,15 +186,15 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                   grokSettings === "off-external" ? "Grok's own settings, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in Grok's settings, which switching it on here takes out" : "",
                 ].filter(Boolean)
                 return (
-                  <TableRow key={`${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
+                  <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
-                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath)}>{s.name}</Button>
+                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
                       {!isOn ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
                       ) : null}
                       {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: another skill named ${s.name} is in a folder ${agentList(kept)} reads, and ${agentList(kept)} switches by name.`}>{`${agentList(kept)} kept on`}</Badge> : null}
-                      <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} />
+                      <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} studioKey={s.studioKey} />
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       {grokOnly(p) || !target ? null : inside ? (
@@ -236,7 +236,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   )
 }
 
-function SkillDescription({ pack, skill, relativePath }: { pack: string; skill: string; relativePath?: string }) {
-  const description = useDescription(pack, skill, relativePath)
+function SkillDescription({ pack, skill, relativePath, studioKey }: { pack: string; studioKey?: string; skill: string; relativePath?: string }) {
+  const description = useDescription(pack, skill, relativePath, studioKey)
   return description ? <div className="sub mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
 }

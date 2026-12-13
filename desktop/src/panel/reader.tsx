@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -23,8 +23,8 @@ import {
   tagBadgeClass,
   type HarnessId,
 } from "./model"
-import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { usePanel, viewOn, type InspectorTab } from "./panel-state"
+import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
 function inline(value: string): React.ReactNode[] {
@@ -125,6 +125,7 @@ export function Reader() {
     const timer = window.setTimeout(() => setCopyResult(null), 2000)
     return () => window.clearTimeout(timer)
   }, [copyStatus, copyResult])
+  const [copyName, setCopyName] = React.useState("")
 
   if (!r) return null
 
@@ -199,7 +200,7 @@ export function Reader() {
               {r.pack.startsWith("installed:") ? <HarnessIcon packId={r.pack} className="size-4 shrink-0 text-foreground" /> : null}
               <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{r.skill}</DialogTitle>
               {installedMatch?.system ? <Badge variant="secondary">System</Badge> : null}
-              {p?.builtWithAi ? <Badge variant="brand" title={`Written by an AI from Packdeck's ${p.builtWithAi.prompt} prompt, version ${p.builtWithAi.promptVersion}`}>Built with AI</Badge> : null}
+              {p?.builtWithAi ? <Badge variant="brand" title={builtTitle(p.builtWithAi)}>{builtLabel(p.builtWithAi)}</Badge> : null}
               {r.draft ? <Badge variant="secondary">Draft, not saved</Badge> : null}
               {installedMatch?.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             </div>
@@ -215,6 +216,22 @@ export function Reader() {
               disabled={busy || Boolean(installedMatch?.system)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
+            {r.draft || !viewOn(state.data, "studio") ? null : (
+              <>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread and ask an AI to improve the copy; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "improve", undefined, r.studioKey)}>
+                  <SparklesIcon data-icon="inline-start" />Improve with AI
+                </Button>
+                <Button variant="outline" size="sm" disabled={busy} title="Copy this skill to a new thread under a new name; the original is never changed" onClick={() => actions.improve(r.pack, r.skill, installedMatch?.relativePath ?? r.relativePath, "fork", undefined, r.studioKey)}>
+                  Fork
+                </Button>
+                {state.copyFailed && state.copyFailed.studioKey === r.studioKey && state.copyFailed.pack === r.pack && state.copyFailed.skill === r.skill && state.copyFailed.relativePath === (installedMatch?.relativePath ?? r.relativePath) ? (
+                  <form className="flex items-center gap-1.5" aria-label="Name the copy" onSubmit={(e) => { e.preventDefault(); const f = state.copyFailed!; actions.improve(f.pack, f.skill, f.relativePath, f.mode, copyName.trim(), f.studioKey) }}>
+                    <Input aria-label="Name for the copy" placeholder="a-new-name" className="h-8 w-40 text-xs" value={copyName} onChange={(e) => setCopyName(e.target.value)} />
+                    <Button type="submit" size="sm" disabled={busy || !copyName.trim()}>Copy under this name</Button>
+                  </form>
+                ) : null}
+              </>
+            )}
             <Button variant="outline" size="sm" disabled={busy || state.text === null || Boolean(state.readerError)} onClick={copy}>
               {copyStatus === "copied" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
               <span aria-live="polite">{copyStatus === "copied" ? "Copied" : "Copy"}</span>

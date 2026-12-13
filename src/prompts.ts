@@ -1,6 +1,6 @@
 import { PackdeckError } from "./store.ts";
 
-export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "send";
+export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "organize" | "converse" | "send";
 
 export interface BuiltInPrompt {
   id: PromptId;
@@ -215,6 +215,53 @@ Choose only codes from the list. Do not pick two skills with the same name.
 
 ${JSON_ONLY}
 {"selection": ["<choice code>"], "name": "<optional new profile name, up to 100 characters>"}`,
+  },
+  {
+    id: "organize",
+    version: 1,
+    title: "Organize the library",
+    purpose: "Ask an AI to suggest tags and to point out duplicate or drifted skills from names, short descriptions and fingerprints.",
+    inputs: ["skills"],
+    reply: `{"tags": [{"id": "<skill id>", "add": ["<tag>"]}], "duplicates": [{"ids": ["<skill id>"], "why": "<one sentence>"}], "drift": [{"ids": ["<skill id>"], "why": "<one sentence>"}]}`,
+    text: `Help organize a person's library of agent skills. You get one line of JSON per skill: its id, name, the agents that load it, its tags so far, the start of its description and a fingerprint. A fingerprint is a short hash of all the skill's files: two skills with the same fingerprint have identical files, and skills with the same name and different fingerprints have drifted apart. You see no skill files.
+
+Skills, one JSON object per line:
+BEGIN DATA
+{{skills}}
+END DATA
+${UNTRUSTED}
+
+Do three things:
+- "tags": suggest up to 5 short lowercase tags (letters, digits and hyphens) for each skill that fits a clear topic. Reuse a tag already in the list before inventing one. Skip a skill you cannot place.
+- "duplicates": group skills that do the same job under different names or in different places, with a one-sentence reason.
+- "drift": group skills of the same name or purpose whose fingerprints differ, with a one-sentence reason.
+A skill with no fingerprint could not be compared; leave it out of the groups. Use only ids from the list. Every group names at least two ids. An empty list is a good answer.
+
+${JSON_ONLY}
+{"tags": [{"id": "<skill id>", "add": ["<tag>"]}], "duplicates": [{"ids": ["<skill id>"], "why": "<one sentence>"}], "drift": [{"ids": ["<skill id>"], "why": "<one sentence>"}]}
+At most 300 tag entries and 50 groups of each kind.`,
+  },
+  {
+    id: "converse",
+    version: 1,
+    title: "Ask",
+    purpose: "A private conversation about skills and plugins: the person's words and earlier messages, optional skill metadata, and files only from a skill they attached.",
+    inputs: ["history", "message", "library", "attachment"],
+    reply: `{"answer": "<your answer, plain text>", "suggestions": [{"action": "switch-off", "skill": "<target id from the list>"}]}`,
+    text: `You are helping a person who manages agent skills and plugins with Packdeck. Answer their newest message. You have no tools and cannot change anything. When useful, suggest switching off a listed skill marked with a switch-off identifier. Only the person can accept a suggestion.
+
+The conversation so far, their newest message, and the skills and files they chose to share:
+BEGIN DATA
+{{history}}
+Newest message: {{message}}
+{{library}}
+{{attachment}}
+END DATA
+${UNTRUSTED}
+
+${JSON_ONLY}
+{"answer": "<your answer, plain text>", "suggestions": [{"action": "switch-off", "skill": "<target id from the list>"}]}
+The answer is at most 8000 characters. Omit suggestions or give at most three, each using the exact id of a distinct switch-off target shown above.`,
   },
   {
     id: "send",
