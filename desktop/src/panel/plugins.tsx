@@ -156,8 +156,8 @@ export function Plugins() {
     const applied = await request("packdeck.plugins.apply", { set: checked?.prepared ?? payload, digest: checked?.digest })
     discard()
     return applied
-  })
-  const undo = (id: string) => void run(() => request("packdeck.plugins.undo", { id }))
+  }, "Applying plugin changes")
+  const undo = (id: string) => void run(() => request("packdeck.plugins.undo", { id }), "Undoing plugin change")
 
   const grouped = KINDS.map(([kind, label]) => [kind, label, (plugins ?? []).filter((p) => p.kind === kind)] as const).filter(([, , list]) => list.length > 0)
 
@@ -176,7 +176,7 @@ export function Plugins() {
         {loadError || historyError ? (
           <div className="flex items-center gap-2 rounded-lg border bg-card p-3 text-xs">
             <span className="min-w-0 flex-1">Restore settings takes back what Packdeck changed in each agent's settings, even when the list or History cannot be read.</span>
-            <Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+            <Button variant="outline" size="sm" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
           </div>
         ) : null}
         {plugins === null && !loadError ? <Note>Reading the plugin list…</Note> : null}
@@ -209,10 +209,10 @@ export function Plugins() {
                         ])}>{removing ? "Keep" : "Remove"}</Button>
                       </div> : null}
                       {copy ? (
-                        <Button variant="outline" size="sm" disabled={state.busy} onClick={() => void edit(plugin)}>Edit copy</Button>
+                        <Button variant="outline" size="sm" onClick={() => void edit(plugin)}>Edit copy</Button>
                       ) : null}
                       {plugin.id === "core:journal" ? (
-                        <Button variant="outline" size="sm" disabled={state.busy} onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+                        <Button variant="outline" size="sm" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
                       ) : null}
                       {/* A prompt is edited and a pack is switched through a profile, so neither has a switch of its own. */}
                       {copy || plugin.kind === "pack" ? null : (
@@ -269,12 +269,12 @@ export function Plugins() {
               ) : <Note>Checking…</Note>}
               <div className="flex gap-1.5">
                 <Button disabled={state.busy || !checked?.ok} onClick={apply}>Apply</Button>
-                <Button variant="outline" disabled={state.busy} onClick={discard}>Discard</Button>
+                <Button variant="outline" onClick={discard}>Discard</Button>
               </div>
             </div>
           ) : null}
           {pasting === null ? (
-            <Button variant="outline" size="sm" disabled={state.busy} onClick={() => setPasting("")} className="self-start">Paste a change set</Button>
+            <Button variant="outline" size="sm" onClick={() => setPasting("")} className="self-start">Paste a change set</Button>
           ) : (
             <div className="flex flex-col gap-2">
               <Textarea aria-label="Change set" disabled={reviewing} rows={8} placeholder='{"title": "…", "operations": [{"op": "switch", "id": "view:studio", "enabled": false}]}' value={pasting} onChange={(e) => setPasting(e.target.value)} className="font-mono text-xs" />

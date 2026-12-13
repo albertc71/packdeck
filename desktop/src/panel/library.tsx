@@ -71,7 +71,6 @@ export function Library() {
                   icon={q.id.startsWith("installed:") ? <HarnessIcon packId={q.id} className="size-4 text-muted-foreground" /> : undefined}
                   sub={info ? `${count(q.skills.length, "skill")} · ${info.compactPath}` : `${q.author} · ${count(q.skills.length, "skill")}`}
                   focusKey={`pack:${q.id}`}
-                  disabled={state.busy}
                   onSelect={() => set({ pack: q.id, confirmPack: "" })}
                 >
                   {sw.total > 0 ? (
@@ -122,7 +121,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         <NativeSelect size="sm" className="min-w-20 max-w-full flex-1 [&_select]:truncate [&_select]:bg-background [&_select]:text-[13px]" title={target.name} aria-label="Profile to add to" value={target.name} onChange={(e) => set({ target: e.target.value })}>
           {profiles.map((q) => <NativeSelectOption key={q.name} value={q.name}>{q.name}</NativeSelectOption>)}
         </NativeSelect>
-        <Button variant="ghost" size="sm" data-focus-key="view-profile" disabled={busy}
+        <Button variant="ghost" size="sm" data-focus-key="view-profile"
           onClick={() => set({ view: "profiles", selected: target.name, create: false, confirmPack: "" })}>
           View profile
         </Button>
@@ -135,7 +134,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
     add = (
       <Note>
         Create a profile to add skills from this pack.
-        <Button variant="outline" size="sm" disabled={busy} onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />New profile</Button>
+        <Button variant="outline" size="sm" onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />New profile</Button>
       </Note>
     )
   }
@@ -188,7 +187,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 return (
                   <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
-                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
+                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
                       {!isOn ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
@@ -223,8 +222,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
       {state.confirmPack === p.id ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="min-w-0 flex-1 text-destructive-foreground [overflow-wrap:anywhere]">{`Remove ${title} from the library? Its source files stay.`}</span>
-          <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed })}>Confirm remove</Button>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => set({ confirmPack: "" })}>Cancel</Button>
+          <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed }, `Removing ${title}`)}>Confirm remove</Button>
+          <Button variant="outline" size="sm" onClick={() => set({ confirmPack: "" })}>Cancel</Button>
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">

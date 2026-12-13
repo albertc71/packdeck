@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, frontMatter, grokOnly, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, packTitle, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -52,6 +52,8 @@ export type State = {
   notice: string
   reload: Reload[]
   busy: boolean
+  activity: string
+  readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
   confirmRestore: boolean
@@ -128,7 +130,7 @@ const initial: State = {
   installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
   routes: null, routesError: "", sending: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -144,14 +146,33 @@ function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionReq
   return JSON.stringify([pack, skill, relativePath, studioKey])
 }
 
+function profileSwitchLabel(name: string, nextEnabled: boolean, data: Snapshot | null) {
+  const off = new Set(data?.pluginsOff ?? [])
+  const agents = HARNESSES
+    .filter((h) => h.profile !== "none" && h.profile !== "installed-settings" && !off.has(`agent:${h.id}`))
+    .map((h) => h.display)
+  const list = agents.length > 1 ? `${agents.slice(0, -1).join(", ")} and ${agents.at(-1)}` : agents[0] ?? ""
+  return `Switching ${name} ${nextEnabled ? "on" : "off"}${list ? ` for ${list}` : ""}`
+}
+
 function usePanelState() {
   const [state, setState] = React.useState(initial)
   // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
   const installedSearch = React.useRef("")
+  const readSeq = React.useRef(0)
+  const refreshSeq = React.useRef(0)
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
-  const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => ({ ...s, ...(typeof patch === "function" ? patch(s) : patch) }))), [])
+  const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => {
+    const next = typeof patch === "function" ? patch(s) : patch
+    if ("reader" in next && next.reader === null && s.reader !== null) {
+      readSeq.current++
+      refreshSeq.current++
+      return { ...s, ...next, readerRefreshing: false }
+    }
+    return { ...s, ...next }
+  })), [])
   // keep changes state without flushSync, which React refuses inside a layout effect; the change is drawn before paint.
   const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
@@ -159,9 +180,9 @@ function usePanelState() {
   // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel keeps at
   // most one SKILL.md read in flight, only for the current pack's rows (or filtered skills in All Skills), and starts
   // none while a foreground request runs, so background reads never queue ahead of what a person asked for; leaving
-  // a pack or changing filters replaces the waiting list, so earlier reads stop. Each of Refresh, Scan and Add can change a pack's files: Refresh forgets every description when it
-  // starts, and Scan and Add forget them once they succeed, before their new snapshot is applied. A reply to a read
-  // started before that is dropped. A failed read shows nothing.
+  // a pack or changing filters replaces the waiting list, so earlier reads stop. Refresh, Scan and Add can change a
+  // pack's files: Refresh and Scan forget descriptions when they start, and Add forgets them once it succeeds, before
+  // its new snapshot is applied. A reply to a read started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).
   const descriptions = React.useRef(new Map<string, string>())
   const listeners = React.useRef(new Map<string, Set<() => void>>())
@@ -215,46 +236,89 @@ function usePanelState() {
   // control that replaced it (the same data-focus-key).
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
   const readerTrigger = React.useRef<typeof focus.current>(null)
-  const run = React.useCallback(async (action: () => unknown, reading?: Partial<State>) => {
+  const writeEpoch = React.useRef(0)
+  const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
     busy.current = true
+    writeEpoch.current++
+    refreshSeq.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    set({ ...reading, busy: true, error: "", notice: "" })
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "" })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
-    const done: Partial<State> = { busy: false }
-    let published = false
+    const done: Partial<State> = { busy: false, activity: "" }
     try {
       const value = await action()
-      if (reading) {
-        // Show the file immediately, but keep switches locked until we pick up changes made outside the panel.
-        set({ text: typeof value === "string" ? value : "" })
-        published = true
-      } else {
-        const result = report(value, state.data?.agents)
-        done.notice = result.notice
-        if (result.reload.length) done.reload = result.reload
-      }
+      const result = report(value, state.data?.agents)
+      done.notice = result.notice
+      if (result.reload.length) done.reload = result.reload
       done.data = await request("packdeck.snapshot")
-      const selected = ({ id }: { id: string }) => id === state.installedHarness
-      const removed = state.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
-      if (removed || done.data?.pluginsOff?.includes(`agent:${state.installedHarness}`)) done.installedHarness = "all"
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
-      if (reading && !published) {
-        done.readerError = done.error
-        done.text = ""
-      }
     } finally {
       // What an interrupted plugin write's recovery left alone shows beside the answer of the action that ran it.
       const said = window.packdeckNotes?.() ?? []
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
-      set((s) => ({ ...done, notice: joinNotices(done.notice, s.notice) }))
+      set((s) => {
+        const selected = ({ id }: { id: string }) => id === s.installedHarness
+        const removed = s.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
+        const resetHarness = done.data && (removed || done.data.pluginsOff?.includes(`agent:${s.installedHarness}`))
+        return { ...done, ...(resetHarness ? { installedHarness: "all" } : {}), notice: joinNotices(done.notice, s.notice) }
+      })
     }
-  }, [set, state.data, state.installedHarness])
+  }, [set, state.data])
+  // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
+  // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
+  // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
+  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string }>, refreshWhenIdle = false) => {
+    const seq = ++readSeq.current
+    const shouldRefresh = refreshWhenIdle && !busy.current
+    const rSeq = shouldRefresh ? ++refreshSeq.current : refreshSeq.current
+    const epoch = writeEpoch.current
+    set({ ...start, text: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
+    void load().then(
+      async (result) => {
+        if (readSeq.current !== seq) {
+          if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
+          return
+        }
+        set({
+          ...(result.files !== undefined ? { files: result.files } : {}),
+          ...(result.file !== undefined ? { file: result.file } : {}),
+          text: result.text,
+          readerError: "",
+        })
+        if (!shouldRefresh) return
+        if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+        try {
+          const data = await request("packdeck.snapshot")
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+          const drafts = await request("packdeck.draft.list")
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+          set({ data, drafts, readerRefreshing: false })
+        } catch (error) {
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+          set({ error: (error as Error)?.message || String(error), readerRefreshing: false })
+        }
+      },
+      (error) => {
+        if (readSeq.current !== seq) {
+          if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
+          return
+        }
+        const message = (error as Error)?.message || String(error)
+        set({
+          error: message,
+          readerError: message,
+          text: "",
+          ...(shouldRefresh && refreshSeq.current === rSeq ? { readerRefreshing: false } : {}),
+        })
+      },
+    )
+  }, [set])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -356,36 +420,60 @@ function usePanelState() {
   }, [packs, installed, enabled, tags, labels])
   const clashes = state.data?.clashes ?? []
 
-  const read = (start: Partial<State>, load: () => Promise<string | undefined>) =>
-    void run(load, { ...start, text: null, readerError: "" })
-
   const actions = {
     go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false, focusConnections: false }),
-    toggleProfile: (name: string, nextEnabled: boolean) => void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled })),
+    toggleProfile: (name: string, nextEnabled: boolean) => void run(
+      () => request("packdeck.profile.switch", { name, enabled: nextEnabled }),
+      profileSwitchLabel(name, nextEnabled, state.data),
+    ),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
-      void run(() => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }))
+      const p = packFor(pack)
+      const what = skill ?? (p ? packTitle(p) : pack)
+      void run(
+        () => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }),
+        `Adding ${what} to ${target.name}`,
+      )
     },
     addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>) =>
-      void run(() => request("packdeck.profile.addMany", { name, items })),
+      void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, "skill")} to ${name}`),
     setSkillTags: (skillKey: string, nextTags: string[]) =>
-      void run(() => request("packdeck.tags.set", { key: skillKey, tags: nextTags })),
+      void run(() => request("packdeck.tags.set", { key: skillKey, tags: nextTags }), "Updating tags"),
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
-      void run(() => request("packdeck.tags.batch", { keys, ...ops })),
+      void run(() => request("packdeck.tags.batch", { keys, ...ops }), "Updating tags"),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
       if (grokOnly(packFor(pack))) {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name
-        void run(() => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: !enabled(pack, name) }))
+        const nextEnabled = !enabled(pack, name)
+        void run(
+          () => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: nextEnabled }),
+          `Switching ${name} ${nextEnabled ? "on" : "off"} for Grok Build`,
+        )
         return
       }
-      void run(() => request("packdeck.skill.switch", { name, pack, enabled: !enabled(pack, name, undefined, relativePath) }))
+      const nextEnabled = !enabled(pack, name, undefined, relativePath)
+      void run(
+        () => request("packdeck.skill.switch", { name, pack, enabled: nextEnabled }),
+        `Switching ${name} ${nextEnabled ? "on" : "off"}`,
+      )
     },
-    togglePack: (pack: string, nextEnabled: boolean) => void run(() => request("packdeck.pack.switch", { pack, enabled: nextEnabled })),
+    togglePack: (pack: string, nextEnabled: boolean) => {
+      const p = packFor(pack)
+      const title = p ? packTitle(p) : pack
+      void run(() => request("packdeck.pack.switch", { pack, enabled: nextEnabled }), `Switching ${title} ${nextEnabled ? "on" : "off"}`)
+    },
     allPacksOff: () => set({ confirmOff: "skills" }),
     allProfilesOff: () => set({ confirmOff: "profiles" }),
-    toggleInstalled: (pack: string, path: string, enabled: boolean, harness?: HarnessId | "all") =>
-      void run(() => request("packdeck.installed.toggle", { pack, path, enabled, ...(harness ? { harness } : {}) })),
+    toggleInstalled: (pack: string, path: string, nextEnabled: boolean, harness?: HarnessId | "all") => {
+      const match = installed.find((item) => item.packId === pack && item.relativePath === path)
+      const what = match?.name ?? path
+      const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
+      void run(
+        () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
+        `Switching ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+      )
+    },
     toggleSkillsBatch: (
       installedItems: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>,
       libraryItems: Array<{ name: string; packId: string; harness?: HarnessId }>,
@@ -411,18 +499,17 @@ function usePanelState() {
         }))
       }
       return { effects, commands }
-    }),
+    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
     readFile: (file: string) => {
       const r = state.reader!
       read({ file }, async () => {
         const result = r.draft
           ? await request("packdeck.draft.read", { id: r.draft, file })
           : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
-        return result.text
+        return { text: typeof result.text === "string" ? result.text : "" }
       })
     },
     openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
-      if (busy.current) return
       const trigger = document.activeElement
       readerTrigger.current = skillKey && trigger && trigger.closest("[data-skill-key]")?.getAttribute("data-skill-key") === skillKey
         ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
@@ -440,9 +527,9 @@ function usePanelState() {
       }, async () => {
         const { files } = await request("packdeck.read", source) as { files: string[] }
         const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-        set({ files, file })
-        return file ? (await request("packdeck.read", { ...source, file })).text : ""
-      })
+        const text = file ? (await request("packdeck.read", { ...source, file })).text : ""
+        return { files, file, text: typeof text === "string" ? text : "" }
+      }, true)
     },
     openDraftFiles: (id: string, title: string) => {
       read({
@@ -451,12 +538,12 @@ function usePanelState() {
       }, async () => {
         const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
         const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
-        set({ files, file })
-        return file ? (await request("packdeck.draft.read", { id, file })).text : ""
+        const text = file ? (await request("packdeck.draft.read", { id, file })).text : ""
+        return { files, file, text: typeof text === "string" ? text : "" }
       })
     },
     closeReader: () => {
-      // A close during a read disables the trigger until run settles. Use the same restoration path as a switch.
+      readSeq.current++
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
       set({ reader: null })
@@ -617,7 +704,7 @@ function usePanelState() {
         set({ copyFailed: { pack, skill, studioKey, ...(relativePath ? { relativePath } : {}), mode } })
         throw error
       }
-    }),
+    }, mode === "fork" ? `Forking ${skill}` : `Improving ${skill} with AI`),
     cancelSend: (id: string) => {
       const sending = state.sending[id]
       if (!sending) return
@@ -671,9 +758,9 @@ function usePanelState() {
       document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')?.focus()
     },
     startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),
-    scan: () => void run(async () => { const result = await request("packdeck.scan"); forgetDescriptions(); set({ view: "skills", reader: null }); return result }),
-    refresh: () => void run(async () => { forgetDescriptions() }),
-    restore: () => void run(() => request("packdeck.restore")),
+    scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", reader: null }); return result }, "Scanning agent skill folders"),
+    refresh: () => void run(async () => { forgetDescriptions(); return await request("packdeck.scan") }, "Refreshing and scanning agent skill folders"),
+    restore: () => void run(() => request("packdeck.restore"), "Restoring settings"),
   }
 
   // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
@@ -692,7 +779,7 @@ const DescriptionContext = React.createContext<Panel["descriptionStore"] | null>
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
-  React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined)); return () => clearTimeout(timer) }, [])
+  React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined, "Loading library…")); return () => clearTimeout(timer) }, [])
   return (
     <PanelContext.Provider value={panel}>
       <AgentContext.Provider value={panel.agents}>

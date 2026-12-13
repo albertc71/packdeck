@@ -73,7 +73,7 @@ export function LocalViews() {
       if (action === "switch") {
         setMessage(`Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.`)
         // History and the library are read again, as after any other change.
-        void run(() => undefined)
+        void run(() => undefined, "Refreshing library")
       }
       setView(action === "open" ? { id: value, rows: result } : undefined)
       if (action === "add") setSource("")

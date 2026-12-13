@@ -14,13 +14,11 @@ export function FilterSelect<T extends string>({ label, focusKey, value, options
   options: Array<[T, string, number?]>
   onChange: (value: T) => void
 }) {
-  const { state } = usePanel()
   const active = value !== "all"
   return (
     <NativeSelect
       size="sm"
       aria-label={label}
-      disabled={state.busy}
       data-focus-key={focusKey}
       value={value}
       title={options.find(([id]) => id === value)?.[1]}
@@ -35,9 +33,8 @@ export function FilterSelect<T extends string>({ label, focusKey, value, options
 }
 
 export function ClearFilters({ onClear }: { onClear: () => void }) {
-  const { state } = usePanel()
   return (
-    <Button disabled={state.busy} variant="ghost" size="xs" className="text-brand-foreground" data-focus-key="clear-filters" onClick={() => {
+    <Button variant="ghost" size="xs" className="text-brand-foreground" data-focus-key="clear-filters" onClick={() => {
       onClear()
       document.querySelector<HTMLInputElement>("#skills-search, #input-search")?.focus()
     }}>
