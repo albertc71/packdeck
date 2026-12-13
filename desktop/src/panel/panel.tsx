@@ -237,7 +237,7 @@ function Panel() {
   useAskShortcut()
   const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
-    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy} className="h-svh min-h-0 overflow-hidden">
+    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />
       {/* Not SidebarInset, which is a main element: the top bar is the page's banner and only the screen is its main
           content, as in the hand-built panel. */}
