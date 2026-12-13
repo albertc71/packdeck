@@ -2,17 +2,28 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { usePanel } from "./panel-state"
+import { routeLabel } from "./send-rule"
 import { Cap } from "./parts"
 
 declare global {
   interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<any> }
 }
 type Binding = { name: string; file: string; field: string; template: string }
-type RecordView = { id: string; enabled: boolean; approved: boolean; version: string; error?: string; point?: string; binding?: Binding }
-type Review = { id: string; origin: string; version: string; digest: string; home: string; installation: string; policy: number; point: string; binding?: Binding }
+type Point = { point?: "view" | "route" | "source" | "harness"; destination?: unknown; binding?: Binding }
+type RecordView = Point & { id: string; enabled: boolean; approved: boolean; version: string; error?: string }
+type Review = Point & { id: string; origin: string; version: string; digest: string; home: string; installation: string; policy: number }
 type Skills = { id: string; agent: string; file: string; field: string; rows: { ref: string; name: string; enabled: boolean | null; problem: string | null }[] }
 type Proposal = { skill: string; agent: string; file: string; field: string; enabled: boolean; change: { before: string; after: string } }
 type Row = { id: string; name: string; enabled: boolean }
+// Exactly what a yes allows, from the manifest's own destination.
+function allows({ point, destination }: Point): string {
+  if (point === "route") {
+    const choices = (destination as { backend: string; model: string }[]).map(choice => `${routeLabel(choice.backend)} ${choice.model}`).join(", ")
+    return `Chooses one of these for a request you Send through it: ${choices}. It is given only the kind of request (build, fix, review or mix), never its text, reply, sign-in or history, and it calls nothing itself.`
+  }
+  if (point === "source") return `Turns a link you enter into a source on ${destination}. It is given only that link and fetches nothing itself; Packdeck shows the source before downloading it.`
+  return "Reads up to 256 opaque skill IDs and active profile membership in this library. Returns a list for the skill inspector. No network or file access."
+}
 const literal = (value: string) => JSON.stringify(value).replace(/[^ -~]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
 
 export function LocalViews() {
@@ -94,7 +105,7 @@ export function LocalViews() {
     <Cap>Local code plugins · {list.length}</Cap>
     <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
       {window.packdeckViewSupported ? <>
-        <p className="text-muted-foreground">Add a local WebAssembly folder. Code stays off until you approve it and runs only when you open its view or choose a skill to switch.</p>
+        <p className="text-muted-foreground">Add a local WebAssembly folder holding a view, a skill switch, an AI route or a link source parser. Code stays off until you approve it and runs only when you use it.</p>
         <div className="flex items-center gap-2">
           <Input aria-label="Local plugin folder" placeholder="Absolute folder path" value={source} onChange={e => setSource(e.target.value)} />
           {control("add", "Add plugin", source, !source)}
@@ -104,12 +115,13 @@ export function LocalViews() {
       {list.map(item => <div key={item.id} className="flex flex-col gap-2 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono">{item.id}</strong><span>{item.version}</span>
+          {item.point && <span className="text-muted-foreground">{item.point === "view" ? "View" : item.point === "harness" ? "Skill switch" : item.point === "route" ? "AI route" : "Link source parser"}</span>}
           <span className="text-muted-foreground">{item.enabled ? "On" : item.approved ? "Paused" : "Off"}</span>
         </div>
         {item.error && <p>{item.error}</p>}
         <div className="flex flex-wrap gap-1.5">
           {window.packdeckViewSupported && !item.error && !item.approved && control("review", "Review", item.id)}
-          {window.packdeckViewSupported && item.enabled && (item.point === "harness" ? control("skills", "Choose skill", item.id) : control("open", "Open view", item.id))}
+          {window.packdeckViewSupported && item.enabled && (item.point === "harness" ? control("skills", "Choose skill", item.id) : item.point === "view" && control("open", "Open view", item.id))}
           {window.packdeckViewSupported && item.approved && control(item.enabled ? "off" : "on", item.enabled ? "Off" : "Resume", item.id)}
           {control("deny", "Revoke", item.id)}{control("remove", "Remove", item.id)}
         </div>
@@ -119,7 +131,7 @@ export function LocalViews() {
             <p>Switches one skill at a time for {review.binding.name}. The code sees an opaque skill ID with its current and new on/off state, never file contents or names. No network or file access.</p>
             <p>Settings file <code>{literal(review.binding.file)}</code><br />Field <code>{review.binding.field}</code> · Template <code>{review.binding.template}</code></p>
             <p>Packdeck shows the exact change and writes it only when you press Apply.</p>
-          </> : <p>Reads up to 256 opaque skill IDs and active profile membership in this library. Returns a list for the skill inspector. No network or file access.</p>}
+          </> : <p>{allows(review)}</p>}
           <p>Source <code>{literal(review.origin)}</code><br />Library <code>{literal(review.home)}</code></p>
           <p>Installation <code>{review.installation}</code> · Policy {review.policy}</p>
           <p>SHA-256 <code>{review.digest}</code><br />This identifies the bytes, not the author.</p>
