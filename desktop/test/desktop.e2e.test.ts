@@ -2405,6 +2405,138 @@ journey("a historical Antigravity Send requires an explicit new route choice", {
   assert.equal(fs.existsSync(path.join(root, "agy.log")), false);
 });
 
+// A coding agent stages sets with the packdeck command, outside the app; only the Apply on the set's own change card
+// applies one, and its Undo takes the set back.
+journey("a set your coding agent stages waits on the Plugins view's change card until Apply, and Undo and Discard take it back", { timeout: 180_000 + 12 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const home = env.PACKDECK_HOME!;
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "grill-with-docs");
+  engine.on("Daily");
+  const cli = path.resolve(desktop, "..", "src", "cli.ts");
+  const transcript: string[] = [];
+  const stage = (name: string, set: unknown) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, JSON.stringify(set, null, 2) + "\n");
+    const run = spawnSync(process.execPath, [cli, "plugins", "stage", file], { env, encoding: "utf8" });
+    transcript.push(`$ packdeck plugins stage ${name}\n${run.stdout}${run.stderr}exit status ${run.status}\n`);
+    return run;
+  };
+  // What a set reaches: the plugin list, the profiles, the generated plugins and Claude Code's settings and skills.
+  const reached = () => {
+    const out: Record<string, string> = {};
+    const walk = (place: string) => {
+      if (!fs.existsSync(place)) return;
+      if (fs.statSync(place).isDirectory()) for (const name of fs.readdirSync(place)) walk(path.join(place, name));
+      else out[path.relative(root, place)] = createHash("sha256").update(fs.readFileSync(place)).digest("hex");
+    };
+    for (const place of [path.join(home, "plugins.json"), path.join(home, "profiles.json"), path.join(home, "generated"), path.join(root, "claude"), path.join(root, "skills", "claude")]) walk(place);
+    return out;
+  };
+  const members = () => JSON.parse(fs.readFileSync(path.join(home, "profiles.json"), "utf8")).find((profile: { name: string }) => profile.name === "Daily").members.map((member: { skillName: string }) => member.skillName);
+  const grokOff = () => engine.plugins.off().includes("route:grok");
+  const daily = { title: "Daily profile with tdd, no Grok Build Send", operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }, { op: "switch", id: "route:grok", enabled: false }] };
+  const app = await launch(root, env);
+  const { page } = app;
+  await tab(page, "Plugins");
+  await page.waitForSelector('[data-plugin="view:studio"]');
+  await idle(page);
+  const before = reached();
+  const staged = stage("agent-set.json", daily);
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.deepEqual(reached(), before, "staging changes nothing a set reaches");
+  // The agent stages from outside the app, which reads its staged sets again when its window is focused.
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const card = page.locator('[data-testid="staged-change-card"]');
+  await card.getByRole("button", { name: "Apply", exact: true }).and(page.locator(":not([disabled])")).waitFor();
+  await idle(page);
+  assert.equal(await card.getAttribute("aria-label"), `Staged set ${daily.title}`);
+  assert.match(await card.innerText(), /Waiting for you/);
+  assert.match(await card.innerText(), /Staged by your coding agent/);
+  assert.deepEqual(await card.locator('[aria-label="Operations"] li').allInnerTexts(), ["Add pack:matt/tdd to profile:Daily", "Switch route:grok off"]);
+  assert.match(await card.locator('[aria-label="Checks"]').innerText(), /check passed/);
+  assert.equal(await card.locator("details").getAttribute("open"), null, "the staged file starts folded");
+  assert.equal(await card.locator('[aria-label="Staged file"]').textContent(), fs.readFileSync(path.join(root, "agent-set.json"), "utf8"));
+  assert.deepEqual(reached(), before, "showing the staged set changes nothing");
+  assert.equal(grokOff(), false);
+
+  // A narrow window puts the change card below the list, so the list's top points to the staged set.
+  const size = page.viewportSize() ?? { width: 1180, height: 760 };
+  const pointer = page.getByText("Your coding agent staged a set that waits for you on the change card.");
+  assert.equal(await pointer.isVisible(), false, "a wide window shows the change card beside the list");
+  await page.setViewportSize({ width: 760, height: 760 });
+  await pointer.waitFor();
+  await settled(page);
+  await shot(page, "plugins-pointer-760");
+  await page.getByRole("button", { name: "Review", exact: true }).click();
+  await page.waitForFunction(() => { const box = document.querySelector('[data-testid="staged-sets"]')!.getBoundingClientRect(); return box.top >= 0 && box.top < window.innerHeight; });
+  await page.setViewportSize(size);
+
+  for (const theme of ["light", "dark"] as const) {
+    for (const width of [1040, 760]) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 760 });
+      await page.locator('[aria-label="Change card and History"]').scrollIntoViewIfNeeded();
+      await settled(page);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme} ${width} does not scroll sideways`);
+      await shot(page, `plugins-${theme}-${width}`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: null });
+  await page.setViewportSize(size);
+
+  // A set that touches the locked core is refused at staging, and no card appears for it.
+  const locked = stage("locked-set.json", { title: "Switch the library off", operations: [{ op: "switch", id: "route:grok", enabled: false }, { op: "switch", id: "core:library", enabled: false }] });
+  assert.equal(locked.status, 1);
+  assert.match(locked.stderr, /the set is refused, so nothing was staged: operation 2: core:library is locked and is never changed by a set/);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await idle(page);
+  assert.equal(await card.count(), 1);
+
+  await card.getByRole("button", { name: "Apply", exact: true }).click();
+  await card.getByRole("button", { name: "Undo" }).waitFor();
+  await idle(page);
+  assert.equal(grokOff(), true);
+  assert.deepEqual(members(), ["grill-with-docs", "tdd"]);
+  assert.notDeepEqual(reached(), before);
+  assert.match(await card.innerText(), /Applied/);
+  assert.equal(await page.locator('[data-testid="plugin-history"]').getByText(daily.title).count(), 1);
+  await page.locator('[aria-label="Change card and History"]').scrollIntoViewIfNeeded();
+  await settled(page);
+  await shot(page, "staged-applied");
+  await card.getByRole("button", { name: "Undo" }).click();
+  await card.getByText("Applied, then undone").waitFor();
+  await idle(page);
+  assert.equal(grokOff(), false);
+  assert.deepEqual(members(), ["grill-with-docs"]);
+  assert.deepEqual(reached(), before, "Undo puts back every file the set changed");
+  await settled(page);
+  await shot(page, "staged-undone");
+  await card.getByRole("button", { name: "Close" }).click();
+  await card.waitFor({ state: "detached" });
+  await idle(page);
+
+  // Discard drops a staged set and changes nothing else.
+  const studio = stage("studio-set.json", { title: "Hide AI Studio", operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  assert.equal(studio.status, 0, studio.stderr);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await card.getByRole("button", { name: "Discard", exact: true }).waitFor();
+  assert.equal(await card.getAttribute("aria-label"), "Staged set Hide AI Studio");
+  await card.getByRole("button", { name: "Discard", exact: true }).click();
+  await card.waitFor({ state: "detached" });
+  await idle(page);
+  assert.deepEqual(reached(), before);
+  assert.equal(engine.plugins.off().includes("view:studio"), false);
+  assert.deepEqual(fs.readdirSync(path.join(home, "staged-sets")), []);
+  if (shots) fs.writeFileSync(path.join(shots, "stage-transcript.txt"), transcript.join("\n"));
+  await quit(t, app);
+});
+
 // PACK-201: an external view needs actual key events and a second, deliberate Apply.
 test("local view approval, explicit open and CLI withdrawal", { skip: process.platform !== "linux" || process.arch !== "x64" || (!packaged && !fs.existsSync(path.join(desktop, "dist-runner/client.mjs"))), timeout: 120_000 }, async t => {
   const { localPackage, id } = await import("../../test/local-view-fixture.ts");
