@@ -114,6 +114,29 @@ test("after every sequence of one or two switches, restore gives back the exact 
   });
 });
 
+// README, Restoring your settings: an empty Claude Code map beside other preferences must round-trip byte for byte.
+// Reusing the library across final line endings also checks that the first backup cannot supply a later cycle's ending.
+for (const keys of [["enabledPlugins"], ["skillOverrides"], ["enabledPlugins", "skillOverrides"]]) {
+  test(`restore preserves Claude Code settings with empty ${keys.join(" and ")}`, (t) => {
+    for (const empty of ["{}", "{ }", "{\r\n  }"]) {
+      const { engine, files, read, write } = library(t, { claude: null, antigravity: null, antigravitySkills: null });
+      const maps = keys.map((key) => `"${key}": ${empty}`);
+      for (const ending of ["", "\n", "\r\n"]) {
+        const original = `{"theme": "dark", ${maps.join(", ")}}${ending}`;
+        write({ claude: original, antigravity: null, antigravitySkills: null });
+        engine.on("Daily");
+        assert.equal(JSON.parse(read("claude")!).enabledPlugins["pd-daily@packdeck"], true);
+        if (keys.includes("skillOverrides")) {
+          engine.skillSwitch("tdd", false, "matt");
+          assert.equal(JSON.parse(read("claude")!).skillOverrides.tdd, "off");
+        }
+        engine.restore();
+        assert.deepEqual(fs.readFileSync(files.claude), Buffer.from(original), JSON.stringify(original));
+      }
+    }
+  });
+}
+
 test("restore gives back the bytes a settings file held before the latest on, whatever it held before an earlier on", (t) => {
   // One library, so each restore after the first follows earlier ones that started from other bytes.
   const cycles = ['{"theme": "dark"}\n', "{}\n", "", "{}\r\n", "  \n", '{"theme": "dark"}\n', "{}"];
