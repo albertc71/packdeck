@@ -1,8 +1,11 @@
+import { packagedWorker } from "../../src/code-contracts.ts";
+import { engineFromEnv } from "../../src/engine.ts";
 import { createPanelRequests } from "../../src/panel-requests.ts";
 import { canSkipPath, type EngineRequest } from "./requests.ts";
 
 type Handlers = Record<string, (input: unknown) => unknown>;
 
+// Its first argument is the folder of the worker that runs approved code.
 // The engine runs git and agent commands synchronously, so it lives in this
 // separate process to keep the window responsive.
 // A setting the engine refuses, such as a bad PACKDECK_COMMAND_TIMEOUT_MS, is answered to every request
@@ -44,7 +47,7 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
 const port = process.parentPort;
 if (port) {
   const handle = createWorker(process.env, process.argv.includes("--path-ready"), () =>
-    createPanelRequests(undefined, { programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
+    createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
   );
   // A Send or sign-in answers later, so requests are awaited; others keep arriving meanwhile, such as a cancel.
   port.on("message", async ({ data }: { data: EngineRequest }) => {

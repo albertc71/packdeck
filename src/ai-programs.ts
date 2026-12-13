@@ -4,6 +4,8 @@
 // process both decide by this, so a route or request that starts a program must be counted here.
 export function startsProgram(name: string, input: unknown): boolean {
   if (name === "packdeck.routes" || name === "packdeck.draft.import") return true;
-  const agent = (input as { agent?: unknown } | null | undefined)?.agent;
-  return (name === "packdeck.send" || name === "packdeck.ask.send" || name === "packdeck.organize.send") && agent === "claude";
+  const { agent, route } = (input ?? {}) as { agent?: unknown; route?: unknown };
+  // A code route may choose Claude Code, which its Send's input does not name.
+  return (name === "packdeck.send" && (agent === "claude" || route !== undefined))
+    || ((name === "packdeck.ask.send" || name === "packdeck.organize.send") && agent === "claude");
 }

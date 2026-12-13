@@ -256,7 +256,7 @@ packdeck parts deny <part-id>
 packdeck restore
 ```
 
-For [local WebAssembly plugins](docs/plugins.md#local-code-plugins), only the Linux x64 desktop can approve and run code. The CLI can inspect, pause, resume or revoke it.
+For [local code plugins](docs/plugins.md#local-code-plugins), views, skill switches, AI routes and link source parsers written in WebAssembly, only the Linux x64 desktop can approve code. The CLI can inspect, pause, resume or revoke it, and can use an approved route or parser.
 
 Installed skills and status:
 
@@ -271,14 +271,16 @@ Drafts: importing, mixing and building with AI:
 
 ```text
 packdeck stage import <public-link-or-owner/repo> [--entry <name>]
+packdeck stage import <public-link> --source code:<name> [--destination <value>]
 packdeck stage folder <folder>
 packdeck stage mix --name <name> --profile <profile> [--profile <profile> ...]
 packdeck stage build --text <request> [--for <agent,agent>] [--kind skill|plugin]
 packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
-packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility]
+packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility] [--route code:<name>]
 packdeck send <draft-id> --agent codex|grok|claude --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
+packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value> [--text <request> | --fix | --review security|compatibility]
 packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
 packdeck confirm <draft-id>
@@ -604,6 +606,8 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | `packdeck account connect grok` | Signs in to xAI with a device code |
 | `packdeck account list` | Shows each connected account's email and expiry, never a token |
 | `packdeck account disconnect <id>` | Removes a connected account |
+
+A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import; each shows what it chose before anything is sent or fetched.
 
 [AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code program is run.
 
