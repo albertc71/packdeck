@@ -24,7 +24,8 @@ const DAILY_SET = { title: "Daily with tdd, no Grok Build Send", operations: [{ 
 function scratch(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
-  const env = { ...process.env, PACKDECK_HOME: path.join(root, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"), PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"), PACKDECK_GEMINI_SKILLS: path.join(root, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+  // HOME too, so no agent folder of the computer running the tests is scanned or written.
+  const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: path.join(root, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"), PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"), PACKDECK_GEMINI_SKILLS: path.join(root, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const home = env.PACKDECK_HOME;
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
   assert.equal(run("add", path.join(here, "fixtures", "matt")).status, 0);
