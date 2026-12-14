@@ -223,6 +223,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     emit(engine.cancelDraft(required(rest[0], "cancel needs a draft id")));
     return;
   }
+  if (command === "setting" && rest[0] === "pack-updates") {
+    if (rest.length !== 2 || (rest[1] !== "on" && rest[1] !== "off")) throw new PackdeckError("pack-updates needs on or off");
+    emit(engine.setPackUpdates(rest[1] === "on"));
+    return;
+  }
+  if (command === "update") {
+    if (rest.length !== 1) throw new PackdeckError("update needs one pack id");
+    emit(await engine.update(rest[0]));
+    return;
+  }
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
     emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
@@ -479,7 +489,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
