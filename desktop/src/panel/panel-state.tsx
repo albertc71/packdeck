@@ -262,7 +262,7 @@ function usePanelState() {
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
     } finally {
-      // What an interrupted plugin write's recovery left alone shows beside the answer of the action that ran it.
+      // Show plugin recovery notes and lock-release warnings beside the action's own notice.
       const said = window.packdeckNotes?.() ?? []
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       busy.current = false
