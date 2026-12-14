@@ -292,7 +292,7 @@ export function Settings() {
                 <NativeSelectOption value="your-word">Packdeck switch</NativeSelectOption>
                 <NativeSelectOption value="ask-infinitary">Ask Infinitary</NativeSelectOption>
               </NativeSelect>
-              <p className="w-full text-xs text-muted-foreground">Enable the badges in Plugins. Packdeck switch assumes Global instructions and skills is on. Ask Infinitary reads that setting through its local command, which needs Infinitary open and its command enabled.</p>
+              <p className="w-full text-xs text-muted-foreground">Enable the badges in Plugins. Packdeck switch assumes Global instructions and skills is on. Ask Infinitary needs Infinitary open and its local command enabled. Ask Infinitary cannot answer on Windows; use Packdeck switch there.</p>
               <p className="w-full text-xs text-muted-foreground">{CREW_LIMITS}</p>
             </div>
           </Card>
