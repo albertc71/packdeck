@@ -407,7 +407,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "restore") {
-    const notices = engine.restore();
+    const notices = engine.restore(true);
     emit({ restored: true });
     for (const line of notices) console.error(line);
     return;

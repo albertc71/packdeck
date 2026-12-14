@@ -7,12 +7,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
+import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
@@ -597,8 +598,8 @@ export function openEngine(options: EngineOptions) {
       }
       return null;
     },
-    notices: () => [
-      ...EFFECTS.slice(0, 3),
+    notices: (files) => [
+      ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
       ...stillActive(options.home, options.homes, loadApprovals(options.home)),
     ],
@@ -1568,9 +1569,9 @@ export function openEngine(options: EngineOptions) {
 
       if (quarantineOps.length > 0) {
         scanInstalled(options.homes, options.home);
-        const touched = new Set(quarantineOps.map((op) => op.skill.rootId));
+        const touched = new Set(appliedQuarantine.map((op) => op.entry.rootId));
         for (const spec of registry().specs) {
-          if (spec.manifest && spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id)) report.effects.push(`${spec.label}: ${spec.reload}`);
+          if (spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id) && !report.effects.includes(reloadLine(spec))) report.effects.push(reloadLine(spec));
         }
       }
       if (crew.state === "on") {
@@ -1974,19 +1975,21 @@ export function openEngine(options: EngineOptions) {
       lockWarningPending = false;
       return notes;
     },
-    restore(): string[] {
+    restore(includeReloads = false): string[] {
+      const reloads: string[] = [];
+      const switchedAgents = new Set<string>();
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = restoreSwitches(options.home);
+      const switched = restoreSwitches(options.home, switchedAgents);
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
           const { homes, all } = registry(base.homes);
           current = { ...options, homes, allowRoots: [...base.allowRoots, ...all.filter((root) => root.manifest).map((root) => root.path)] };
         }
-        return current;
+        return { ...current, restoreReloads: reloads };
       }), switched);
       const { profiles, version } = cleaned;
       const notices = [...switched, ...cleaned.notices];
@@ -2008,7 +2011,13 @@ export function openEngine(options: EngineOptions) {
           if (now !== version) throw partial("its profiles changed while Restore ran");
         });
         saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
-        failed = restoreAllQuarantined(options.home, current.allowRoots).failed;
+        const result = restoreAllQuarantined(options.home, current.allowRoots);
+        failed = result.failed;
+        if (includeReloads && (result.restored.length || switchedAgents.size)) {
+          for (const spec of registry(current.homes).specs) {
+            if ((spec.manifest && switchedAgents.has(spec.display)) || result.restored.some(({ rootId }) => spec.reads.includes(rootId))) reloads.push(reloadLine(spec));
+          }
+        }
       } catch (error) {
         if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
         throw error;
@@ -2016,7 +2025,7 @@ export function openEngine(options: EngineOptions) {
       if (failed.length > 0) {
         throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
       }
-      return notices;
+      return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
     },
   };
   return {
@@ -2045,13 +2054,13 @@ export function openEngine(options: EngineOptions) {
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
-    restore: () => {
+    restore: (includeReloads = false) => {
       let trouble: string | null = null;
       let stopping = "";
       let withdrawal = "";
       let notices: string[];
       try {
-        notices = locked(() => engine.restore(), (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
+        notices = locked(() => engine.restore(includeReloads), (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
           try { stopping = withdrawViews(options.home); }
           catch (error) { withdrawal = (error as Error).message; }
         });
@@ -2229,7 +2238,7 @@ function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOp
     return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network, worker)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = () => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network, worker))).restore();
+  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network, worker))).restore(includeReloads);
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();

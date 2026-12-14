@@ -2,7 +2,6 @@ import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
-import { EFFECTS } from "./apply.ts";
 import { AskRequestChanged } from "./conversation.ts";
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
@@ -317,7 +316,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath, studioKey),
-    "packdeck.restore": () => ({ restored: true, effects: [...EFFECTS, ...engine.restore()] }),
+    "packdeck.restore": () => ({ restored: true, effects: engine.restore(true) }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
     "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => {

@@ -256,7 +256,7 @@ function usePanelState() {
       const value = await action()
       const result = report(value, state.data?.agents)
       done.notice = result.notice
-      if (result.reload.length) done.reload = result.reload
+      done.reload = result.reload
       done.data = await request("packdeck.snapshot")
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {

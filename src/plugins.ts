@@ -7,7 +7,7 @@ import { credentialIn } from "./draft-requests.ts";
 import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
-import { HARNESSES } from "./harnesses.ts";
+import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
@@ -775,7 +775,7 @@ export interface Host {
   // made since the set, or null.
   undoTrouble(removed: string[], restored: ReadonlyMap<string, string>, profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
-  notices(): string[];
+  notices(files: string[]): string[];
 }
 
 export interface HistoryEntry {
@@ -784,6 +784,7 @@ export interface HistoryEntry {
   title?: string;
   summary: string[];
   targets: Saved[];
+  marketplaceReaders?: string[];
   note?: string;
   touchesSettings: boolean;
 }
@@ -961,7 +962,12 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     const text = serializePlugins(records, loaded.extra);
     // A set that changes no plugin record leaves plugins.json as it was, so a file Packdeck never wrote stays absent.
     if (text !== (loaded.text ?? serializePlugins(loaded.plugins, loaded.extra))) atomicWrite(pluginsPath, text);
+    // A member edit can change a live marketplace plugin without touching its readers' settings files.
+    const marketplaceReaders = HARNESSES.filter((spec) =>
+      (spec.profile === "claude-marketplace" || spec.profile === "codex-marketplace") &&
+      reports.some((report) => report.effects.includes(reloadLine(spec)))).map(({ id }) => id);
     const entry: HistoryEntry = {
+      ...(marketplaceReaders.length ? { marketplaceReaders } : {}),
       id,
       at: now.toISOString(),
       ...(set.title ? { title: set.title } : {}),
@@ -1235,6 +1241,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const earlier = readText(path.join(folder, "history.json"));
   const ownership = host.undoOwnership(new Set(entry.targets.filter(changed).map(({ path: file }) => path.resolve(file))));
   const effects: string[] = [];
+  const restoredFiles: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
     const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
@@ -1353,6 +1360,16 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       }
       return staged;
     });
+    if (entry.touchesSettings) {
+      for (const item of entry.targets.filter(changed)) {
+        if (item.agentSettings && pluginExpectedDigest(item.path) === item.after) continue;
+        restoredFiles.push(item.path);
+        if (item.grokCopy) effects.push(reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!));
+        if (item.consent && Array.isArray(entry.marketplaceReaders)) {
+          for (const spec of HARNESSES) if (entry.marketplaceReaders.includes(spec.id)) effects.push(reloadLine(spec));
+        }
+      }
+    }
     const guardHistory = () => {
       if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while Undo was running");
     };
@@ -1381,7 +1398,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // A History with no set left is the state before the first set, which had no copies folder.
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
-  return { id: entry.id, steps: entry.summary, effects: [...effects, ...(entry.touchesSettings ? host.notices() : [])], commands: [] };
+  if (entry.touchesSettings) effects.push(...host.notices(restoredFiles));
+  return { id: entry.id, steps: entry.summary, effects: [...new Set(effects)], commands: [] };
 }
 
 export function describeHistory(home: string): { keep: number; sets: Array<Pick<HistoryEntry, "id" | "at" | "title" | "summary" | "note" | "touchesSettings">> } {
