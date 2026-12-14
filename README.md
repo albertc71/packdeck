@@ -358,7 +358,7 @@ Packdeck shows reload or new-session steps only for affected agents when you:
 - set `single-skill-switch`;
 - restore settings or undo a change in History.
 
-The desktop panel replaces the steps when a change reports its effects, clearing them if none require a reload. Refresh and Scan leave the steps in place.
+The desktop panel keeps one step per affected agent until you dismiss the notice. Later changes add newly affected agents. Refresh, Scan and changes that need no reload leave pending steps in place.
 
 ### Adding packs
 
