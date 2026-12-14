@@ -163,7 +163,7 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
 | Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves non-system, unlinked-target skill folders and links into `~/.packdeck/disabled`, with a manifest |
 
-Enable Infinitary crew badges in Plugins, then choose a source in Settings → Agents. **Packdeck switch** assumes Infinitary's switch is on without running Infinitary. **Ask Infinitary** reads that one setting using the local `infinitary-axi` command. If it cannot answer, the badge shows that the switch is unknown. The crew ignores individual agents' skill settings. Another copy can take over after a folder moves; start a new Infinitary task to pick up a change. Project skills and organization policy can override this home view.
+Enable Infinitary crew badges in Plugins, then choose a source in Settings → Agents. **Packdeck switch** assumes Infinitary's switch is on without running Infinitary. **Ask Infinitary** reads that one setting using the local `infinitary-axi` command. If it cannot answer, the badge shows that the switch is unknown. Ask Infinitary cannot answer on Windows; use **Packdeck switch** there. The crew ignores individual agents' skill settings. Another copy can take over after a folder moves; start a new Infinitary task to pick up a change. Project skills and organization policy can override this home view.
 
 When Packdeck edits a settings file, it:
 
