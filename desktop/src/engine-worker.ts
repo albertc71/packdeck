@@ -38,7 +38,7 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
     if (!Object.hasOwn(engine.handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
     return engine.handlers[name](input);
   }
-  // Recovery's notes ride beside the answer of the request that ran it; they are never part of its data.
+  // Plugin recovery notes and lock-release warnings travel beside the answer, never in its data.
   handle.notes = async (name: string): Promise<string[]> =>
     name === "packdeck.recoveryNotes" || "error" in engine ? [] : ((await engine.handlers["packdeck.recoveryNotes"]?.(undefined)) as string[] | undefined) ?? [];
   return handle;
