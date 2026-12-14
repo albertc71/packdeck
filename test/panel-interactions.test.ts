@@ -173,11 +173,21 @@ test('profile and pack summaries count skills and whole packs in the singular an
 
 // The approved panel tells people which agents to reload after a restore: one chip per agent Packdeck switches.
 test('restore shows the reload guidance', async t => {
-  const { doc, button, nav, tick } = await setup(t);
+  const { requests, doc, button, nav, tick } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
   nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
-  assert.deepEqual(chips, EFFECTS);
+  assert.deepEqual(chips, [...EFFECTS, GROK_EFFECT]);
   button('Dismiss reload notice').click();
+  assert.ok(!doc.querySelector('#messages .info'), 'dismissed reload notice');
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  assert.ok(doc.querySelector('#messages .info'));
+  // An empty restore must clear the previous change's steps even without a dismissal.
+  button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  assert.ok(!doc.querySelector('[title*="/reload-plugins"]'));
   assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
 });
 

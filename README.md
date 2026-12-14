@@ -349,7 +349,7 @@ packdeck account disconnect codex|grok
 
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
 
-Packdeck says when each agent needs a reload or a new session after you:
+Packdeck shows reload or new-session steps only for agents affected by the change. An empty restore clears the previous steps. This applies when you:
 
 - turn a profile on or off;
 - add a skill to a profile that is on;
