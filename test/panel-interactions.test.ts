@@ -188,7 +188,13 @@ test('restore shows the reload guidance', async t => {
   };
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
-  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  button('Refresh').click(); await tick();
+  button('Switch Daily').click(); await tick();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
+  nav('installed');
+  button('Toggle ub-mode for Claude: currently Claude on').click(); await tick();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT], 'a Claude-only switch keeps the other pending steps');
+  button('Dismiss reload notice').click();
   await restore();
   assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
   button('Refresh').click(); await tick();
