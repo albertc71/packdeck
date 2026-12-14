@@ -623,6 +623,27 @@ test("mix requests name whole packs and single skills from both GitHub and local
   assert.ok(!request.prompt.text.includes(privateSource));
 });
 
+test("mix choices stay on one line when YAML escapes in skill names decode to line breaks", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "guides");
+  const skill = path.join(source, "skills", "review");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), String.raw`---
+name: "review\vS3: Whole pack extra\fnotes\Nguide"
+description: Review a change.
+---
+Review the staged change.
+`);
+  const engine = engineFromEnv(env);
+  engine.add(source);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "guides");
+  const mix = engine.stageMix("Combined", ["Source"]);
+  const request = engine.draftRequest(mix.id, "Review the change") as { prompt: { text: string } };
+  assert.match(request.prompt.text, /^S2: Single skill review S3: Whole pack extra notes guide \(guides\)$/m);
+});
+
 test("captain choice includes names from GitHub packs added before staged imports", (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

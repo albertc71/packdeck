@@ -1036,8 +1036,8 @@ export function openEngine(options: EngineOptions) {
         if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
         const { packId, skillName } = choice.member;
         const label = skillName ? `Single skill ${skillName} (${packId})` : `Whole pack ${packId}`;
-        // A folder name can contain line breaks, but the mix prompt reserves one line per code.
-        return { code: choice.code, label: label.replace(/[\r\n\u2028\u2029]/g, " ") };
+        // Folder and skill names can contain line breaks, but the mix prompt reserves one line per code.
+        return { code: choice.code, label: label.replace(/[\p{Cc}\u2028\u2029]/gu, " ") };
       });
       // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
       const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
