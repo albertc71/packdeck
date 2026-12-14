@@ -1969,7 +1969,7 @@ export function openEngine(options: EngineOptions) {
       })),
       close: (input: { id: string }) => closeStaged(options.home, input),
     },
-    // The CLI and desktop drain these beside the result, even for records such as a pack that have no effects list.
+    // The CLI and desktop drain plugin recovery notes and lock-release warnings even for results without an effects list.
     recoveryNotices(): string[] {
       const notes = takeRecoveryNotes(options.home).map(recoveryLine);
       if (lockWarningPending) notes.push(LOCK_WARNING);
