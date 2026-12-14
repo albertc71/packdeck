@@ -180,6 +180,8 @@ test('restore shows the reload guidance', async t => {
   nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
   assert.deepEqual(chips, [...EFFECTS, GROK_EFFECT]);
+  button('Refresh').click(); await tick();
+  assert.equal(doc.querySelectorAll('#messages .info .chip').length, chips.length, 'rescanning does not reload any agent');
   button('Dismiss reload notice').click();
   assert.ok(!doc.querySelector('#messages .info'), 'dismissed reload notice');
   requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });

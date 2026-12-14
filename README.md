@@ -349,13 +349,16 @@ packdeck account disconnect codex|grok
 
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
 
-Packdeck shows reload or new-session steps only for agents affected by the change. An empty restore clears the previous steps. This applies when you:
+Packdeck shows reload or new-session steps only for affected agents when you:
 
 - turn a profile on or off;
 - add a skill to a profile that is on;
 - remove a profile member;
 - switch a skill;
-- set `single-skill-switch`.
+- set `single-skill-switch`;
+- restore settings or undo a change in History.
+
+The desktop panel replaces the steps when a change reports its effects, clearing them if none require a reload. Refresh and Scan leave the steps in place.
 
 ### Adding packs
 
