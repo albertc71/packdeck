@@ -440,7 +440,8 @@ export function openEngine(options: EngineOptions) {
     check();
     return { started: effect() };
   }, (result) => result)).started;
-  const takeLock = lockedFor(options.home);
+  let lockWarningPending = false;
+  const takeLock = lockedFor(options.home, () => { lockWarningPending = true; });
   const locked = <T>(run: () => T, onTrouble?: (error: unknown) => void, beforeRecovery?: () => void) => takeLock(() => {
     refreshAgents();
     return run();
@@ -1968,8 +1969,13 @@ export function openEngine(options: EngineOptions) {
       })),
       close: (input: { id: string }) => closeStaged(options.home, input),
     },
-    // What a finished plugin recovery left alone and no result carried; the command that ran it reports these.
-    recoveryNotices: (): string[] => takeRecoveryNotes(options.home).map(recoveryLine),
+    // The CLI and desktop drain these beside the result, even for records such as a pack that have no effects list.
+    recoveryNotices(): string[] {
+      const notes = takeRecoveryNotes(options.home).map(recoveryLine);
+      if (lockWarningPending) notes.push(LOCK_WARNING);
+      lockWarningPending = false;
+      return notes;
+    },
     restore(): string[] {
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
@@ -2104,11 +2110,14 @@ function record(write: () => unknown): void {
 // A kept location is a fact of its own, true whether or not the recovery that made it went on to finish.
 const kept = (note: string) => note.startsWith("Packdeck kept ");
 const recoveryLine = (note: string) => (kept(note) ? note : `Packdeck finished an interrupted plugin write. ${note}`);
-function lockedFor(home: string) {
+function lockedFor(home: string, warnOnRelease: () => void) {
   return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T => {
     let result: T;
     try {
-      result = withWriteLock(home, run, undefined, onRecoveryTrouble, beforeRecovery);
+      result = withWriteLock(home, run, (finished) => {
+        warnOnRelease();
+        return finished;
+      }, onRecoveryTrouble, beforeRecovery);
     } catch (error) {
       const said = takeRecoveryNotes(home);
       if (said.length > 0 && error instanceof Error) error.message = `${error.message}. ${said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`)).join(". ")}`;
