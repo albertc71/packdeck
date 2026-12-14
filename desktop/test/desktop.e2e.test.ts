@@ -1667,6 +1667,129 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   await quit(t, app2);
 });
 
+
+// PACK-312: enable display without writing agent settings, then distinguish a settings switch from a folder move.
+journey("Infinitary crew badges show the winning copy and stay read-only", { timeout: 150_000 + 7 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-crew-");
+  const env = scratch(root);
+  env.PACKDECK_AGENTS_SKILLS = path.join(root, ".agents", "skills");
+  env.PACKDECK_CLAUDE_HOME = path.join(root, ".claude");
+  env.PACKDECK_CLAUDE_SKILLS = path.join(env.PACKDECK_CLAUDE_HOME, "skills");
+  const file = path.join(env.PACKDECK_CLAUDE_HOME, "settings.json");
+  const initialSettings = '{"skillOverrides":{},"enabledPlugins":{}}\n';
+  fs.mkdirSync(env.PACKDECK_CLAUDE_HOME, { recursive: true });
+  fs.writeFileSync(file, initialSettings);
+  for (const [from, parent, name] of [
+    [path.join(fixtures, "ub", "skills", "ub-mode"), env.PACKDECK_AGENTS_SKILLS, "ub-mode"],
+    [path.join(fixtures, "ub", "skills", "ub-mode"), env.PACKDECK_CLAUDE_SKILLS, "ub-mode"],
+    [path.join(fixtures, "matt", "skills", "tdd"), env.PACKDECK_AGENTS_SKILLS, "tdd"],
+  ]) fs.cpSync(from, path.join(parent, name), { recursive: true });
+
+  const reply = path.join(root, "crew-reply.txt");
+  const calls = path.join(root, "crew-calls.txt");
+  const channel = "inf:settings:personal-resources:get";
+  if (!windows) fs.writeFileSync(path.join(programFolder(root), "infinitary-axi"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(calls)}\nexec /bin/cat ${shellQuote(reply)}\n`, { mode: 0o755 });
+  fs.writeFileSync(reply, JSON.stringify({ channel, value: true }));
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+  const badge = page.getByTestId("crew-badge");
+  const crewPlugin = page.locator('[data-plugin="agent:infinitary-crew"]');
+  const setBadge = async (on: boolean) => {
+    await tab(page, "Plugins");
+    const toggle = crewPlugin.getByRole("switch");
+    await toggle.waitFor();
+    await toggle.click();
+    const apply = page.getByTestId("change-card").getByRole("button", { name: "Apply", exact: true });
+    await apply.and(page.locator(":not([disabled])")).click();
+    await idle(page);
+    await crewPlugin.getByRole("switch", { name: `Infinitary crew ${on ? "on" : "off"}`, exact: true }).waitFor();
+    assert.equal(await toggle.getAttribute("aria-checked"), String(on));
+  };
+  await tab(page, "Installed");
+  await page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]').waitFor();
+  assert.equal(await badge.count(), 0);
+  await setBadge(true);
+  assert.equal(fs.readFileSync(file, "utf8"), initialSettings, "the badge switch writes only Packdeck's record");
+  await crewPlugin.scrollIntoViewIfNeeded();
+  await shot(page, "crew-plugins-on");
+  await tab(page, "Installed");
+  const copy = (place: string, name = "ub-mode") => page.locator(`[data-skill-key="installed:${place}:${name}"]`);
+  const claude = copy("claude");
+  await claude.getByTestId("crew-badge").waitFor();
+  assert.equal(await claude.getByTestId("crew-badge").innerText(), "Infinitary crew: reads the copy in ~/.agents/skills");
+  assert.equal(await copy("agents").getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
+  assert.equal(await claude.getByRole("button", { name: /Infinitary crew/ }).count(), 0, "there is no crew skill switch");
+  const move = (item: Locator) => item.getByRole("button", { name: /Kimi.*Moves shared folder/ });
+  assert.match((await move(copy("agents", "tdd")).getAttribute("title"))!, /also turns off .*Infinitary crew/);
+  assert.doesNotMatch((await move(copy("agents")).getAttribute("title"))!, /Infinitary crew/);
+  await claude.getByRole("button", { name: /Toggle ub-mode for Claude/ }).click();
+  await claude.getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
+  await page.locator("#messages").getByText("Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: false }).waitFor();
+  await page.locator("#messages").getByText("Infinitary crew: start a new task", { exact: false }).waitFor();
+  await shot(page, "crew-card-warning");
+  await page.getByRole("button", { name: "Compact List" }).click();
+  await claude.getByTestId("crew-badge").waitFor();
+  assert.equal(await claude.evaluate((node) => [...node.querySelectorAll(".overflow-auto")].every((cell) => cell.scrollHeight <= cell.clientHeight)), true, "the compact row fits the crew chip and warning");
+  await shot(page, "crew-compact-warning");
+  await move(copy("agents")).click();
+  await claude.getByText("Infinitary crew: reads this copy", { exact: true }).waitFor();
+  await page.locator("#messages").getByText("Infinitary's crew now reads the copy of ub-mode in ~/.claude/skills.", { exact: false }).waitFor();
+  await shot(page, "crew-folder-fallback");
+
+  const cli = (...args: string[]) => execFileSync(process.execPath, [path.resolve(desktop, "../src/cli.ts"), ...args], { env, encoding: "utf8" });
+  cli("add", path.join(root, "matt"));
+  cli("profile", "create", "Daily");
+  cli("profile", "add", "Daily", "--pack", "matt");
+  cli("on", "Daily");
+  const registry = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "installed_plugins.json");
+  fs.mkdirSync(path.dirname(registry), { recursive: true });
+  fs.writeFileSync(registry, JSON.stringify({ version: 2, plugins: {
+    "pd-daily@packdeck": [{ scope: "user", installPath: path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily") }],
+  } }));
+  await click(page, "Refresh");
+  await tab(page, "Installed");
+  const search = page.getByRole("searchbox", { name: "Search skills" });
+  await search.fill("grill-with-docs");
+  const library = page.locator('[data-skill-key^="matt:"]').filter({ hasText: "grill-with-docs" });
+  await library.getByText("Infinitary crew: reads it through Daily", { exact: true }).waitFor();
+  await shot(page, "crew-profile-copy");
+  await search.clear();
+
+  await tab(page, "Settings");
+  const source = page.getByLabel("Infinitary crew source");
+  const row = page.getByRole("row", { name: "Infinitary crew" });
+  await source.scrollIntoViewIfNeeded();
+  assert.match(await row.innerText(), /Shows only\s+Start a new task/);
+  assert.equal(await source.inputValue(), "your-word");
+  assert.equal(fs.existsSync(calls), false, "Packdeck switch never calls Infinitary");
+  await source.selectOption("ask-infinitary");
+  await idle(page);
+  assert.equal(await source.inputValue(), "ask-infinitary");
+  await source.scrollIntoViewIfNeeded();
+  await shot(page, "crew-settings-source");
+  if (!windows) {
+    assert.match(await row.innerText(), /Badges on/);
+    assert.ok(fs.readFileSync(calls, "utf8").trim().split("\n").every((line) => line === `api ${channel} --json`));
+  }
+  fs.writeFileSync(reply, "error: Infinitary not open\ncode: NO_CHANNEL\n");
+  await click(page, "Refresh");
+  await row.getByText("Infinitary's switch unknown").waitFor();
+  await tab(page, "Installed");
+  await claude.getByText("Infinitary crew: switch unknown").waitFor();
+  assert.equal(await claude.getByText(/still reads/).count(), 0);
+  await shot(page, "crew-unknown");
+  await setBadge(false);
+  const before = fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : null;
+  await tab(page, "Installed");
+  await click(page, "Refresh");
+  assert.equal(await badge.count(), 0);
+  assert.equal(fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : null, before, "disabled badges never ask Infinitary");
+  t.diagnostic("Both source choices and read-only badges worked; moving the winning folder handed the name to the second copy.");
+  await quit(t, app);
+});
+
 // approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
 journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-rows-");

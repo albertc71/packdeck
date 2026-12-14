@@ -430,10 +430,11 @@ function usePanelState() {
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
   const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
+  const crew = state.data?.crew
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels)
-  }, [packs, installed, enabled, tags, labels])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew)
+  }, [packs, installed, enabled, tags, labels, crew])
   const clashes = state.data?.clashes ?? []
 
   const actions = {

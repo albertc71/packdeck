@@ -706,9 +706,20 @@ function AgentBadges({ item, latestActions, labels }: SkillProps) {
           </Button>
         )
       })}
+      {item.crew ? (
+        <Badge variant="secondary" data-testid="crew-badge" title={item.crew.detail} className="max-w-full gap-1 whitespace-normal px-1 text-[11px] font-normal text-muted-foreground">
+          <LockIcon className="size-3 shrink-0" />
+          <span className="[overflow-wrap:anywhere]">{item.crew.text}</span>
+        </Badge>
+      ) : null}
       {item.states.some(movesSharedFolder) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}
+        </span>
+      ) : null}
+      {item.crew?.warning ? (
+        <span className="flex w-full items-start gap-1 text-[11px] leading-4 text-warning-foreground">
+          <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" /><span className="[overflow-wrap:anywhere]">{item.crew.warning}</span>
         </span>
       ) : null}
     </div>

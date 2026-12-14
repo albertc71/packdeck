@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
@@ -52,6 +53,7 @@ export type Snapshot = {
   agents?: AgentIdentity[]
   packs: Pack[]
   installed?: InstalledSkill[]
+  crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   tags?: Record<string, string[]>
@@ -301,6 +303,7 @@ export type CatalogSkill = {
   // Agents a switch asked to turn this skill off for that kept it on.
   kept: HarnessId[]
   installed?: InstalledSkill
+  crew?: CrewBadge
   pack: Pack
   skill: Skill
 }
@@ -355,6 +358,7 @@ export function buildCatalogSkills(
   enabled: SwitchIndex,
   tagsMap: Record<string, string[]>,
   labels: Record<string, string> = HARNESS_LABELS,
+  crew: Snapshot["crew"] = undefined,
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
@@ -362,10 +366,11 @@ export function buildCatalogSkills(
     // The row reads its own fields (including states), the installed path and the AI badge.
     // Including pack.skills here would serialize all siblings for every copy.
     const { pack, skill, installed, ...fields } = item
-    const signature = JSON.stringify([fields, pack.builtWithAi, installed?.relativePath, Boolean(installed), skill.studioKey, item.states.map((state) => labels[state.harness])])
+    const badge = crew?.badges[item.key]
+    const signature = JSON.stringify([fields, badge, pack.builtWithAi, installed?.relativePath, Boolean(installed), skill.studioKey, item.states.map((state) => labels[state.harness])])
     const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
       .join(" ").toLowerCase()
-    out.push({ ...item, signature, searchText })
+    out.push({ ...item, crew: badge, signature, searchText })
   }
 
   for (const item of installed) {
