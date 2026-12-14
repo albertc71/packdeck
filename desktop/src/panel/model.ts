@@ -119,7 +119,7 @@ export const request = (name: string, input?: unknown) => window.packdeckRequest
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 
 // Match the complete hint: warnings that also start with an agent name need room to wrap.
-export function report(result: any, agents: AgentIdentity[] = HARNESSES): { reload: Reload[]; notice: string } {
+export function report(result: any, agents: AgentIdentity[] = HARNESSES): { reload: Reload[]; notice: string; hasEffects: boolean } {
   const value = result?.report ?? result
   const reload: Reload[] = [], lines: string[] = []
   for (const effect of (value?.effects ?? []) as string[]) {
@@ -130,7 +130,7 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
     if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
   }
-  return { reload, notice: lines.join("\n") }
+  return { reload, notice: lines.join("\n"), hasEffects: Array.isArray(value?.effects) }
 }
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
