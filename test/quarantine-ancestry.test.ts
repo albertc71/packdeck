@@ -107,3 +107,70 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
     });
   }
 }
+
+// VISION: when a partial switch cannot be undone, its error names each copy still holding the change.
+for (const failure of ["bulk undo", "link undo", "manifest save", "copy cleanup", "source removal"]) {
+  test(`partial switch names the retained change after failed ${failure}`, (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-undo-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const homes = defaultHomes(base);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+    const team = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "team");
+    const source = path.join(team, "triage");
+    const target = path.join(base, "reports");
+    const manifest = path.join(homes.packdeck, "disabled", "manifest.json");
+    const held = path.join(homes.packdeck, "disabled", "cursor", "team", "triage");
+    const moved = path.join(base, "previous");
+    const bulk = failure.endsWith("undo");
+    const copy = failure === "copy cleanup" || failure === "source removal";
+    const linked = failure === "link undo";
+    if (bulk) skill(path.join(team, "release"), "release", "release");
+    if (linked) {
+      skill(target, "triage", "support");
+      fs.symlinkSync(target, source, linkType);
+    } else skill(source, "triage", "support");
+    const first = Object.assign(new Error(failure === "source removal" ? "removal denied" : "manifest write failed"), { code: "EPERM" });
+    const { renameSync: rename, unlinkSync: unlink, rmSync: remove } = fs;
+    function replace(parent: string) {
+      rename(parent, moved);
+      skill(path.join(parent, "triage"), "triage", "sales");
+    }
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (copy && from === source) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
+      if (to === manifest && !bulk && failure !== "source removal") {
+        replace(copy ? path.dirname(held) : team);
+        throw first;
+      }
+      rename(from, to);
+      if (to === manifest && failure === "bulk undo") replace(team);
+    });
+    t.mock.method(fs, "unlinkSync", (file: string) => {
+      unlink(file);
+      if (linked && file === source) replace(team);
+    });
+    t.mock.method(fs, "rmSync", (file: string, opts: fs.RmOptions) => {
+      if (failure === "source removal" && file === source) {
+        replace(team);
+        throw first;
+      }
+      remove(file, opts);
+    });
+    const item = { packId: "installed:cursor", relativePath: "team/triage", harness: "cursor" };
+    const toggle = () => bulk ? engine.toggleInstalledMany({ items: [item, { ...item, relativePath: "team/release" }], enabled: false })
+      : engine.toggleInstalledSkill({ ...item, enabled: false });
+    assert.throws(toggle, (error: Error) => {
+      assert.ok(error.message.includes(linked ? target : held), error.message);
+      if (bulk) {
+        assert.match(error.message, /triage.*stays switched off/);
+        assert.ok(error.cause instanceof Error && error.cause.message.includes("release"));
+      } else {
+        assert.equal(error.cause, first);
+        assert.ok(error.message.includes(first.message));
+      }
+      return true;
+    });
+    assert.equal(read(linked ? target : failure === "copy cleanup" ? path.join(moved, "triage") : held), text("triage", "support"));
+    assert.equal(read(failure === "copy cleanup" ? held : source), text("triage", "sales"));
+    assert.deepEqual(loadQuarantine(homes.packdeck).map((entry) => entry.name), bulk || failure === "source removal" ? ["triage"] : []);
+  });
+}
