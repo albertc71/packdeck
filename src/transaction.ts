@@ -175,16 +175,19 @@ export async function withWriteLockYielding<T>(home: string, operation: () => Pr
   }
 }
 
-function preparedWrite(file: string, contents: string | Buffer) {
+function preparedWrite(file: string, contents: string | Buffer, checkFolder?: () => void) {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   const refuse = (error: unknown): never => {
     try {
+      // After a folder swap even the temporary name may now belong to someone else.
+      checkFolder?.();
       fs.rmSync(temporary, { force: true });
     } catch (cleanup) {
       if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
     }
     throw error;
   };
+  checkFolder?.();
   try {
     const checked = pluginWriteActive();
     if (checked) checkWriteRoute(file);
@@ -196,10 +199,14 @@ function preparedWrite(file: string, contents: string | Buffer) {
   return { temporary, publish: () => replacePluginPath(file, temporary), refuse };
 }
 
-// Confirm after preparing the new contents; a refusal leaves the published file as it was.
-export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void): void {
-  const write = preparedWrite(file, contents);
-  try { confirm?.(); write.publish(); } catch (error) { write.refuse(error); }
+// Confirm runs once after preparation. A folder check also guards creation and cleanup of the temporary file.
+export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void, checkFolder?: () => void): void {
+  const write = preparedWrite(file, contents, checkFolder);
+  try {
+    confirm?.();
+    checkFolder?.();
+    write.publish();
+  } catch (error) { write.refuse(error); }
 }
 
 export async function atomicWriteYielding(file: string, contents: string, confirm: () => void, settle?: () => Promise<void>): Promise<void> {
