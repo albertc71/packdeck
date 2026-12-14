@@ -588,7 +588,7 @@ test("compatibility counts no config from a skill left out", (t) => {
   for (const fit of validated.checks!.compatibility!.agents) assert.equal(fit.parts.some((row) => row.part === "mcpServers"), false, fit.agent);
 });
 
-test("captain choice shows GitHub pack and skill names in mix requests while keeping folder aliases", async (t) => {
+test("mix requests name whole packs and single skills from both GitHub and local folders", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = localGithubFixture(dir);
@@ -605,16 +605,22 @@ test("captain choice shows GitHub pack and skill names in mix requests while kee
   engine.addToProfile("Sources", "example/skills");
   engine.addToProfile("Sources", "private-pack");
   const mix = engine.stageMix("Combined", ["Sources"]);
-  const request = engine.draftRequest(mix.id, "Choose a useful skill");
-  const labels = new Map(request.choices.map((choice) => [choice.code, choice.label]));
-  for (const choice of mix.choices) {
-    if (choice.member.packId === "example/skills") {
-      assert.match(labels.get(choice.code)!, choice.member.skillName ? /grill-with-docs/ : /example\/skills/);
-    } else {
-      assert.equal(labels.get(choice.code), `${choice.member.skillName ? "Single skill" : "Whole pack"} ${choice.code}`);
-    }
+  const request = engine.draftRequest(mix.id, "Choose a useful skill") as {
+    choices: { code: string; label: string }[];
+    prompt: { text: string };
+  };
+  const expected = [
+    "Whole pack example/skills",
+    "Single skill grill-with-docs (example/skills)",
+    "Whole pack private-pack",
+    "Single skill tdd (private-pack)",
+  ];
+  assert.deepEqual(request.choices.map(({ label }) => label), expected);
+  const lines = request.prompt.text.split("\n");
+  for (const [index, label] of expected.entries()) {
+    assert.ok(lines.includes(`${mix.choices[index].code}: ${label}`), label);
   }
-  assert.doesNotMatch(JSON.stringify(request), /private-pack|tdd/);
+  assert.ok(!request.prompt.text.includes(privateSource));
 });
 
 test("captain choice includes names from GitHub packs added before staged imports", (t) => {
@@ -966,7 +972,8 @@ test("approved mix keeps its source and saves one new off profile after review",
   const preview = JSON.parse(staged.stdout);
   const request = run(env, "request", preview.id, "--text", "Keep the whole pack");
   assert.equal(request.status, 0, request.stderr);
-  assert.doesNotMatch(request.stdout, /matt|Source|SKILL\.md|profiles\.json/);
+  assert.match(request.stdout, /Whole pack matt/);
+  assert.doesNotMatch(request.stdout, /Source|SKILL\.md|profiles\.json/);
   const draft = path.join(dir, "draft.json");
   fs.writeFileSync(draft, JSON.stringify({ selection: [preview.choices[0].code] }));
   const validated = run(env, "validate", preview.id, "--draft", draft);

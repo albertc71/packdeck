@@ -248,7 +248,7 @@ test("built-in prompts are versioned, readable and recorded on each draft", asyn
   const request = engine.draftRequest(mix.id, "Only testing skills") as { prompt?: { id: string; version: number; text: string } };
   assert.equal(request.prompt!.id, "mix");
   assert.match(request.prompt!.text, /Only testing skills/);
-  assert.match(request.prompt!.text, /S1: Whole pack S1/);
+  assert.match(request.prompt!.text, /S1: Whole pack matt/);
 });
 
 test("a mix that chooses a library skill with a blocker cannot be saved until it is left out", async (t) => {
