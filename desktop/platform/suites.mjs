@@ -33,10 +33,9 @@ function category(name, reason, suite, exe) {
   }
   if (!win && /^(only Windows|folder owners apart|the job launcher runs only on Windows|jobs exist only on Windows|Git's read-only object)/.test(reason)) return 'windows';
   if (win && /^(Windows (has no|reads no|finds only)|a Windows console|the watcher runs only|the (slow git|stuck git|login shell)|POSIX stand-in|needs macOS or Linux|needs script\(1\))/.test(reason)) return 'posix';
-  throw Error('unexpected skip');
 }
 
-export function report(text, suite, exe) {
+export function report(text, suite, exe, unexpectedSkip) {
   const count = field => {
     const rows = [...text.matchAll(new RegExp(`^[#ℹ] ${field} (\\d+)\\s*$`, 'gm'))];
     assert.equal(rows.length, 1, field);
@@ -51,6 +50,10 @@ export function report(text, suite, exe) {
     const match = line.match(/^\s*ok \d+ - (.+?) # SKIP(?: (.*))?$/);
     if (!match) continue;
     const kind = category(match[1], match[2] || '', suite, exe);
+    if (!kind) {
+      unexpectedSkip?.(match[1]);
+      throw Error('unexpected skip');
+    }
     reasons[kind] = (reasons[kind] || 0) + 1;
   }
   assert.equal(Object.values(reasons).reduce((a, b) => a + b, 0), skipped);
