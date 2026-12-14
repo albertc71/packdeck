@@ -30,6 +30,7 @@ import {
   checkImportSlot,
   checkPackSlot,
   packStorage,
+  removeCopy,
   retireInventory,
   assertUniqueNames,
   ensureHome,
@@ -48,7 +49,6 @@ import {
   saveTags,
   saveTagsYielding,
   profileSkills,
-  removeTree,
   saveProfiles,
   saveSwitches,
   scanInstalled,
@@ -72,7 +72,7 @@ import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptio
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onWithdrawnRecovery, pluginWriteActive, releasePluginRecovery, replacePluginPath, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onWithdrawnRecovery, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
@@ -1297,8 +1297,7 @@ export function openEngine(options: EngineOptions) {
       const approvals = standing.filter((approval) => approval.packId !== packId);
       if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
       if (inventory) retireInventory(options.home, packId);
-      else if (pluginWriteActive()) replacePluginPath(target);
-      else removeTree(target);
+      else removeCopy(options.home, packId);
       return stillActive(options.home, options.homes, approvals);
     },
     on(name: string): ApplyReport {
