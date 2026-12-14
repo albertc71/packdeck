@@ -1,4 +1,4 @@
-"""Public summary: allow only the fixed vocabulary of the checker, never captured subprocess logs."""
+"""Keep public logs to fixed status records. Only the summary may also carry an encrypted root report for the owner."""
 import json
 import os
 from pathlib import Path
