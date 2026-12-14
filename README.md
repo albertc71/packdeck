@@ -397,7 +397,7 @@ An import or a mix is first a draft. Inspect a draft before saving; drafts expir
 5. **Validate the response** before confirming. Validation rejects unknown choices, conflicts and changed previews.
 6. **Confirm it** with `packdeck confirm <draft-id>`.
 
-For mixes, the request's choices include pack and skill names from GitHub sources, including private repositories; choices from local folders use aliases.
+Mix requests name every pack, including local folders and private repositories. Each single-skill choice shows the skill name and its pack. Review these names before sharing the request.
 
 After confirming:
 
