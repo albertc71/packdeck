@@ -123,6 +123,7 @@ The `packdeck` command and the desktop app share the same engine.
 | Agent or folder | Scans installed skills | Switches profiles |
 | --- | --- | --- |
 | Claude Code | Yes | Yes |
+| Infinitary crew | Shows only: `~/.agents/skills`, `~/.claude/skills`, and enabled user-scope Claude Code plugins | No |
 | Codex | Yes | Yes |
 | Antigravity | Yes | Existing skills and installed-plugin settings only |
 | Grok Build CLI | Yes | Yes |
@@ -136,7 +137,7 @@ The `packdeck` command and the desktop app share the same engine.
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step.
+`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
 
 Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
@@ -155,11 +156,14 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Where the skill is | How a toggle works |
 | --- | --- |
 | Claude Code | Updates `skillOverrides` in its settings |
+| Infinitary crew | No toggle: the badge shows which copy the crew reads. Infinitary controls its reader under Settings → Intelligence → Global instructions and skills. |
 | Codex | Updates `[[skills.config]]` in its settings |
 | Antigravity's own folder | Updates `skills.json` |
 | Grok Build | Adds the skill's name to `[skills].disabled` in `config.toml` |
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
 | Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves non-system, unlinked-target skill folders and links into `~/.packdeck/disabled`, with a manifest |
+
+Enable Infinitary crew badges in Plugins, then choose a source in Settings → Agents. **Packdeck switch** assumes Infinitary's switch is on without running Infinitary. **Ask Infinitary** reads that one setting using the local `infinitary-axi` command. If it cannot answer, the badge shows that the switch is unknown. Ask Infinitary cannot answer on Windows; use **Packdeck switch** there. The crew ignores individual agents' skill settings. Another copy can take over after a folder moves; start a new Infinitary task to pick up a change. Project skills and organization policy can override this home view.
 
 When Packdeck edits a settings file, it:
 

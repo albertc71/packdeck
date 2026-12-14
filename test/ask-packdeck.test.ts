@@ -118,14 +118,14 @@ test("Ask Packdeck keeps the answer and its change set, and only Apply on the sh
   assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
 
   const applied = await engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: checked.digest });
-  assert.deepEqual(off(), ["route:grok"]);
+  assert.deepEqual(off(), ["agent:infinitary-crew", "route:grok"]);
   assert.equal(applied.conversation.messages[1].plan!.decision, "applied");
   assert.equal(applied.conversation.messages[1].plan!.history, applied.applied!.id);
   assert.deepEqual(readHistory(homes.packdeck).sets.map((entry) => [entry.id, entry.title]), [[applied.applied!.id, "Stop sending through Grok Build"]]);
   await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: checked.digest }), /already chose/);
 
   const undone = await engine.changePlanUndo({ conversation: kept.id, message: 1 });
-  assert.deepEqual(off(), []);
+  assert.deepEqual(off(), ["agent:infinitary-crew"]);
   assert.equal(undone.conversation.messages[1].plan!.decision, "undone");
   assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, "undone");
   await assert.rejects(engine.changePlanUndo({ conversation: kept.id, message: 1 }), /only an applied change set can be undone/);

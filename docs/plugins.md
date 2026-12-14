@@ -91,7 +91,8 @@ The Skills view and profiles do not read these settings, so a skill switched off
 | --- | --- | --- |
 | `core` | `core:library`, `core:journal`, `core:blockers`, `core:consent` | Locked: always on. The library and write lock, the settings journal and Restore, the blocking checks, and your yes and Save. |
 | `view` | `view:profiles`, `view:skills`, `view:studio`, `view:settings`, `view:mix-with-ai`, `view:command-palette`, `view:ask-packdeck`, `view:inspector`, `view:plugins` | The desktop app hides it: a view leaves the sidebar, Mix with AI, the command palette and Ask Packdeck lose their buttons (and Ctrl+K or Ctrl+J), with AI Studio off the buttons that add a link or folder go too, since the review opens there, and with the inspector off a skill does not open. `view:plugins` is locked, since it is the way back. Restore stays reachable from the Plugins view and the command palette when Settings is off. |
-| `agent` | one per harness in `packdeck harnesses`, including your own Agents | Off pauses scans and switches for this reader and hides it from the sidebar. Other readers still see shared folders. Off does not reverse past settings changes; Restore remains available. Only Claude Code, Codex, Antigravity and Grok Build are build targets. Switching an Agent on cannot enable an AI route, sign in or run it. |
+| `agent` | one per writable harness in `packdeck harnesses`, including your own Agents | Off pauses scans and switches for this reader and hides it from the sidebar. Other readers still see shared folders. Off does not reverse past settings changes; Restore remains available. Only Claude Code, Codex, Antigravity and Grok Build are build targets. Switching an Agent on cannot enable an AI route, sign in or run it. |
+| `agent` | `agent:infinitary-crew` | Starts off. Off hides the Infinitary crew badges and warnings in Packdeck. It never changes an agent or Infinitary setting and cannot be removed or given a logo. |
 | `link-source` | `github`, `git`, `archive`, `skill-file`, `skills-sh`, `well-known`, `marketplace`, `folder` | Packdeck refuses links of that kind, with the plugin's id in the message. |
 | `warning` | the 11 warnings in [built-in checks](built-in-checks.md) | A muted warning is left out of the draft's shown report and its count. `warning:hook` and `warning:tool-server` are locked, since they belong to the typed yes. |
 | `route` | `route:codex`, `route:grok`, `route:claude-code` | The route's Send is off; copy and paste still works. |
@@ -147,7 +148,7 @@ A change set is a JSON file:
 }
 ```
 
-Operations are `add` (an Agent with a `manifest`, a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (an Agent’s `logo`, a prompt’s `text`, or `null` to drop your copy), `add-member` and `remove-member`. A set holds at most 200 operations, and an unknown field is refused.
+Operations are `add` (an Agent with a `manifest`, a profile, or a pack from a ready draft with `draft`), `remove`, `switch`, `set` (an Agent’s `logo`, a prompt’s `text`, or `null` to drop your copy), `add-member` and `remove-member`. For `agent:infinitary-crew`, `set` takes the key `source` with value `your-word` (Packdeck switch) or `ask-infinitary` (Ask Infinitary). A set holds at most 200 operations, and an unknown field is refused.
 
 Review is read-only. Packdeck checks the whole set before saving any of its changes:
 
