@@ -1,30 +1,15 @@
+import { clampZoom, nextZoom, viewItems, type ZoomAction } from "./zoom.ts";
 import { localViews } from "./local-views.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
 const windowIcon = path.join(import.meta.dirname, process.platform === "win32" ? "icon.ico" : "icon.png");
-
-const ZOOM_MIN = 0.75;
-const ZOOM_MAX = 1.5;
-const ZOOM_STEP = 0.1;
-
-function clampZoom(value: number): number {
-  if (!Number.isFinite(value)) return 1;
-  return Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, value)) * 100) / 100;
-}
-
-function stepZoom(current: number, delta: number): number {
-  const next = delta > 0
-    ? Math.ceil((current + 1e-9) * 10) / 10
-    : Math.floor((current - 1e-9) * 10) / 10;
-  return clampZoom(next);
-}
 
 function uiPrefsPath(): string {
   return path.join(app.getPath("userData"), "ui-prefs.json");
@@ -99,8 +84,8 @@ function isPanelFile(url: string): boolean {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-function applyZoom(next: number): number {
-  currentZoom = clampZoom(next);
+function applyZoom(action: ZoomAction): number {
+  currentZoom = nextZoom(currentZoom, action);
   saveZoomFactor(currentZoom);
   if (window && !window.isDestroyed()) {
     window.webContents.setZoomFactor(currentZoom);
@@ -138,13 +123,13 @@ function createWindow(): void {
     if (input.type !== "keyDown" || input.alt || !(input.control || input.meta)) return;
     if (input.key === "+" || input.key === "=" || input.code === "NumpadAdd") {
       event.preventDefault();
-      applyZoom(stepZoom(currentZoom, ZOOM_STEP));
+      applyZoom("in");
     } else if (input.key === "-" || input.key === "_" || input.code === "NumpadSubtract") {
       event.preventDefault();
-      applyZoom(stepZoom(currentZoom, -ZOOM_STEP));
+      applyZoom("out");
     } else if (input.key === "0" || input.code === "Numpad0") {
       event.preventDefault();
-      applyZoom(1);
+      applyZoom("reset");
     }
   });
   window.webContents.on("did-start-navigation", local.close);
@@ -176,11 +161,16 @@ else {
     ipcMain.handle("packdeck:zoom-get", (event) => (isFromPanel(event) ? currentZoom : 1));
     ipcMain.handle("packdeck:zoom-set", (event, action: unknown) => {
       if (!isFromPanel(event)) return currentZoom;
-      if (action === "in") return applyZoom(stepZoom(currentZoom, ZOOM_STEP));
-      if (action === "out") return applyZoom(stepZoom(currentZoom, -ZOOM_STEP));
-      if (action === "reset") return applyZoom(1);
+      if (action === "in" || action === "out" || action === "reset") return applyZoom(action);
       return currentZoom;
     });
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
+      { role: "fileMenu" },
+      { role: "editMenu" },
+      { role: "viewMenu", submenu: viewItems(applyZoom) },
+      { role: "windowMenu" },
+    ]));
     createWindow();
     app.on("activate", () => { if (!window) createWindow(); });
   });
