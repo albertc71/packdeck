@@ -1032,14 +1032,12 @@ export function openEngine(options: EngineOptions) {
       const draft = kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
       if (!("choices" in draft)) throw new PackdeckError("import is still running");
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
-      const packs = new Map(loadPacks(options.home).map((pack) => [pack.id, pack]));
       const choices = draft.choices.map((choice) => {
         if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
-        const pack = packs.get(choice.member.packId);
-        const source = pack?.source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "") ?? "";
-        const github = pack && typeof pack.commit === "string" && pack.commit.length > 0 && (/github\.com[:/][^/]+\/[^/]+(?:\/(?:tree|blob)\/.+)?$/i.test(source) || /^[^/\\]+\/[^/\\]+$/.test(source));
-        const label = choice.member.skillName ? "Single skill" : "Whole pack";
-        return { code: choice.code, label: github ? `${label} ${choice.member.skillName ? `${choice.member.skillName} (${pack.id})` : pack.id}` : `${label} ${choice.code}` };
+        const { packId, skillName } = choice.member;
+        const label = skillName ? `Single skill ${skillName} (${packId})` : `Whole pack ${packId}`;
+        // Folder and skill names can contain line breaks, but the mix prompt reserves one line per code.
+        return { code: choice.code, label: label.replace(/[\p{Cc}\u2028\u2029]/gu, " ") };
       });
       // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
       const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
