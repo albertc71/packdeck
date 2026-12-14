@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
+import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { request } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -146,6 +147,8 @@ export function Settings() {
   const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
   const livePlace = state.data?.liveReply === "tab" ? "tab" : "thread"
   const customRoots = state.data?.customSkillRoots ?? []
+  const crew = state.data?.crew
+  const crewStatus = crew?.state === "unknown" ? CREW_UNKNOWN : crew?.state === "off" ? "Infinitary's switch is off" : crew?.state === "on" ? "Badges on" : "Badges off in Plugins"
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
     const bridge = window.packdeckZoom
@@ -273,8 +276,25 @@ export function Settings() {
                     <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
                   </TableRow>
                 })}
+                <TableRow aria-label={CREW_LABEL} className="hover:bg-transparent">
+                  <TableCell className="px-3 whitespace-normal"><b className="font-semibold">{CREW_LABEL}</b><p className="text-xs text-muted-foreground">{crewStatus}</p></TableCell>
+                  <TableCell className="px-3"><Badge variant="secondary">Shows only</Badge></TableCell>
+                  <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Start a new task</TableCell>
+                </TableRow>
               </TableBody>
             </Table>
+            <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2.5">
+              <label className="text-xs font-medium" htmlFor="crew-source">Infinitary crew source</label>
+              <NativeSelect id="crew-source" size="sm" disabled={busy} value={crew?.source ?? "your-word"} onChange={(event) => {
+                const value = event.target.value
+                void run(() => request("packdeck.plugins.apply", { set: { operations: [{ op: "set", id: CREW_ID, key: "source", value }] } }), "Saving Infinitary crew source")
+              }}>
+                <NativeSelectOption value="your-word">Packdeck switch</NativeSelectOption>
+                <NativeSelectOption value="ask-infinitary">Ask Infinitary</NativeSelectOption>
+              </NativeSelect>
+              <p className="w-full text-xs text-muted-foreground">Enable the badges in Plugins. Packdeck switch assumes Global instructions and skills is on. Ask Infinitary reads that setting through its local command, which needs Infinitary open and its command enabled.</p>
+              <p className="w-full text-xs text-muted-foreground">{CREW_LIMITS}</p>
+            </div>
           </Card>
         </section>
         <AiConnections />

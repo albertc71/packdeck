@@ -14,6 +14,7 @@ import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
+import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
 
 // One list of everything Packdeck is made of, kept in plugins.json. Built-in parts register from the tables below
@@ -107,6 +108,7 @@ export function builtins(): Plugin[] {
   return [
     ...CORE.map(([name, label, detail]) => make(`core:${name}`, "core", label, detail, true)),
     ...AGENTS.map(([name, label]) => make(`agent:${name}`, "agent", label, "reads the skills Packdeck switches")),
+    { ...make(CREW_ID, "agent", CREW_LABEL, CREW_DETAIL), enabled: false },
     ...LINK_SOURCES.map(([name, label, detail]) => make(`link-source:${name}`, "link-source", label, detail)),
     ...WARNINGS.map(([name, label, locked]) => make(`warning:${name}`, "warning", label, locked ? "stays on with the typed yes it belongs to" : "shown on drafts", locked)),
     ...ROUTES.map(([name, label]) => make(`route:${name}`, "route", label, "Send a request through this AI")),
@@ -174,8 +176,8 @@ export function loadPlugins(home: string): Loaded {
     // Locked records and every record's identity come from the registry, never from the file.
     return {
       ...plugin,
-      ...(plugin.kind === "agent" && item.removed === true ? { removed: true } : {}),
-      enabled: plugin.kind === "agent" && item.removed === true ? false : plugin.locked ? true : typeof item.enabled === "boolean" ? item.enabled : true,
+      ...(plugin.kind === "agent" && plugin.id !== CREW_ID && item.removed === true ? { removed: true } : {}),
+      enabled: plugin.kind === "agent" && plugin.id !== CREW_ID && item.removed === true ? false : plugin.locked ? true : typeof item.enabled === "boolean" ? item.enabled : plugin.enabled,
       settings: !plugin.locked && isStringMap(item.settings) ? item.settings : {},
     };
   });
@@ -496,6 +498,17 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
     if (!ID.test(id)) return refuse(n, `${JSON.stringify(id)} is not an id like kind:name`);
     const kind = ID.exec(id)![1] as PluginKind;
     const known = world.plugins.get(id);
+    if (id === CREW_ID) {
+      if (op.op === "switch") {
+        known!.enabled = op.enabled;
+        return step(`Switch ${CREW_LABEL} badges ${op.enabled ? "on" : "off"}`);
+      }
+      if (op.op === "set" && op.key === "source" && (op.value === "your-word" || op.value === "ask-infinitary")) {
+        known!.settings = { source: op.value };
+        return step(`Set ${CREW_LABEL} source to ${op.value === "your-word" ? "Packdeck switch" : "Ask Infinitary"}`);
+      }
+      return refuse(n, `${CREW_LABEL} has only a badge switch and a source setting`);
+    }
     if (kind === "agent") {
       try {
         const before = registry();
@@ -914,7 +927,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         byId.get(op.id)!.enabled = op.enabled;
       } else if (op.op === "set") {
         const target = byId.get(op.id)!;
-        target.settings = op.value === null ? {} : { text: op.value, version: String(nextVersion(target.settings, op.id.slice("prompt:".length))) };
+        target.settings = op.id === CREW_ID ? { source: op.value! } : op.value === null ? {} : { text: op.value, version: String(nextVersion(target.settings, op.id.slice("prompt:".length))) };
       }
     }
     const records = [...byId.values()];

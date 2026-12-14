@@ -257,7 +257,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
-      return { packs: engine.list().packs, installed, agents: engine.harnesses(), pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      const packs = engine.list().packs;
+      return { packs, installed, crew: engine.crewPanel(installed, packs), agents: engine.harnesses(), pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
     },
     // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
     "packdeck.plugins.list": () => engine.plugins.list(),

@@ -10,10 +10,12 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, EFFECTS, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
+import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
+import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -82,6 +84,7 @@ export interface EngineOptions extends ApplyOptions {
   home: string;
   // Packdeck's own sign-ins; without it the Codex and Grok Build routes are off.
   accountsHome?: string;
+  crewEnv?: NodeJS.ProcessEnv;
   endpoints?: Endpoints;
   // The installed Claude Code a Send runs; without it the Claude Code route is off.
   claude?: ClaudeProgram;
@@ -599,6 +602,29 @@ export function openEngine(options: EngineOptions) {
       ...stillActive(options.home, options.homes, loadApprovals(options.home)),
     ],
   });
+  const crewEnv = options.crewEnv ?? process.env;
+  const crewHome = baseHomes.userHome ?? os.homedir();
+  const crewConfig = (): CrewConfig | undefined => {
+    try { return loadPlugins(options.home).plugins.find((plugin) => plugin.id === CREW_ID); }
+    catch { return undefined; }
+  };
+  const crewReading = () => {
+    const config = crewConfig();
+    const state = crewState(config, crewHome, crewEnv);
+    const scan = crewScanner(crewHome);
+    const skills = state === "on" ? scan() : new Map<string, CrewCopy>();
+    return { state, skills, scan, source: crewSource(config) };
+  };
+  const crewSwitchEffects = (before: Map<string, CrewCopy>, after: Map<string, CrewCopy>, names: string[]) => {
+    const lines = [...new Set(names)].flatMap((name) => {
+      const was = before.get(name), now = after.get(name);
+      if (!was && !now) return [];
+      if (!now) return [`Infinitary's crew no longer reads ${name}.`];
+      if (was?.dir !== now.dir) return [`Infinitary's crew now reads the copy of ${name} in ${now.folder}.`];
+      return [`Infinitary's crew still reads ${name} from ${now.folder}.`];
+    });
+    return lines.length ? [...lines, CREW_RELOAD] : [];
+  };
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
@@ -614,7 +640,10 @@ export function openEngine(options: EngineOptions) {
       return paused.map((harness) => ({ ...item, harness }));
     });
     const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
-    return applySwitches(packs, remaining, targeted);
+    const crew = crewReading();
+    const result = applySwitches(packs, remaining, targeted);
+    if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
+    return result;
   };
   const assertSendRoute = (agent: string) => {
     const route = ({ codex: "codex", grok: "grok", claude: "claude-code" } as Record<string, string>)[agent];
@@ -1457,6 +1486,7 @@ export function openEngine(options: EngineOptions) {
         }
       }
 
+      const crew = crewReading();
       const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       try {
@@ -1544,7 +1574,58 @@ export function openEngine(options: EngineOptions) {
           if (spec.manifest && spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id)) report.effects.push(`${spec.label}: ${spec.reload}`);
         }
       }
+      if (crew.state === "on") {
+        const touched = [...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
+          ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
+        report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
+      }
       return report;
+    },
+    crewHarness() {
+      const { state, source, skills } = crewReading();
+      let folderFound = false;
+      try { folderFound = fs.statSync(infinitaryDataFolder(crewHome, crewEnv)).isDirectory(); } catch { /* not found */ }
+      return {
+        id: CREW_ID.slice(6), label: CREW_LABEL, state, source, folderFound,
+        roots: CREW_ROOTS,
+        ...(state === "on" ? { skillCount: skills.size, pluginCount: new Set([...skills.values()].flatMap((skill) => skill.plugin ? [skill.plugin.id] : [])).size } : {}),
+      };
+    },
+    crewPanel(installed: InstalledSkillView[], packs: PackRecord[]) {
+      const { state, source, skills, scan } = crewReading();
+      const badges: Record<string, CrewBadge> = Object.create(null);
+      if (state === "hidden") return { state, source, badges };
+      const labels = new Map(registry().specs.map((spec) => [spec.id, spec.label]));
+      for (const item of installed) {
+        const name = item.folderName;
+        const winner = skills.get(name);
+        const badge = crewBadge(state, winner, name, crewHome, item.quarantined ? undefined : item.directory)!;
+        const off = item.states.filter((s) => s.mode === "config" && (s.status === "off-packdeck" || s.status === "off-external"));
+        if (winner && off.length) badge.warning = `Off for ${off.map(({ harness }) => labels.get(harness) ?? harness).join(", ")}, but Infinitary's crew still reads ${name} from ${winner.folder}.`;
+        badges[item.key] = badge;
+        if (winner && path.resolve(winner.dir) === path.resolve(item.directory) && item.states.some((s) => s.canToggle && s.mode === "quarantine" && s.status === "on") && !scan(new Set([path.resolve(winner.dir)])).has(name)) {
+          for (const s of item.states) if (s.canToggle && s.mode === "quarantine" && s.status === "on") {
+            s.detail = s.detail?.startsWith("Moves shared folder") ? `${s.detail}, ${CREW_LABEL}` : `Moves shared folder; also turns off ${CREW_LABEL}`;
+          }
+        }
+      }
+      const profileSkillsRead = new Map<string, string>();
+      for (const profile of skills.size ? loadProfiles(options.home).filter((profile) => profile.on) : []) {
+        let members;
+        try { members = profileSkills(profile, packs); } catch { continue; } // A stale profile cannot identify its published copy.
+        for (const skill of members) {
+          const winner = skills.get(skillLinkName(skill.name));
+          if (winner?.plugin?.id === `${pluginSlug(profile.name)}@packdeck`) profileSkillsRead.set(`${skill.packId}:${skill.relativePath ?? skill.name}`, profile.name);
+        }
+      }
+      for (const pack of packs) if (!pack.id.startsWith("installed:")) for (const skill of pack.skills) {
+        const key = `${pack.id}:${skill.relativePath ?? skill.name}`;
+        const profile = profileSkillsRead.get(key);
+        const name = skillLinkName(skill.name);
+        const badge = crewBadge(state, skills.get(name), name, crewHome)!;
+        badges[key] = profile ? { ...badge, text: `Infinitary crew: reads it through ${profile}` } : badge;
+      }
+      return { state, source, badges };
     },
     harnesses() {
       const { homes, all, specs } = registry(baseHomes, true);
@@ -2108,6 +2189,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
     home: homes.packdeck,
+    crewEnv: env,
     accountsHome: accountsHomeFromEnv(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
