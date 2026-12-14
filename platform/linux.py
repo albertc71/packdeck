@@ -58,7 +58,11 @@ def command(work, node, kind, mode):
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('full', 'broad', 'unpacked'):
-        rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
+        # A toolchain staged by prepare.py --rust wins over the host's. Locate it by path: it must never run here,
+        # outside the boundary.
+        rust = work / 'cache/rust'
+        if not rust.is_dir():
+            rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
         # A distro sysroot can be /usr. Never remount the unmasked system library tree.
         lib = rust / 'lib'
         args.extend(['--ro-bind', str(lib / 'rustlib'), '/opt/rust/lib/rustlib'])
