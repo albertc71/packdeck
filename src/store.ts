@@ -681,7 +681,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
   try {
     const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
-    if (parsed.local) pack.source = parsed.local;
+    if (parsed.local) pack.source = fs.realpathSync(parsed.local);
     pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders };
     savePack(home, pack);
     return pack;

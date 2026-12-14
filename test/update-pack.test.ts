@@ -11,7 +11,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 // VISION.md and the manual update choice: neither enabling updates nor reopening a pack fetches it.
 test("only an enabled Update replaces an unedited library copy", async (t) => {
   for (const enabled of [false, true]) for (const edit of [false, true]) for (const action of ["add", "update"]) {
-    const root = scratchFolder(t, "pack-update-");
+    const root = fs.realpathSync(scratchFolder(t, "pack-update-"));
     const homes = defaultHomes(root);
     const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
     const source = path.join(root, "writing");
@@ -41,7 +41,7 @@ test("only an enabled Update replaces an unedited library copy", async (t) => {
 
 // The import selection belongs to the person, not the source's next ordering of choices.
 test("updating a folder import keeps the chosen skill and refuses its removal", async (t) => {
-  const root = scratchFolder(t, "pack-selection-");
+  const root = fs.realpathSync(scratchFolder(t, "pack-selection-"));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
   const source = path.join(root, "writing");
@@ -71,7 +71,7 @@ test("updating a folder import keeps the chosen skill and refuses its removal", 
 
 // A pack fetched before updates existed must be able to leave its first commit without losing a selection.
 test("an older Git checkout updates from its branch without changing profile membership", async (t) => {
-  const root = scratchFolder(t, "pack-branch-");
+  const root = fs.realpathSync(scratchFolder(t, "pack-branch-"));
   const repo = plainRepository(root);
   const transport = localGitTransport(repo);
   const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -99,4 +99,24 @@ test("an older Git checkout updates from its branch without changing profile mem
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
   assert.deepEqual(engine.list().skills.map((skill) => skill.name), ["tdd"]);
   assert.deepEqual(engine.status().profiles[0].members.map((member) => member.packId), [pack.id]);
+});
+
+// Direct folder updates must use the original folder, even if an alias in the path later moves.
+test("a folder added through a link keeps its source and library id", async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-alias-"));
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const original = path.join(root, "original", "writing");
+  const alias = path.join(root, "projects");
+  fs.mkdirSync(original, { recursive: true });
+  const file = path.join(original, "SKILL.md");
+  fs.writeFileSync(file, "---\nname: notes\ndescription: Write release notes.\n---\nList changes.\n");
+  fs.symlinkSync(path.dirname(original), alias, "junction");
+  const pack = engine.add(path.join(alias, "writing"));
+  assert.equal(pack.id, "writing");
+  fs.unlinkSync(alias);
+  fs.appendFileSync(file, "Group by feature.\n");
+  engine.setPackUpdates(true);
+  await engine.update(pack.id);
+  assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
