@@ -6,7 +6,7 @@
   "narration": {
     "model": "gemini-2.5-pro-preview-tts",
     "voice": "Charon",
-    "wordCount": 150
+    "wordCount": 138
   },
   "music": {
     "included": true,
@@ -129,15 +129,15 @@
       "start": 58.582,
       "end": 70,
       "duration": 11.418,
-      "speechStart": 58.969,
+      "speechStart": 65.11,
       "speechEnd": 68.274,
-      "speechDuration": 9.305,
+      "speechDuration": 3.164,
       "storyboardTarget": {
         "start": 60,
         "end": 70
       },
-      "wordCount": 20,
-      "text": "And restore puts every setting Packdeck changed back the way it was. Packdeck is free and open source on GitHub."
+      "wordCount": 8,
+      "text": "Packdeck is free and open source on GitHub."
     }
   ]
 }

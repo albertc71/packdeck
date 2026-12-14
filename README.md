@@ -6,7 +6,7 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 ## See it
 
-Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
+Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/latest) on the latest release page.
 
 <p align="center">
   <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub in the desktop app, switching between All Skills, By Harness / Pack, a filter by agent and the compact list" width="760">
