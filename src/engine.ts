@@ -1555,7 +1555,13 @@ export function openEngine(options: EngineOptions) {
         for (const done of [...appliedQuarantine].reverse()) {
           try {
             if (done.action === "quarantine") {
-              routes.confirm(done.entry.originalPath, done.entry.name, "parents");
+              const { originalPath, name, isSymlink, symlinkTarget, quarantinePath } = done.entry;
+              try {
+                routes.confirm(originalPath, name, "parents");
+              } catch (cause) {
+                const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
+                throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
+              }
               restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
             } else {
               quarantineSkill(options.home, {
@@ -1574,7 +1580,9 @@ export function openEngine(options: EngineOptions) {
           }
         }
         if (rollbackErrors.length > 0) {
-          throw new AggregateError([error, ...rollbackErrors], `Toggle failed and quarantine rollback had errors: ${[error, ...rollbackErrors].map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`);
+          const failures = [error, ...rollbackErrors];
+          const details = failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
+          throw new AggregateError(failures, `Toggle failed and quarantine rollback had errors: ${details}`, { cause: error });
         }
         throw error;
       }

@@ -42,6 +42,15 @@ export function switchRoutes(initial?: string) {
   return { observe, confirm };
 }
 
+function undoOrReport(cause: unknown, remaining: string, undo: () => void): never {
+  try {
+    undo();
+  } catch (failure) {
+    throw new AggregateError([cause, failure], `${cause instanceof Error ? cause.message : String(cause)}. ${remaining}`, { cause });
+  }
+  throw cause;
+}
+
 export function quarantineSkill(
   home: string,
   skill: SkillRecord,
@@ -113,8 +122,8 @@ export function quarantineSkill(
     try {
       removeLink(skill.directory, confirm);
     } catch (error) {
-      saveQuarantine(home, manifest);
-      throw error;
+      undoOrReport(error, `The switch record for ${skill.directory} could not be undone. Check ${path.join(home, "disabled", "manifest.json")}.`,
+        () => saveQuarantine(home, manifest));
     }
     return entry;
   }
@@ -133,32 +142,41 @@ export function quarantineSkill(
     fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
     const copy = switchRoutes(quarantinePath);
     const confirmCopy = () => copy.confirm(quarantinePath, skill.name, "folder");
+    let recorded = false;
     try {
       if (!sha256 || hashSkill(quarantinePath) !== sha256) {
         throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
       }
       saveQuarantine(home, [...manifest, entry]);
-      try {
-        confirmCopy();
-        confirm();
-      } catch (error) {
-        saveQuarantine(home, manifest);
-        throw error;
-      }
-    } catch (error) {
+      recorded = true;
       confirmCopy();
-      removeTree(quarantinePath, true, confirmCopy);
-      throw error;
+      confirm();
+    } catch (error) {
+      undoOrReport(error, `Packdeck could not clean up the copy of ${skill.name}. Check ${quarantinePath}.`, () => {
+        if (recorded) saveQuarantine(home, manifest);
+        confirmCopy();
+        removeTree(quarantinePath, true, confirmCopy);
+      });
     }
-    removeTree(skill.directory, true, confirm);
+    let firstFailure: unknown;
+    try {
+      removeTree(skill.directory, true, (error) => {
+        firstFailure = error;
+        confirm();
+      });
+    } catch (error) {
+      const cause = firstFailure ?? error;
+      throw new PackdeckError(`${skill.name} is recorded as switched off at ${quarantinePath}, but removal of ${skill.directory} did not finish: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    }
     return entry;
   }
   try {
     saveQuarantine(home, [...manifest, entry]);
   } catch (error) {
-    routes.confirm(skill.directory, skill.name, "parents");
-    fs.renameSync(quarantinePath, skill.directory);
-    throw error;
+    undoOrReport(error, `${skill.name} stays switched off at ${quarantinePath} without a saved switch record.`, () => {
+      routes.confirm(skill.directory, skill.name, "parents");
+      fs.renameSync(quarantinePath, skill.directory);
+    });
   }
   return entry;
 }
