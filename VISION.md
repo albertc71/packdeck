@@ -7,7 +7,7 @@ It owns exactly one thing: switching agent skills and plugins on one computer, a
 
 ## Packdeck changes only what it can match to its own record
 
-Packdeck edits only the entries it added to an agent's settings, and it reads a settings file again just before it writes.
+Packdeck edits only the entries it added to an agent's settings, except that, through a switch plugin, it can change an existing entry after Apply and records what it wrote; Packdeck reads a settings file again just before it writes.
 A file or folder that someone edited by hand is left as it is and named, never overwritten or removed.
 Packdeck does not edit the text of a skill file a person already has; where an agent has no settings switch, it moves the whole folder to quarantine and records the move.
 For Cursor, Packdeck switches a skill through Cursor's own settings file, under the same ownership rule.
