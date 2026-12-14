@@ -42,11 +42,9 @@ fs.writeFileSync(list, clips.map((clip) => `file '${clip.replace(/\\/g, "/")}'`)
 // The music bed is mastered about 10 LU under the narration (music.targetLufs in timing.json), so both mix at full level under a limiter.
 const video = path.join(videoOut, "packdeck-intro.mp4");
 const audioInputs = music ? ["-i", narration, "-i", music] : ["-i", narration];
-// The original restore sentence promises to undo every setting; restore now preserves later edits it cannot own.
-const narrationFilter = "volume=volume=0:enable='between(t,58.5,64.7)',aresample=48000,aformat=channel_layouts=stereo";
 const audioFilter = music
-  ? `[1:a]${narrationFilter}[n];[2:a]aresample=48000,aformat=channel_layouts=stereo[m];[n][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.9[a]`
-  : `[1:a]${narrationFilter},alimiter=limit=0.9[a]`;
+  ? "[1:a]aresample=48000,aformat=channel_layouts=stereo[n];[2:a]aresample=48000,aformat=channel_layouts=stereo[m];[n][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.9[a]"
+  : "[1:a]aresample=48000,aformat=channel_layouts=stereo,alimiter=limit=0.9[a]";
 for (const crf of [20, 23, 26, 29]) {
   ffmpeg("-f", "concat", "-safe", "0", "-i", list, ...audioInputs, "-filter_complex", audioFilter,
     "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-preset", "slow", "-crf", String(crf), "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", String(fps),
