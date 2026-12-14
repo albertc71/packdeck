@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 
+import { CREW_ID, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 import { AgentStepDetail, Cap, Note, PanelSwitch } from "./parts"
@@ -201,8 +202,9 @@ export function Plugins() {
                           {removing ? <Badge variant="warning">Remove staged</Badge> : staged(plugin.id) || ops.some((o) => o.id === plugin.id && o.key === "logo") ? <Badge variant="warning">Staged</Badge> : null}
                         </span>
                         <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{ORIGINS[plugin.origin] ?? plugin.origin}{plugin.detail ? ` · ${plugin.detail}` : ""}</span>
+                        {plugin.id === CREW_ID && state.data?.crew?.state === "unknown" ? <span className="text-xs text-muted-foreground">{CREW_UNKNOWN}</span> : null}
                       </div>
-                      {plugin.kind === "agent" ? <div className="flex items-center gap-1.5">
+                      {plugin.kind === "agent" && plugin.id !== CREW_ID ? <div className="flex items-center gap-1.5">
                         {!removing ? <PickLogo name={plugin.name} disabled={state.busy} choose={(logo) => chooseLogo(plugin.id, logo)} /> : null}
                         <Button variant="outline" size="sm" aria-label={`${removing ? "Keep" : "Remove"} ${plugin.name}`} disabled={state.busy} onClick={() => setOps((current) => [
                           ...current.filter((o) => o.id !== plugin.id), ...(removing ? [] : [{ op: "remove", id: plugin.id }]),
