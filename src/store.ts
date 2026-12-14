@@ -64,14 +64,22 @@ function checkedSource(home: string, pack: PackRecord, requested?: (skill: Skill
   return safe ? { ...pack, skills } : { ...pack, skills: [], libraryOnly: true };
 }
 
+function checkLibrary(home: string): void {
+  if (fs.lstatSync(libraryRoot(home), { throwIfNoEntry: false })?.isSymbolicLink()) throw new PackdeckError("the library must not be a link");
+}
+
+function checkPackFolder(home: string, id: string): void {
+  if (!routeLeaf(packDir(home, id), libraryRoot(home))?.isDirectory()) throw new PackdeckError(`${id} is not a plain pack folder`);
+}
+
 // Pack ids encode ':' as '--'. An imported folder can have that spelling without owning the inventory.
 export function checkPackSlot(home: string, id: string, inventory = id.startsWith("installed:"), source?: string): void {
   const dir = packDir(home, id);
   if (path.dirname(dir) !== libraryRoot(home)) throw new PackdeckError("invalid pack id");
-  if (fs.lstatSync(libraryRoot(home), { throwIfNoEntry: false })?.isSymbolicLink()) throw new PackdeckError("the library must not be a link");
+  checkLibrary(home);
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return;
   const file = path.join(dir, "pack.json");
-  if (!routeLeaf(dir, libraryRoot(home))?.isDirectory()) throw new PackdeckError(`${id} is not a plain pack folder`);
+  checkPackFolder(home, id);
   const names = fs.readdirSync(dir);
   if (!names.length) return;
   // A built-in can be configured to scan its own slot or its files subtree. It owns only pack.json.
@@ -144,8 +152,11 @@ export function loadPack(home: string, packId: string, requested?: (skill: Skill
 
 export function savePack(home: string, pack: PackRecord): void {
   const directory = packDir(home, pack.id);
+  // An ordinary scan has no plugin transaction guarding the path after the slot check.
+  const checkFolder = pack.origin === "installed" ? () => checkPackFolder(home, pack.id) : undefined;
+  if (checkFolder) checkLibrary(home);
   fs.mkdirSync(directory, { recursive: true });
-  atomicWrite(path.join(directory, "pack.json"), packText(pack));
+  atomicWrite(path.join(directory, "pack.json"), packText(pack), undefined, checkFolder);
 }
 
 function packText(pack: PackRecord): string {
@@ -712,7 +723,7 @@ export function packStorage(home: string, pack: PackRecord): "inventory" | "copy
 
 export function retireInventory(home: string, id: string): void {
   const file = path.join(packDir(home, id), "pack.json");
-  if (fs.existsSync(file)) replacePluginPath(file);
+  if (fs.existsSync(file)) replacePluginPath(file, undefined, { confirm: () => checkPackFolder(home, id) });
 }
 
 // Every snapshot reads each installed SKILL.md again, and parsing one costs more than reading it.
