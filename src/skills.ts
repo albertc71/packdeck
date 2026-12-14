@@ -12,6 +12,7 @@ export type ParsedMatter = Map<string, { text: string; matter: FrontMatter }>;
 export interface DiscoverOptions {
   rootId?: string;
   systemRoot?: boolean;
+  observeDirectory?: (directory: string) => void;
   harnesses?: HarnessId[];
   // What last holds is reused only for identical text. Each file read is put in next, so a caller that keeps next
   // alone holds nothing for a file that is gone.
@@ -29,7 +30,7 @@ export function discoverSkills(
 ): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
-  for (const file of walk(root, followLinks, check)) {
+  for (const file of walk(root, followLinks, check, options?.observeDirectory)) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
@@ -167,7 +168,7 @@ function readHead(file: string, maxBytes: number): string {
   }
 }
 
-function walk(root: string, followLinks = false, check?: () => void): string[] {
+function walk(root: string, followLinks = false, check?: () => void, observeDirectory?: DiscoverOptions["observeDirectory"]): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
   const visit = (directory: string, knownReal?: string) => {
@@ -179,6 +180,7 @@ function walk(root: string, followLinks = false, check?: () => void): string[] {
     }
     if (visited.has(real)) return;
     visited.add(real);
+    observeDirectory?.(directory);
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(directory, { withFileTypes: true });

@@ -308,22 +308,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(report);
       return;
     }
-    const inventory = engine.installed();
-    const matched = inventory.filter(
-      (item) =>
-        names.includes(item.name) &&
-        (!pack || item.packId === pack) &&
-        (!relPath || item.relativePath === relPath),
-    );
-    if (matched.length === 0) throw new PackdeckError(pack ? `no matching skill in ${pack}` : `no matching skill ${names.join(", ")}`);
-    const report = engine.toggleInstalledMany({
-      items: matched.map((item) => ({
-        packId: item.packId,
-        relativePath: item.relativePath,
-        ...(harness ? { harness } : {}),
-      })),
-      enabled: which === "on",
-    });
+    const report = engine.toggleInstalledMany({ names, pack, path: relPath, harness, enabled: which === "on" });
     emit(report);
     printReport(report);
     return;
