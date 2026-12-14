@@ -1,3 +1,4 @@
+import { updatePack } from "./update-pack.ts";
 import { codeViews, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { restoreSwitches } from "./harness-switch.ts";
@@ -1749,6 +1750,7 @@ export function openEngine(options: EngineOptions) {
         switches: loadSwitches(options.home),
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
+        ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
         batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
         customSkillRoots: settings.customSkillRoots ?? [],
         agentDraftSave: settings.agentDraftSave ?? "app",
@@ -1772,6 +1774,19 @@ export function openEngine(options: EngineOptions) {
       if (place !== "thread" && place !== "tab") throw new PackdeckError("the live reply place needs thread or tab");
       saveSettings(options.home, { ...loadSettings(options.home), liveReply: place });
       return { liveReply: place };
+    },
+    setPackUpdates(enabled: boolean) {
+      return locked(() => {
+        const packUpdates = enabled === true ? "on" : "off";
+        saveSettings(options.home, { ...loadSettings(options.home), packUpdates });
+        return { packUpdates };
+      });
+    },
+    update(id: string) {
+      return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
+        if (kind === "link") assertLinkSourceOn(source);
+        else assertOn(`link-source:${kind}`, "Links from this kind of source");
+      }, options.network);
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

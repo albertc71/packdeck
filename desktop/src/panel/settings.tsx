@@ -137,6 +137,36 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
   )
 }
 
+function PackUpdates() {
+  const { state, run } = usePanel()
+  const enabled = state.data?.packUpdates === "on"
+  const [id, choose] = React.useState("")
+  const packs = (state.data?.packs ?? []).filter((pack) => !pack.id.startsWith("installed:") && !pack.manifestHome && !pack.builtWithAi && pack.source !== "built into Packdeck" && pack.refresh?.kind !== "parser")
+  const selected = packs.find((pack) => pack.id === id)
+  return (
+    <section className="flex flex-col gap-2">
+      <Cap>Pack updates</Cap>
+      <Card size="sm" className="gap-0 py-0">
+        <Setting title="Allow pack updates" detail="Fetch from the original link or folder only when you press Update or run the update command. Switching profiles never checks for updates.">
+          <PanelSwitch label="Allow pack updates" checked={enabled} disabled={state.busy} onChange={() => void run(() => request("packdeck.setting.packUpdates", { enabled: !enabled }), "Saving setting")} />
+        </Setting>
+        {enabled && <div className="flex flex-col gap-2 border-t px-3.5 py-3">
+          {packs.length ? <>
+            <div className="flex items-center gap-2">
+              <NativeSelect className="min-w-0 flex-1" size="sm" aria-label="Pack to update" value={selected?.id ?? ""} disabled={state.busy} onChange={(e) => choose(e.target.value)}>
+                <NativeSelectOption value="">Choose a pack</NativeSelectOption>
+                {packs.map((pack) => <NativeSelectOption key={pack.id} value={pack.id}>{pack.id}</NativeSelectOption>)}
+              </NativeSelect>
+              <Button size="sm" disabled={state.busy || !selected} onClick={() => void run(() => request("packdeck.update", { id }), `Updating ${id}`)}>Update</Button>
+            </div>
+            {selected && <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{selected.source}{selected.commit && ` · ${selected.commit.slice(0, 12)}`}</span>}
+          </> : <span className="text-xs text-muted-foreground">Add a pack from a link or folder to update it here.</span>}
+        </div>}
+      </Card>
+    </section>
+  )
+}
+
 export function Settings() {
   const { state, set, run, agents } = usePanel()
   const busy = state.busy
@@ -191,6 +221,7 @@ export function Settings() {
             </Setting>
           </Card>
         </section>
+        <PackUpdates />
         <section className="flex flex-col gap-2">
           <Cap>Switching</Cap>
           <Card size="sm" className="gap-0 py-0">
