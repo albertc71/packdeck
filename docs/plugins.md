@@ -101,7 +101,7 @@ The Skills view and profiles do not read these settings, so a skill switched off
 
 Nothing locked can be switched off, removed or changed: editing `plugins.json` by hand to unlock a record has no effect.
 
-A request that uses your edited Send system prompt shows that text separately. The Send digest covers both shown texts, so a later edit requires making and reading the request again. Copy prompt still copies only the request text.
+A request that uses your edited Send system prompt shows that text separately. A build, fix or mix request also shows your edited `send-agent` text, which only a Send through Antigravity adds. The Send digest covers every shown text, so a later edit requires making and reading the request again. Copy prompt still copies only the request text.
 
 ## Adding an Agent
 

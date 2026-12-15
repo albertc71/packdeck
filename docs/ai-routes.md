@@ -1,6 +1,6 @@
 # AI routes and Send in detail
 
-The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code route runs its program.
+The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code and Antigravity routes run their programs.
 
 ## Limits of a Send
 

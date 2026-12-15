@@ -1,8 +1,8 @@
 // Which routes a request's Send offers. It imports nothing, so the root tests check it on every case directly.
 //
 // A request offers Send only when it was kept with what it was made from (ask), so the engine can render it again for
-// its sha256, and only to an agent the engine said may take it (sendable: Antigravity never takes a review or a copy,
-// nothing takes a revise) whose route reads ready. The eligible route used last comes first, so it names the split button.
+// its sha256, and only to an agent the engine said may take it (sendable: Antigravity never takes a review, a copy or a
+// revise) whose route reads ready. The eligible route used last comes first, so it names the split button.
 export type SendRoute = { agent: string; label: string; route: string; state: string; model: string | null }
 
 export function sendRoutes(request: { ask?: object; sendable?: readonly string[] }, routes: readonly SendRoute[] | null, recentRoutes: readonly string[] = []): SendRoute[] {

@@ -94,9 +94,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (chosen && chosen.request !== (request as { sha256?: string }).sha256) throw new PackdeckError("the request changed while the route chose; run packdeck request again");
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as unknown as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      const { prompt, sendSystem, sendAgent, sha256, omitted, reply, cleanupWarning } = request as unknown as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sendAgent?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
       if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
+      if (sendAgent) console.error(`A Send to Antigravity also adds your text v${sendAgent.version}:\n${sendAgent.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);
       console.error(reply);
       const options = review ? ` --review ${review}` : fix ? " --fix" : "";
@@ -520,6 +521,7 @@ async function askPermission(ask: PermissionAsk, signal: AbortSignal): Promise<s
 }
 
 function askLine(question: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) return Promise.resolve("");
   const reader = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   return new Promise((resolve) => {
     let answered = false;
@@ -530,8 +532,12 @@ function askLine(question: string, signal?: AbortSignal): Promise<string> {
     });
     // Input that ends without a line, such as Ctrl+D or Ctrl+C, answers nothing.
     reader.on("SIGINT", () => reader.close());
-    reader.on("close", () => { if (!answered) resolve(""); });
-    signal?.addEventListener("abort", () => reader.close(), { once: true });
+    const abort = () => reader.close();
+    signal?.addEventListener("abort", abort, { once: true });
+    reader.on("close", () => {
+      signal?.removeEventListener("abort", abort);
+      if (!answered) resolve("");
+    });
   });
 }
 

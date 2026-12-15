@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
+import { getPrompt } from '../src/prompts.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
@@ -1410,6 +1411,18 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, Q
 // offers Add to profile after Save, and marks saved builds Built with AI.
 const studioSkill = (name: string, body: string) => `---\nname: ${name}\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# ${name}\n\n${body}`;
 const RELEASE_NOTES = { name: 'release-notes', description: 'Writes release notes from the git log.', files: [{ path: 'release-notes/SKILL.md', text: studioSkill('release-notes', 'Group the git log by change type.\n') }] };
+
+// Intent: a person reads what a Send sends before they press it, their own copy of the added text included.
+test('AI Studio shows your own send-agent text with a build request, before any Send', async t => {
+  const { requests, doc, button, nav, type, until } = await setup(t);
+  requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'set', id: 'prompt:send-agent', key: 'text', value: `${getPrompt('send-agent').text}\nKeep the reply short.\n` }] } });
+  nav('studio');
+  type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
+  button('Make request').click();
+  await until('the request card shows', () => doc.querySelector('[aria-label=Request] pre'));
+  const shown = [...doc.querySelectorAll('[aria-label=Request] details')].find(node => /A Send to Antigravity also adds your text v\d+/.test(node.querySelector('summary')!.textContent!))!;
+  assert.match(shown.querySelector('pre')!.textContent!, /Keep the reply short\./);
+});
 
 test('AI Studio builds a skill by copy and paste: the whole request, Save off while a blocker stands, a fix round, Save, Add to profile and the Built with AI badge', async t => {
   const { requests, doc, button, nav, tick, type, until } = await setup(t);
