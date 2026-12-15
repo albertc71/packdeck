@@ -38,6 +38,8 @@ export type Pack = {
   agent?: AgentIdentity
   sourceHarness?: HarnessIconKey
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
+  refresh?: { kind: "add" | "import" | "parser" }
+  manifestHome?: string
   builtWithAi?: {
     kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string
     localCopy?: boolean
@@ -59,6 +61,7 @@ export type Snapshot = {
   tags?: Record<string, string[]>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
+  packUpdates?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
   withdrawBeforeRemoval?: "on" | "off"

@@ -5,7 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
 import { checkImportSlot, checkPackSlot, describePack, loadPacks, PackdeckError } from "./store.ts";
-import { pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, runningAlive, withSend } from "./draft-lifecycle.ts";
@@ -47,6 +47,8 @@ export interface ImportDraft {
   prompts: Record<string, number>;
   checks: CheckReport | null;
   sourceKind?: string;
+  parserSource?: true;
+  catalogEntry?: string;
   version?: string | null;
   provenance?: string;
   hidden?: string[];
@@ -969,6 +971,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
     });
     const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, ...(chosen ? { origin: chosen.origin } : {}), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
+    if (chosen) draft.parserSource = true;
+    if (options.entry !== undefined) draft.catalogEntry = options.entry;
     const retained = withRetention(home, draft, () => inTime(context.totals));
     draft.checks = runChecks(home, draft, retained, () => inTime(context.totals));
     cancelled();
@@ -1345,7 +1349,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
-  const pack = importRecord(valid, dir, target);
+  const pack: import("./types.ts").PackRecord = importRecord(valid, dir, target);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -1374,6 +1378,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     }
     if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
     if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
+    pack.refresh = { kind: valid.parserSource ? "parser" : "import", digest: writeDigest(output), entry: valid.catalogEntry };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
     replacePluginPath(target, temporary);

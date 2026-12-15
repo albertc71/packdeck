@@ -20,6 +20,7 @@ export interface PackRecord {
   id: string;
   // Repository-relative source selected by the import, before individual skill choices.
   sourceSubpath?: string;
+  refresh?: { kind: "add" | "import" | "parser"; digest: string; folders?: string[]; entry?: string };
   source: string;
   author: string;
   commit: string | null;
