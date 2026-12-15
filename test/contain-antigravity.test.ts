@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRunner, sendableAgents } from "../src/ai-runner.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -142,4 +142,21 @@ test("Restore preserves a historically owned copy and its record without startin
   assert.deepEqual(loadState(homes.packdeck).antigravityCopies?.[copy], record);
   assert.ok(notices.some((line) => line.includes(copy) && line.includes("did not run agy")), notices.join("\n"));
   assert.ok(!sent.includes("agy"));
+});
+
+// Intent: the platform check finds out whether agy is installed before it installs the project's packages, and
+// failed at its first stage when the Antigravity route began to load one. Loading it with no package must work.
+test("the Antigravity route loads when no package is installed", () => {
+  const hook = "data:text/javascript," + encodeURIComponent(
+    `export async function resolve(specifier, context, next) {
+      if (!specifier.startsWith(".") && !specifier.startsWith("node:") && !specifier.startsWith("file:")) throw new Error("no package here: " + specifier);
+      return next(specifier, context);
+    }`);
+  const register = "data:text/javascript," + encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(hook)});`);
+  const route = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "antigravity.ts");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-no-agy-"));
+  const result = spawnSync(process.execPath, ["--import", register, "--input-type=module", "-e", `const { findAgy } = await import(${JSON.stringify(pathToFileURL(route).href)}); console.log(String(findAgy({ PATH: "", HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)}, LOCALAPPDATA: ${JSON.stringify(home)} }, process.platform)));`], { encoding: "utf8", timeout: 60_000 });
+  fs.rmSync(home, { recursive: true, force: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "null");
 });
