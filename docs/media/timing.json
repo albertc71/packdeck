@@ -13,7 +13,7 @@
     "model": "lyria-3.5",
     "route": "interactions-v1beta",
     "mode": "single-continuous-span",
-    "rawDurationSec": 76.304,
+    "rawDurationSec": 82.599,
     "startTrimSec": 0,
     "fadeInSec": 2,
     "fadeOutSec": 3.5,
@@ -131,7 +131,7 @@
       "duration": 11.418,
       "speechStart": 58.807,
       "speechEnd": 68.274,
-      "speechDuration": 8.428,
+      "speechDuration": 9.467,
       "storyboardTarget": {
         "start": 60,
         "end": 70
