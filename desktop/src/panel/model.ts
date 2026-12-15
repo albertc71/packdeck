@@ -115,6 +115,15 @@ declare global {
   }
 }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
+// For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
+// later action. A refused request's error carries them as notes.
+export async function requestWithNotes(name: string, input?: unknown): Promise<{ value: any; notes: string[] }> {
+  if (!window.packdeckRequestWithNotes) return { value: await request(name, input), notes: [] }
+  const answer = await window.packdeckRequestWithNotes(name, input)
+  if (!answer.ok) throw Object.assign(new Error(answer.message), { notes: answer.notes })
+  return { value: answer.value, notes: answer.notes }
+}
+export const notesOf = (error: unknown): string[] => (error as { notes?: string[] } | null)?.notes ?? []
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
 

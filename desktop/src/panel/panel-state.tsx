@@ -4,7 +4,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, packTitle, report, request, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -669,19 +669,22 @@ function usePanelState() {
       const { send, stopPolling } = beginSend(id, route, message.sha256, message.kind ?? "")
       const done: Partial<State> = {}
       let checked = false
+      let notes: string[] = []
       try {
         const { text, fix, revise, review } = message.ask ?? {}
-        await request("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })
+        notes = (await requestWithNotes("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })).notes
         done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
         checked = true
       } catch (error) {
         const text = (error as Error)?.message || String(error)
+        notes = notesOf(error)
         // Only the cancel itself reads as cancelled: any other failure, such as a stop Packdeck could not confirm,
         // shows as the error it is.
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
       } finally {
         stopPolling()
+        if (notes.length) done.notice = joinNotices(done.notice, ...notes)
         try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
         const text = done.error || done.notice || ""
         set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest, sent: { ...s.sent, [id]: { request: message.sha256, label: route.label, checked, text } } } })
@@ -696,16 +699,21 @@ function usePanelState() {
       const done: Partial<State> = {}
       let result: { reply: OrganizerReply; warning?: string } | null = null
       let stale = false
+      let notes: string[] = []
       try {
-        result = await request("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
+        const answer = await requestWithNotes("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
+        result = answer.value
+        notes = answer.notes
         done.notice = [`Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`, result?.warning].filter(Boolean).join(" ")
       } catch (error) {
         const text = (error as Error)?.message || String(error)
+        notes = notesOf(error)
         if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
         else done.error = text
         stale = /library changed/.test(text)
       } finally {
         stopPolling()
+        if (notes.length) done.notice = joinNotices(done.notice, ...notes)
         // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
         // still shows its reply when the person comes back.
         set((s) => finishOrganizerSend(s, { send, sha256, snapshot, page }, done, result?.reply ?? null, stale))
