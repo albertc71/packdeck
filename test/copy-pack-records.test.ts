@@ -5,12 +5,11 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, libraryRoot, packDir } from "../src/paths.ts";
-import { PackdeckError, parseSource } from "../src/store.ts";
+import { addPack, PackdeckError, parseSource } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
-// Every entry under folder with its size and bytes, and each link with its target, so any change in it shows.
 function contents(folder: string): string[] {
   return fs.readdirSync(folder, { recursive: true, withFileTypes: true }).map((entry) => {
     const full = path.join(entry.parentPath, entry.name);
@@ -18,6 +17,28 @@ function contents(folder: string): string[] {
     if (entry.isSymbolicLink()) return `${name} -> ${fs.readlinkSync(full)}`;
     return entry.isDirectory() ? `${name}/` : `${name} ${fs.readFileSync(full).toString("base64")}`;
   }).sort();
+}
+
+// The swap runs in finally because the matching read can fail: profiles and approvals do not exist yet in a new home.
+function redirector(t: TestContext, link: string, moved: string, place = () => fs.symlinkSync(moved, link, "junction")) {
+  let held: string[] | undefined;
+  const redirect = () => {
+    fs.renameSync(link, moved);
+    held = contents(moved);
+    place();
+  };
+  const after = (name: "readFileSync" | "writeFileSync" | "mkdirSync", matches: (file: string) => boolean, nth = 1) => {
+    const original = fs[name] as (...args: unknown[]) => unknown;
+    let seen = 0;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      try {
+        return original(...args);
+      } finally {
+        if (!held && matches(String(args[0])) && ++seen === nth) redirect();
+      }
+    });
+  };
+  return { redirect, after, held: () => held };
 }
 
 type Operation = "save again" | "publish" | "remove";
@@ -48,23 +69,7 @@ function attempt(t: TestContext, operation: Operation, level: "library" | "pack"
   // Even a link back to the very folder that passed the check is not a plain folder in the library.
   const link = level === "library" ? libraryRoot(home) : packDir(home, id);
   const moved = path.join(base, "moved");
-  let atRedirect: string[] | undefined;
-  const redirect = () => {
-    fs.renameSync(link, moved);
-    atRedirect = contents(moved);
-    fs.symlinkSync(moved, link, "junction");
-  };
-  const after = (name: "readFileSync" | "writeFileSync", matches: (file: string) => boolean, nth = 1) => {
-    const original = fs[name] as (...args: unknown[]) => unknown;
-    let seen = 0;
-    t.mock.method(fs, name, (...args: unknown[]) => {
-      try {
-        return original(...args);
-      } finally {
-        if (!atRedirect && matches(String(args[0])) && ++seen === nth) redirect();
-      }
-    });
-  };
+  const { redirect, after, held } = redirector(t, link, moved);
   const slot = packDir(home, id);
   if (stage === "before the command") redirect();
   // Saving again reads profiles to keep held skills only after it has read the record and described the copy.
@@ -77,9 +82,9 @@ function attempt(t: TestContext, operation: Operation, level: "library" | "pack"
 
   assert.throws(run, PackdeckError, stage);
   t.mock.restoreAll();
-  assert.ok(atRedirect, `${stage}: the folder became a link`);
-  assert.ok(fs.lstatSync(link).isSymbolicLink(), `${stage}: the link stays`);
-  assert.deepEqual(contents(moved), atRedirect, `${stage}: nothing changed behind the link`);
+  assert.ok(held(), `${stage}: the folder became a link`);
+  assert.ok(fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink(), `${stage}: the link stays`);
+  assert.deepEqual(contents(moved), held(), `${stage}: nothing changed behind the link`);
 }
 
 // VISION.md: Packdeck changes only what it can match to its own record. Saving a copied pack's record again,
@@ -92,3 +97,76 @@ for (const level of ["library", "pack"] as const) {
     });
   }
 }
+
+// The same rule for the folder a failed add made: it is removed only while it is still plain in the library. A local
+// copy fails when its record cannot be saved; a Git source fails in the clone.
+for (const level of ["library", "pack"] as const) {
+  test(`a failed add leaves a ${level} folder that became a link as it was`, (t) => {
+    const missing = scratchFolder(t, "packdeck-no-repo-");
+    const github = "https://github.com/packdeck-test/missing";
+    const sources = [
+      { source: matt, swap: "after the copy is read", during: "readFileSync" as const },
+      { source: github, swap: "after the clone folder is made", during: "mkdirSync" as const },
+    ];
+    // Git may use only local paths, and the source leads to a folder with no repository, so the clone fails offline.
+    const git = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${missing}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/" };
+    const previous = Object.fromEntries(Object.keys(git).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, git);
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+    for (const { source, swap, during } of sources) {
+      const base = scratchFolder(t, "packdeck-add-");
+      const home = defaultHomes(base).packdeck;
+      const id = parseSource(source).id;
+      const files = path.join(packDir(home, id), "files");
+      const link = level === "library" ? libraryRoot(home) : packDir(home, id);
+      const moved = path.join(base, "moved");
+      const { after, held } = redirector(t, link, moved);
+      after(during, (file) => during === "mkdirSync" ? file === files : file.startsWith(files + path.sep));
+
+      let failure: unknown;
+      try {
+        addPack(home, source);
+      } catch (error) {
+        failure = error;
+      }
+      t.mock.restoreAll();
+      assert.ok(held(), `${swap}: the folder became a link`);
+      assert.ok(fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink(), `${swap}: the link stays`);
+      assert.deepEqual(contents(moved), held(), `${swap}: nothing changed behind the link`);
+      assert.ok(failure instanceof PackdeckError, `${swap}: the add fails`);
+      assert.match(failure.message, new RegExp(`left the folder for ${id} as it was`), `${swap}: the error says the folder was left`);
+    }
+  });
+}
+
+// A pack folder that became a link to nowhere or to a file is refused by name, as any other link is, before Packdeck
+// creates anything for the record.
+test("save again refuses a pack folder that became a link to nowhere or to a file", (t) => {
+  for (const kind of ["nowhere", "a file"] as const) {
+    const base = scratchFolder(t, "packdeck-copy-");
+    const homes = defaultHomes(base);
+    const home = homes.packdeck;
+    const engine = openEngine({ home, homes, allowRoots: [base], registerWithCli: false });
+    const id = parseSource(matt).id;
+    engine.add(matt);
+    const link = packDir(home, id);
+    const moved = path.join(base, "moved");
+    const target = path.join(base, kind === "nowhere" ? "nowhere" : "keep.txt");
+    if (kind === "a file") fs.writeFileSync(target, "kept\n");
+    const { after, held } = redirector(t, link, moved, () => fs.symlinkSync(target, link, kind === "a file" ? "file" : "junction"));
+    after("readFileSync", (file) => file === path.join(home, "profiles.json"));
+
+    assert.throws(() => engine.add(matt, ["skills/tdd"]), (error) => error instanceof PackdeckError && error.message === `${id} is not a plain pack folder`, kind);
+    t.mock.restoreAll();
+    assert.ok(held(), `${kind}: the folder became a link`);
+    assert.equal(fs.readlinkSync(link), target, `${kind}: the link stays`);
+    if (kind === "nowhere") assert.equal(fs.existsSync(target), false, "nothing is made where the link leads");
+    else assert.equal(fs.readFileSync(target, "utf8"), "kept\n", "the linked file is unchanged");
+    assert.deepEqual(contents(moved), held(), `${kind}: the moved pack is unchanged`);
+  }
+});

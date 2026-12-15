@@ -156,6 +156,7 @@ export function savePack(home: string, pack: PackRecord): void {
   // is described from its files in between.
   const checkFolder = () => checkPackFolder(home, pack.id);
   checkLibrary(home);
+  if (fs.lstatSync(directory, { throwIfNoEntry: false })) checkFolder();
   fs.mkdirSync(directory, { recursive: true });
   atomicWrite(path.join(directory, "pack.json"), packText(pack), undefined, checkFolder);
 }
@@ -664,10 +665,8 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
         throw new PackdeckError(`${source} is a file, not a skill`);
       }
     } catch (error) {
-      removeTree(packDir(home, locatedSource.id), true);
-      if (error instanceof PackdeckError) throw error;
       // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
-      throw new PackdeckError(`cannot add ${source}`, { cause: error });
+      throw discardAdded(home, locatedSource.id, error instanceof PackdeckError ? error : new PackdeckError(`cannot add ${source}`, { cause: error }));
     }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
@@ -680,9 +679,20 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
     savePack(home, pack);
     return pack;
   } catch (error) {
-    removeTree(packDir(home, locatedSource.id), true);
-    throw error;
+    throw discardAdded(home, locatedSource.id, error);
   }
+}
+
+// A failed add removes the folder it made only while that folder is still plain in the library: after a swap the same
+// path leads into another tree, or names a link that is not Packdeck's to remove.
+function discardAdded(home: string, id: string, error: unknown): unknown {
+  try {
+    checkPackFolder(home, id);
+    removeTree(packDir(home, id), true);
+  } catch (cleanup) {
+    if (error instanceof Error) error.message += `; Packdeck left the folder for ${id} as it was: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+  }
+  return error;
 }
 
 export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
