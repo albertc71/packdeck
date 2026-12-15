@@ -550,3 +550,26 @@ test("property test: lossless file/link preservation, harness isolation/restore,
     }
   }
 });
+
+// Per-agent reload guidance: after initial marketplace setup, only agents whose settings changed need a reload.
+test("reload steps follow every subset of installed skill switches, including a repeated switch", (t) => {
+  const { homes, engine } = setup(t);
+  const agents = [
+    ["claude", "claude", "Claude Code: run /reload-plugins"],
+    ["codex", "codex", "Codex: start a new session"],
+    ["gemini", "antigravity", "Antigravity: start a new conversation"],
+  ];
+  const switches = agents.map(([root, harness]) => {
+    const name = `${root}-review`;
+    writeSkill(path.join(homes.skillRoots.find((item) => item.id === root)!.path, name), name);
+    return { packId: `installed:${root}`, name, harness, enabled: false };
+  });
+  engine.skillSwitchMany(switches);
+  for (let mask = 0; mask < 8; mask++) {
+    const targets = switches.map((item, i) => ({ ...item, enabled: Boolean(mask & (1 << i)) }));
+    const expected = agents.filter((_, i) => mask & (1 << i)).map(([, , line]) => line);
+    assert.deepEqual(engine.skillSwitchMany(targets).effects, expected, `enable ${mask}`);
+    assert.deepEqual(engine.skillSwitchMany(targets).effects, [], `repeat ${mask}`);
+    assert.deepEqual(engine.skillSwitchMany(switches).effects, expected, `disable ${mask}`);
+  }
+});
