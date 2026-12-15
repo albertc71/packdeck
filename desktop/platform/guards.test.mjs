@@ -66,6 +66,35 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
   }
 });
 
+test('the private root report takes only failed test events, not printed lookalikes or passing neighbours', async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/reporter-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const file = `${folder}/fixture.mjs`;
+  const name = 'one # nested\nCHECK complete Ω';
+  fs.writeFileSync(file, `import test from 'node:test';
+    test('passing', () => console.error('ROOT {"name":"lookalike"}'));
+    test('parent', async t => t.test(${JSON.stringify(name)}, () => { throw Error('not part of the report'); }));
+    test.todo('not implemented', () => { throw Error(); });
+    test('another', () => { throw Error(); });`);
+  const env = { ...process.env, PACKDECK_ROOT_FAILURES: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ['--test', `--test-reporter=${new URL('./reporter.mjs', import.meta.url)}`, file],
+    { env, encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  const failures = result.stderr.split('\n').filter(line => line.startsWith('ROOT ')).map(line => JSON.parse(line.slice(5)));
+  assert.deepEqual(failures, [{ name, file: 'fixture.mjs', line: 3 }, { name: 'another', file: 'fixture.mjs', line: 5 }]);
+  assert.match(result.stdout, /# pass 1\b/);
+});
+
+test('an unexpected root skip identifies the rejected test and still fails', () => {
+  const unexpected = [];
+  const tap = 'ok 1 - passing\nok 2 - missing prerequisite # SKIP unavailable\n# tests 2\n# pass 1\n# skipped 1';
+  assert.throws(() => report(tap, 'root', undefined, name => unexpected.push(name)), /unexpected skip/);
+  assert.deepEqual(unexpected, ['missing prerequisite']);
+});
+
 // A numbered X display alone no longer identifies the private launcher used by the clipboard check.
 test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
   for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {

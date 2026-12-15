@@ -66,6 +66,9 @@ function recoverDeadWriter(home: string, lock: string): boolean {
   }
 }
 
+// What a write that finished says when it could not release the lock, or could not remove a lock it retired.
+export const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
+
 // A write that finished keeps its result when releasing the lock fails afterwards: onReleaseTrouble then reports the
 // trouble beside the result. Without it, the release failure is thrown.
 //
@@ -91,15 +94,20 @@ export function withLibraryLock<T>(home: string, operation: (candidate: string) 
     result = operation(candidate);
     finished = true;
   } finally {
-    let troubled = false;
-    try { troubled = release(); }
-    catch (error) {
-      if (finished && !onReleaseTrouble) throw error;
-      troubled = true;
-    }
-    if (finished && troubled && onReleaseTrouble) result = onReleaseTrouble(result!);
+    result = released(release, finished, result!, onReleaseTrouble);
   }
   return result;
+}
+
+// Releases the lock after an operation. One that did not finish keeps its own error, whatever the release does.
+function released<T>(release: () => boolean, finished: boolean, result: T, onReleaseTrouble?: (result: T) => T): T {
+  let troubled = false;
+  try { troubled = release(); }
+  catch (error) {
+    if (finished && !onReleaseTrouble) throw error;
+    troubled = true;
+  }
+  return finished && troubled && onReleaseTrouble ? onReleaseTrouble(result) : result;
 }
 
 function prepareWrite(home: string, candidate: string, onRecoveryTrouble?: (error: unknown) => void) {
@@ -162,17 +170,19 @@ function takeLibraryLock(home: string) {
   }
 }
 
-export async function withWriteLockYielding<T>(home: string, operation: () => Promise<T>): Promise<T> {
+// As withWriteLock, for an operation that awaits while it holds the lock.
+export async function withWriteLockYielding<T>(home: string, operation: () => Promise<T>, onReleaseTrouble?: (result: T) => T): Promise<T> {
   const { candidate, release } = takeLibraryLock(home);
   let finished = false;
+  let result: T;
   try {
     prepareWrite(home, candidate);
-    const result = await operation();
+    result = await operation();
     finished = true;
-    return result;
   } finally {
-    try { release(); } catch (error) { if (finished) throw error; }
+    result = released(release, finished, result!, onReleaseTrouble);
   }
+  return result;
 }
 
 function preparedWrite(file: string, contents: string | Buffer, checkFolder?: () => void) {

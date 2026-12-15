@@ -24,7 +24,11 @@ async function main(): Promise<void> {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
     const views = codeViews(homesFromEnv(process.env).packdeck);
     const [action, id] = rest;
-    emit(action === "deny" ? views.deny(id) : action === "inspect" ? views.inspect(id) : views.switch(id, action === "on"));
+    try {
+      emit(action === "deny" ? views.deny(id) : action === "inspect" ? views.inspect(id) : views.switch(id, action === "on"));
+    } finally {
+      for (const line of views.notices()) console.error(visible(line));
+    }
     return;
   }
   const engine = engineFromEnv();
@@ -318,22 +322,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(report);
       return;
     }
-    const inventory = engine.installed();
-    const matched = inventory.filter(
-      (item) =>
-        names.includes(item.name) &&
-        (!pack || item.packId === pack) &&
-        (!relPath || item.relativePath === relPath),
-    );
-    if (matched.length === 0) throw new PackdeckError(pack ? `no matching skill in ${pack}` : `no matching skill ${names.join(", ")}`);
-    const report = engine.toggleInstalledMany({
-      items: matched.map((item) => ({
-        packId: item.packId,
-        relativePath: item.relativePath,
-        ...(harness ? { harness } : {}),
-      })),
-      enabled: which === "on",
-    });
+    const report = engine.toggleInstalledMany({ names, pack, path: relPath, harness, enabled: which === "on" });
     emit(report);
     printReport(report);
     return;
@@ -428,8 +417,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const kind = flag(rest, "--kind");
       const records = engine.plugins.list().filter((item) => kind === undefined || item.kind === kind);
       const views: object[] = [];
+      const local = codeViews(homesFromEnv(process.env).packdeck);
       try {
-        for (const plugin of codeViews(homesFromEnv(process.env).packdeck).list()) {
+        for (const plugin of local.list()) {
           const point = "point" in plugin ? plugin.point : "view";
           // A harness switch plugin stays with the views it is reviewed beside.
           const listed = point === "source" ? "link-source" : point === "harness" ? "view" : point;
@@ -439,6 +429,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
+      for (const line of local.notices()) console.error(visible(line));
       return;
     }
     if (action === "on" || action === "off") {

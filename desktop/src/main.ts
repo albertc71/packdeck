@@ -155,8 +155,9 @@ else {
     );
     ipcMain.handle("packdeck:local-view", async (event, action: string, value: string) => {
       if (!isFromPanel(event)) return { error: "Unknown sender" };
-      try { return { value: await local.request(action, value) }; }
-      catch (error) { return { error: (error as Error).message }; }
+      // The lock warning travels beside the answer, never in its data.
+      try { return { value: await local.request(action, value), notes: local.notes() }; }
+      catch (error) { return { error: (error as Error).message, notes: local.notes() }; }
     });
     ipcMain.handle("packdeck:zoom-get", (event) => (isFromPanel(event) ? currentZoom : 1));
     ipcMain.handle("packdeck:zoom-set", (event, action: unknown) => {

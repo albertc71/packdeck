@@ -6,6 +6,11 @@ export default async function* report(events) {
   async function* tagged() {
     for await (const event of events) {
       const { type, data } = event;
+      // TAP escapes names and can include test output that resembles a failure. Keep actual events on the captured error stream.
+      if (process.env.PACKDECK_ROOT_FAILURES === '1' && type === 'test:fail' && !data.todo && data.details.error?.failureType !== 'subtestsFailed') {
+        const file = data.file && path.basename(data.file);
+        process.stderr.write('ROOT ' + JSON.stringify({ name: data.name, file, line: data.line }) + '\n');
+      }
       if (type === 'test:pass' && data.skip === true && data.file) {
         const file = path.basename(data.file);
         if (file === 'antigravity-send.test.ts') data.skip = 'disconnected Antigravity';

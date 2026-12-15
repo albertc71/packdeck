@@ -73,5 +73,5 @@ export function localViews(resources: string) {
       default: throw Error("Unknown local view request");
     }
   }
-  return { close, request };
+  return { close, request, notes: () => views.notices() };
 }
