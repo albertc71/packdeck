@@ -9,7 +9,9 @@ import { pluginEffects } from "./plugins.ts";
 import { readPlain, readPlainYielding, routeLeaf, sameEntry } from "./paths.ts";
 import { renderPrompt, type PromptId } from "./prompts.ts";
 import { FILES_REPLY_LIMITS } from "./replies.ts";
-import { PackdeckError } from "./store.ts";
+import { PackdeckError, visible } from "./store.ts";
+
+export { visible };
 import type { AgentId } from "./types.ts";
 
 // What a request may share. The caps match a files reply, so a fix request can always carry back every file a
@@ -1403,15 +1405,6 @@ export function restoreCleanedLines(original: string, reply: string, home: strin
     if (!match || match.count !== 1 || replyCount.get(line)!.count !== 1) return line;
     return lines[match.at];
   }).join("\n");
-}
-
-// Characters a reader cannot see are written as escapes, so the text shown is every character that is copied.
-// Control characters other than tab and line feed are among them: a terminal would act on them, rewriting or
-// hiding what it shows.
-const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
-
-export function visible(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 }
 
 // A file path is shown on one line, so a line feed or tab in a file name is written as an escape too: otherwise a

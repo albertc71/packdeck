@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import { PackdeckError, STOP_CONFIRM_MS, StopNotConfirmed } from "./store.ts";
 import type { OnText } from "./types.ts";
 import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
 
@@ -26,7 +26,7 @@ const SEND_FLAGS = ["--print", "--output-format", "--tools", "--setting-sources"
 export const CHECK_TIMEOUT_MS = 30_000;
 const CHECK_OUTPUT_BYTES = 4 * 1024 * 1024;
 const STOP_GRACE_MS = 2_000;
-export const STOP_CONFIRM_MS = 10_000;
+export { STOP_CONFIRM_MS };
 
 const SIGN_IN = "open Claude Code and sign in there with your Claude account (/login), then try again";
 const NOT_FOUND = "Claude Code was not found on this computer; install it, or copy the request instead";

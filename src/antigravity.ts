@@ -10,11 +10,9 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { STOP_CONFIRM_MS } from "./claude-code.ts";
-import { visible } from "./draft-requests.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { readFolderFiles, readReplyFolder } from "./reply-folder.ts";
-import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import { PackdeckError, STOP_CONFIRM_MS, StopNotConfirmed, visible } from "./store.ts";
 import type { AskPerson, OnText, PermissionAsk, PermissionOption } from "./types.ts";
 
 export interface AgyProgram {
