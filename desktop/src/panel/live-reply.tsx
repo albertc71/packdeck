@@ -93,6 +93,23 @@ function LiveText({ sending }: { sending: Sending }) {
   )
 }
 
+// One permission question from the agent of a running Send, with the agent's own choices. No button takes the
+// focus or looks like the default, so only a deliberate press allows anything.
+function Permission({ asked, onAnswer }: { asked: NonNullable<Sending["permission"]>; onAnswer: (option: string) => void }) {
+  const [answered, setAnswered] = React.useState(0)
+  return (
+    <div role="group" aria-label="Antigravity permission" className="flex flex-col gap-2 rounded-md border bg-card px-3 py-2.5 text-xs">
+      <b role="status" className="font-semibold [overflow-wrap:anywhere]">{`Antigravity asks: ${asked.title}`}</b>
+      {asked.detail ? <pre aria-label="What it asks to do" tabIndex={0} className="max-h-[240px] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.detail}</pre> : null}
+      <div className="flex flex-wrap gap-2">
+        {asked.options.map((option) => (
+          <Button key={option.id} variant="outline" size="sm" disabled={answered === asked.number} onClick={() => { setAnswered(asked.number); onAnswer(option.id) }}>{option.name}</Button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 // The card of one request's Send. Under a request it shows only that request's Send, running or ended; in the Live
 // tab it shows the draft's running Send whichever request it carries and a way to its thread.
 export function SendCard({ id, request, of, live }: { id: string; request?: string; of?: string; live?: boolean }) {
@@ -104,6 +121,7 @@ export function SendCard({ id, request, of, live }: { id: string; request?: stri
         <SendProgress sending={sending} onCancel={() => actions.cancelSend(id)}>
           {live ? <Button variant="outline" size="sm" onClick={() => actions.openThread(id)}>Open thread</Button> : null}
         </SendProgress>
+        {sending.permission ? <Permission asked={sending.permission} onAnswer={(option) => actions.answerPermission(id, sending.permission!.number, option)} /> : null}
         {live || state.data?.liveReply !== "tab" ? (sending.reply || sending.thinking ? <LiveText sending={sending} /> : live ? <Note>Waiting for the first words.</Note> : null) : null}
       </div>
     )

@@ -8,6 +8,7 @@ import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
+import type { PermissionAsk } from "./types.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
@@ -18,8 +19,10 @@ const asJson = process.argv.includes("--json");
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
-  if (command === "send" && options(rest, "send").get("--agent") === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
-  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
+  // Antigravity asks the person for permissions during a Send, so only a person at a terminal may start one.
+  if (command === "send" && options(rest, "send").get("--agent") === "antigravity" && !interactive()) throw new PackdeckError("an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent");
+  // Refused before the engine opens, so nothing is made on disk for it.
+  if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
     const views = codeViews(homesFromEnv(process.env).packdeck);
@@ -98,7 +101,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       console.error(reply);
       const options = review ? ` --review ${review}` : fix ? " --fix" : "";
       if (chosen) console.error(`${chosen.plugin.id} v${chosen.plugin.version} (sha256 ${chosen.plugin.sha256}) chose ${chosen.backend} with model ${chosen.model}.\nSend it: packdeck send ${id} --route ${route} --request ${sha256} --destination ${chosen.destination}${options}`);
-      else console.error(`Or send it through a connected AI: packdeck send ${id} --agent codex|grok|claude --request ${sha256}${options}`);
+      else console.error(`Or send it through a connected AI: packdeck send ${id} --agent ${review ? "codex|grok|claude" : "codex|grok|claude|antigravity"} --request ${sha256}${options}`);
       if (cleanupWarning) console.error(cleanupWarning);
       return;
     }
@@ -212,12 +215,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     emit(await engine.send(id, {
       ...(given.has("--route")
         ? { route: required(given.get("--route"), "--route needs a code:name"), destination: required(given.get("--destination"), "send --route needs --destination with the value that packdeck request --route showed"), agent: given.get("--agent") }
-        : { agent: required(given.get("--agent"), "send needs --agent codex, grok or claude, or --route code:name"), destination: given.get("--destination") }),
+        : { agent: required(given.get("--agent"), "send needs --agent codex, grok, claude or antigravity, or --route code:name"), destination: given.get("--destination") }),
       sha256: required(given.get("--request"), "send needs --request with the sha256 that packdeck request showed"),
       // The same --text, --fix or --review as packdeck request, which render the request again for the sha256.
       ...requestOptions(given),
       model: given.get("--model"),
       signal: controller.signal,
+      onPermission: askPermission,
       // A build reply this command validates counts as an agent's, as validate's does.
       made: { agent: true },
     }));
@@ -506,7 +510,16 @@ async function personConfirms(draft: BuildDraft): Promise<{ person: true; via: "
   return { person: true, via: "typed-name", hash: preview.hash };
 }
 
-function askLine(question: string): Promise<string> {
+// The number typed names the option; anything else, an empty line included, answers nothing.
+async function askPermission(ask: PermissionAsk, signal: AbortSignal): Promise<string | null> {
+  console.error(visible(`\nAntigravity asks for permission (${ask.kind}): ${ask.title}`));
+  if (ask.detail) console.error(visible(ask.detail));
+  ask.options.forEach((option, index) => console.error(visible(`  ${index + 1}. ${option.name}`)));
+  const typed = await askLine(`Type 1 to ${ask.options.length}, or anything else to cancel: `, signal);
+  return /^\d+$/.test(typed.trim()) ? ask.options[Number(typed.trim()) - 1]?.id ?? null : null;
+}
+
+function askLine(question: string, signal?: AbortSignal): Promise<string> {
   const reader = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   return new Promise((resolve) => {
     let answered = false;
@@ -518,6 +531,7 @@ function askLine(question: string): Promise<string> {
     // Input that ends without a line, such as Ctrl+D or Ctrl+C, answers nothing.
     reader.on("SIGINT", () => reader.close());
     reader.on("close", () => { if (!answered) resolve(""); });
+    signal?.addEventListener("abort", () => reader.close(), { once: true });
   });
 }
 

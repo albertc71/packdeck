@@ -32,7 +32,7 @@ const connectNote = (note: string) => note.replace(/; run packdeck account conne
 
 // Which way each agent's AI work can go and the sign-in behind it. Codex and Grok Build sign in to Packdeck here: the
 // link or device code is shown as text to open in your own browser, as the panel opens no page itself. Claude Code
-// uses its installed program's own sign-in. The routes are checked again each time Settings opens.
+// and Antigravity use their installed program's own sign-in. The routes are checked again each time Settings opens.
 function AiConnections() {
   const { state, set, keep, run, actions } = usePanel()
   const signIn = state.signIn
@@ -56,6 +56,7 @@ function AiConnections() {
   // A route note already says when a program is not found, or Claude Code is not signed in, and where to sign in.
   const program = (r: Route) => {
     if (r.state !== "ready") return null
+    if (r.route === "antigravity") return "Found; whether it is signed in shows when you Send"
     return r.route === "claude-code" ? `Found and signed in${r.account ? ` as ${r.account}` : ""}` : null
   }
 
@@ -78,7 +79,7 @@ function AiConnections() {
                 <TableCell colSpan={4} className="px-3 text-xs text-muted-foreground" role="status">Checking subscription routes…</TableCell>
               </TableRow>
             ) : null}
-            {(routes ?? []).filter((r) => r.route !== "antigravity" && r.agent !== "antigravity").map((r) => {
+            {(routes ?? []).map((r) => {
               const packdeckSignIn = r.route === "codex" || r.route === "grok"
               const found = packdeckSignIn ? null : program(r)
               return (

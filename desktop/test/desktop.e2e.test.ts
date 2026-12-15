@@ -2359,11 +2359,12 @@ journey("quitting during a Send to Claude Code started from the request card sto
 
 // Intent: part 4 of the approved AI routes plan, in the real window: Send sits beside Copy prompt for each agent whose
 // route is ready, takes the full request on screen bound to its sha256, shows progress and Cancel, and lands the
-// reply in the same check view as a paste; PACK-233 requires Antigravity to be absent from Send and Settings.
+// reply in the same check view as a paste. The user's "use agy acp cli for packdeck now" offers Antigravity to mix and
+// build requests and never to a review, and Settings lists its route with no sign-in of Packdeck's.
 // Settings disconnects and connects Codex with its sign-in link shown as text. Programs are local stand-ins.
 // Each of its six Claude Code checks, four for the routes and one for each Send, may wait out Claude Code's own check
 // limit and its stop on a busy PC, and Disconnect may first wait out the sign-in lock's own limit.
-journey("the window sends and cancels with Claude Code, excludes Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
+journey("the window sends and cancels with Claude Code, never offers a review to Antigravity, and connects Codex in Settings", { timeout: 300_000 + 6 * CLAUDE_CHECK_MS + LOCK_WAIT_MS + 7 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
@@ -2387,7 +2388,8 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   // Codex has a saved sign-in, Claude Code is signed in and Grok Build has none.
   await card.getByRole("button", { name: "Send to Codex" }).waitFor({ timeout: ROUTES_CHECK_MS });
   const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
-  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", grokOff, "Copy prompt instead"]);
+  const antigravity = "Send to Antigravity: Ready · Antigravity chooses the model";
+  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", antigravity, grokOff, "Copy prompt instead"]);
   await shot(page, "send-split-button");
 
   // A Send to a Claude Code that never answers shows its progress and stops on Cancel, applying nothing.
@@ -2433,7 +2435,7 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   await click(page, "Save profile");
   await page.locator(".list .row-main", { hasText: "Mix: Combined" }).getByText(/Saved/).waitFor({ timeout: 30_000 });
 
-  // Neither a build nor its security review offers Antigravity.
+  // A build offers Antigravity; its security review names it and does not offer it.
   await tab(page, "AI Studio");
   await click(page, "New thread");
   await click(page, "Build skill");
@@ -2443,7 +2445,7 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   // The last Send went to Claude Code, and its draft is saved and gone, so the split button names it now.
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
   const claudeLast = "Send to Claude Code: Ready, used last · sonnet";
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", antigravity, grokOff, "Copy prompt instead"]);
   const skill = "---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\nGroup the git log by change type.\n";
   await card.locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
   await click(page, "Check reply");
@@ -2451,14 +2453,14 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   await click(page, "AI security review");
   await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
   await page.getByRole("button", { name: "Other ways to send" }).click();
   await page.getByRole("menu").waitFor();
   await shot(page, "send-review-menu");
   await page.keyboard.press("Escape");
   assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "no Antigravity program was started");
 
-  // Settings omits Antigravity; Codex can still be disconnected and connected.
+  // Settings lists Antigravity with nothing to connect; Codex can still be disconnected and connected.
   await tab(page, "Settings");
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
@@ -2466,7 +2468,8 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   assert.match((await row("Claude Code").textContent())!, /Found and signed in as person@example\.com/);
   assert.match((await row("Codex").textContent())!, /readyperson@example\.com/);
   assert.deepEqual(await row("Claude Code").getByRole("button").allTextContents(), []);
-  assert.equal(await row("Antigravity").count(), 0);
+  assert.match((await row("Antigravity").textContent())!, /Found; whether it is signed in shows when you Send/);
+  assert.deepEqual(await row("Antigravity").getByRole("button").allTextContents(), []);
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
@@ -2497,15 +2500,23 @@ journey("the window sends and cancels with Claude Code, excludes Antigravity, an
   await card.getByText(/security-review v\d/).waitFor();
   await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
   const codexOff = "Send to Codex: Off: see AI connections in Settings (off)";
-  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Copy prompt instead"]);
+  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
 });
 
-// PACK-233: a retained Antigravity history must not silently choose a replacement Send route.
-journey("a historical Antigravity Send requires an explicit new route choice", { timeout: 180_000 }, async (t) => {
+// Intent: the user's "use agy acp cli for packdeck now" with agy's permission requests shown to the person: the route
+// used last names the Send button, an earlier Antigravity Send included; the question shows with agy's own choices and
+// agy gets the one pressed.
+journey("an Antigravity Send shows agy's permission question and passes on the choice pressed", { timeout: 180_000 + 2 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = scratch(root);
   const programs = programStandIns(root);
   programs.claude("signed-in");
+  const log = path.join(root, "agy.log");
+  fs.writeFileSync(path.join(root, "agy-scenario.json"), JSON.stringify({
+    log,
+    asks: [{ title: "Run command", kind: "execute", rawInput: { command: "ls ~/Documents" } }],
+    chunks: [JSON.stringify({ selection: ["S1"], name: "Testing mix" })],
+  }));
   const engine = engineFromEnv(env);
   const imported = engine.stageFolder(path.join(root, "matt"));
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
@@ -2519,13 +2530,27 @@ journey("a historical Antigravity Send requires an explicit new route choice", {
   const { page } = await launch(root, env);
   await stageMixInWindow(page);
   const card = page.locator("[aria-label=Request]");
-  const choose = card.getByRole("button", { name: "Choose a Send route" });
-  await choose.waitFor({ timeout: ROUTES_CHECK_MS });
-  assert.equal(await card.getByRole("button", { name: /^Send to / }).count(), 0);
-  await choose.click();
-  await page.getByRole("menu").waitFor();
-  assert.deepEqual(await page.getByRole("menuitem").allTextContents(), ["Send to Claude CodeReady · sonnet", "Send to CodexOff: see AI connections in Settings", "Send to Grok BuildOff: see AI connections in Settings", "Copy prompt instead"]);
-  assert.equal(fs.existsSync(path.join(root, "agy.log")), false);
+  const send = card.getByRole("button", { name: "Send to Antigravity" });
+  await send.waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(fs.existsSync(log), false, "no Antigravity program was started before Send");
+  await send.click();
+
+  const question = page.locator('[aria-label="Antigravity permission"]');
+  await question.waitFor({ timeout: 30_000 });
+  assert.match((await question.textContent())!, /Antigravity asks: Run command/);
+  assert.equal(await question.locator('[aria-label="What it asks to do"]').textContent(), "command: ls ~/Documents");
+  assert.deepEqual(await question.getByRole("button").allTextContents(), ["Allow", "Reject"]);
+  await page.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
+  assert.equal(await question.locator("button:focus").count(), 0, "no choice takes the focus");
+  await question.scrollIntoViewIfNeeded();
+  await shot(page, "send-permission");
+
+  await question.getByRole("button", { name: "Reject" }).click();
+  await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
+  const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(entries.filter((entry) => entry.permissionAnswer).map((entry) => entry.permissionAnswer), [{ outcome: { outcome: "selected", optionId: "no" } }]);
+  assert.equal(entries.filter((entry) => entry.started).length, 1, "one press started agy once");
+  await page.locator('[aria-label="Thread history"]').getByText("You chose “Reject” when Antigravity asked: Run command").waitFor();
 });
 
 // A coding agent stages sets with the packdeck command, outside the app; only the Apply on the set's own change card

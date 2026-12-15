@@ -248,12 +248,13 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, the text the route has written so far shows under the request, or in a Live tab if Settings chooses one (a build reply lists its files, with a Raw reply switch; thinking sits in a folded Thinking section), and the reply is kept on the thread and checked as a pasted one. A Send you cancel, or that stops before the route finished its reply, keeps the text written so far on the thread as a partial reply never checked, and applies nothing. A complete reply that fails the checks is kept as refused, with the reason. Revise can use Claude Code, Codex or Grok Build. Antigravity is disabled.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, the text the route has written so far shows under the request, or in a Live tab if Settings chooses one (a build reply lists its files, with a Raw reply switch; thinking sits in a folded Thinking section), and the reply is kept on the thread and checked as a pasted one. A Send you cancel, or that stops before the route finished its reply, keeps the text written so far on the thread as a partial reply never checked, and applies nothing. A complete reply that fails the checks is kept as refused, with the reason. Revise can use Claude Code, Codex or Grok Build. Antigravity takes only build, fix and mix requests. When it asks for a permission during a Send, the question shows under the request with Antigravity's own choices, and the Send waits for your press.
 
 Settings lists each agent's route under AI connections:
 
 - Codex and Grok Build: Connect and Disconnect, showing the sign-in link or device code to open in your own browser;
-- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens.
+- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens;
+- Antigravity: whether the installed `agy` is found. Packdeck has no sign-in for it.
 
 See [AI routes and Send](#ai-routes-and-send).
 
@@ -334,7 +335,7 @@ packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
 packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility] [--route code:<name>]
-packdeck send <draft-id> --agent codex|grok|claude --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
+packdeck send <draft-id> --agent codex|grok|claude|antigravity --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
 packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value> [--text <request> | --fix | --review security|compatibility]
 packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
@@ -638,8 +639,9 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | Request | Can be sent |
 | --- | --- |
 | A mix's request | Yes |
-| A build draft's build, fix and review requests | Yes |
-| An import's review requests | Yes |
+| A build draft's build and fix requests | Yes; through Antigravity only when the draft is not a copy of a skill |
+| A build draft's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| An import's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | An import's own request | No: it is a list of choices with no prompt to send |
 | AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
 | AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
@@ -675,6 +677,7 @@ The change set shows on a change card under the answer: each step of the plugin 
 3. **Packdeck sends it and applies the reply.**
    - On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt.
    - On Claude Code, it starts the program you installed once for one prompt, with its tools off.
+   - On Antigravity, it starts your `agy` once as `agy acp` for one prompt, as its own agent with its own tools, and asks you about each permission it requests. From a command line, run this Send yourself in a terminal.
    - The reply goes through the same step as a pasted one: `validate` for a mix, build or fix reply and `check --review` for a review reply.
    - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers; a reply refused there changes nothing.
 
@@ -689,11 +692,12 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
 | Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
 | Claude Code | Your Claude plan, through the Claude Code program you installed and its own sign-in | `sonnet` |
+| Antigravity | Your Google plan, through the `agy` you installed and its own sign-in | Your `agy` setting |
 
 - `--model` asks for another model on the same route.
 - The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in.
 - The Claude Code route uses the sign-in of the program you installed.
-- Antigravity Send and sign-in checks are disabled. Existing local files, drafts, history and sign-in data are retained.
+- The Antigravity route is ready when `agy` is found. Sign in by running `agy` yourself; Packdeck never reads that sign-in. [The Antigravity route](docs/ai-routes.md#the-antigravity-route) gives what a Send does and what Google's terms ask.
 - There is no paid fallback.
 - Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
@@ -708,7 +712,7 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 
 A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import; each shows what it chose before anything is sent or fetched.
 
-[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code program is run.
+[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code and Antigravity programs are run.
 
 ## Homes
 
@@ -723,7 +727,7 @@ These variables point Packdeck at other folders:
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
 - Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
-- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy`; existing copies may remain active.
+- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy` for plugin changes; existing copies may remain active.
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.

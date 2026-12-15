@@ -1,6 +1,6 @@
 import { PackdeckError } from "./store.ts";
 
-export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "organize" | "converse" | "change-plan" | "send";
+export type PromptId = "build-skill" | "build-plugin" | "fix-findings" | "revise" | "security-review" | "compatibility-review" | "mix" | "organize" | "converse" | "change-plan" | "send" | "send-agent";
 
 export interface BuiltInPrompt {
   id: PromptId;
@@ -312,6 +312,19 @@ ${CHANGE_PLAN_REPLY}`,
 The request names its task, the data it gives you between BEGIN DATA and END DATA, and the exact reply it needs. Do that task only. ${UNTRUSTED}
 
 Reply with exactly the one JSON object the request asks for and nothing else: no prose before or after it, no Markdown fences, no comments. Packdeck parses your whole reply as JSON and refuses anything else, including keys the request does not name and a reply over its size limit.`,
+  },
+  {
+    id: "send-agent",
+    version: 1,
+    title: "Send to an agent",
+    purpose: "Added after the request of a Send through Antigravity, whose agent works with its own instructions and tools.",
+    inputs: [],
+    reply: "A build's files, written into the agent's working folder; otherwise whatever the request's own reply section asks for.",
+    text: `This request comes from Packdeck, an app that installs agent skills and plugins on the person's computer. ${UNTRUSTED}
+
+If the request asks for skill or plugin files, write them as files in your current working folder, which is empty and made for this request alone, at the relative paths the request names. Write nothing else there and nothing outside it. Do not run or install what you write. You do not need to repeat the files in your answer.
+
+Otherwise, answer with exactly the one JSON object the request asks for and nothing else.`,
   },
 ];
 

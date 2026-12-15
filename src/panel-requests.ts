@@ -7,7 +7,7 @@ import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
-import type { HarnessId } from "./types.ts";
+import type { HarnessId, PermissionAsk } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
@@ -221,6 +221,23 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   const stages = new Map<string, SendStage>();
   // What each named Send has written so far, for packdeck.send.status.
   const lives = new Map<string, ReturnType<typeof liveText>>();
+  // The permission question each named Send waits on.
+  const permissions = new Map<string, { number: number; ask: PermissionAsk; answer: (option: string | null) => void }>();
+  let questions = 0;
+  function askThroughPanel(send: string, id: string, ask: PermissionAsk, over: AbortSignal): Promise<string | null> {
+    return new Promise((resolve) => {
+      const close = (option: string | null) => {
+        over.removeEventListener("abort", end);
+        permissions.delete(send);
+        const chosen = ask.options.find((item) => item.id === option);
+        if (chosen) engine.threads.add(id, { role: "event", text: `You chose “${chosen.name}” when Antigravity asked: ${ask.title}` });
+        resolve(chosen?.id ?? null);
+      };
+      const end = () => close(null);
+      over.addEventListener("abort", end, { once: true });
+      permissions.set(send, { number: ++questions, ask, answer: close });
+    });
+  }
   async function tracked<T>(name: string, input: unknown, work: (signal: AbortSignal) => Promise<T>, send?: string): Promise<T> {
     const controller = new AbortController();
     if (send !== undefined) named.set(send, controller);
@@ -453,7 +470,6 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // one is, taken or refused, and an event notes the Send and how it ended; a checked Send's event names its route,
     // which the draft list reads as the route used last.
     "packdeck.send": async ({ id, agent, route, destination, request, revision, text, fix, revise, review, model, send }: { id: string; agent?: string; route?: string; destination?: string; request: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
-      if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
       engine.threads.ensure(id);
       let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent;
       const kind: ReplyKind = review ?? "reply";
@@ -467,6 +483,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
           onReply: (text) => { reply = text; },
           onText: live.push,
           onCap: live.capReply,
+          // Without a name for the Send there is nowhere to show a question, so the Send stops at the first one.
+          onPermission: send === undefined ? undefined : (ask, over) => askThroughPanel(send, id, ask, over),
         }), send);
         engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true, ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         if (route !== undefined) label = result.send.route === "claude-code" ? AGENT_LABELS.claude : AGENT_LABELS.codex;
@@ -493,9 +511,17 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // only what is new; end is what to pass next.
     "packdeck.send.status": ({ send, since }: { send: string; since?: { reply?: number; thinking?: number } }) => {
       const read = lives.get(send)?.read(since);
-      return { stage: stages.get(send) ?? null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 }, replyBytes: read?.replyBytes ?? 0, thinkingBytes: read?.thinkingBytes ?? 0 };
+      const asked = permissions.get(send);
+      return { stage: stages.get(send) ?? null, permission: asked ? { number: asked.number, ...asked.ask } : null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 }, replyBytes: read?.replyBytes ?? 0, thinkingBytes: read?.thinkingBytes ?? 0 };
     },
-    "packdeck.account.antigravity": () => engine.antigravityStatus(new AbortController().signal),
+    // The person's answer to the question the status shows. number names that question, so a click that arrives
+    // after it was replaced answers nothing.
+    "packdeck.send.permission": ({ send, number, option }: { send: string; number: number; option: string | null }) => {
+      const asked = permissions.get(send);
+      if (asked?.number !== number) return { answered: false };
+      asked.answer(option);
+      return { answered: true };
+    },
     // Asked when the app quits: a Send, sign-in or import stops at once and applies nothing. The answer comes only
     // after each has finished stopping, so the quit never ends one halfway through writing an account or
     // draft; settings changes, which must not be cut off, keep the quit waiting on their own. When Packdeck
