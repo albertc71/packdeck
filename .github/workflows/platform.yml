@@ -39,7 +39,7 @@ jobs:
               if result.returncode not in (0, 1):
                   raise SystemExit('Could not determine packaging changes')
               broad = result.returncode == 1
-          rows = [dict(node='24', mode='full' if broad else 'smoke')]
+          rows = [dict(node='24', mode='full')]
           if broad:
               rows.append(dict(node='24', mode='unpacked'))
               rows.extend(dict(node=node, mode='cli') for node in ('22.18.0', '26'))

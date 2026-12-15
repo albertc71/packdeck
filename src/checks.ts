@@ -1133,7 +1133,7 @@ export function describeBlockers(report: CheckReport): string {
 }
 
 export interface ReportInput {
-  scan: ScanResult;
+  scan: Pick<ScanResult, "findings" | "truncated" | "switchOnBlocked" | "parts">;
   extra: Finding[];
   selection: string[] | null;
   allSkills: string[];
