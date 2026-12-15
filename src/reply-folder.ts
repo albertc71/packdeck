@@ -73,9 +73,9 @@ export function readReplyFolder(folder: string, kind: "skill" | "plugin"): Files
 // file swapped for a link after the walk is refused, never read through. At most one byte past the measured size
 // is read.
 function readSame(full: string, item: { size: number; ino: bigint; dev: bigint }, index: number): Buffer {
-  const changed = () => fail(`files[${index}] changed while it was read`);
+  const changed = (): never => fail(`files[${index}] changed while it was read`);
   let handle: number;
-  try { handle = fs.openSync(full, "r"); } catch { changed(); }
+  try { handle = fs.openSync(full, "r"); } catch { return changed(); }
   try {
     const stat = fs.fstatSync(handle, { bigint: true });
     if (!stat.isFile() || stat.ino !== item.ino || stat.dev !== item.dev || Number(stat.size) !== item.size) changed();

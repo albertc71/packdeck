@@ -631,7 +631,7 @@ function hashOf(context: RootContext, part: { kind: string; config: string; key:
 }
 
 // words are the words its files are named by, when they are not just those it shows; they carry the root mark.
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith">, declared: unknown, judged: Judged, words?: string[]): ExecPart {
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith" | "named">, declared: unknown, judged: Judged, words?: string[]): ExecPart {
   const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
@@ -1397,8 +1397,8 @@ export function readPayload(source: PayloadSource): Payload {
   // An agent reads hooks and tool servers where a plugin manifest points it, as well as at the usual places, so each
   // manifest is followed: a declaration it holds is read as its own, and a file or folder it names is read too.
   // A place a manifest names again, in any spelling, is followed once: it is spelled, counted and read only the first time.
-  const configs = new Map<string, { file: string; form: Target; kind: string }>();
-  const config = (item: { file: string; form: Target; kind: string }) => {
+  const configs = new Map<string, { file: string; form: Target; kind: ExecPart["kind"] }>();
+  const config = (item: { file: string; form: Target; kind: ExecPart["kind"] }) => {
     if (!configs.has(`${item.kind}\0${item.file}`)) configs.set(`${item.kind}\0${item.file}`, item);
   };
   for (const item of DECLARATION_FILES) config({ ...item, file: spell(item.file) });

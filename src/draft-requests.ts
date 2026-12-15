@@ -252,7 +252,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
   const endHtml = (to: number) => { if (htmlText) html.push([htmlFrom, to]); else pre.push([htmlFrom, to, htmlQuotes]); };
   // The text position just after the first match of a delimiter in a line's rest, which is a suffix of the line with
   // its tabs written out as columns, so a column is walked back to the character it came from.
-  const after = (from: number, piece: string, line: string, rest: string, re: RegExp, skip = 0) => {
+  const after = (from: number, piece: string, line: string, rest: string, re: Closer, skip = 0) => {
     const hit = re.exec(rest.slice(skip));
     if (!hit) return Math.min(from + piece.length + 1, text.length);
     const column = line.length - rest.length + skip + hit.index + hit[0].length;
@@ -318,7 +318,7 @@ function markdownBlocks(text: string, markup = false): { excerpts: { format: str
     test: (line) => preScan(line, preStart, scanTarget).index !== -1,
     exec: (line) => {
       const found = preScan(line, preStart, scanTarget);
-      return found.index === -1 ? null : Object.assign([line.slice(found.index, found.index + found.length)], { index: found.index });
+      return found.index === -1 ? null : Object.assign([line.slice(found.index, found.index + found.length)] as [string], { index: found.index });
     },
   };
   for (const piece of text.split("\n")) {

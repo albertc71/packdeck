@@ -100,7 +100,7 @@ function ticket(scope: Scope, mode: Mode, generation: string) {
 
 function summaries(home: string) {
   const profiles = loadProfiles(home).filter(p => p.on);
-  const result = [];
+  const result: { pack: string; name: string; relativePath: string | undefined; enabled: boolean }[] = [];
   for (const pack of loadPacks(home)) {
     for (const skill of pack.skills) {
       const { name, relativePath } = skill;

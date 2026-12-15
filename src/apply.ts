@@ -2460,7 +2460,7 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   // is put in place, taken as the record saved, or removed again; anything else at its name is left and named.
   let created: Made | undefined;
   let closing: fs.BigIntStats | undefined;
-  let written = Buffer.alloc(0);
+  let written: Buffer = Buffer.alloc(0);
   // The fresh record's version once it was read back as those bytes.
   let verified: string | undefined;
   let committed = false;
@@ -4153,7 +4153,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     else if (entries.length > 0) files[file] = { ...book, entries };
   }
   const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
-    if (!recorded || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
+    if (!recorded || typeof recorded !== "object" || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
     const home = path.dirname(path.dirname(folder));
     if (resolvedPlace(home) !== home) return true;
     if (missingPlainly(folder, home)) return false;
@@ -4477,7 +4477,7 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
 // Each Grok-read root is read once per call, however many library skills the call switches.
 function unmanagedGrokSkills(homes: Homes): (name: string) => boolean {
   const roots = homes.skillRoots.filter((root) => readersOfRoot(root.id).includes("grok"));
-  const names = new Set<string>();
+  const names = new Set<string | undefined>();
   for (const root of roots) for (const skill of discoverSkills(root.path, `installed:${root.id}`, "", true)) names.add(skill.name).add(skill.folderName);
   return (name) => names.has(name) || roots.some((root) => fs.existsSync(path.join(root.path, name)));
 }
