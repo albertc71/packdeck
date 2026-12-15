@@ -13,7 +13,7 @@ import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
 import { removeTree } from "./remove-tree.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
+import { checkPackSlot, describePack, fileStep, loadPacks, loadSettings, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { AgentId, PackRecord } from "./types.ts";
 
@@ -648,6 +648,9 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
       builtWithAi,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    // Last before the rename. The name check above reads past any linked library or pack folder, so a link there,
+    // made before the command or while the pack was staged, must not receive the pack.
+    checkPackSlot(home, preview.packId);
     fs.renameSync(temporary, target);
   } finally {
     removeTree(temporary, true);
