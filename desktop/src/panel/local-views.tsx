@@ -6,7 +6,7 @@ import { routeLabel } from "./send-rule"
 import { Cap } from "./parts"
 
 declare global {
-  interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<any> }
+  interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<{ value: any; notes: string[] }> }
 }
 type Binding = { name: string; file: string; field: string; template: string }
 type Point = { point?: "view" | "route" | "source" | "harness"; destination?: unknown; binding?: Binding }
@@ -43,7 +43,11 @@ export function LocalViews() {
     if (!call) return
     const refresh = () => {
       const n = sequence.current
-      call("list").then(value => { if (n === sequence.current) setList(value) }, error => { if (n === sequence.current) setMessage(error.message) })
+      call("list").then(({ value, notes }) => {
+        if (n !== sequence.current) return
+        setList(value)
+        if (notes.length) setMessage(notes.join("\n"))
+      }, error => { if (n === sequence.current) setMessage(error.message) })
     }
     refresh()
     window.addEventListener("focus", refresh)
@@ -59,9 +63,10 @@ export function LocalViews() {
     setPending(action)
     setMessage("")
     try {
-      const result = await call(action, value)
+      const { value: result, notes } = await call(action, value)
       if (n !== sequence.current) return
       if (action === "navigate") {
+        if (notes.length) setMessage(notes.join("\n"))
         if (result) actions.openReader(result.pack, result.name, result.relativePath)
         return
       }
@@ -70,14 +75,13 @@ export function LocalViews() {
       setProposal(action === "propose" ? result : undefined)
       // A proposal stays under the list it was chosen from.
       if (action !== "propose") setSkills(action === "skills" ? { id: value, ...result } : undefined)
-      if (action === "switch") {
-        setMessage(`Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.`)
-        // History and the library are read again, as after any other change.
-        void run(() => undefined, "Refreshing library")
-      }
+      let said = action === "switch" ? `Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.` : ""
+      // History and the library are read again, as after any other change.
+      if (action === "switch") void run(() => undefined, "Refreshing library")
       setView(action === "open" ? { id: value, rows: result } : undefined)
       if (action === "add") setSource("")
-      if (result?.notice) setMessage(result.notice)
+      if (result?.notice) said = result.notice
+      setMessage([said, ...notes].filter(Boolean).join("\n"))
     } catch (error) {
       if (n !== sequence.current) return
       setMessage((error as Error).message)
@@ -90,8 +94,11 @@ export function LocalViews() {
       if (n === sequence.current) {
         setPending("")
         try {
-          const records = await call("list")
-          if (n === sequence.current) setList(records)
+          const { value: records, notes } = await call("list")
+          if (n === sequence.current) {
+            setList(records)
+            if (notes.length) setMessage(message => [message, ...notes].filter(Boolean).join("\n"))
+          }
         } catch (error) { if (n === sequence.current) setMessage((error as Error).message) }
       }
     }
@@ -111,7 +118,7 @@ export function LocalViews() {
           {control("add", "Add plugin", source, !source)}
         </div>
       </> : <p>Code off: only the Linux x64 worker is verified.</p>}
-      {message && <p role="alert">{message}</p>}
+      {message && <p role="alert" className="whitespace-pre-wrap">{message}</p>}
       {list.map(item => <div key={item.id} className="flex flex-col gap-2 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono">{item.id}</strong><span>{item.version}</span>

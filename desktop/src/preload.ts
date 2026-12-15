@@ -66,7 +66,9 @@ contextBridge.exposeInMainWorld("packdeckLocalView", async (action: string, valu
     }
   }
   if (action !== "list") { typed = ""; field = undefined; }
-  const reply = await ipcRenderer.invoke("packdeck:local-view", action, value);
-  if (reply.error) throw Error(reply.error);
-  return reply.value;
+  const reply: { value?: unknown; error?: string; notes?: string[] } = await ipcRenderer.invoke("packdeck:local-view", action, value);
+  const notes = reply.notes ?? [];
+  // Only an Error's message crosses the bridge, so a refusal carries its notes in it.
+  if (reply.error) throw Error([reply.error, ...notes].join("\n"));
+  return { value: reply.value, notes };
 });
