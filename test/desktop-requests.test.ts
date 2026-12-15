@@ -244,7 +244,7 @@ test("a quit whose stop of AI work could not be confirmed shows the engine's mes
 // otherwise nothing holds the quit open behind that message.
 // Rule: quitting says it, once and before the quit goes ahead, exactly when an engine answers the quit's stop that it
 // could not confirm its AI work stopped, or an engine stopped before answering while work it was asked for that can run
-// a program of its own had not finished: a routes check, a Send through Claude Code or a link import.
+// a program of its own had not finished: a routes check, a Send through Claude Code or Antigravity, or a link import.
 // A sign-in, or a Send through a Packdeck sign-in, which the engine process makes itself, never makes it say so. This
 // holds whatever order the engine's exit, the quit and the engine's messages come in.
 // Bounded check: every order of one engine's messages for one piece of work of each kind, one quit and one exit, with
@@ -273,9 +273,8 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
     "an Ask Send through Claude Code": send("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "claude" }),
     "an Ask Packdeck Send through Claude Code": send("packdeck.plan.send", { conversation: null, text: "Switch off the Grok Build route", agent: "claude" }),
     "an Organizer Send through Claude Code": send("packdeck.organize.send", { page: 0, agent: "claude" }),
-    "an Antigravity Send": programFree("packdeck.send", { draftId: "d1", agent: "antigravity" }, { ok: false, message: "Antigravity is disabled" }),
+    "an Antigravity Send": send("packdeck.send", { draftId: "d1", agent: "antigravity" }),
     "a routes check": send("packdeck.routes", {}),
-    "an Antigravity sign-in check": programFree("packdeck.account.antigravity", {}, { ok: false, message: "Antigravity is disabled" }),
     "a link import": imported,
     "a Codex Send": programFree("packdeck.send", { draftId: "d1", agent: "codex" }, { ok: false, message: "Send cancelled" }),
     "an Ask Send through Codex": programFree("packdeck.ask.send", { conversation: null, text: "Where can I add a tag?", agent: "codex" }, { ok: false, message: "Send cancelled" }),

@@ -90,25 +90,21 @@ test("the built-in registry holds the core of four and every part kind", () => {
   assert.deepEqual(all.filter((plugin) => plugin.locked).map((plugin) => plugin.id).filter((id) => id.startsWith("core:")), ["core:library", "core:journal", "core:blockers", "core:consent"]);
   assert.equal(count("link-source"), 8);
   assert.equal(count("warning"), 11);
-  // Three: the standing rule keeps Antigravity out of the list, so no switch can reach its Send.
-  assert.equal(count("route"), 3);
-  assert.equal(all.some((plugin) => plugin.id === "route:antigravity"), false);
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "organize", "converse", "change-plan"];
+  assert.deepEqual(all.filter((plugin) => plugin.kind === "route").map((plugin) => plugin.id).sort(), ["route:antigravity", "route:claude-code", "route:codex", "route:grok"]);
+  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "send-agent", "organize", "converse", "change-plan"];
   assert.deepEqual(all.filter((plugin) => plugin.kind === "prompt").map((plugin) => plugin.id).sort(), prompts.map((id) => `prompt:${id}`).sort());
   assert.equal(count("agent"), 10);
   assert.equal(all.find((plugin) => plugin.id === "agent:infinitary-crew")?.enabled, false, "PACK-312 starts with crew badges off");
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);
 });
 
-// Intent: the disabled Antigravity route refuses a Send before anything is read, a saved Off row included (the standing
-// rule that Packdeck never reaches Antigravity).
-test("a Send to Antigravity is refused before Packdeck reads anything", async (t) => {
+// Intent: a route the person switched off refuses its Send, an Antigravity row saved before the route came back
+// included (the user's "use agy acp cli for packdeck now"; a route's switch in Plugins stops its Send).
+test("a switched-off Antigravity route refuses a Send", async (t) => {
   const { home, engine } = scratch(t);
   fs.mkdirSync(home, { recursive: true });
   fs.writeFileSync(path.join(home, PLUGINS_FILE), JSON.stringify({ version: 1, plugins: [{ id: "route:antigravity", kind: "route", origin: "built in", enabled: false, settings: {}, locked: false }] }));
-  const read = t.mock.method(fs, "readFileSync");
-  await assert.rejects(engine.send("no-such-draft", { agent: "antigravity", sha256: "0".repeat(64) }), /Antigravity route is disabled/);
-  assert.deepEqual(read.mock.calls.map((call) => String(call.arguments[0])), []);
+  await assert.rejects(engine.send("no-such-draft", { agent: "antigravity", sha256: "0".repeat(64) }), /switch route:antigravity on/);
 });
 
 // Intent: "the 9 blockers ... your yes" stay out of reach: a hand-edited plugins.json cannot unlock them.

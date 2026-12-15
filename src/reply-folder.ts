@@ -17,6 +17,12 @@ function fail(message: string): never {
 // refused. Sizes are measured before reading, so a huge file is refused without reading it. A refusal names a
 // file as files[N], its place among the folder's files sorted by path, the same label validate gives a reply.
 export function readReplyFolder(folder: string, kind: "skill" | "plugin"): FilesReply {
+  const files = readFolderFiles(folder);
+  return kind === "skill" ? skillReply(files) : pluginReply(files);
+}
+
+// The same files without a whole build's layout, as a fix reply returns only the files it was shown.
+export function readFolderFiles(folder: string): FilesReply["files"] {
   let root: fs.Stats;
   try {
     root = fs.lstatSync(folder);
@@ -66,7 +72,7 @@ export function readReplyFolder(folder: string, kind: "skill" | "plugin"): Files
     }
     return { path: item.relative, text };
   });
-  return kind === "skill" ? skillReply(files) : pluginReply(files);
+  return files;
 }
 
 // Opening follows a link, so the opened file must be the very file the walk measured, by its file id and size: a
