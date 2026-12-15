@@ -18,7 +18,7 @@ import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
-import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill } from "./quarantine.ts";
+import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -717,6 +717,13 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
+  // The selection and the move share the first lookup. Later inventory checks can veto a switch,
+  // but cannot substitute a new folder for the one the switch selected.
+  const switchLookup = () => {
+    const routes = switchRoutes();
+    const skills = scanInstalled(options.homes, options.home, routes.observe);
+    return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills) };
+  };
   const engine = {
     codePlugins: () => code.list(),
     add(source: string, skillFolders: string[] = []) {
@@ -1321,7 +1328,8 @@ export function openEngine(options: EngineOptions) {
       const pack = packs.find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
       if (pack.id.startsWith("installed:")) {
-        const inventory = engine.installed().filter((item) => item.packId === packId);
+        const lookup = switchLookup();
+        const inventory = lookup.inventory().filter((item) => item.packId === packId);
         const targets = inventory.filter((item) => {
           if (!enabled && item.system) return false;
           return item.states.some((s) =>
@@ -1334,7 +1342,7 @@ export function openEngine(options: EngineOptions) {
         return engine.toggleInstalledMany({
           items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
           enabled,
-        });
+        }, lookup);
       }
       if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
       const changed = pack.skills
@@ -1346,12 +1354,13 @@ export function openEngine(options: EngineOptions) {
       const packs = loadPacks(options.home);
       const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
       if (libraryPacks.some((p) => p.skills.length)) libraryReaders();
-      const inventory = engine.installed();
+      const lookup = switchLookup();
+      const inventory = lookup.inventory();
       const installedItems = inventory
         .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
         .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
       const installedReport = installedItems.length > 0
-        ? engine.toggleInstalledMany({ items: installedItems, enabled: false })
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup)
         : null;
       const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
       const libraryOff = libraryPacks.flatMap((p) =>
@@ -1379,6 +1388,7 @@ export function openEngine(options: EngineOptions) {
           return true;
         });
       if (skills.length === 0) throw new PackdeckError(packId ? `no skill ${name} in ${packId}` : `no skill ${name}`);
+      const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
       }
@@ -1391,6 +1401,7 @@ export function openEngine(options: EngineOptions) {
             harness: opts.harness,
             enabled,
           })),
+          lookup,
         );
       }
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
@@ -1404,7 +1415,7 @@ export function openEngine(options: EngineOptions) {
               harness: "all",
             })),
             enabled,
-          })
+          }, lookup)
         : null;
       if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
@@ -1417,8 +1428,8 @@ export function openEngine(options: EngineOptions) {
         commands: [...installedReport.commands, ...report.commands],
       };
     },
-    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean }>): ApplyReport {
-      const allSkills = scanInstalled(options.homes, options.home);
+    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean }>, lookup = switchLookup()): ApplyReport {
+      const { skills: allSkills, routes } = lookup;
       const packs = loadPacks(options.home);
       const allPackSkills = packs.flatMap((pack) => pack.skills);
       const quarantineEntries = loadQuarantine(options.home);
@@ -1495,13 +1506,14 @@ export function openEngine(options: EngineOptions) {
           if (!op.enabled) {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (!existing) {
-              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots, op.harness);
+              const entry = quarantineSkill(options.home, op.skill, allSkills, options.allowRoots, op.harness, routes);
               appliedQuarantine.push({ entry, action: "quarantine" });
             }
           } else {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (existing) {
               restoreQuarantinedSkill(options.home, existing, options.allowRoots);
+              routes.observe(existing.originalPath);
               appliedQuarantine.push({ entry: existing, action: "restore" });
             }
           }
@@ -1544,6 +1556,13 @@ export function openEngine(options: EngineOptions) {
         for (const done of [...appliedQuarantine].reverse()) {
           try {
             if (done.action === "quarantine") {
+              const { originalPath, name, isSymlink, symlinkTarget, quarantinePath } = done.entry;
+              try {
+                routes.confirm(originalPath, name, "parents");
+              } catch (cause) {
+                const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
+                throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
+              }
               restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
             } else {
               quarantineSkill(options.home, {
@@ -1555,14 +1574,16 @@ export function openEngine(options: EngineOptions) {
                 relativePath: done.entry.relativePath,
                 isSymlink: done.entry.isSymlink,
                 symlinkTarget: done.entry.symlinkTarget,
-              }, allSkills, options.allowRoots, done.entry.harness);
+              }, allSkills, options.allowRoots, done.entry.harness, routes);
             }
           } catch (rollbackError) {
             rollbackErrors.push(rollbackError);
           }
         }
         if (rollbackErrors.length > 0) {
-          throw new AggregateError([error, ...rollbackErrors], `Toggle failed and quarantine rollback had errors: ${[error, ...rollbackErrors].map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`);
+          const failures = [error, ...rollbackErrors];
+          const details = failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
+          throw new AggregateError(failures, `Toggle failed and quarantine rollback had errors: ${details}`, { cause: error });
         }
         throw error;
       }
@@ -1651,14 +1672,15 @@ export function openEngine(options: EngineOptions) {
       return items;
     },
     toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean }): ApplyReport {
-      const items = engine.installed();
+      const lookup = switchLookup();
+      const items = lookup.inventory();
       const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
       if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
       if (input.harness && input.harness !== "all") {
         const state = item.states.find((s) => s.harness === input.harness);
         if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`);
         if (!state.canToggle) throw new PackdeckError(state.detail ?? `${item.name} is read-only for ${input.harness}`);
-        return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled }]);
+        return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled }], lookup);
       }
       const toggleable = item.states.filter((s) => s.canToggle);
       if (toggleable.length === 0) {
@@ -1666,12 +1688,24 @@ export function openEngine(options: EngineOptions) {
       }
       return engine.skillSwitchMany(
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled })),
+        lookup,
       );
     },
-    toggleInstalledMany(input: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }): ApplyReport {
-      const inventory = engine.installed();
+    toggleInstalledMany(input:
+      | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }
+      | { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean },
+      lookup = switchLookup(),
+    ): ApplyReport {
+      const inventory = lookup.inventory();
+      // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
+      const items = "items" in input ? input.items : inventory.filter((item) =>
+        input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path),
+      ).map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
+      if ("names" in input && !items.length) {
+        throw new PackdeckError(input.pack ? `no matching skill in ${input.pack}` : `no matching skill ${input.names.join(", ")}`);
+      }
       const ops: Array<{ packId: string; relativePath: string; name: string; harness: HarnessId; enabled: boolean }> = [];
-      for (const req of input.items) {
+      for (const req of items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
         if (!input.enabled && item.system && !req.harness) continue;
@@ -1683,13 +1717,13 @@ export function openEngine(options: EngineOptions) {
         }
       }
       if (ops.length === 0) {
-        if (input.items.length === 1 && input.items[0].harness === "all") {
-          const single = inventory.find((entry) => entry.packId === input.items[0].packId && entry.relativePath === input.items[0].relativePath);
+        if (items.length === 1 && items[0].harness === "all") {
+          const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
         }
         return { clashes: clashes(options.home), effects: [], commands: [] };
       }
-      return engine.skillSwitchMany(ops);
+      return engine.skillSwitchMany(ops, lookup);
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
@@ -2059,10 +2093,10 @@ export function openEngine(options: EngineOptions) {
     packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => engine.packSwitch(...args)),
     allPacksOff: () => locked(() => engine.allPacksOff()),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => locked(() => engine.skillSwitch(...args)),
-    skillSwitchMany: (...args: Parameters<typeof engine.skillSwitchMany>) => locked(() => engine.skillSwitchMany(...args)),
+    skillSwitchMany: (input: Parameters<typeof engine.skillSwitchMany>[0]) => locked(() => engine.skillSwitchMany(input)),
     installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args)),
     toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => locked(() => engine.toggleInstalledSkill(...args)),
-    toggleInstalledMany: (...args: Parameters<typeof engine.toggleInstalledMany>) => locked(() => engine.toggleInstalledMany(...args)),
+    toggleInstalledMany: (input: Parameters<typeof engine.toggleInstalledMany>[0]) => locked(() => engine.toggleInstalledMany(input)),
     addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => locked(() => engine.addCustomSkillRoot(...args)),
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),

@@ -161,7 +161,9 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Antigravity's own folder | Updates `skills.json` |
 | Grok Build | Adds the skill's name to `[skills].disabled` in `config.toml` |
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
-| Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves non-system, unlinked-target skill folders and links into `~/.packdeck/disabled`, with a manifest |
+| Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
+
+Before moving a skill or removing its link, Packdeck checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before trying again. Packdeck still refuses to move a system skill, a folder containing other skills, or the target of an active skill link.
 
 Enable Infinitary crew badges in Plugins, then choose a source in Settings → Agents. **Packdeck switch** assumes Infinitary's switch is on without running Infinitary. **Ask Infinitary** reads that one setting using the local `infinitary-axi` command. If it cannot answer, the badge shows that the switch is unknown. Ask Infinitary cannot answer on Windows; use **Packdeck switch** there. The crew ignores individual agents' skill settings. Another copy can take over after a folder moves; start a new Infinitary task to pick up a change. Project skills and organization policy can override this home view.
 
