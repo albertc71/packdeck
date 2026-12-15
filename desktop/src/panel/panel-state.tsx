@@ -256,7 +256,7 @@ function usePanelState() {
       const value = await action()
       const result = report(value, state.data?.agents)
       done.notice = result.notice
-      if (result.reload.length) done.reload = result.reload
+      done.reload = result.reload
       done.data = await request("packdeck.snapshot")
       done.drafts = await request("packdeck.draft.list")
     } catch (error) {
@@ -271,7 +271,10 @@ function usePanelState() {
         const selected = ({ id }: { id: string }) => id === s.installedHarness
         const removed = s.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
         const resetHarness = done.data && (removed || done.data.pluginsOff?.includes(`agent:${s.installedHarness}`))
-        return { ...done, ...(resetHarness ? { installedHarness: "all" } : {}), notice: joinNotices(done.notice, s.notice) }
+        // Merge against the current list so a dismissal during the request still takes effect.
+        const pending = new Map(s.reload.map((step) => [step.agent, step]))
+        for (const step of done.reload ?? []) pending.set(step.agent, step)
+        return { ...done, reload: [...pending.values()], ...(resetHarness ? { installedHarness: "all" } : {}), notice: joinNotices(done.notice, s.notice) }
       })
     }
   }, [set, state.data])

@@ -173,12 +173,47 @@ test('profile and pack summaries count skills and whole packs in the singular an
 
 // The approved panel tells people which agents to reload after a restore: one chip per agent Packdeck switches.
 test('restore shows the reload guidance', async t => {
-  const { doc, button, nav, tick } = await setup(t);
-  nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
-  const chips = [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
-  assert.deepEqual(chips, EFFECTS);
+  const { requests, doc, button, nav, tick } = await setup(t, undefined, dir => {
+    const root = path.join(dir, 'claude', 'skills');
+    fs.cpSync(path.join(fixtures, 'ub', 'skills', 'ub-mode'), path.join(root, 'ub-mode'), { recursive: true });
+    return { homes: {
+      packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      skillRoots: [{ id: 'claude', path: root, harnesses: ['claude'], configHarnesses: ['claude'] }],
+    } };
+  });
+  const chips = () => [...doc.querySelectorAll('#messages .info .chip')].map(chip => `${chip.firstChild?.textContent}: ${chip.getAttribute('title')}`);
+  const restore = async () => {
+    nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+  };
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
+  button('Refresh').click(); await tick();
+  button('Switch Daily').click(); await tick();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
+  nav('installed');
+  button('Toggle ub-mode for Claude: currently Claude on').click(); await tick();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT], 'a Claude-only switch keeps the other pending steps');
   button('Dismiss reload notice').click();
-  assert.ok(!doc.querySelector('#messages .info'), 'no reload notice');
+  await restore();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
+  button('Refresh').click(); await tick();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT], 'rescanning does not reload any agent');
+  button('Dismiss reload notice').click();
+  assert.ok(!doc.querySelector('#messages .info'), 'dismissed reload notice');
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  nav('installed');
+  button('Toggle ub-mode for Claude: currently Claude on').click(); await tick();
+  assert.deepEqual(chips(), [EFFECTS[0]]);
+  // Pending steps accumulate by agent until dismissal, even across overlapping or empty reports.
+  await restore();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
+  await restore();
+  assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
+  button('Dismiss reload notice').click();
+  await restore();
+  assert.ok(!doc.querySelector('[title*="/reload-plugins"]'));
+  assert.ok(!doc.querySelector('#messages .info'), 'an empty restore adds no steps');
 });
 
 test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {

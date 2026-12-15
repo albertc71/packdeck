@@ -301,7 +301,7 @@ function replace(file: string, text: string, mode: number, confirm: () => void) 
 
 // Restore's part, under the write lock. It needs no plugin, grant or Agent record: newest first, each switch is put back
 // only where the entry still holds what Packdeck wrote, so later edits stay. Whatever is left is named and stays on record.
-export function restoreSwitches(home: string): string[] {
+export function restoreSwitches(home: string, switchedAgents: Set<string>): string[] {
   const notices: string[] = [];
   let records: SwitchRecord[];
   try { records = readRecords(home); }
@@ -327,6 +327,7 @@ export function restoreSwitches(home: string): string[] {
       replace(record.file, next, mode, () => {
         if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
       });
+      switchedAgents.add(record.agent);
     } catch (error) {
       left.unshift(record);
       notices.push(`Packdeck did not restore the ${record.agent} switch for ${what}: ${(error as Error).message}`);
