@@ -11,6 +11,7 @@
   "music": {
     "included": true,
     "mode": "original-arrangement",
+    "feel": "half-time",
     "tempoBpm": 120,
     "bars": 35,
     "kickSource": {
@@ -18,9 +19,9 @@
       "route": "interactions-v1beta",
       "rawDurationSec": 82.599
     },
-    "fadeInSec": 2,
+    "fadeInSec": 1.05,
     "fadeOutSec": 3.5,
-    "targetLufs": -26
+    "targetLufs": -29
   },
   "scenes": [
     {
