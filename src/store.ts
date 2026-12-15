@@ -33,6 +33,20 @@ export function fileStep<T>(operation: string, run: () => T): T {
 // A cancel or a time limit never reports itself in place of this error.
 export class StopNotConfirmed extends PackdeckError {}
 
+// How long a stopped program is given to end before the stop is called unconfirmed. Here, not in the Claude Code
+// route, so the Antigravity route that must load before the project's packages are installed can share it.
+export const STOP_CONFIRM_MS = 10_000;
+
+// Characters a reader cannot see are written as escapes, so the text shown is every character that is copied.
+// Control characters other than tab and line feed are among them: a terminal would act on them, rewriting or
+// hiding what it shows.
+const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
+
+export function visible(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
+}
+
+
 // An agent command Packdeck could not confirm stopped. It may still write files in its agent's home.
 export class CommandStillRunning extends PackdeckError {
   readonly home: string;

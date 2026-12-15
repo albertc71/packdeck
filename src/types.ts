@@ -190,6 +190,25 @@ export interface CommandRunner {
   run(command: string, args: string[], home?: string): CommandResult;
 }
 
+// One permission question an agent asked during a Send, as the person is shown it.
+export interface PermissionOption {
+  id: string;
+  name: string;
+  // The protocol's kind, such as allow_once or reject_once.
+  kind: string;
+}
+
+export interface PermissionAsk {
+  title: string;
+  kind: string;
+  detail: string;
+  options: PermissionOption[];
+}
+
+// Resolves with the id of the option the person chose, or null for none. The signal aborts once the Send no
+// longer waits for the answer.
+export type AskPerson = (ask: PermissionAsk, signal: AbortSignal) => Promise<string | null>;
+
 // Text a Send's route has written so far, for showing while the Send runs. Display only: the reply that is checked
 // and kept is the one the route returns when it finishes. thinking is what a route sends of the AI's own reasoning.
 export type OnText = (text: string, kind: "reply" | "thinking") => void;
