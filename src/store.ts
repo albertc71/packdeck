@@ -758,7 +758,7 @@ export function removeCopy(home: string, id: string): void {
 // Every snapshot reads each installed SKILL.md again, and parsing one costs more than reading it.
 let lastParsed: ParsedMatter = new Map();
 
-export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
+export function scanInstalled(homes: Homes, home: string, observeDirectory?: DiscoverOptions["observeDirectory"]): SkillRecord[] {
   ensureHome(home);
   const profiles = loadProfiles(home);
   const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
@@ -772,19 +772,19 @@ export function scanInstalled(homes: Homes, home: string): SkillRecord[] {
   }
   const found: SkillRecord[] = [];
   const parsed = { last: lastParsed, next: new Map() as ParsedMatter };
-  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine, parsed));
+  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine, { parsed, observeDirectory }));
   lastParsed = parsed.next;
   return found;
 }
 
-export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], parsed?: DiscoverOptions["parsed"]): SkillRecord[] {
+export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
   const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
-    parsed,
+    ...scan,
   });
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const quarantinedForRoot: SkillRecord[] = quarantine
@@ -806,9 +806,9 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
-export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), parsed?: DiscoverOptions["parsed"]): SkillRecord[] {
+export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory">): SkillRecord[] {
   const packId = `installed:${root.id}`;
-  const skills = rootSkills(root, quarantine, parsed);
+  const skills = rootSkills(root, quarantine, scan);
   const retire = skills.length === 0 && !referenced.has(packId);
   // A retired built-in slot can still hold the user's source, without any metadata to remove.
   if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
