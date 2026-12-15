@@ -27,6 +27,11 @@ function run(label, args, env = process.env) {
   const result = spawnSync(win && args[0] === 'npm' ? 'cmd.exe' : args[0],
     win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
     { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 1800000 });
+  if (label === 'root' && result.status !== 0) {
+    for (const line of (result.stderr || '').split('\n')) {
+      if (line.startsWith('ROOT ')) process.stderr.write(line + '\n');
+    }
+  }
   assert.equal(result.status, 0, label);
   if (graphical) {
     // Chromium probes for a local IPv6 source address via UDP connect. No packet is sent. Never exempt
@@ -116,9 +121,12 @@ async function main() {
   console.log(`CHECK Electron ${electron} display=${linux ? 'Xvfb' : win ? 'Windows' : 'Aqua'}`);
   const suite = (name, command, exe) => {
     const env = { ...process.env, NODE_OPTIONS: `--test-reporter=${new URL('./reporter.mjs', import.meta.url).href}` };
+    if (name === 'root') env.PACKDECK_ROOT_FAILURES = '1';
     if (exe) env.PACKDECK_DESKTOP_EXE = exe;
     const output = run(name, command, env);
-    report(output, name, exe);
+    report(output, name, exe, skipped => {
+      if (name === 'root') process.stderr.write('ROOT ' + JSON.stringify({ name: skipped, unexpectedSkip: true }) + '\n');
+    });
   };
   if (mode === 'broad' || mode === 'full') {
     // The CLI route and link parser tests need the real worker too.

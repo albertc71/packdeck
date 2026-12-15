@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export function removeTree(target: string, force = false): void {
+export function removeTree(target: string, force = false, beforeRetry?: (error: unknown) => void): void {
   try {
     fs.rmSync(target, { recursive: true, force });
   } catch (error) {
@@ -10,10 +10,15 @@ export function removeTree(target: string, force = false): void {
     const makeWritable = (entry: string): void => {
       const stat = fs.lstatSync(entry);
       if (stat.isSymbolicLink()) return;
-      if (!(stat.mode & 0o200)) fs.chmodSync(entry, stat.mode | 0o200);
+      if (!(stat.mode & 0o200)) {
+        beforeRetry?.(error);
+        fs.chmodSync(entry, stat.mode | 0o200);
+      }
       if (stat.isDirectory()) for (const child of fs.readdirSync(entry)) makeWritable(path.join(entry, child));
     };
+    beforeRetry?.(error);
     makeWritable(target);
+    beforeRetry?.(error);
     fs.rmSync(target, { recursive: true, force });
   }
 }
