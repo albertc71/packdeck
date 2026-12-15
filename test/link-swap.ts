@@ -37,3 +37,17 @@ export function redirector(t: TestContext, link: string, moved: string, place = 
   };
   return { redirect, after, held: () => held };
 }
+
+// A standard Windows account cannot make file links; there only the case that needs one is left out.
+export function canLinkFiles(t: TestContext, folder: string): boolean {
+  const probe = path.join(folder, "link-probe");
+  try {
+    fs.symlinkSync(path.join(folder, "missing"), probe, "file");
+    fs.unlinkSync(probe);
+    return true;
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.diagnostic("this account cannot make file links, so the link-to-a-file case does not run");
+    return false;
+  }
+}

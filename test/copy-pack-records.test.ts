@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, libraryRoot, packDir } from "../src/paths.ts";
 import { addPack, PackdeckError, parseSource } from "../src/store.ts";
-import { contents, redirector } from "./link-swap.ts";
+import { canLinkFiles, contents, redirector } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
@@ -112,20 +112,6 @@ for (const level of ["library", "pack"] as const) {
       assert.match(failure.message, new RegExp(`left the folder for ${id} as it was`), `${swap}: the error says the folder was left`);
     }
   });
-}
-
-// A standard Windows account cannot make file links; there only the case that needs one is left out.
-function canLinkFiles(t: TestContext, folder: string): boolean {
-  const probe = path.join(folder, "link-probe");
-  try {
-    fs.symlinkSync(path.join(folder, "missing"), probe, "file");
-    fs.unlinkSync(probe);
-    return true;
-  } catch (error) {
-    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-    t.diagnostic("this account cannot make file links, so the link-to-a-file case does not run");
-    return false;
-  }
 }
 
 // A pack folder that became a link to nowhere or to a file is refused by name, as any other link is, before Packdeck

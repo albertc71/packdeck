@@ -6,7 +6,7 @@ import { PACKDECK_TOOLS_ID } from "../src/builtin-packs.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, libraryRoot, packDir } from "../src/paths.ts";
 import { PackdeckError } from "../src/store.ts";
-import { contents, redirector } from "./link-swap.ts";
+import { canLinkFiles, contents, redirector } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // VISION.md: Packdeck changes only what it can match to its own record. Adding the built-in tools pack and saving a
@@ -79,9 +79,11 @@ function addBuiltin(t: TestContext, level: Level, start: Start, stage: string): 
   const kept = /; Packdeck kept the older copy of builtin:packdeck-tools as (\.builtin-retired-[0-9a-f-]+) in its own folder: /.exec(failure.message);
   const leftovers = fs.readdirSync(home).filter((name) => name.startsWith(".builtin"));
   if (stage === "after the older copy moved aside") {
-    // Putting the older copy back would move it through the link, so it stays out of the library and is named.
-    assert.ok(failure.message.startsWith(refusal(level, PACKDECK_TOOLS_ID)), `${label}: ${failure.message}`);
+    // Putting the older copy back would move it through the link, so Packdeck refuses that move by name as well, and
+    // the older copy stays out of the library, named.
     assert.ok(kept, `${label}: the error names the older copy it kept: ${failure.message}`);
+    const why = refusal(level, PACKDECK_TOOLS_ID);
+    assert.equal(failure.message, `${why}; Packdeck kept the older copy of ${PACKDECK_TOOLS_ID} as ${kept[1]} in its own folder: ${why}`, label);
     assert.deepEqual(contents(path.join(home, kept[1])), older, `${label}: the older copy is kept whole`);
     assert.deepEqual(leftovers, [kept[1]], `${label}: only the older copy is left beside the library`);
   } else {
@@ -133,3 +135,35 @@ for (const level of ["library", "pack"] as const) {
     for (const stage of ["before the command", "after staging the record"]) await t.test(stage, (t) => saveBuild(t, level, stage));
   });
 }
+
+// A library that is a link to nowhere or to a file is refused by name, as any other link is. Neither the engine that
+// was open when the link appeared nor a fresh start creates anything where the link leads.
+test("a library linked to nowhere or to a file is refused by name", async (t) => {
+  for (const kind of ["nowhere", "a file"] as const) {
+    for (const operation of ["adding the built-in tools pack", "saving a pack built with AI"] as const) {
+      await t.test(`${operation}, ${kind}`, (t) => {
+        const { base, home, engine } = engineIn(t);
+        if (kind === "a file" && !canLinkFiles(t, base)) return;
+        const draft = operation === "saving a pack built with AI" ? engine.stageBuild("A skill that writes release notes from the git log", ["claude"], "skill") as { id: string } : undefined;
+        if (draft) engine.validateDraft(draft.id, JSON.stringify(BUILT));
+        const library = libraryRoot(home);
+        const target = path.join(base, kind === "nowhere" ? "nowhere" : "keep.txt");
+        if (kind === "a file") fs.writeFileSync(target, "kept\n");
+        assert.deepEqual(fs.readdirSync(library), [], "the new library is empty");
+        fs.rmdirSync(library);
+        fs.symlinkSync(target, library, kind === "a file" ? "file" : "junction");
+
+        for (const [opened, open] of [["the open engine", () => engine], ["a fresh start", () => openEngine({ home, homes: defaultHomes(base), allowRoots: [base], registerWithCli: false })]] as const) {
+          const run = () => draft ? open().confirmDraft(draft.id) : open().add(PACKDECK_TOOLS_ID);
+          assert.throws(run, (error) => error instanceof PackdeckError && error.message === "the library must not be a link", `${opened}: refused by name`);
+        }
+        assert.ok(fs.lstatSync(library).isSymbolicLink(), "the link stays");
+        assert.equal(path.resolve(path.dirname(library), fs.readlinkSync(library)), path.resolve(target), "the link still leads where it did");
+        if (kind === "nowhere") assert.equal(fs.lstatSync(target, { throwIfNoEntry: false }), undefined, "nothing is created where the link leads");
+        else assert.equal(fs.readFileSync(target, "utf8"), "kept\n", "the linked file is unchanged");
+        if (draft) assert.ok(fs.existsSync(path.join(home, "drafts", draft.id, "draft.json")), "the draft is kept to save later");
+        assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".builtin") || name.startsWith(".publish-")), [], "nothing is left staged");
+      });
+    }
+  }
+});
