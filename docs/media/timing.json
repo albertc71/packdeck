@@ -10,11 +10,14 @@
   },
   "music": {
     "included": true,
-    "model": "lyria-3.5",
-    "route": "interactions-v1beta",
-    "mode": "single-continuous-span",
-    "rawDurationSec": 82.599,
-    "startTrimSec": 0,
+    "mode": "original-arrangement",
+    "tempoBpm": 120,
+    "bars": 35,
+    "kickSource": {
+      "model": "lyria-3.5",
+      "route": "interactions-v1beta",
+      "rawDurationSec": 82.599
+    },
     "fadeInSec": 2,
     "fadeOutSec": 3.5,
     "targetLufs": -26
