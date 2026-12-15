@@ -4,12 +4,22 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import sys
 import tarfile
 import tomllib
 import urllib.request
+
+# Rust 1.100.1 for x86_64-unknown-linux-gnu. The digests are the xz_hash values of channel-rust-1.100.1.toml,
+# whose signature checks against the Rust release key 108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE.
+RUST_VERSION, RUST_DATE = '1.100.1', '2026-11-27'
+RUST_ARCHIVES = {
+    'rustc': 'e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e',
+    'cargo': 'f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638',
+    'rust-std': '27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1',
+}
 
 
 class RegistryOnly(urllib.request.HTTPRedirectHandler):
@@ -19,7 +29,7 @@ class RegistryOnly(urllib.request.HTTPRedirectHandler):
 
 def fetch(url, file):
     file.parent.mkdir(parents=True, exist_ok=True)
-    opener = urllib.request.build_opener(RegistryOnly) if url.startswith(('https://registry.npmjs.org/', 'https://static.crates.io/')) else urllib.request.build_opener()
+    opener = urllib.request.build_opener(RegistryOnly) if url.startswith(('https://registry.npmjs.org/', 'https://static.crates.io/', 'https://static.rust-lang.org/')) else urllib.request.build_opener()
     with opener.open(url, timeout=120) as response, file.open('xb') as out:
         shutil.copyfileobj(response, out)
 
@@ -60,7 +70,43 @@ def worker(root, cache):
         '[source.crates-io]\nreplace-with = "locked"\n[source.locked]\ndirectory = "/trial/cache/cargo/vendor"\n')
 
 
-def prepare(root, cache, broad, cli=False, *, source_worker=False):
+def toolchain(cache):
+    # For a host with no Rust on PATH. Lay the components out as their install.sh would, without running it;
+    # the launcher mounts the result read-only and never executes it outside the boundary.
+    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        raise ValueError('The staged Rust toolchain serves only the Linux x64 adapter')
+    target = 'x86_64-unknown-linux-gnu'
+    sysroot = cache / 'rust'
+    sysroot.mkdir()
+    for name, digest in RUST_ARCHIVES.items():
+        package = f'{name}-{RUST_VERSION}-{target}'
+        component = f'{name}-{target}' if name == 'rust-std' else name
+        archive = cache / (package + '.tar.xz')
+        fetch(f'https://static.rust-lang.org/dist/{RUST_DATE}/{archive.name}', archive)
+        with archive.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                raise ValueError('Rust archive mismatch')
+        count = 0
+        with tarfile.open(archive, 'r:xz') as tar:
+            for member in tar:
+                path = Path(member.name)
+                if path.is_absolute() or '..' in path.parts or path.parts[0] != package or not (member.isfile() or member.isdir()):
+                    raise ValueError('Expected regular toolchain file')
+                # Files beside the component folder are installer metadata, and its manifest.in lists exactly the
+                # component's other files.
+                if member.isfile() and len(path.parts) > 2 and path.parts[1] == component and path.parts[2:] != ('manifest.in',):
+                    dest = sysroot.joinpath(*path.parts[2:])
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open('xb') as output:
+                        shutil.copyfileobj(tar.extractfile(member), output)
+                    dest.chmod(member.mode & 0o755)
+                    count += 1
+        archive.unlink()
+        if not count:
+            raise ValueError('Empty Rust component')
+
+
+def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False):
     cache.mkdir(mode=0o700)
     archives = {}
     for folder in ([root] if cli else [root, root / 'desktop']):
@@ -105,6 +151,8 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False):
     (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
     if (broad or source_worker) and sys.platform == 'linux':
         worker(root, cache)
+    if rust:
+        toolchain(cache)
     if broad:
         # The locked builder verifies these archives against its own checksums before extraction.
         tools = [('7zip@1.0.0', '7zip-' + target.replace('win32', 'win') + '.tar.gz')]
@@ -118,4 +166,4 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False):
 
 
 if __name__ == '__main__':
-    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in sys.argv, '--cli' in sys.argv)
+    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in sys.argv, '--cli' in sys.argv, rust='--rust' in sys.argv)
