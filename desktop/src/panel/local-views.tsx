@@ -6,7 +6,7 @@ import { routeLabel } from "./send-rule"
 import { Cap } from "./parts"
 
 declare global {
-  interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<any> }
+  interface Window { packdeckViewSupported?: boolean; packdeckLocalView?: (action: string, value?: string) => Promise<{ value: any; notes: string[] }> }
 }
 type Binding = { name: string; file: string; field: string; template: string }
 type Point = { point?: "view" | "route" | "source" | "harness"; destination?: unknown; binding?: Binding }
@@ -39,11 +39,17 @@ export function LocalViews() {
   const [message, setMessage] = React.useState("")
   const [pending, setPending] = React.useState("")
   const sequence = React.useRef(0)
+  // A refresh adds what it says beside the message already shown, never in its place, and says each line once.
+  const add = (...lines: string[]) => setMessage(message => [...new Set([...message.split("\n"), ...lines])].filter(Boolean).join("\n"))
   React.useEffect(() => {
     if (!call) return
     const refresh = () => {
       const n = sequence.current
-      call("list").then(value => { if (n === sequence.current) setList(value) }, error => { if (n === sequence.current) setMessage(error.message) })
+      call("list").then(({ value, notes }) => {
+        if (n !== sequence.current) return
+        setList(value)
+        add(...notes)
+      }, error => { if (n === sequence.current) add(error.message) })
     }
     refresh()
     window.addEventListener("focus", refresh)
@@ -58,10 +64,12 @@ export function LocalViews() {
     const n = ++sequence.current
     setPending(action)
     setMessage("")
+    let switched = false
     try {
-      const result = await call(action, value)
+      const { value: result, notes } = await call(action, value)
       if (n !== sequence.current) return
       if (action === "navigate") {
+        add(...notes)
         if (result) actions.openReader(result.pack, result.name, result.relativePath)
         return
       }
@@ -70,14 +78,12 @@ export function LocalViews() {
       setProposal(action === "propose" ? result : undefined)
       // A proposal stays under the list it was chosen from.
       if (action !== "propose") setSkills(action === "skills" ? { id: value, ...result } : undefined)
-      if (action === "switch") {
-        setMessage(`Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.`)
-        // History and the library are read again, as after any other change.
-        void run(() => undefined, "Refreshing library")
-      }
+      switched = action === "switch"
+      let said = switched ? `Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.` : ""
       setView(action === "open" ? { id: value, rows: result } : undefined)
       if (action === "add") setSource("")
-      if (result?.notice) setMessage(result.notice)
+      if (result?.notice) said = result.notice
+      add(said, ...notes)
     } catch (error) {
       if (n !== sequence.current) return
       setMessage((error as Error).message)
@@ -90,10 +96,16 @@ export function LocalViews() {
       if (n === sequence.current) {
         setPending("")
         try {
-          const records = await call("list")
-          if (n === sequence.current) setList(records)
-        } catch (error) { if (n === sequence.current) setMessage((error as Error).message) }
+          const { value: records, notes } = await call("list")
+          if (n === sequence.current) {
+            setList(records)
+            add(...notes)
+          }
+        } catch (error) { if (n === sequence.current) add((error as Error).message) }
       }
+      // History and the library are read again, as after any other change. Only after the list: this process retires a
+      // lock its switch could not release, which the engine's own process would otherwise find busy.
+      if (switched) void run(() => undefined, "Refreshing library")
     }
   }
   const control = (action: string, label: string, value: string, disabled = false) => (
@@ -111,7 +123,7 @@ export function LocalViews() {
           {control("add", "Add plugin", source, !source)}
         </div>
       </> : <p>Code off: only the Linux x64 worker is verified.</p>}
-      {message && <p role="alert">{message}</p>}
+      {message && <p role="alert" className="whitespace-pre-wrap">{message}</p>}
       {list.map(item => <div key={item.id} className="flex flex-col gap-2 border-t pt-2">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="font-mono">{item.id}</strong><span>{item.version}</span>
