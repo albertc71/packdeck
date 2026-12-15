@@ -22,6 +22,19 @@ const profileAgents = HARNESSES.filter((spec) => spec.profile !== "none" && spec
 export const EFFECTS = profileAgents.map(reloadLine);
 export const GROK_EFFECT = reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!);
 
+// Match committed paths, not the list of editors that were invited to reconcile settings.
+export function settingsReloads(homes: Homes, files: string[]): string[] {
+  if (!files.length) return [];
+  const changed = new Set(files);
+  return HARNESSES.filter(({ settings, profile }) => {
+    if (!settings) return false;
+    const folder = homes[settings.home];
+    if (!folder) return false;
+    const names = profile === "installed-settings" ? [settings.file, "config.json"] : [settings.file];
+    return names.some((name) => changed.has(copyKey(path.join(folder, name))));
+  }).map(reloadLine);
+}
+
 const writes = Symbol("agent settings writes");
 // confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
 // file only where the write itself would have.
@@ -29,6 +42,7 @@ type SettingsWrite = { file: string; before: string | null; after: string | null
 
 export interface ApplyOptions {
   [writes]?: SettingsWrite[];
+  restoreReloads?: string[];
   homes: Homes;
   allowRoots: string[];
   beforeWrite?: (file: string) => void;
@@ -118,6 +132,8 @@ export function apply(
   const approvals = pending?.approvals ?? loadApprovals(home);
   const inventory: Inventory = new Map();
   const singleSkillSwitch = loadSettings(home).singleSkillSwitch === "on";
+  const reloads = new Set<string>();
+  const changedPlugins = new Set<string>();
   let released: ReturnType<typeof releasePlugins>;
   let codexPlace = "";
   let marketplace: string;
@@ -143,7 +159,7 @@ export function apply(
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
-    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches));
+    notices = profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins));
     released = settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const edit: EditAgentSettings = (file, mutate, confirm) => editOwned(home, state, file, writeOptions, mutate, confirm);
@@ -154,6 +170,7 @@ export function apply(
       rememberHomes(state, options.homes);
       saveState(home, state);
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
+      for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
       return released;
     });
   } catch (error) {
@@ -189,7 +206,16 @@ export function apply(
       grok.notices.push(`Packdeck could not remove a Grok Build plugin folder it set aside: ${errorMessage(settleError)}`);
     }
   }
-  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...profileAgents.filter((spec) => active(options.homes, spec)).map(reloadLine), ...(grok.changed ? [GROK_EFFECT] : []), ...notices, ...foreignNotices, ...grok.notices], commands: [] };
+  if (changedPlugins.size) {
+    for (const spec of profileAgents) {
+      if (spec.id !== "claude" && spec.id !== "codex") continue;
+      const enabled = desiredPlugins(spec.id, profiles, state.takeovers, singleSkillSwitch);
+      if ([...changedPlugins].some((name) => enabled.get(`${name}@packdeck`))) reloads.add(reloadLine(spec));
+    }
+  }
+  if (grok.changed) reloads.add(GROK_EFFECT);
+  const steps = HARNESSES.filter((spec) => active(options.homes, spec) && reloads.has(reloadLine(spec))).map(reloadLine);
+  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices], commands: [] };
   const audit = (final = false) => report.effects.push(...stillActive(home, options.homes,
     final ? loadApprovals(home) : approvals, final ? undefined : inventory, final ? loadProfiles(home) : profiles));
   const { runner } = options;
@@ -468,6 +494,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
 
 function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
   let grokTouched = false;
+  const changedFiles: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
   // wrote and not from the disk after; a copy holding exactly that is clean, and a copy holding anything else, a
   // changed or moved reference included, is not. An absent or unreadable entry excuses nothing in the copy audit.
@@ -781,6 +808,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       }
       if (retry || left.length > 0) moved[key] = { ...journal, entries: left };
     }
+    changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
     state.files = moved;
     saveState(home, state);
   });
@@ -791,6 +819,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (taken.notice) notices.push(taken.notice);
     if (taken.gone && existed) grokTouched = true;
   }
+  if (options.restoreReloads) options.restoreReloads.push(...settingsReloads(options.homes, changedFiles));
   if (grokTouched) notices.push(GROK_EFFECT);
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
@@ -1029,7 +1058,7 @@ const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home)): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>): string[] {
   if (!profile.on) profile = availableMembers(profile, packs);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
@@ -1320,6 +1349,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
+    // An enabled marketplace plugin can gain skills without changing either agent's settings.
+    if (profile.on && changedPlugins) {
+      let previous: Published | null;
+      try { previous = loadPublished(output, name, plainUnder(output)); }
+      catch { previous = null; } // A missing comparison must not block publication or hide its reload step.
+      const files = previous?.files;
+      if (!files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum)) {
+        changedPlugins.add(name);
+      }
+    }
     if (!pluginWriteActive()) removeTree(directory, true);
     replacePluginPath(directory, staging, replacing === undefined ? {} : { expected: replacing.digest, expectedNode: replacing.node });
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
@@ -4372,6 +4411,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       }
       const result = options.runner.run("codex", ["plugin", "remove", id], codex);
       const after = fs.existsSync(book.path) ? fs.readFileSync(book.path, "utf8") : null;
+      if (result.code === 0) options.restoreReloads?.push("Codex: start a new session");
       if (after !== current) options[writes]?.push({ file: book.path, before: current, after });
       if (result.code !== 0) {
         if (codexVersions(codex, slug) === original) giveBack();
