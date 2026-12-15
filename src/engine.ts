@@ -2,7 +2,7 @@ import { updatePack } from "./update-pack.ts";
 import { codeViews, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { restoreSwitches } from "./harness-switch.ts";
-import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -2387,13 +2387,14 @@ function runInGroup(command: string, args: string[], env: NodeJS.ProcessEnv, lim
     stopped();
     throw new PackdeckError(`Could not start ${command}: /bin/sh did not start`);
   }
-  const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], {
+  const options: SpawnSyncOptionsWithStringEncoding & { detached: boolean } = {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     env,
     detached: true,
     ...limit,
-  });
+  };
+  const run = spawnSync("/bin/sh", ["-c", recordGroup, path.join(record, "group"), command, ...args], options);
   // However the run ended - the command finished, hit the time limit or wrote too much output - programs it
   // started may still be in its group and could write the agent's settings. They get what is left of the limit.
   // If emptyGroup cannot confirm the group stopped it throws, and the watcher and record stay for a later Packdeck.

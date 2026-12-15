@@ -3,7 +3,7 @@
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { OnText } from "./types.ts";
-import { isRoute, type AccountStore, type RouteId } from "./accounts.ts";
+import { isRoute, type Account, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
 import type { SendPurpose } from "./antigravity.ts";
 import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
@@ -96,7 +96,7 @@ export function createRunner(options: RunnerOptions) {
         if (!isRoute(agent)) {
           return { agent, label: AGENT_LABELS[agent], route: "claude-code", state: "not set up", model: null, account: null, signIn: null, note: "Send through this agent is not set up yet; copy the request instead" };
         }
-        let account = null;
+        let account: Account | null = null;
         let note = `No Packdeck sign-in; run packdeck account connect ${agent}`;
         try {
           const store = options.accounts();
