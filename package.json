@@ -10,7 +10,7 @@
   "scripts": {
     "test": "node test/run-tests.mjs",
     "pretest": "npm run typecheck",
-    "typecheck": "node --max-old-space-size=256 node_modules/typescript/bin/tsc --noEmit"
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
     "node": ">=22.18"
