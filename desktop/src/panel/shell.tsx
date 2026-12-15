@@ -28,6 +28,8 @@ export function PanelSidebar() {
   const { state, set, profiles, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
   const running = draftSending(state)
+  // A Send stops at a permission question until it is answered, so the sidebar says so from every view.
+  const asks = running.some((id) => state.sending[id].permission)
   const totalSkills = packs.reduce((n, p) => n + p.skills.length, 0)
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
@@ -74,11 +76,11 @@ export function PanelSidebar() {
                   >
                     <Icon />
                     <span className="group-data-[collapsible=icon]:hidden">{name}</span>
-                    {id === "studio" && state.data?.liveReply !== "tab" && running.length ? <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">Sending</span> : null}
+                    {id === "studio" && (asks || (state.data?.liveReply !== "tab" && running.length)) ? <span className="text-[11px] text-sidebar-foreground group-data-[collapsible=icon]:hidden">{asks ? "Asks you" : "Sending"}</span> : null}
                     <span className="count ml-auto text-xs font-normal tabular-nums group-data-[collapsible=icon]:hidden">{n}</span>
                   </SidebarMenuButton>
                   {/* The icon rail has no room beside the icon, so the mark sits over the button's corner. */}
-                  {id === "studio" && state.data?.liveReply !== "tab" && running.length ? <i role="img" aria-label="Sending" className="pointer-events-none absolute top-0.5 right-0.5 hidden size-2 rounded-full bg-primary group-data-[collapsible=icon]:block" /> : null}
+                  {id === "studio" && (asks || (state.data?.liveReply !== "tab" && running.length)) ? <i role="img" aria-label={asks ? "Asks you" : "Sending"} className="pointer-events-none absolute top-0.5 right-0.5 hidden size-2 rounded-full bg-primary group-data-[collapsible=icon]:block" /> : null}
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>
