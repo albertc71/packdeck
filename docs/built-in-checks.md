@@ -119,7 +119,8 @@ It also records whether each kind runs code. An import draft counts the kinds Sa
 - security review
 - compatibility review
 - mix
-- Send, the system prompt of every Send
+- Send, the system prompt of a Send through Codex, Grok Build or Claude Code
+- Send to an agent, the text added after the request of a Send through Antigravity
 
 `packdeck prompts <prompt-id>` prints one in full.
 

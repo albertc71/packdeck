@@ -6,13 +6,9 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 ## See it
 
-Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/tag/v0.1.0) on the v0.1.0 release page.
+https://github.com/user-attachments/assets/53f14bc1-fff9-40a3-ae85-5eb54a3e01d2
 
-<p align="center">
-  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub in the desktop app, switching between All Skills, By Harness / Pack, a filter by agent and the compact list" width="760">
-</p>
-
-Each feature has its own clip under [What it does](#what-it-does).
+See the main features in the screenshots under [What it does](#what-it-does).
 
 ## Requirements
 
@@ -56,47 +52,33 @@ The app and the command share one library, so a profile you make in one shows in
 
 ## What it does
 
-Each clip was recorded in the desktop app with sample skills, profiles and packs, in a scratch home folder.
+The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
 - **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By agent / pack, as a card grid or a compact list. Profile pills and filters sit above it.
 
-  <img src="docs/media/clip-skills-hub.webp" alt="The Skills hub switching between All Skills, By Harness / Pack and the compact list, then back to the card grid" width="760">
+  <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-  <img src="docs/media/clip-switch-agent.webp" alt="A skill's Claude Code chip switched off and back on, with the reload notice above the skill cards" width="760">
-
 - **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or single skills, and Packdeck names the skill when two profiles that are on hold it.
 
-  <img src="docs/media/clip-profiles.webp" alt="The Profiles view turning the Daily profile on, then Review, with a notice that test-first is in both profiles" width="760">
+  <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
 - **Batch switching.** Tick several skills and Enable or Disable them together from the batch toolbar. A skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
 
-  <img src="docs/media/clip-batch.webp" alt="Three skills ticked, the batch toolbar above the hub, and the batch Disable turning them off" width="760">
-
 - **Inspector drawer.** Open a skill to read its files, rendered, beside the hub.
 
-  <img src="docs/media/clip-inspector.webp" alt="A plan-first skill opened in the inspector drawer, showing its rendered SKILL.md beside the hub" width="760">
+  <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 
 - **Command palette.** Ctrl+K searches skills, packs, profiles and actions, and runs an action or switches a profile from the results.
 
-  <img src="docs/media/clip-palette.webp" alt="The command palette with review typed in, listing a profile, skills and a pack" width="760">
-
 - **Add a pack from a link or folder.** Add link or folder opens AI Studio's review. Check choices runs the checks on the chosen skills, and Save to library then adds them.
-
-  <img src="docs/media/clip-add-folder.webp" alt="A local folder pasted into the review field, with its skills, zero blockers and the Save to library button" width="760">
 
 - **AI Studio.** Writes a request for a new skill or plugin, shows it in full for copying into your own AI app, and checks the reply once you paste it. Send is described in [AI routes and Send](#ai-routes-and-send).
 
-  <img src="docs/media/clip-ai-studio.webp" alt="A build-skill thread with the request typed in, Make request pressed and the full request shown with Copy prompt" width="760">
-
 - **Plugins.** Lists what Packdeck is made of, its locked core and local views. Switch a view off, press Apply, and History lists the change with Undo.
 
-  <img src="docs/media/clip-plugins.webp" alt="The Plugins view with the locked core, the local views list and the change card" width="760">
-
 - **Settings.** Zoom, switches such as Batch switch library skills, extra skill folders and each agent's connection, and Restore settings, which puts Packdeck's settings changes back.
-
-  <img src="docs/media/clip-settings.webp" alt="The Settings view with its display and switch rows and the agent list below" width="760">
 
 ## Keys
 
@@ -248,12 +230,13 @@ Save keeps only the build on screen: if another reply was checked into the draft
 
 A thread stays until you delete it; its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, the text the route has written so far shows under the request, or in a Live tab if Settings chooses one (a build reply lists its files, with a Raw reply switch; thinking sits in a folded Thinking section), and the reply is kept on the thread and checked as a pasted one. A Send you cancel, or that stops before the route finished its reply, keeps the text written so far on the thread as a partial reply never checked, and applies nothing. A complete reply that fails the checks is kept as refused, with the reason. Revise can use Claude Code, Codex or Grok Build. Antigravity is disabled.
+Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, the text the route has written so far shows under the request, or in a Live tab if Settings chooses one (a build reply lists its files, with a Raw reply switch; thinking sits in a folded Thinking section), and the reply is kept on the thread and checked as a pasted one. A Send you cancel, or that stops before the route finished its reply, keeps the text written so far on the thread as a partial reply never checked, and applies nothing. A complete reply that fails the checks is kept as refused, with the reason. Revise can use Claude Code, Codex or Grok Build. Antigravity takes only build, fix and mix requests. When it asks for a permission during a Send, the question shows under the request with Antigravity's own choices, and the Send waits for your press.
 
 Settings lists each agent's route under AI connections:
 
 - Codex and Grok Build: Connect and Disconnect, showing the sign-in link or device code to open in your own browser;
-- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens.
+- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens;
+- Antigravity: whether the installed `agy` is found. Packdeck has no sign-in for it.
 
 See [AI routes and Send](#ai-routes-and-send).
 
@@ -334,7 +317,7 @@ packdeck inspect <draft-id>
 packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
 packdeck prompts [<prompt-id>]
 packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility] [--route code:<name>]
-packdeck send <draft-id> --agent codex|grok|claude --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
+packdeck send <draft-id> --agent codex|grok|claude|antigravity --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]
 packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value> [--text <request> | --fix | --review security|compatibility]
 packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
@@ -638,8 +621,9 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 | Request | Can be sent |
 | --- | --- |
 | A mix's request | Yes |
-| A build draft's build, fix and review requests | Yes |
-| An import's review requests | Yes |
+| A build draft's build and fix requests | Yes; through Antigravity only when the draft is not a copy of a skill |
+| A build draft's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| An import's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | An import's own request | No: it is a list of choices with no prompt to send |
 | AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
 | AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
@@ -675,6 +659,7 @@ The change set shows on a change card under the answer: each step of the plugin 
 3. **Packdeck sends it and applies the reply.**
    - On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt.
    - On Claude Code, it starts the program you installed once for one prompt, with its tools off.
+   - On Antigravity, it starts your `agy` once as `agy acp` for one prompt, as its own agent with its own tools, and asks you about each permission it requests. From a command line, run this Send yourself in a terminal.
    - The reply goes through the same step as a pasted one: `validate` for a mix, build or fix reply and `check --review` for a review reply.
    - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers; a reply refused there changes nothing.
 
@@ -689,11 +674,12 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
 | Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
 | Claude Code | Your Claude plan, through the Claude Code program you installed and its own sign-in | `sonnet` |
+| Antigravity | Your Google plan, through the `agy` you installed and its own sign-in | Your `agy` setting |
 
 - `--model` asks for another model on the same route.
 - The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in.
 - The Claude Code route uses the sign-in of the program you installed.
-- Antigravity Send and sign-in checks are disabled. Existing local files, drafts, history and sign-in data are retained.
+- The Antigravity route is ready when `agy` is found. Sign in by running `agy` yourself; Packdeck never reads that sign-in. [The Antigravity route](docs/ai-routes.md#the-antigravity-route) gives what a Send does and what Google's terms ask.
 - There is no paid fallback.
 - Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
@@ -708,7 +694,7 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 
 A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import; each shows what it chose before anything is sent or fetched.
 
-[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code program is run.
+[AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code and Antigravity programs are run.
 
 ## Homes
 
@@ -723,7 +709,7 @@ These variables point Packdeck at other folders:
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
 - Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
-- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy`; existing copies may remain active.
+- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy` for plugin changes; existing copies may remain active.
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.

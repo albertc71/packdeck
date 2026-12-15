@@ -1,7 +1,7 @@
 # Packdeck Intro Video Narration Script
 
 Duration: 70.000 seconds (see `timing.json` for exact speech start and end times)
-Word count: 150 words
+Word count: 149 words
 Voice: Calm, clear English narrator (Gemini TTS, Charon)
 
 ## Scene 1 — Title (0.000–4.919 s)
@@ -30,4 +30,6 @@ Prefer the terminal? The packdeck command runs the same engine as the app.
 
 ## Scene 7 — Restore and end (58.582–70.000 s)
 
-And restore puts every setting Packdeck changed back the way it was. Packdeck is free and open source on GitHub.
+Restore reverses Packdeck’s changes and reports anything it cannot safely restore.
+
+Packdeck is free and open source on GitHub.

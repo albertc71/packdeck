@@ -2764,7 +2764,7 @@ test("Undo of a Grok Build switch-off refuses a generated plugin that changes or
   }
 });
 
-// Antigravity launches are disabled, so a copy an earlier version installed is written here as that version left it: the
+// Packdeck does not install with agy, so a copy an earlier version installed is written here as that version left it: the
 // generated plugin's folder and the ownership record taken from it.
 function earlierCopy(home: string, agentHome: string): string {
   const copy = path.join(agentHome, "plugins", "pd-work");
@@ -3091,7 +3091,7 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
   assert.equal(fs.existsSync(marker), false, "agy was not started");
   assert.equal(result.code, 1);
   assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active");
+  assert.equal(result.stderr, "Packdeck did not run agy: it does not change what Antigravity has installed; installed copies may remain active");
 });
 
 // A copy is read under the limit a pack's files are read under, counting each file once whether it is listed, read or

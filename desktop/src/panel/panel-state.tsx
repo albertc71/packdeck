@@ -1,5 +1,6 @@
 import * as React from "react"
 import { AgentContext, harnessIconKeyFromPackId } from "@/components/harness-icons"
+import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
@@ -121,7 +122,9 @@ type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: s
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; request: string; kind: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
   // What the route has written so far, shown while the Send runs; end is where the next status read starts.
-  reply: string; thinking: string; end: { reply: number; thinking: number } }
+  reply: string; thinking: string; end: { reply: number; thinking: number }
+  // The question the Send's agent waits for the person to answer.
+  permission: (PermissionAsk & { number: number }) | null }
 export type SentOutcome = { request: string; label: string; checked: boolean; text: string }
 export type SignIn = {
   route: string; label: string; session: string | null; portBusy: boolean; cancelling: boolean
@@ -391,7 +394,7 @@ function usePanelState() {
   const beginSend = (id: string, route: SendRoute, requestHash = "", kind = "") => {
     const send = `send-${Date.now()}-${++sendCount.current}`
     const startedAt = Date.now()
-    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, kind, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 } } } }))
+    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, kind, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 }, permission: null } } }))
     let reading = false
     let end = { reply: 0, thinking: 0 }
     const poll = setInterval(() => {
@@ -402,7 +405,7 @@ function usePanelState() {
         set((s) => {
           const now = s.sending[id]
           if (now?.send !== send) return {}
-          return { sending: { ...s.sending, [id]: { ...now, stage: answer.stage, reply: now.reply + answer.reply, thinking: now.thinking + answer.thinking, end: answer.end } } }
+          return { sending: { ...s.sending, [id]: { ...now, stage: answer.stage, reply: now.reply + answer.reply, thinking: now.thinking + answer.thinking, end: answer.end, permission: answer.permission } } }
         })
       }, () => undefined).finally(() => { reading = false })
     }, 400)
@@ -734,6 +737,10 @@ function usePanelState() {
         throw error
       }
     }, mode === "fork" ? `Forking ${skill}` : `Improving ${skill} with AI`),
+    answerPermission: (id: string, number: number, option: string) => {
+      const sending = state.sending[id]
+      if (sending) void request("packdeck.send.permission", { send: sending.send, number, option }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
+    },
     cancelSend: (id: string) => {
       const sending = state.sending[id]
       if (!sending) return

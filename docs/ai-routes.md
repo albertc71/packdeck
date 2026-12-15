@@ -1,6 +1,6 @@
 # AI routes and Send in detail
 
-The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code route runs its program.
+The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code and Antigravity routes run their programs.
 
 ## Limits of a Send
 
@@ -19,7 +19,7 @@ The README gives the ten-minute limit and how to stop a Send. Each reply is limi
 
 A [local code plugin](plugins.md#local-code-plugins) of the route kind picks the backend and model for one Send from the choices its manifest declares, knowing only whether the request builds, fixes, reviews or mixes. In the desktop app, choose it from the Send menu; the choice is shown with the plugin's version, backend, model and request before **Send**. In the command line, `packdeck request <draft-id> --route code:<name>` (with the request's own options) shows the choice. For a build, fix or review request it prints the prompt, then the command that sends it: `packdeck send <draft-id> --route code:<name> --request <sha256> --destination <value>`, again with the same options. For a mix request, and with `--json`, it prints JSON holding the request and, under `route`, the choice; send with the same command, taking `--request` from `sha256` and `--destination` from `route.destination`.
 
-The destination value binds the draft, the request, the plugin installation and approval, and the chosen backend and model, so a change to any of them refuses the Send and you read the choice again. The call is the same single, tool-free call a Send with `--agent` makes, under the same limits and checks, with no other backend tried if it fails. A reply that names another model than the chosen one is refused and applies nothing; a dated release of the chosen model, or for a family name such as `sonnet` a version of that family, counts as the chosen one. The backend's own switch in Plugins still applies. Antigravity and Grok Build are never offered to a route. A request that asks for changes to a built draft, and the questions of **Ask** and the organizer, take no code route.
+The destination value binds the draft, the request, the plugin installation and approval, and the chosen backend and model, so a change to any of them refuses the Send and you read the choice again. The call is the same single, tool-free call a Send with `--agent` makes on that backend, under the same limits and checks, with no other backend tried if it fails. A reply that names another model than the chosen one is refused and applies nothing; a dated release of the chosen model, or for a family name such as `sonnet` a version of that family, counts as the chosen one. The backend's own switch in Plugins still applies. Antigravity and Grok Build are never offered to a route. A request that asks for changes to a built draft, and the questions of **Ask** and the organizer, take no code route.
 
 ## What a Send records
 
@@ -27,7 +27,7 @@ Each Send that is applied is recorded on the draft under `sends`, in the same wr
 
 - the route;
 - the model that answered;
-- the Send prompt's id, version and sha256;
+- the Send prompt's id, version and sha256 (`send-agent` for Antigravity);
 - the request prompt's id and version;
 - the sha256 of the request and of the reply;
 - the token usage the provider reported.
@@ -36,7 +36,7 @@ A pasted reply adds no record.
 
 ## Watching a reply as it is written
 
-In the desktop app, a Send shows the reply as the route writes it, as plain text, and the AI's thinking when the route sends it (Claude Code does). Settings, AI Studio, Live reply chooses where: under its request in the thread (the default), or in a Live tab in the sidebar. This is for watching only: the reply that is checked, kept and applied is the one the route returns when it finishes, and nothing leaves your computer that did not before. A Send that is cancelled or stops before the route finished its reply keeps the text written so far on its thread, marked as a partial reply never checked. A complete reply that fails the checks is kept as refused, with the reason, as before. The `packdeck send` command prints no live text.
+In the desktop app, a Send shows the reply as the route writes it, as plain text, and the AI's thinking when the route sends it (Claude Code and Antigravity do). Settings, AI Studio, Live reply chooses where: under its request in the thread (the default), or in a Live tab in the sidebar. This is for watching only: the reply that is checked, kept and applied is the one the route returns when it finishes, and nothing leaves your computer that did not before. A Send that is cancelled or stops before the route finished its reply keeps the text written so far on its thread, marked as a partial reply never checked. A complete reply that fails the checks is kept as refused, with the reason, as before. The `packdeck send` command prints no live text.
 
 ## Connecting accounts
 
@@ -86,9 +86,26 @@ Access:
 - It checks the folder and any saved account files before a sign-in starts, and checks the new account file again before writing to it. So on Windows a sign-in can still be refused at that last step in a folder that does not pass its access on to new files.
 - It does not change the access of a folder it finds.
 
-## Antigravity compatibility
+## The Antigravity route
 
-Packdeck does not offer Antigravity Send, sign-in or sign-in checks. Old selections are refused without switching routes. Existing local skills, manifests, drafts, Send history and sign-in data remain available. Packdeck does not run `agy` for plugin operations; installed copies and hooks can remain active and are reported when found.
+For Antigravity, Packdeck runs the `agy` program on your computer once for each press of Send, as `agy acp`, which speaks the [Agent Client Protocol](https://antigravity.google/docs/ide/extensions/acp/). Packdeck adds no flag, so `agy` runs as its own agent, with its own instructions, tools, settings and Google sign-in. Packdeck never reads, copies or stores an Antigravity credential and has no Antigravity sign-in of its own. If `agy` is not signed in, the Send says so: run `agy` in a terminal, sign in there, then Send again. Packdeck looks for `agy` in its usual install folders, then on your search path.
+
+Google's [Antigravity terms](https://antigravity.google/terms/), as read on 15 December 2026, permit using the unmodified program through a third-party interface over this protocol. They prohibit using its sign-in outside `agy`, modifying it, using it as a bare model service and sharing its plan, and name suspension of Antigravity access as the consequence. Google decides how they apply.
+
+### One Send
+
+- One press starts `agy` once and sends at most one prompt. Packdeck does not retry, loop or change account.
+- The prompt is the request you read, then a short text (prompt `send-agent`, which you can edit in Plugins) asking `agy` to write a build's files into its working folder.
+- The working folder is new and empty, and Packdeck removes it afterwards. For a build or fix, the files `agy` wrote there are the reply; otherwise its last answer is.
+- When `agy` asks for a permission, the panel or the terminal shows what it asks to do with `agy`'s own choices, and `agy` gets the one you press. Packdeck never answers by itself. A permission `agy` does not ask for, because your own `agy` settings already allow it, shows no question.
+- `agy` runs with your own settings, so it can use the tools, tool servers and skills you gave it. It is not confined to the scratch folder.
+- API key and Google Cloud project variables are not passed to it.
+- `--model` asks `agy` for that model, and the Send stops if `agy` does not offer it or answers with another.
+- Cancel, the ten-minute limit and cancelling the draft stop `agy` and the programs it started.
+
+Because `agy` has tools, Antigravity takes only build, fix and mix requests of drafts an AI built. Reviews, imported drafts, copies of skills, Revise, Ask and the organizer never reach it.
+
+Packdeck does not run `agy` for plugin operations; installed copies and hooks can remain active and are reported when found.
 
 ## The Claude Code route
 
