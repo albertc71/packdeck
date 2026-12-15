@@ -10,18 +10,20 @@
   },
   "music": {
     "included": true,
-    "mode": "original-arrangement",
-    "feel": "half-time",
-    "tempoBpm": 120,
-    "bars": 35,
-    "kickSource": {
-      "model": "lyria-3.5",
-      "route": "interactions-v1beta",
-      "rawDurationSec": 82.599
+    "title": "Sunroom",
+    "mode": "original-solo-piano",
+    "feel": "rubato",
+    "bars": 20,
+    "instrument": {
+      "name": "Grand Piano, Steinway B",
+      "library": "Versilian Community Sample Library",
+      "source": "https://github.com/sgossner/VCSL",
+      "license": "CC0-1.0"
     },
-    "fadeInSec": 1.05,
-    "fadeOutSec": 3.5,
-    "targetLufs": -29
+    "fadeInSec": 0.26,
+    "fadeOutSec": 3.35,
+    "duckedForNarration": true,
+    "targetLufs": -39
   },
   "scenes": [
     {
