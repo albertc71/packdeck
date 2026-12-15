@@ -129,10 +129,10 @@ test("Improve copies a skill under a new name, shows the diff, takes a revise Se
   assert.ok(request.prompt.text.includes(words));
   assert.deepEqual(sendableAgents({ prompt: "revise", draft: "build" }).sort(), ["claude", "codex", "grok"]);
   // A copy's files came from a skill someone may have written, so no request of it goes to Antigravity, fixes included.
-  assert.ok(!sendableAgents({ prompt: "fix-findings", draft: "build" }).includes("antigravity"));
+  assert.ok(sendableAgents({ prompt: "fix-findings", draft: "build" }).includes("antigravity"));
   assert.deepEqual(sendableAgents({ prompt: "fix-findings", draft: "build", copied: true }).sort(), ["claude", "codex", "grok"]);
   assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build" }), true);
-  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build", copied: true }), false, "the offline policy excludes copies even independently of the disabled route");
+  assert.equal(antigravityAllows({ prompt: "fix-findings", draft: "build", copied: true }), false, "a copy's fix is never Antigravity's");
 
   const revised = { fix: true, name: "tdd-improved", description: "Test-driven development.", files: [{ path: "tdd-improved/SKILL.md", text: originalText.replace("name: tdd", "name: tdd-improved") + "\nRun the tests last.\n" }] };
   // A revise reply must carry the fix mark, or it would take the whole-build path and could replace the name.
@@ -328,7 +328,7 @@ test("Ask, Organizer and a copied skill's Fix refuse Antigravity before starting
   const draft = engine.stageImprove({ pack, skill: "tdd", mode: "improve" });
   const fix = engine.draftRequest(draft.id, undefined, { fix: true }) as { sha256: string; prompt: { text: string } };
   assert.match(fix.prompt.text, /"rule": "hidden-character"/);
-  const refusal = /Antigravity route is disabled/;
+  const refusal = /Antigravity takes only build, fix and mix requests of AI-built drafts/;
   await assert.rejects(() => engine.converseSend({ ...ask, agent: "antigravity", sha256: question.sha256 }), refusal);
   await assert.rejects(() => engine.organizerSend({ agent: "antigravity", sha256: organize.sha256, snapshot: organize.snapshot }), refusal);
   await assert.rejects(() => engine.send(draft.id, { agent: "antigravity", sha256: fix.sha256, fix: true }), refusal);

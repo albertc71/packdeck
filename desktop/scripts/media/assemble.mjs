@@ -39,7 +39,7 @@ for (const item of timing.scenes) {
 const list = path.join(work, "scenes.txt");
 fs.writeFileSync(list, clips.map((clip) => `file '${clip.replace(/\\/g, "/")}'`).join("\n"));
 
-// The music bed is mastered about 10 LU under the narration (music.targetLufs in timing.json), so both mix at full level under a limiter.
+// The music is already mastered below the narration at music.targetLufs in timing.json. Preserve that balance instead of normalising the inputs.
 const video = path.join(videoOut, "packdeck-intro.mp4");
 const audioInputs = music ? ["-i", narration, "-i", music] : ["-i", narration];
 const audioFilter = music

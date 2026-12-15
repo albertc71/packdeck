@@ -10,6 +10,7 @@ import { saveAllowed, type SaveKind } from "../desktop/src/panel/save-rule.ts";
 import { sendMenu, sendRoutes } from "../desktop/src/panel/send-rule.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { listPrompts } from "../src/prompts.ts";
 
 // Rule: Save is offered only when a checks report exists, holds no blocker and, for an import or a mix, covers exactly
 // the choices now ticked. Bound: every kind, every report state, every checked selection (or none) and every ticked
@@ -84,21 +85,25 @@ test("a revise reply writes a file only inside a skill folder the request showed
   }
 });
 
-// PACK-233: Antigravity is excluded even when stale route data says it is ready; the other routes retain their rules.
-// Bound: every built-in prompt, draft kind, route state and last route (or none).
-test("Send excludes Antigravity for every request and route state", () => {
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize", "change-plan"];
+// Rule, from part 4 of the approved AI routes plan: a request's Send offers an agent only when that agent's route is
+// ready; a request kept from before Send existed offers no Send; Antigravity is offered only for
+// a build, plugin build or fix request of a build draft and a mix request of a mix draft, so never for a review or a
+// revise; and
+// the split button names the route the last Send took when it is offered, else the first ready one. Its menu lists
+// every route with its state, and only the offered ones can be picked. Bound: every
+// built-in prompt, every draft kind, every state of each of the four routes and every last route (or none).
+test("Send offers only ready routes, and Antigravity only for builds, fixes and mixes, and its menu lists every route state, on every case", () => {
+  const prompts = listPrompts().map((prompt) => prompt.id);
   const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
   const states = ["ready", "off", "not set up"];
+  const antigravityTakes = ["build-skill build", "build-plugin build", "fix-findings build", "mix mix"];
   let cases = 0;
   for (const prompt of prompts) {
     for (const draft of ["build", "import", "mix", "converse", "organize", "change-plan"]) {
-      const current = sendableAgents({ prompt, draft });
-      assert.ok(!current.includes("antigravity"));
-      const sendable = [...current, "antigravity"];
+      const sendable = sendableAgents({ prompt, draft });
       for (let mask = 0; mask < states.length ** agents.length; mask++) {
         const routes = agents.map(([agent, label, route], i) => ({ agent, label, route, state: states[Math.floor(mask / states.length ** i) % states.length], model: null }));
-        const allowed = (agent: string) => agent !== "antigravity";
+        const allowed = (agent: string) => agent !== "antigravity" || antigravityTakes.includes(`${prompt} ${draft}`);
         const ready = routes.filter((r) => r.state === "ready" && allowed(r.agent));
         for (const last of [undefined, ...agents.map(([, , route]) => route)]) {
           const offered = sendRoutes({ ask: {}, sendable }, routes, last ? [last] : []);
@@ -110,7 +115,7 @@ test("Send excludes Antigravity for every request and route state", () => {
           const menu = sendMenu({ ask: {}, sendable }, routes, last ? [last] : []);
           if (!ready.length) assert.deepEqual(menu, [], `no ready route, no menu: ${where}`);
           else {
-            assert.deepEqual(menu.map((r) => r.agent).sort(), agents.map(([agent]) => agent).filter((agent) => agent !== "antigravity").sort(), `the menu lists supported routes: ${where}`);
+            assert.deepEqual(menu.map((r) => r.agent).sort(), agents.map(([agent]) => agent).sort(), `the menu lists every route: ${where}`);
             for (const r of menu) assert.equal(r.status, !allowed(r.agent) ? "not offered" : r.state === "ready" ? "ready" : "off", where);
             assert.deepEqual(menu.filter((r) => r.status === "ready").map((r) => r.agent), offered.map((r) => r.agent), where);
           }
@@ -119,7 +124,7 @@ test("Send excludes Antigravity for every request and route state", () => {
       }
     }
   }
-  assert.equal(cases, 11 * 6 * 81 * 5);
+  assert.equal(cases, prompts.length * 6 * 81 * 5);
 });
 
 test("the split Send falls back to the next remembered route when newer routes are unavailable or ineligible", () => {

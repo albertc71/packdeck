@@ -48,7 +48,7 @@ const COMPOSE: Array<[Compose, string, React.ComponentType]> = [
 // current folder is not one: the engine's process has no folder the person chose.
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 
-type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; revision?: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
+type RequestMessage = { role: "request"; at: number; kind: string; prompt: { id: string; version: number }; sha256: string; revision?: string; bytes: number; text: string; sendSystem?: { version: number; text: string }; sendAgent?: { version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[]
   // What the request was rendered from and the agents a Send may take it to; a request kept before Send has neither.
   ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string }; sendable?: string[]
 }
@@ -456,6 +456,7 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
       </div>
       <pre aria-label="Request text" tabIndex={0} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{message.text}</pre>
       {message.sendSystem ? <details className="text-xs" open><summary className="cursor-pointer">{`Send also includes your system prompt v${message.sendSystem.version}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{message.sendSystem.text}</pre></details> : null}
+      {message.sendAgent ? <details className="text-xs" open><summary className="cursor-pointer">{`A Send to Antigravity also adds your text v${message.sendAgent.version}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{message.sendAgent.text}</pre></details> : null}
       <label className="flex flex-col gap-1.5 text-xs font-medium">
         Paste the reply
         <Textarea rows={5} value={reply} disabled={state.busy || Boolean(sending)} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

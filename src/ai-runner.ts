@@ -1,18 +1,20 @@
 // One runner for every AI route, shaped like a session factory: a route names its backend, a backend takes
-// one request spec and answers with reply text. Each Send is a single call with no tools and no history.
+// one request spec and answers with reply text. Each Send is one call with no history. Antigravity's is a run of
+// its own agent, which has tools; the other routes make a call with none.
 // The Codex call follows Pi 1.5.0's api/openai-codex-responses.js (MIT) for its address, headers and body.
 import { PackdeckError, StopNotConfirmed } from "./store.ts";
-import type { OnText } from "./types.ts";
+import type { AskPerson, OnText } from "./types.ts";
+import { getPrompt } from "./prompts.ts";
 import { isRoute, type Account, type AccountStore, type RouteId } from "./accounts.ts";
 import { errorCode, freshAccount, PROVIDER_ENDPOINTS, readLimited, stopReason, type Endpoints } from "./sign-in.ts";
-import type { SendPurpose } from "./antigravity.ts";
+import { antigravityAllows, antigravitySend, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
 import { CLAUDE_DEFAULT_MODEL, claudeState, sendWithClaude, type ClaudeProgram } from "./claude-code.ts";
 
 export type AgentId = "codex" | "grok" | "claude" | "antigravity";
 export const AGENTS: AgentId[] = ["codex", "grok", "claude", "antigravity"];
 
 export function sendableAgents(purpose: SendPurpose): AgentId[] {
-  return AGENTS.filter((agent) => agent !== "antigravity");
+  return AGENTS.filter((agent) => agent !== "antigravity" || antigravityAllows(purpose));
 }
 
 // One default per route: each provider's current general model for one-shot text, at medium cost and speed.
@@ -47,6 +49,13 @@ export interface SendSpec {
   checkModel?: (name: string) => void;
   // Called with each piece of the reply as the route receives it, in order, until the Send ends.
   onText?: OnText;
+  // The next four are read only by the Antigravity route. Which built-in prompt the request was rendered from
+  // and for which kind of draft: it refuses any it may not take.
+  purpose?: SendPurpose;
+  build?: BuildFolder;
+  // The text added after the request, where the other routes use system.
+  instruction?: string;
+  onPermission?: AskPerson;
 }
 
 export type SendRoute = RouteId | "claude-code" | "antigravity";
@@ -81,15 +90,27 @@ export interface RunnerOptions {
   now?: () => number;
   // The installed Claude Code to run for a Send; without it the Claude Code route is off.
   claude?: ClaudeProgram | null;
+  // The installed Antigravity program, looked up when asked; null when it is not installed.
+  agy?: () => AgyProgram | null;
 }
 
 export function createRunner(options: RunnerOptions) {
   const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
+  // Listing never starts agy, so whether it is signed in shows only when a Send asks it.
+  const antigravityRoute = (): RouteState => {
+    const found = Boolean(options.agy?.());
+    return {
+      agent: "antigravity", label: AGENT_LABELS.antigravity, route: "antigravity", state: found ? "ready" : "off", model: null, account: null,
+      signIn: "Your Google sign-in in the installed Antigravity program; Packdeck holds none",
+      note: found ? "Send runs your agy once as its own agent, on its own sign-in and settings, and shows you its permission questions; build, fix and mix requests only" : "The Antigravity program (agy) was not found; install Antigravity to Send through it",
+    };
+  };
   return {
     // Asking the installed Claude Code takes a moment, so routes answer later; the signal ends that check.
     async routes(signal?: AbortSignal): Promise<RouteState[]> {
       const claude = await claudeState(options.claude, signal);
-      return AGENTS.filter((agent) => agent !== "antigravity").map((agent): RouteState => {
+      return AGENTS.map((agent): RouteState => {
+        if (agent === "antigravity") return antigravityRoute();
         if (agent === "claude") {
           return { agent, label: AGENT_LABELS[agent], route: "claude-code", state: claude.state, model: CLAUDE_DEFAULT_MODEL, account: claude.account, signIn: "Your Claude plan, through Claude Code's own sign-in", note: claude.note };
         }
@@ -120,8 +141,21 @@ export function createRunner(options: RunnerOptions) {
     },
     // Refuse missing routes early, but verify the sign-in inside the Send's limits so Cancel can reach that check.
     backend(agent: string): Backend {
-      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError("--agent needs codex, grok or claude");
-      if (agent === "antigravity") throw new PackdeckError("the Antigravity route is disabled; choose another route or copy the request");
+      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
+      if (agent === "antigravity") {
+        const program = options.agy?.() ?? null;
+        if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found");
+        return {
+          route: "antigravity",
+          send: async (spec) => ({
+            route: "antigravity",
+            ...(await withLimits(spec, (signal) => antigravitySend({
+              program, purpose: spec.purpose, request: spec.request, instruction: spec.instruction ?? getPrompt("send-agent").text, model: spec.model, build: spec.build, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES,
+              signal, beforeCall: spec.beforeCall, onText: spec.onText, ask: spec.onPermission,
+            }))),
+          }),
+        };
+      }
       if (agent === "claude") {
         const program = options.claude;
         return {

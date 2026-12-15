@@ -76,11 +76,11 @@ const WARNINGS: Array<[string, string, boolean]> = [
   ["tool-server", "Tool server that connects out", true],
 ];
 
-// Antigravity has no entry: a list switch must never be a way to turn its Send on.
 const ROUTES: Array<[string, string]> = [
   ["codex", "Codex"],
   ["grok", "Grok Build"],
   ["claude-code", "Claude Code"],
+  ["antigravity", "Antigravity"],
 ];
 
 const VIEWS: Array<[string, string]> = [
