@@ -235,8 +235,15 @@ test("each permission question goes to the person, one at a time, and the progra
   const mix = mixDraft(engine);
   await assert.rejects(mix.send({ onPermission: async () => "no" }));
   assert.deepEqual(answers().at(-1), { outcome: { outcome: "selected", optionId: "no" } });
-  await assert.rejects(mix.send({ onPermission: async () => "something else" }));
-  assert.deepEqual(answers().at(-1), { outcome: { outcome: "cancelled" } }, "an answer the program did not offer selects nothing");
+  for (const [what, onPermission] of [
+    ["an answer the program did not offer", async () => "something else"],
+    ["no answer", async () => null],
+    ["a question that fails", async () => { throw new Error("the window closed"); }],
+  ] as const) {
+    const before = answers().length;
+    await assert.rejects(mix.send({ onPermission }));
+    assert.deepEqual(answers().slice(before), [{ outcome: { outcome: "cancelled" } }], `${what} selects nothing`);
+  }
 });
 
 test("with nobody to ask, the first permission question stops the Send with nothing applied", async (t) => {
@@ -291,6 +298,9 @@ test("a signed-out program and an unfinished or oversized reply are refused afte
     assert.deepEqual({ starts: starts().length - before.starts, prompts: prompts().length - before.prompts }, { starts: 1, prompts: sent }, String(expected));
   };
   await refused({ signedInFile: path.join(os.tmpdir(), `packdeck-never-signed-in-${process.pid}`) }, /^PackdeckError: Antigravity is not signed in; run agy in a terminal, sign in there, then Send again$/, 0);
+  await refused({ openError: -32603 }, /refused to start the Send/, 0);
+  await refused({ promptError: -32603 }, /stopped the Send with error -32603/, 1);
+  await refused({ promptError: -32000 }, /Antigravity is not signed in/, 1);
   await refused({ stopReason: "max_tokens" }, /the reply was cut off/, 1);
   await refused({ stopReason: "refusal" }, /Antigravity refused the request/, 1);
   await refused({ chunks: ["x".repeat(70 * 1024)] }, /the reply is over 65536 bytes/, 1);
