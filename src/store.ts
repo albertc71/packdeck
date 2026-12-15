@@ -152,9 +152,11 @@ export function loadPack(home: string, packId: string, requested?: (skill: Skill
 
 export function savePack(home: string, pack: PackRecord): void {
   const directory = packDir(home, pack.id);
-  // An ordinary scan has no plugin transaction guarding the path after the slot check.
-  const checkFolder = pack.origin === "installed" ? () => checkPackFolder(home, pack.id) : undefined;
-  if (checkFolder) checkLibrary(home);
+  // An ordinary scan or add has no plugin transaction guarding the path after the slot check, and a copy saved again
+  // is described from its files in between.
+  const checkFolder = () => checkPackFolder(home, pack.id);
+  checkLibrary(home);
+  if (fs.lstatSync(directory, { throwIfNoEntry: false })) checkFolder();
   fs.mkdirSync(directory, { recursive: true });
   atomicWrite(path.join(directory, "pack.json"), packText(pack), undefined, checkFolder);
 }
@@ -668,10 +670,8 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
         throw new PackdeckError(`${source} is a file, not a skill`);
       }
     } catch (error) {
-      removeTree(packDir(home, locatedSource.id), true);
-      if (error instanceof PackdeckError) throw error;
       // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
-      throw new PackdeckError(`cannot add ${source}`, { cause: error });
+      throw discardAdded(home, locatedSource.id, error instanceof PackdeckError ? error : new PackdeckError(`cannot add ${source}`, { cause: error }));
     }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
@@ -686,9 +686,20 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
     savePack(home, pack);
     return pack;
   } catch (error) {
-    removeTree(packDir(home, locatedSource.id), true);
-    throw error;
+    throw discardAdded(home, locatedSource.id, error);
   }
+}
+
+// A failed add removes the folder it made only while that folder is still plain in the library: after a swap the same
+// path leads into another tree, or names a link that is not Packdeck's to remove.
+function discardAdded(home: string, id: string, error: unknown): unknown {
+  try {
+    checkPackFolder(home, id);
+    removeTree(packDir(home, id), true);
+  } catch (cleanup) {
+    if (error instanceof Error) error.message += `; Packdeck left the folder for ${id} as it was: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+  }
+  return error;
 }
 
 export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
@@ -703,10 +714,11 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
     const existing = loadPacks(home).find((pack) => pack.id === candidate.id || pack.source === source);
     if (existing) return addPack(home, source, skillFolders);
     const from = packDir(staging, candidate.id);
-    checkPackSlot(home, candidate.id);
     const to = packDir(home, candidate.id);
     const pack = { ...candidate, skills: candidate.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })) };
     atomicWrite(path.join(from, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    // Last before the rename, so a library that became a link while the record was staged cannot receive the pack.
+    checkPackSlot(home, candidate.id);
     fs.renameSync(from, to);
     return pack;
   } finally {
@@ -731,6 +743,16 @@ export function packStorage(home: string, pack: PackRecord): "inventory" | "copy
 export function retireInventory(home: string, id: string): void {
   const file = path.join(packDir(home, id), "pack.json");
   if (fs.existsSync(file)) replacePluginPath(file, undefined, { confirm: () => checkPackFolder(home, id) });
+}
+
+// Removal follows the saves of switches and approvals, so the slot check is no longer fresh. Through a library that
+// became a link it would delete another tree; through a pack folder that became one, the link alone. A plugin write
+// set checks the route itself and parks the folder for recovery instead of deleting it.
+export function removeCopy(home: string, id: string): void {
+  const target = path.resolve(packDir(home, id));
+  if (pluginWriteActive()) return replacePluginPath(target);
+  checkPackFolder(home, id);
+  removeTree(target);
 }
 
 // Every snapshot reads each installed SKILL.md again, and parsing one costs more than reading it.
