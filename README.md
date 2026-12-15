@@ -274,6 +274,8 @@ Packs and profiles:
 ```text
 packdeck add <github-link-or-folder> [--skills <folder>]
 packdeck add builtin:packdeck-tools
+packdeck setting pack-updates on|off
+packdeck update <pack-id>
 packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
@@ -373,6 +375,16 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 - Adding the same pack from a different branch is refused.
 - Adding the same pack again with `--skills` reads those folders from the copy already on this computer, and refuses if a profile still holds a skill those folders drop.
 - A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
+
+### Updating a pack
+
+In **Settings → Pack updates**, turn on **Allow pack updates**, choose a pack and press **Update**. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Updates are off by default. Enabling them, adding a pack again and switching profiles never check for updates.
+
+Update reads the original folder or link again, following the selected branch or the source’s default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. Direct adds keep their `--skills` folders. Imports keep the chosen skills, not every new skill in the source.
+
+Turn off profiles using the pack and withdraw its hook and tool server approvals first. Update changes the library, not agent settings. Review the new files before approving parts and turning profiles back on. A missing selected skill, a local edit or a failed fetch leaves the pack alone.
+
+Older copies without a saved fingerprint need a matching source or a reproducible Git revision. Packdeck keeps the original direct Git checkout in backups on its first update. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
 
 ### Importing from a link or folder
 

@@ -309,6 +309,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.skill.switchMany": ({ items }: { items: Array<{ name: string; enabled: boolean; packId: string; harness?: HarnessId }> }) =>
       engine.skillSwitchMany(items),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
+    "packdeck.setting.packUpdates": ({ enabled }: { enabled: boolean }) => engine.setPackUpdates(enabled),
+    "packdeck.update": ({ id }: { id: string }) => engine.update(id),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.liveReply": ({ place }: { place: "thread" | "tab" }) => engine.setLiveReply(place),
