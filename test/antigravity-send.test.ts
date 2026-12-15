@@ -15,6 +15,7 @@ import { findAgy } from "../src/antigravity.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
+import { StopNotConfirmed } from "../src/store.ts";
 import type { PermissionAsk } from "../src/types.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -162,6 +163,31 @@ test("a build and its fix are read from the files the agent writes, and a review
   assert.equal(starts().length, started);
 });
 
+// Intent: a person reads what a Send sends before they press it, their own copy of the added text included.
+test("an edited send-agent text is shown with a build, fix or mix request and bound by its sha256", async (t) => {
+  const { engine, prompts, starts, write } = setUp(t);
+  const { send } = mixDraft(engine);
+  const edit = (line: string) => engine.plugins.apply({ operations: [{ op: "set", id: "prompt:send-agent", key: "text", value: `${getPrompt("send-agent").text}\n${line}\n` }] });
+  edit("Keep the reply short.");
+  const mix = engine.stageMix("Second", ["Source"]);
+  const shown = engine.draftRequest(mix.id, "Only testing skills") as { prompt: { text: string }; sha256: string; sendAgent?: { text: string } };
+  assert.match(shown.sendAgent!.text, /Keep the reply short/);
+  assert.equal(shown.sha256, sha(JSON.stringify([null, shown.prompt.text, shown.sendAgent!.text])));
+  await assert.rejects(send(), /differs from the one shown/, "a request read before the edit is not sent");
+  assert.equal(starts().length, 0);
+  await engine.send(mix.id, { agent: "antigravity", sha256: shown.sha256, text: "Only testing skills" });
+  assert.equal(prompts().at(-1)!.params.prompt[1].text, shown.sendAgent!.text);
+  edit("Answer in English.");
+  await assert.rejects(engine.send(mix.id, { agent: "antigravity", sha256: shown.sha256, text: "Only testing skills" }), /differs from the one shown/);
+  assert.equal(starts().length, 1);
+
+  const build = engine.stageBuild("A skill that writes release notes from the git log", ["claude"], "skill");
+  assert.ok("sendAgent" in (engine.draftRequest(build.id) as object));
+  write({ files: { "release-notes/SKILL.md": skill("Read the log and write notes.\n") } });
+  await engine.send(build.id, { agent: "antigravity", sha256: (engine.draftRequest(build.id) as { sha256: string }).sha256 });
+  assert.ok(!("sendAgent" in (engine.draftRequest(build.id, undefined, { review: "security" }) as object)), "a review never goes to Antigravity");
+});
+
 // Intent: PACK-163, the reply and the AI's thinking show while the program writes them; only the reply is checked.
 test("message and thought chunks are passed on as they arrive, and narration before a tool call is not part of the reply", async (t) => {
   const { engine } = setUp(t, { thought: 5, narration: "I will look around first. " });
@@ -239,6 +265,7 @@ test("each permission question goes to the person, one at a time, and the progra
     ["an answer the program did not offer", async () => "something else"],
     ["no answer", async () => null],
     ["a question that fails", async () => { throw new Error("the window closed"); }],
+    ["a question that throws at once", (): Promise<string | null> => { throw new Error("the window closed"); }],
   ] as const) {
     const before = answers().length;
     await assert.rejects(mix.send({ onPermission }));
@@ -342,8 +369,19 @@ test("a cancel before the prompt sends none, and output held open after the prog
   if (process.platform !== "win32") {
     const { mix, send } = mixDraft(engine);
     write({ holdOutput: 15_000 });
-    await assert.rejects(send(), /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/);
+    const unread = /^PackdeckError: Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing$/;
+    await assert.rejects(send(), (error) => error instanceof StopNotConfirmed && unread.test(String(error)));
     assert.equal(saved(engine, mix.id).selection, null);
+
+    // A Send cancelled while the output stays open reports that the stop is unconfirmed, not only the cancel, so
+    // the app can say so before it closes.
+    write({ holdOutput: 15_000, hang: true });
+    const stopping = new AbortController();
+    const before = prompts().length;
+    const running = send({ signal: stopping.signal });
+    await until(() => prompts().length > before);
+    stopping.abort();
+    await assert.rejects(running, (error) => error instanceof StopNotConfirmed && unread.test(String(error)));
   }
 });
 

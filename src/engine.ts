@@ -77,7 +77,7 @@ import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStag
 import { onWithdrawnRecovery, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
-import { findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
+import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
@@ -157,12 +157,21 @@ export function openEngine(options: EngineOptions) {
   refreshAgents();
   onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   const promptCopies = () => pluginEffects(options.home).prompts;
-  const seal = <T extends { prompt: { text: string }; sha256: string }>(request: T): T & { sendSystem?: ReturnType<typeof getPrompt> } => {
+  // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
+  // Send carries no text the person was not shown. Only some requests may go to Antigravity, which takes its own text.
+  const seal = <T extends { prompt: { id: string; text: string }; sha256: string }>(request: T): T & { sendSystem?: ReturnType<typeof getPrompt>; sendAgent?: ReturnType<typeof getPrompt> } => {
     const copies = promptCopies();
-    if (copies.send === undefined) return request;
-    const sendSystem = getPrompt("send", copies);
-    assertNoCredential(sendSystem.text, "your copy of the send prompt");
-    return { ...request, sendSystem, sha256: sha256(JSON.stringify([sendSystem.text, request.prompt.text])) };
+    const copy = (id: "send" | "send-agent") => {
+      if (copies[id] === undefined) return undefined;
+      const prompt = getPrompt(id, copies);
+      assertNoCredential(prompt.text, `your copy of the ${id} prompt`);
+      return prompt;
+    };
+    const sendSystem = copy("send");
+    const sendAgent = ANTIGRAVITY_SENDS.some((allowed) => allowed.prompt === request.prompt.id) ? copy("send-agent") : undefined;
+    if (!sendSystem && !sendAgent) return request;
+    const shown = sendAgent ? [sendSystem?.text ?? null, request.prompt.text, sendAgent.text] : [sendSystem!.text, request.prompt.text];
+    return { ...request, ...(sendSystem ? { sendSystem } : {}), ...(sendAgent ? { sendAgent } : {}), sha256: sha256(JSON.stringify(shown)) };
   };
   const assertOn = (id: string, what: string) => {
     if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
@@ -675,9 +684,9 @@ export function openEngine(options: EngineOptions) {
   // The request a Send would carry for these options, rendered again.
   const sendRequest = (id: string, text: string | undefined, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
     const kind = draftKind(options.home, id);
-    const request = engine.draftRequest(id, text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; revision?: string; sendSystem?: ReturnType<typeof getPrompt> };
+    const request = engine.draftRequest(id, text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; revision?: string; sendSystem?: ReturnType<typeof getPrompt>; sendAgent?: ReturnType<typeof getPrompt> };
     if (!request.prompt || !request.sha256) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
-    return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send"), sha256: request.sha256, revision: request.revision };
+    return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send"), agentText: request.sendAgent ?? getPrompt("send-agent"), sha256: request.sha256, revision: request.revision };
   };
   const routed = async (id: string, input: { route: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; signal?: AbortSignal }) => {
     const request = draftStep("make the request", () => sendRequest(id, input.text, { fix: input.fix, review: input.review }));
@@ -1166,13 +1175,12 @@ export function openEngine(options: EngineOptions) {
         return request;
       };
       const current = () => draftStep("make the request", fresh);
-      const { kind, prompt, system } = current();
+      const { kind, prompt, system, agentText } = current();
       // Antigravity runs as its own agent, so it takes no system prompt from Packdeck, only a text after the request.
-      const added = agent === "antigravity" ? getPrompt("send-agent", promptCopies()) : system;
+      const added = agent === "antigravity" ? agentText : system;
       let purpose: SendPurpose | undefined;
       let build: BuildFolder | undefined;
       if (agent === "antigravity") {
-        assertNoCredential(added.text, "your copy of the send-agent prompt");
         const draft = engine.inspectDraft(id) as { buildKind?: "skill" | "plugin"; improvedFrom?: unknown; preview?: { name: string; description: string } | null };
         purpose = { prompt: prompt.id, draft: kind, copied: draft.improvedFrom !== undefined };
         if (kind === "build" && draft.buildKind) build = { kind: draft.buildKind, ...(input.fix && draft.preview ? { fix: { name: draft.preview.name, description: draft.preview.description } } : {}) };

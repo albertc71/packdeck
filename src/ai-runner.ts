@@ -49,7 +49,7 @@ export interface SendSpec {
   checkModel?: (name: string) => void;
   // Called with each piece of the reply as the route receives it, in order, until the Send ends.
   onText?: OnText;
-  // The next three are read only by the Antigravity route. Which built-in prompt the request was rendered from
+  // The next four are read only by the Antigravity route. Which built-in prompt the request was rendered from
   // and for which kind of draft: it refuses any it may not take.
   purpose?: SendPurpose;
   build?: BuildFolder;

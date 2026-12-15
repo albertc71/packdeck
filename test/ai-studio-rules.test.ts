@@ -10,6 +10,7 @@ import { saveAllowed, type SaveKind } from "../desktop/src/panel/save-rule.ts";
 import { sendMenu, sendRoutes } from "../desktop/src/panel/send-rule.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { listPrompts } from "../src/prompts.ts";
 
 // Rule: Save is offered only when a checks report exists, holds no blocker and, for an import or a mix, covers exactly
 // the choices now ticked. Bound: every kind, every report state, every checked selection (or none) and every ticked
@@ -92,7 +93,7 @@ test("a revise reply writes a file only inside a skill folder the request showed
 // every route with its state, and only the offered ones can be picked. Bound: every
 // built-in prompt, every draft kind, every state of each of the four routes and every last route (or none).
 test("Send offers only ready routes, and Antigravity only for builds, fixes and mixes, and its menu lists every route state, on every case", () => {
-  const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "converse", "organize", "change-plan"];
+  const prompts = listPrompts().map((prompt) => prompt.id);
   const agents = [["codex", "Codex", "codex"], ["grok", "Grok Build", "grok"], ["claude", "Claude Code", "claude-code"], ["antigravity", "Antigravity", "antigravity"]] as const;
   const states = ["ready", "off", "not set up"];
   const antigravityTakes = ["build-skill build", "build-plugin build", "fix-findings build", "mix mix"];
@@ -123,7 +124,7 @@ test("Send offers only ready routes, and Antigravity only for builds, fixes and 
       }
     }
   }
-  assert.equal(cases, 11 * 6 * 81 * 5);
+  assert.equal(cases, prompts.length * 6 * 81 * 5);
 });
 
 test("the split Send falls back to the next remembered route when newer routes are unavailable or ineligible", () => {

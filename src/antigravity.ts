@@ -10,10 +10,11 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { STOP_CONFIRM_MS } from "./claude-code.ts";
 import { visible } from "./draft-requests.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { readFolderFiles, readReplyFolder } from "./reply-folder.ts";
-import { PackdeckError } from "./store.ts";
+import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { AskPerson, OnText, PermissionAsk, PermissionOption } from "./types.ts";
 
 export interface AgyProgram {
@@ -134,15 +135,29 @@ function connect(program: AgyProgram, cwd: string, onRequest: RequestHandler, on
     if (process.platform !== "win32") {
       try {
         process.kill(-child.pid, signal);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      } catch {
+        // The group is gone, or holds a process this user may not signal; close() tells the two apart.
       }
       return;
     }
     // Windows ends a tree only while its first program runs, so one that left a program behind and exited is
     // beyond reach there.
-    if (child.exitCode === null && child.signalCode === null) spawnSync(path.join(env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true });
+    if (child.exitCode === null && child.signalCode === null) {
+      // A copied environment keeps the case its names were given, and Windows gives this one in more than one.
+      const root = Object.entries(env).find(([name]) => name.toUpperCase() === "SYSTEMROOT")?.[1] ?? "C:\\Windows";
+      spawnSync(path.join(root, "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true, timeout: STOP_CONFIRM_MS });
+    }
     child.kill(signal);
+  };
+  // Only ESRCH shows the process group is gone.
+  const groupRuns = () => {
+    if (process.platform === "win32" || child.pid === undefined) return false;
+    try {
+      process.kill(-child.pid, 0);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ESRCH";
+    }
+    return true;
   };
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; onAnswer?: (result: unknown) => void }>();
   let nextId = 1;
@@ -161,7 +176,8 @@ function connect(program: AgyProgram, cwd: string, onRequest: RequestHandler, on
       resolve();
     };
     child.once("exit", done);
-    child.once("error", done);
+    // A failed signal is reported as an error too, while the program may still run.
+    child.on("error", () => { if (child.pid === undefined) done(); });
   });
   const write = (message: Record<string, unknown>) => {
     if (!exited) child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -244,28 +260,45 @@ function connect(program: AgyProgram, cwd: string, onRequest: RequestHandler, on
     notify(method: string, params: unknown) {
       write({ method, params });
     },
-    // Ends the program: its input first, then a kill if it lingers. Resolves once it has exited, true when its
-    // last lines were read, or false when a helper it started still held the output open after the grace:
-    // Packdeck then stops reading, and the lines it did not read may hold a tool report, so the caller refuses.
-    async close(graceMs = CANCEL_GRACE_MS): Promise<boolean> {
-      if (!exited) {
-        child.stdin.end();
-        const soft = setTimeout(() => { if (!exited) end("SIGTERM"); }, graceMs);
-        const hard = setTimeout(() => { if (!exited) end("SIGKILL"); }, graceMs * 2);
-        await exit;
-        clearTimeout(soft);
-        clearTimeout(hard);
+    // Ends the program: its input first, then a signal and a kill if it or its process group lingers. Returns once
+    // both are gone and the last lines are read. Throws StopNotConfirmed when the group outlasts the wait, or when
+    // a helper that left the group still holds the output open: the lines not read may hold more of the reply or
+    // a refusal, so none of it is used.
+    async close(graceMs = CANCEL_GRACE_MS): Promise<void> {
+      // Packdeck stops waiting without claiming anything stopped, and lets go so that it can still exit.
+      const unconfirmed = (words: string): never => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.unref();
+        throw new StopNotConfirmed(words);
+      };
+      child.stdin.end();
+      const started = Date.now();
+      let asked = false;
+      let killed = false;
+      while (!exited || groupRuns()) {
+        const waited = Date.now() - started;
+        if (!asked && waited >= graceMs) {
+          asked = true;
+          end("SIGTERM");
+        }
+        if (!killed && waited >= graceMs * 2) {
+          killed = true;
+          end("SIGKILL");
+        }
+        if (waited >= graceMs * 2 + STOP_CONFIRM_MS) unconfirmed(UNCONFIRMED);
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
       let late: NodeJS.Timeout | undefined;
       const read = await Promise.race([drained.then(() => true), new Promise<boolean>((resolve) => { late = setTimeout(() => resolve(false), graceMs); })]);
       clearTimeout(late);
-      if (!read) child.stdout.destroy();
-      return read;
+      if (!read) unconfirmed(UNREAD);
     },
   };
 }
 
 const UNREAD = "Antigravity kept its output open after it stopped; Packdeck stopped reading it and used nothing";
+const UNCONFIRMED = "Packdeck could not confirm that Antigravity and the programs it started have stopped";
 
 function stopped(signal: AbortSignal, words: string): PackdeckError {
   return signal.reason instanceof PackdeckError ? signal.reason : new PackdeckError(words);
@@ -474,7 +507,8 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       const chosen = await new Promise<string | null>((resolve) => {
         const give = () => resolve(null);
         over.signal.addEventListener("abort", give, { once: true });
-        spec.ask!(ask, over.signal).then(resolve, give).finally(() => over.signal.removeEventListener("abort", give));
+        // Called from a then, so an ask that throws answers as one that rejects: with no choice.
+        Promise.resolve().then(() => spec.ask!(ask, over.signal)).then(resolve, give).finally(() => over.signal.removeEventListener("abort", give));
       });
       return !over.signal.aborted && chosen !== null && ids.includes(chosen) ? { outcome: { outcome: "selected", optionId: chosen } } : CANCELLED;
     });
@@ -570,7 +604,7 @@ export async function antigravitySend(spec: AntigravitySpec): Promise<{ model: s
       over.abort();
       await asking;
       if (prompting && sessionId) acp.notify("session/cancel", { sessionId });
-      if (!(await acp.close())) fail(UNREAD);
+      await acp.close();
     }
     if (stop.signal.aborted) throw stopped(stop.signal, "Send cancelled");
     // Read once the program has stopped, so no file changes while it is read.

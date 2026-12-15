@@ -304,7 +304,7 @@ ${CHANGE_PLAN_REPLY}`,
     id: "send",
     version: 1,
     title: "Send",
-    purpose: "The system prompt of every Send: it frames one request Packdeck sends to a connected AI as a single call with no tools.",
+    purpose: "The system prompt of a Send through Codex, Grok Build or Claude Code: it frames one request as a single call with no tools.",
     inputs: [],
     reply: "Whatever the request's own reply section asks for: one JSON object and nothing else.",
     text: `You are answering one request from Packdeck, an app that installs agent skills and plugins on the person's computer. This is a single call: there is no conversation before or after it, you have no tools, and nothing you write is run.
