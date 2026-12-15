@@ -44,7 +44,10 @@ export class CommandStillRunning extends PackdeckError {
 
 export function ensureHome(home: string): void {
   fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(path.join(home, "library"), { recursive: true });
+  // A library that is a link is refused by name where Packdeck writes it. Making it here would instead fail on a link
+  // to nowhere or to a file with a system error that names the local path.
+  const library = libraryRoot(home);
+  if (!fs.lstatSync(library, { throwIfNoEntry: false })?.isSymbolicLink()) fs.mkdirSync(library, { recursive: true });
   fs.mkdirSync(path.join(home, "backups"), { recursive: true });
   fs.mkdirSync(path.join(home, "generated"), { recursive: true });
 }
