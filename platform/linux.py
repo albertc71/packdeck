@@ -30,6 +30,11 @@ def command(work, node, kind, mode):
             '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/run', '--dir', '/var/lib/xkb', '--dir', '/tmp/.X11-unix',
             '--bind', str(work), '/trial', '--chdir', '/trial/repo', '--hostname', 'trial',
             '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64']
+    # The tools mounted from the staged cache below are the same files under the writable /trial. Keep that path
+    # read-only too, or an install script could change a tool before the boundary uses it.
+    for tool in ('rust', 'strace', 'fuse'):
+        if (work / 'cache' / tool).exists():
+            args.extend(['--ro-bind', str(work / 'cache' / tool), '/trial/cache/' + tool])
     for folder in ('/usr/lib', '/usr/lib64', '/usr/share/fonts', '/usr/share/fontconfig', '/usr/share/X11', '/usr/share/xkeyboard-config-2',
                    '/usr/share/glvnd', '/usr/share/icu', '/usr/share/locale', '/usr/share/git-core', '/usr/share/mime',
                    '/usr/share/glib-2.0', '/usr/share/zoneinfo', '/etc/fonts', '/etc/ld.so.cache', '/etc/mime.types'):
@@ -58,7 +63,11 @@ def command(work, node, kind, mode):
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('full', 'broad', 'unpacked'):
-        rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
+        # A toolchain staged by prepare.py --rust wins over the host's. Locate it by path: it must never run here,
+        # outside the boundary.
+        rust = work / 'cache/rust'
+        if not rust.is_dir():
+            rust = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=work, text=True).strip())
         # A distro sysroot can be /usr. Never remount the unmasked system library tree.
         lib = rust / 'lib'
         args.extend(['--ro-bind', str(lib / 'rustlib'), '/opt/rust/lib/rustlib'])
