@@ -6,15 +6,15 @@
   "narration": {
     "model": "gemini-2.5-pro-preview-tts",
     "voice": "Charon",
-    "wordCount": 138
+    "wordCount": 149
   },
   "music": {
     "included": true,
-    "model": "lyria-realtime-exp",
-    "route": "bidi-ws-v1alpha",
+    "model": "lyria-3.5",
+    "route": "interactions-v1beta",
     "mode": "single-continuous-span",
-    "rawDurationSec": 76,
-    "startTrimSec": 1.5,
+    "rawDurationSec": 76.304,
+    "startTrimSec": 0,
     "fadeInSec": 2,
     "fadeOutSec": 3.5,
     "targetLufs": -26
@@ -129,15 +129,15 @@
       "start": 58.582,
       "end": 70,
       "duration": 11.418,
-      "speechStart": 65.11,
+      "speechStart": 58.807,
       "speechEnd": 68.274,
-      "speechDuration": 3.164,
+      "speechDuration": 8.428,
       "storyboardTarget": {
         "start": 60,
         "end": 70
       },
-      "wordCount": 8,
-      "text": "Packdeck is free and open source on GitHub."
+      "wordCount": 19,
+      "text": "Restore reverses Packdeck’s changes and reports anything it cannot safely restore. Packdeck is free and open source on GitHub."
     }
   ]
 }
