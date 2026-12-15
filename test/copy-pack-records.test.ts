@@ -6,40 +6,10 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, libraryRoot, packDir } from "../src/paths.ts";
 import { addPack, PackdeckError, parseSource } from "../src/store.ts";
+import { contents, redirector } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
-
-function contents(folder: string): string[] {
-  return fs.readdirSync(folder, { recursive: true, withFileTypes: true }).map((entry) => {
-    const full = path.join(entry.parentPath, entry.name);
-    const name = path.relative(folder, full);
-    if (entry.isSymbolicLink()) return `${name} -> ${fs.readlinkSync(full)}`;
-    return entry.isDirectory() ? `${name}/` : `${name} ${fs.readFileSync(full).toString("base64")}`;
-  }).sort();
-}
-
-// The swap runs in finally because the matching read can fail: profiles and approvals do not exist yet in a new home.
-function redirector(t: TestContext, link: string, moved: string, place = () => fs.symlinkSync(moved, link, "junction")) {
-  let held: string[] | undefined;
-  const redirect = () => {
-    fs.renameSync(link, moved);
-    held = contents(moved);
-    place();
-  };
-  const after = (name: "readFileSync" | "writeFileSync" | "mkdirSync", matches: (file: string) => boolean, nth = 1) => {
-    const original = fs[name] as (...args: unknown[]) => unknown;
-    let seen = 0;
-    t.mock.method(fs, name, (...args: unknown[]) => {
-      try {
-        return original(...args);
-      } finally {
-        if (!held && matches(String(args[0])) && ++seen === nth) redirect();
-      }
-    });
-  };
-  return { redirect, after, held: () => held };
-}
 
 type Operation = "save again" | "publish" | "remove";
 
