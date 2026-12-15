@@ -57,7 +57,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, ApplyReport, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, ApplyReport, AskPerson, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -77,6 +77,7 @@ import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStag
 import { onWithdrawnRecovery, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
+import { findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
@@ -90,6 +91,8 @@ export interface EngineOptions extends ApplyOptions {
   endpoints?: Endpoints;
   // The installed Claude Code a Send runs; without it the Claude Code route is off.
   claude?: ClaudeProgram;
+  // The installed Antigravity program; without it the Antigravity route is off.
+  agy?: () => AgyProgram | null;
   // How imports reach the internet; tests hand in a local transport, everything else uses the real one.
   network?: NetworkOptions;
   // Loads the isolated worker that runs approved code; without it code routes and source parsers are off.
@@ -101,7 +104,8 @@ export interface EngineOptions extends ApplyOptions {
 export interface SendRecord {
   route: string;
   model: string;
-  prompt: { id: "send"; version: number; sha256: string };
+  // The prompt Packdeck added to the request: the system prompt, or for Antigravity the text after it.
+  prompt: { id: "send" | "send-agent"; version: number; sha256: string };
   request: { prompt: { id: string; version: number }; sha256: string };
   replySha256: string;
   usage: Record<string, number> | null;
@@ -431,7 +435,7 @@ export function openEngine(options: EngineOptions) {
     }, warnOnRelease);
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
-  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
+  const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude, agy: options.agy });
   // A draft step's file system failure is named by the step and the system's error code, never by a path: a draft's
   // paths and the library's may hold names a request never shows. A step that finished keeps its result when
   // releasing the write lock fails afterwards, with the trouble reported beside it.
@@ -654,7 +658,7 @@ export function openEngine(options: EngineOptions) {
     return result;
   };
   const assertSendRoute = (agent: string) => {
-    const route = ({ codex: "codex", grok: "grok", claude: "claude-code" } as Record<string, string>)[agent];
+    const route = ({ codex: "codex", grok: "grok", claude: "claude-code", antigravity: "antigravity" } as Record<string, string>)[agent];
     if (route !== undefined) assertOn(`route:${route}`, `Send through ${agent}`);
   };
   const copySwitch = (packs: PackRecord[]) => {
@@ -1112,18 +1116,12 @@ export function openEngine(options: EngineOptions) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
-      if (route === "antigravity") throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
+      if (route === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
       if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
       const store = accountStore();
       store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
       return route === "codex" ? connectCodex(store, withEndpoints) : connectGrok(store, withEndpoints);
-    },
-    async connectAntigravity(_signal: AbortSignal): Promise<{ connected: "antigravity"; alreadySignedIn: boolean }> {
-      throw new PackdeckError("Antigravity sign-in is disabled in Packdeck");
-    },
-    async antigravityStatus(_signal: AbortSignal): Promise<{ found: boolean; signedIn: boolean | null }> {
-      throw new PackdeckError("Antigravity status is disabled in Packdeck");
     },
     // What a code route chooses for this request. Running it makes no call anywhere; Send takes its destination.
     async routeChoice(id: string, input: { route: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; signal?: AbortSignal }) {
@@ -1134,7 +1132,7 @@ export function openEngine(options: EngineOptions) {
     // library lock is held only to read the request and to apply the reply, never across the call, so cancel can
     // remove the draft while it runs. A code route's choice takes the place of the agent and model, and its approval
     // is held again as the call starts and before the reply is applied.
-    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText; onCap?: (replyBytes: number) => void }) {
+    async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText; onCap?: (replyBytes: number) => void; onPermission?: AskPerson }) {
       if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
       let chosen: Awaited<ReturnType<typeof routed>> | undefined;
       if (input.route !== undefined) {
@@ -1169,6 +1167,16 @@ export function openEngine(options: EngineOptions) {
       };
       const current = () => draftStep("make the request", fresh);
       const { kind, prompt, system } = current();
+      // Antigravity runs as its own agent, so it takes no system prompt from Packdeck, only a text after the request.
+      const added = agent === "antigravity" ? getPrompt("send-agent", promptCopies()) : system;
+      let purpose: SendPurpose | undefined;
+      let build: BuildFolder | undefined;
+      if (agent === "antigravity") {
+        assertNoCredential(added.text, "your copy of the send-agent prompt");
+        const draft = engine.inspectDraft(id) as { buildKind?: "skill" | "plugin"; improvedFrom?: unknown; preview?: { name: string; description: string } | null };
+        purpose = { prompt: prompt.id, draft: kind, copied: draft.improvedFrom !== undefined };
+        if (kind === "build" && draft.buildKind) build = { kind: draft.buildKind, ...(input.fix && draft.preview ? { fix: { name: draft.preview.name, description: draft.preview.description } } : {}) };
+      }
       // A revise reply is held to the marked fix path on every route.
       const maker: DraftMaker = input.revise ? { ...input.made, marked: true } : input.made ?? {};
       // Each reply is held to its paste step's own size while it streams.
@@ -1189,7 +1197,7 @@ export function openEngine(options: EngineOptions) {
       let result;
       input.onStage?.("starting");
       try {
-        result = await backend.send({ system: system.text, request: prompt.text, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, onText: input.onText, beforeCall: () => {
+        result = await backend.send({ system: system.text, request: prompt.text, purpose, build, instruction: added.text, onPermission: input.onPermission, model: chosen?.shown.model ?? input.model, signal: controller.signal, timeoutMs: input.timeoutMs, maxOutputBytes, checkModel, onText: input.onText, beforeCall: () => {
           // Switched off while the Send waited for a sign-in still stops it before anything is spent.
           routeOn();
           current();
@@ -1212,7 +1220,7 @@ export function openEngine(options: EngineOptions) {
       const record = (): SendRecord => ({
         route: result.route,
         model: result.model,
-        prompt: { id: "send", version: system.version, sha256: sha256(system.text) },
+        prompt: { id: agent === "antigravity" ? "send-agent" : "send", version: added.version, sha256: sha256(added.text) },
         request: { prompt: { id: prompt.id, version: prompt.version }, sha256: input.sha256 },
         replySha256: sha256(reply),
         usage: result.usage,
@@ -2262,6 +2270,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
     accountsHome: accountsHomeFromEnv(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
+    agy: () => findAgy(env),
     homes,
     allowRoots: allowRootsOf(homes),
     settingsRoots: (current) => {
@@ -2725,7 +2734,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   return {
     run(command: string, args: string[], home?: string): Result {
       if (command === "agy") {
-        return { code: 1, stdout: "", stderr: "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active" };
+        return { code: 1, stdout: "", stderr: "Packdeck did not run agy: it does not change what Antigravity has installed; installed copies may remain active" };
       }
       const run = process.platform === "win32" ? runInJob : runInGroup;
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads

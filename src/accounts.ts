@@ -721,49 +721,6 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     return true;
   }
 
-  // The installed Antigravity program's folder (--gemini-dir), inside the private accounts folder: it holds
-  // Packdeck's custom agent and the program's own copy of each Send's conversation, never a credential.
-  const antigravityPath = path.join(home, "antigravity");
-  const antigravityWhat = `the Antigravity folder ${antigravityPath}`;
-  function assertPlainAntigravity(): void {
-    if (!fs.lstatSync(antigravityPath).isDirectory()) throw new PackdeckError(`${antigravityWhat} is a link; remove it`);
-  }
-
-  function antigravityFolder(): string {
-    // The accounts folder is checked before anything is made in it, so a refusal leaves it as it was.
-    secureFolder();
-    let made = true;
-    try {
-      fs.mkdirSync(antigravityPath, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      made = false;
-    }
-    assertPlainAntigravity();
-    if (made) makePrivate(antigravityPath, antigravityWhat);
-    assertPrivate([[antigravityPath, antigravityWhat]], hooks);
-    return antigravityPath;
-  }
-
-  // The accounts folder and the Antigravity folder as they stand, made by neither, for the routes listing:
-  // a folder that is missing is fine, one that another account may open is refused.
-  function checkAntigravity(): void {
-    try {
-      assertPlainFolder();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    let exists = true;
-    try {
-      assertPlainAntigravity();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      exists = false;
-    }
-    assertPrivate([[home, `the accounts folder ${home}`], ...(exists ? [[antigravityPath, antigravityWhat] as [string, string]] : [])], hooks);
-  }
-
   function privateFolder(folder: string, what: string, whatFile: (file: string) => string): Omit<PrivateFiles, "locked"> {
     const parents: [string, string][] = [[home, `the accounts folder ${home}`]];
     if (folder !== home) parents.push([folder, what]);
@@ -985,8 +942,6 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       return accountFiles.write(path.basename(file(account.route)), JSON.stringify(account));
     },
     withLock,
-    antigravityFolder,
-    checkAntigravity,
     list(): AccountSummary[] {
       return ACCOUNT_ROUTES.flatMap((route) => {
         const account = read(route);

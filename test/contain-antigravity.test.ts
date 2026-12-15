@@ -1,4 +1,5 @@
-// Intent: PACK-233's approved containment refuses Antigravity before discovery or account access.
+// Intent: Packdeck runs agy only for a Send the person presses, never to sign in or to change plugins, and reads no
+// account for it. What a Send itself does is antigravity-send.test.ts's.
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
@@ -11,21 +12,18 @@ import { commandRunner, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { ANTIGRAVITY_SENDS } from "../src/antigravity.ts";
 import { compatibilityFor, PACKDECK_WRITES } from "../src/compatibility.ts";
 import { useStandInPath, watcherTools } from "./agent-env.ts";
 
-test("every formerly admitted purpose excludes Antigravity and backend refuses before lookup", () => {
+test("without an installed agy the route refuses before any account is read", () => {
   let lookups = 0;
   const runner = createRunner({
     accounts: () => { lookups++; throw new Error("accounts accessed"); },
+    agy: () => null,
   });
-  for (const purpose of ANTIGRAVITY_SENDS) {
-    assert.equal(sendableAgents(purpose).includes("antigravity"), false);
-    assert.throws(() => runner.backend("antigravity"), /Antigravity route is disabled/);
-  }
+  assert.throws(() => runner.backend("antigravity"), /the antigravity route is off: the installed Antigravity program \(agy\) was not found/);
   assert.equal(lookups, 0);
-  assert.throws(() => runner.backend("unknown"), /--agent needs codex, grok or claude/);
+  assert.throws(() => runner.backend("unknown"), /--agent needs codex, grok, claude, antigravity/);
 });
 
 test("compatibility and consent descriptions do not claim Antigravity delivery", () => {
@@ -36,7 +34,7 @@ test("compatibility and consent descriptions do not claim Antigravity delivery",
   assert.ok(Object.values(PACKDECK_WRITES).every((agents) => agents.every((agent) => !agent.includes("Antigravity"))));
 });
 
-test("legacy CLI Send and sign-in refuse before creating a home or running an available agy", { skip: process.platform === "win32" ? "POSIX stand-in; Windows uses a native executable" : false }, (t) => {
+test("a CLI Send without a terminal and a CLI sign-in refuse before creating a home or running an available agy", { skip: process.platform === "win32" ? "POSIX stand-in; Windows uses a native executable" : false }, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
@@ -45,40 +43,39 @@ test("legacy CLI Send and sign-in refuse before creating a home or running an av
   fs.writeFileSync(path.join(bin, "agy"), `#!/bin/sh\necho called >> '${log}'\n`, { mode: 0o755 });
   const home = path.join(root, "library");
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  for (const args of [["send", "draft", "--agent", "antigravity", "--request", "0".repeat(64)], ["account", "connect", "antigravity"]]) {
+  for (const [args, words] of [
+    [["send", "draft", "--agent", "antigravity", "--request", "0".repeat(64)], /an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent/],
+    [["account", "connect", "antigravity"], /Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there/],
+  ] as const) {
     const run = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, HOME: root, PATH: bin, PACKDECK_HOME: home }, encoding: "utf8" });
     assert.notEqual(run.status, 0);
-    assert.match(run.stderr, /Antigravity.*disabled/i);
+    assert.match(run.stderr, words);
     assert.equal(fs.existsSync(home), false);
     assert.equal(fs.existsSync(log), false);
   }
 });
 
-test("engine and panel refuse stale Antigravity requests before touching drafts or accounts", async (t) => {
+test("without an installed agy the engine and panel refuse a Send and a sign-in and make no account", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-engine-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], accountsHome: path.join(root, "accounts") });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], accountsHome: path.join(root, "accounts"), agy: () => null });
   const panel = createPanelRequests(engine);
-  const before = fs.readdirSync(homes.packdeck).sort();
-  const id = "00000000-0000-0000-0000-000000000000";
-  await assert.rejects(engine.send(id, { agent: "antigravity", sha256: "0".repeat(64) }), /Antigravity route is disabled/);
-  await assert.rejects(engine.connectAntigravity(new AbortController().signal), /Antigravity sign-in is disabled/);
-  await assert.rejects(engine.antigravityStatus(new AbortController().signal), /Antigravity status is disabled/);
-  await assert.rejects(panel["packdeck.send"]({ id, agent: "antigravity", request: "0".repeat(64) }), /Antigravity route is disabled/);
-  await assert.rejects(panel["packdeck.account.antigravity"](), /Antigravity status is disabled/);
+  const build = engine.stageBuild("A skill that writes release notes", ["claude"], "skill") as { id: string };
+  const shown = engine.draftRequest(build.id) as { sha256: string };
+  await assert.rejects(engine.send(build.id, { agent: "antigravity", sha256: shown.sha256 }), /the antigravity route is off/);
+  await assert.rejects(panel["packdeck.send"]({ id: build.id, agent: "antigravity", request: shown.sha256 }), /the antigravity route is off/);
+  assert.throws(() => engine.connect("antigravity", {} as never), /Packdeck does not sign in to Antigravity/);
   assert.equal(fs.existsSync(path.join(root, "accounts")), false);
-  assert.deepEqual(fs.readdirSync(homes.packdeck).sort(), before);
 });
 
-test("stale desktop route data never offers Antigravity or substitutes it as the last route", async () => {
+test("a request Antigravity may not take keeps its Send off Antigravity, even when that route was used last", async () => {
   const { sendMenu, sendRoutes, routeLabel } = await import("../desktop/src/panel/send-rule.ts");
-  const stale = { agent: "antigravity", route: "antigravity", label: "Antigravity", state: "ready", model: null };
+  const antigravity = { agent: "antigravity", route: "antigravity", label: "Antigravity", state: "ready", model: null };
   const codex = { agent: "codex", route: "codex", label: "Codex", state: "ready", model: "gpt-6.1-terra" };
-  const request = { ask: {}, sendable: ["antigravity", "codex"] };
-  assert.deepEqual(sendRoutes(request, [stale], ["antigravity"]), []);
-  assert.deepEqual(sendRoutes(request, [stale, codex], ["antigravity"]), [codex]);
-  assert.deepEqual(sendMenu(request, [stale, codex], ["antigravity"]).map(({ route }) => route), ["codex"]);
+  const request = { ask: {}, sendable: sendableAgents({ prompt: "security-review", draft: "import" }) };
+  assert.deepEqual(sendRoutes(request, [antigravity, codex], ["antigravity"]), [codex]);
+  assert.deepEqual(sendMenu(request, [antigravity, codex], ["antigravity"]).map(({ route, status }) => [route, status]), [["codex", "ready"], ["antigravity", "not offered"]]);
   assert.equal(routeLabel("antigravity"), "Antigravity");
 });
 
