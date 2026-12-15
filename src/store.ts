@@ -4,7 +4,7 @@ import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
 import { discoverSkills, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
-import { ensurePluginDirectory, pluginWriteActive, replacePluginPath } from "./plugin-writes.ts";
+import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
@@ -269,6 +269,7 @@ export interface CustomSkillRoot {
 
 export interface PackdeckSettings {
   singleSkillSwitch: "off" | "on";
+  packUpdates?: "off" | "on";
   batchLibrarySwitch?: "off" | "on";
   customSkillRoots?: CustomSkillRoot[];
   // How a person saves a build draft an agent made: "app", the default, only by Save in the desktop app; "typed-name"
@@ -292,6 +293,7 @@ export function loadSettings(home: string): PackdeckSettings {
     : undefined;
   return {
     singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
+    ...(saved?.packUpdates === "on" ? { packUpdates: "on" as const } : {}),
     batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
     ...(customSkillRoots?.length ? { customSkillRoots } : {}),
     agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
@@ -304,6 +306,7 @@ export function loadSettings(home: string): PackdeckSettings {
 export function saveSettings(home: string, settings: PackdeckSettings): void {
   const next: PackdeckSettings = {
     singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
+    ...(settings.packUpdates === "on" ? { packUpdates: "on" as const } : {}),
     ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
     ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
     ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),
@@ -617,6 +620,8 @@ function reopen(home: string, existing: PackRecord, skillFolders: string[], subp
   const fallback = existing.id.split("/")[0] ?? existing.id;
   const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
   keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+  if (existing.refresh) pack.refresh = { ...existing.refresh, folders: skillFolders };
+  if (existing.libraryOnly !== undefined) pack.libraryOnly = existing.libraryOnly;
   savePack(home, pack);
   return pack;
 }
@@ -676,6 +681,8 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
   try {
     const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
+    if (parsed.local) pack.source = fs.realpathSync(parsed.local);
+    pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders };
     savePack(home, pack);
     return pack;
   } catch (error) {
