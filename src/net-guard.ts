@@ -152,7 +152,10 @@ export async function resolvePublic(url: URL, network: NetworkOptions = {}, sign
   return addresses[0];
 }
 
-const defaultConnect = (address: ResolvedAddress, port: number, servername: string | undefined) => tls.connect({ host: address.address, port, family: address.family, servername });
+const defaultConnect = (address: ResolvedAddress, port: number, servername: string | undefined) => {
+  const options = { host: address.address, port, family: address.family, servername };
+  return tls.connect(options);
+};
 
 const defaultTransport: Transport = (url, address, signal) => new Promise((resolve, reject) => {
   const request = https.request(url, {
