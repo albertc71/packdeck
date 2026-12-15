@@ -107,7 +107,7 @@ def main(out):
     if not all(re.fullmatch('[a-f0-9]{40}', x) for x in (head, tree)) or not re.fullmatch('[0-9.]+', image):
         raise ValueError('Missing revision or image')
     print(f'{target()} image {image} | head {head} | tested {tree}', file=out)
-    print('PR root/type baseline: no result supplied by this job. Hands-on and download trust: not tested.', file=out)
+    print('Hands-on and download trust: not tested.', file=out)
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != tree:
         raise ValueError('Checkout mismatch')
     with tempfile.TemporaryDirectory() as tmp:
