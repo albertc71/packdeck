@@ -1,6 +1,7 @@
 """Run from a trusted checkout. Only the staged tree is writable inside the test."""
 import argparse
 import hashlib
+import os
 import platform
 import re
 from pathlib import Path
@@ -21,6 +22,7 @@ def main():
     parser.add_argument('cache', type=Path)
     parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'])
     parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--root-failures-fd', type=int)
     options = parser.parse_args()
     if sys.platform != 'linux':
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
@@ -71,6 +73,12 @@ def main():
         print(f'tree {revision} {sys.platform} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         result = subprocess.run([*cmd, options.mode, str(port), revision], cwd=repo, capture_output=True, timeout=5400)
+        # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
+        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
+            with os.fdopen(options.root_failures_fd, 'wb') as failures:
+                for line in result.stderr.splitlines():
+                    if line.startswith(b'ROOT '):
+                        failures.write(line[5:] + b'\n')
         for line in result.stdout.splitlines():
             if line.startswith(b'CHECK '):
                 print(checked(line.decode('ascii')))
