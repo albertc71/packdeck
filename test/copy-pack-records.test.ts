@@ -144,11 +144,26 @@ for (const level of ["library", "pack"] as const) {
   });
 }
 
+// A standard Windows account cannot make file links; there only the case that needs one is left out.
+function canLinkFiles(t: TestContext, folder: string): boolean {
+  const probe = path.join(folder, "link-probe");
+  try {
+    fs.symlinkSync(path.join(folder, "missing"), probe, "file");
+    fs.unlinkSync(probe);
+    return true;
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.diagnostic("this account cannot make file links, so the link-to-a-file case does not run");
+    return false;
+  }
+}
+
 // A pack folder that became a link to nowhere or to a file is refused by name, as any other link is, before Packdeck
 // creates anything for the record.
 test("save again refuses a pack folder that became a link to nowhere or to a file", (t) => {
   for (const kind of ["nowhere", "a file"] as const) {
     const base = scratchFolder(t, "packdeck-copy-");
+    if (kind === "a file" && !canLinkFiles(t, base)) continue;
     const homes = defaultHomes(base);
     const home = homes.packdeck;
     const engine = openEngine({ home, homes, allowRoots: [base], registerWithCli: false });
@@ -164,7 +179,8 @@ test("save again refuses a pack folder that became a link to nowhere or to a fil
     assert.throws(() => engine.add(matt, ["skills/tdd"]), (error) => error instanceof PackdeckError && error.message === `${id} is not a plain pack folder`, kind);
     t.mock.restoreAll();
     assert.ok(held(), `${kind}: the folder became a link`);
-    assert.equal(fs.readlinkSync(link), target, `${kind}: the link stays`);
+    // Windows reads a junction's target back with a trailing separator.
+    assert.equal(path.resolve(fs.readlinkSync(link)), path.resolve(target), `${kind}: the link stays`);
     if (kind === "nowhere") assert.equal(fs.existsSync(target), false, "nothing is made where the link leads");
     else assert.equal(fs.readFileSync(target, "utf8"), "kept\n", "the linked file is unchanged");
     assert.deepEqual(contents(moved), held(), `${kind}: the moved pack is unchanged`);
