@@ -58,7 +58,7 @@ import {
   type PackdeckSettings,
 } from "./store.ts";
 import type { AgentId, ApplyReport, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
-import { withWriteLock, withWriteLockYielding } from "./transaction.ts";
+import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
@@ -418,11 +418,17 @@ export function openEngine(options: EngineOptions) {
     };
     return { request, confirm, settle };
   };
+  // A write that finished keeps its result when the lock cannot be released afterwards; recoveryNotices says so once.
+  let lockWarningPending = false;
+  const warnOnRelease = <T,>(result: T): T => {
+    lockWarningPending = true;
+    return result;
+  };
   const keepOrganizer = (review: Awaited<ReturnType<typeof recheckOrganizer>>, reply: OrganizerReply, used?: { route: string; at: number }) =>
     withWriteLockYielding(options.home, () => {
       const { page, snapshot, sha256 } = review.request;
       return keepOrganizerReply(options.home, organizerPreviewKey(page, snapshot, sha256), review.request.ids, reply, used, review.confirm, review.settle);
-    });
+    }, warnOnRelease);
   // Opened only by the routes that keep a Packdeck sign-in or folder: Claude Code answers on its own sign-in,
   // whatever the state of Packdeck's accounts folder.
   const runner = () => createRunner({ accounts: () => (options.accountsHome ? accountStore() : null), endpoints: options.endpoints, claude: options.claude });
@@ -442,7 +448,6 @@ export function openEngine(options: EngineOptions) {
     check();
     return { started: effect() };
   }, (result) => result)).started;
-  let lockWarningPending = false;
   const takeLock = lockedFor(options.home, () => { lockWarningPending = true; });
   const locked = <T>(run: () => T, onTrouble?: (error: unknown) => void, beforeRecovery?: () => void) => takeLock(() => {
     refreshAgents();
@@ -995,7 +1000,7 @@ export function openEngine(options: EngineOptions) {
           confirm();
         }, settle);
         return { applied: merged.size, allTags: loadTags(options.home) };
-      });
+      }, warnOnRelease);
     },
     // The desktop app's threads, kept beside the drafts until the person deletes them. A thread records the steps
     // taken on its draft, so its writes never throw: a full disk or a refused write loses that line of the record
@@ -2021,6 +2026,8 @@ export function openEngine(options: EngineOptions) {
       const notes = takeRecoveryNotes(options.home).map(recoveryLine);
       if (lockWarningPending) notes.push(LOCK_WARNING);
       lockWarningPending = false;
+      // Said once, also for the code-view locks this engine takes: the plugin list and a route's or link parser's choice.
+      for (const note of code.notices()) if (!notes.includes(note)) notes.push(note);
       return notes;
     },
     restore(includeReloads = false): string[] {
@@ -2188,8 +2195,6 @@ function lockedFor(home: string, warnOnRelease: () => void) {
     return lineList(result) ? ([...(result as string[]), ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
   };
 }
-
-const LOCK_WARNING = "Packdeck could not finish releasing its write lock; the next Packdeck write tries again";
 
 function withLockWarning<T>(result: T): T {
   if (result === null || typeof result !== "object" || Array.isArray(result)) return result;

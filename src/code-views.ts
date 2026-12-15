@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { atomicWrite, withLibraryLock, withWriteLock } from "./transaction.ts";
+import { atomicWrite, LOCK_WARNING, withLibraryLock, withWriteLock } from "./transaction.ts";
 import { pluginRecoveryPending } from "./plugin-writes.ts";
 import { applyFileSet, loadPlugins } from "./plugins.ts";
 import { affected, assertHarnessOn, bindHarness, harnessSkills, readRecords, readSettings, RECORD_FILE, recordText, switchEntry, switchRecord, templates, type Binding, type Template } from "./harness-switch.ts";
@@ -128,13 +128,19 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
   const homes = () => ({ ...environment(), packdeck: home });
   const file = (id: string) => path.join(root(home), `${slug(id)}.pkg`);
   const grant = (id: string) => path.join(permits(home), slug(id));
+  // A change that finished keeps its result when the lock cannot be released afterwards; notices() says so once.
+  let lockTrouble = false;
+  const released = <T,>(result: T): T => {
+    lockTrouble = true;
+    return result;
+  };
   function lock<T>(fn: () => T) {
     fs.mkdirSync(home, { recursive: true });
     plain(home);
     return withLibraryLock(home, () => {
       if (exists(root(home))) plain(root(home));
       return fn();
-    });
+    }, released);
   }
   function ready(id: string) {
     if (process.platform !== "linux" || process.arch !== "x64") throw new PackdeckError("Code off: only the Linux x64 worker is verified");
@@ -264,7 +270,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
               atomicWrite(binding.file, next, unchanged);
             });
             return { set, skill: row.name, agent: binding.name, enabled, reload: binding.reload };
-          }, undefined, undefined, () => {
+          }, released, undefined, () => {
             // Only a process with an engine open can finish recovery: without its rebuild, a hook or server whose yes was
             // taken back would return.
             if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
@@ -381,6 +387,12 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
       };
     }),
     run,
+    // Whoever shows the answer reports these beside it: the CLI on stderr, the desktop under the plugin's message.
+    notices(): string[] {
+      const said = lockTrouble ? [LOCK_WARNING] : [];
+      lockTrouble = false;
+      return said;
+    },
   };
   // The one way approved code runs: an enabled installation of this point, its input built under the library lock,
   // dispatched only while that same approval stands, and its result read only if it still does.
