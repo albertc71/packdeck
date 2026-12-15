@@ -11,6 +11,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { runElectronProof } from "../../test/electron-cleanup.ts";
 import { createDemoHome, packdeck, seedLibrary, writeFolderPack } from "./demo-library.mjs";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -45,25 +46,37 @@ async function freePort() {
 }
 
 const port = await freePort();
-const app = spawn(createRequire(import.meta.url)("electron"), [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`], { env, stdio: "ignore" });
-const exited = once(app, "exit");
-let browser;
-try {
+const executable = createRequire(import.meta.url)("electron");
+const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`];
+async function capture(app, connected) {
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; !(await fetch(`${endpoint}/json/version`).then(() => true, () => false)); tries++) {
     if (app.exitCode !== null || tries === 300) throw new Error("The desktop app did not open its debugging port");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  browser = await chromium.connectOverCDP(endpoint);
+  const browser = await chromium.connectOverCDP(endpoint);
+  connected(browser);
   const context = browser.contexts()[0];
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
   await page.waitForSelector("#content button");
   await record(page);
+}
+try {
+  if (process.platform === "win32") {
+    const app = spawn(executable, args, { env, stdio: "ignore" });
+    const exited = once(app, "exit");
+    let browser;
+    try { await capture(app, (connection) => { browser = connection; }); }
+    finally {
+      await browser?.close().catch(() => undefined);
+      if (app.exitCode === null) app.kill();
+      await exited;
+    }
+  } else {
+    await runElectronProof(executable, args, { env, stdio: "ignore" }, capture);
+  }
 } finally {
-  await browser?.close().catch(() => undefined);
-  if (app.exitCode === null) app.kill();
-  await exited;
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
 }

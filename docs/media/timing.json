@@ -6,18 +6,24 @@
   "narration": {
     "model": "gemini-2.5-pro-preview-tts",
     "voice": "Charon",
-    "wordCount": 150
+    "wordCount": 149
   },
   "music": {
     "included": true,
-    "model": "lyria-realtime-exp",
-    "route": "bidi-ws-v1alpha",
-    "mode": "single-continuous-span",
-    "rawDurationSec": 76,
-    "startTrimSec": 1.5,
-    "fadeInSec": 2,
-    "fadeOutSec": 3.5,
-    "targetLufs": -26
+    "title": "Sunroom",
+    "mode": "original-solo-piano",
+    "feel": "rubato",
+    "bars": 20,
+    "instrument": {
+      "name": "Grand Piano, Steinway B",
+      "library": "Versilian Community Sample Library",
+      "source": "https://github.com/sgossner/VCSL",
+      "license": "CC0-1.0"
+    },
+    "fadeInSec": 0.26,
+    "fadeOutSec": 3.35,
+    "duckedForNarration": true,
+    "targetLufs": -39
   },
   "scenes": [
     {
@@ -129,15 +135,15 @@
       "start": 58.582,
       "end": 70,
       "duration": 11.418,
-      "speechStart": 58.969,
+      "speechStart": 58.807,
       "speechEnd": 68.274,
-      "speechDuration": 9.305,
+      "speechDuration": 9.467,
       "storyboardTarget": {
         "start": 60,
         "end": 70
       },
-      "wordCount": 20,
-      "text": "And restore puts every setting Packdeck changed back the way it was. Packdeck is free and open source on GitHub."
+      "wordCount": 19,
+      "text": "Restore reverses Packdeck’s changes and reports anything it cannot safely restore. Packdeck is free and open source on GitHub."
     }
   ]
 }
