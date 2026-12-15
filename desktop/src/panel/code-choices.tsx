@@ -1,7 +1,9 @@
 // What a code route or a link source parser chose, shown before anything is sent or fetched.
 import * as React from "react"
 import { Button } from "@/components/ui/button"
-import { request } from "./model"
+import { notesOf, requestWithNotes } from "./model"
+import { joinNotices } from "./notice-rule"
+import { usePanel } from "./panel-state"
 import { routeLabel } from "./send-rule"
 
 export type RouteChoice = { plugin: Plugin; agent: string; backend: string; model: string; request: string; destination: string }
@@ -11,18 +13,27 @@ type Plugin = { id: string; version: string; sha256: string }
 // The approved code plugins of one point that are switched on. Read again when the window is focused, since Plugins and
 // the command line can change them.
 export function useCodePlugins(point: "route" | "source", active: boolean): string[] {
+  const { set } = usePanel()
   const [ids, setIds] = React.useState<string[]>([])
   React.useEffect(() => {
     if (!active) return
     let current = true
-    const read = () => request("packdeck.code.list").then(
-      (list: Array<{ id: string; point?: string; enabled: boolean }>) => { if (current) setIds(list.filter((item) => item.point === point && item.enabled).map((item) => item.id)) },
-      () => { if (current) setIds([]) },
+    // What this background read says is shown even when the view has changed since, as for a draft's.
+    const said = (notes: string[]) => { if (notes.length) set((s) => ({ notice: joinNotices(s.notice, ...notes) })) }
+    const read = () => requestWithNotes("packdeck.code.list").then(
+      ({ value: list, notes }: { value: Array<{ id: string; point?: string; enabled: boolean }>; notes: string[] }) => {
+        said(notes)
+        if (current) setIds(list.filter((item) => item.point === point && item.enabled).map((item) => item.id))
+      },
+      (error) => {
+        said(notesOf(error))
+        if (current) setIds([])
+      },
     )
     void read()
     window.addEventListener("focus", read)
     return () => { current = false; window.removeEventListener("focus", read) }
-  }, [point, active])
+  }, [point, active, set])
   return ids
 }
 

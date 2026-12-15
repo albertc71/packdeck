@@ -39,6 +39,8 @@ export function LocalViews() {
   const [message, setMessage] = React.useState("")
   const [pending, setPending] = React.useState("")
   const sequence = React.useRef(0)
+  // A refresh adds what it says beside the message already shown, never in its place, and says each line once.
+  const add = (...lines: string[]) => setMessage(message => [...new Set([...message.split("\n"), ...lines])].filter(Boolean).join("\n"))
   React.useEffect(() => {
     if (!call) return
     const refresh = () => {
@@ -46,8 +48,8 @@ export function LocalViews() {
       call("list").then(({ value, notes }) => {
         if (n !== sequence.current) return
         setList(value)
-        if (notes.length) setMessage(notes.join("\n"))
-      }, error => { if (n === sequence.current) setMessage(error.message) })
+        add(...notes)
+      }, error => { if (n === sequence.current) add(error.message) })
     }
     refresh()
     window.addEventListener("focus", refresh)
@@ -62,11 +64,12 @@ export function LocalViews() {
     const n = ++sequence.current
     setPending(action)
     setMessage("")
+    let switched = false
     try {
       const { value: result, notes } = await call(action, value)
       if (n !== sequence.current) return
       if (action === "navigate") {
-        if (notes.length) setMessage(notes.join("\n"))
+        add(...notes)
         if (result) actions.openReader(result.pack, result.name, result.relativePath)
         return
       }
@@ -75,13 +78,12 @@ export function LocalViews() {
       setProposal(action === "propose" ? result : undefined)
       // A proposal stays under the list it was chosen from.
       if (action !== "propose") setSkills(action === "skills" ? { id: value, ...result } : undefined)
-      let said = action === "switch" ? `Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.` : ""
-      // History and the library are read again, as after any other change.
-      if (action === "switch") void run(() => undefined, "Refreshing library")
+      switched = action === "switch"
+      let said = switched ? `Switched ${result.skill} ${result.enabled ? "on" : "off"} for ${result.agent}. To load the change: ${result.reload}. Undo is in History.` : ""
       setView(action === "open" ? { id: value, rows: result } : undefined)
       if (action === "add") setSource("")
       if (result?.notice) said = result.notice
-      setMessage([said, ...notes].filter(Boolean).join("\n"))
+      add(said, ...notes)
     } catch (error) {
       if (n !== sequence.current) return
       setMessage((error as Error).message)
@@ -97,10 +99,13 @@ export function LocalViews() {
           const { value: records, notes } = await call("list")
           if (n === sequence.current) {
             setList(records)
-            if (notes.length) setMessage(message => [message, ...notes].filter(Boolean).join("\n"))
+            add(...notes)
           }
-        } catch (error) { if (n === sequence.current) setMessage((error as Error).message) }
+        } catch (error) { if (n === sequence.current) add((error as Error).message) }
       }
+      // History and the library are read again, as after any other change. Only after the list: this process retires a
+      // lock its switch could not release, which the engine's own process would otherwise find busy.
+      if (switched) void run(() => undefined, "Refreshing library")
     }
   }
   const control = (action: string, label: string, value: string, disabled = false) => (
