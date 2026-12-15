@@ -60,6 +60,9 @@ def command(work, node, kind, mode):
         args.extend(['--ro-bind', timeout, '/usr/bin/timeout'])
         if backport:
             args.extend(['--setenv', 'PACKDECK_TIMEOUT_BACKPORT', '1'])
+    concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
+    if re.fullmatch(r'[1-9][0-9]*', concurrency):
+        args.extend(['--setenv', 'PACKDECK_TEST_CONCURRENCY', concurrency])
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('full', 'broad', 'unpacked'):

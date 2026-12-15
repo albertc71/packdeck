@@ -91,7 +91,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (chosen && chosen.request !== (request as { sha256?: string }).sha256) throw new PackdeckError("the request changed while the route chose; run packdeck request again");
     // Build, fix and review requests print the prompt itself, whole, so it can be read before it is copied.
     if (!asJson && request && typeof request === "object" && "prompt" in request && "shared" in request) {
-      const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
+      const { prompt, sendSystem, sha256, omitted, reply, cleanupWarning } = request as unknown as { prompt: { text: string }; sendSystem?: { version: number; text: string }; sha256: string; omitted: { path: string; reason: string }[]; reply: string; cleanupWarning?: string };
       process.stdout.write(prompt.text + "\n");
       if (sendSystem) console.error(`Send also includes your system prompt v${sendSystem.version}:\n${sendSystem.text}`);
       for (const item of omitted) console.error(`left out ${pathLabel(item.path)}: ${item.reason}`);

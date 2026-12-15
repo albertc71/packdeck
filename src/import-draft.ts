@@ -192,7 +192,7 @@ function withRetention(home: string, draft: ImportDraft, step?: () => void): Ret
 // The part kinds Save can keep; language servers are listed only.
 const SAVED_PARTS = ["commands", "agents", "hooks", "mcpServers"];
 
-function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded?: EmbeddedDeclarations[]) {
+function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded?: EmbeddedDeclaration[]) {
   const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
   // Skills a source@skill choice hid keep their own keys, never chosen: their findings stay theirs instead of
   // landing on a chosen skill whose folder holds them, and a reference into them still blocks as one into a skill left out.
