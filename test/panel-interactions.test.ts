@@ -1685,6 +1685,7 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
     'Send to Claude Code: Ready · sonnet',
     'Send to Codex: Off: see AI connections in Settings (off)',
     'Send to Grok Build: Off: see AI connections in Settings (off)',
+    'Send to Antigravity: Off: see AI connections in Settings (off)',
     'Copy prompt instead',
   ]);
 
@@ -2041,7 +2042,9 @@ test('after Cancel, a stop Packdeck could not confirm shows as an error, not as 
   assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was applied/);
 });
 
-test('Antigravity is never offered, including for a connected revise request', async t => {
+// Intent: the user's "use agy acp cli for packdeck now": a build offers Send to Antigravity; a review or revise, which
+// carries skill files, never does.
+test('Antigravity is offered for a build and never for a review or revise request', async t => {
   const marker = 'thread read after the retry';
   let marking = false;
   // The identical retry changes nothing on screen, so the first thread read after it carries an extra event: seeing it in
@@ -2059,7 +2062,8 @@ test('Antigravity is never offered, including for a connected revise request', a
   await until('Send is offered for the build request', () => sendButtons().length);
   assert.deepEqual(sendButtons(), ['Send to Claude Code']);
   const off = ['Send to Codex: Off: see AI connections in Settings (off)', 'Send to Grok Build: Off: see AI connections in Settings (off)'];
-  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead']);
+  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', 'Send to Antigravity: Ready · Antigravity chooses the model', ...off, 'Copy prompt instead']);
+  const refused = ['Send to Claude Code: Ready · sonnet', ...off, 'Send to Antigravity: Not offered for this request (off)', 'Copy prompt instead'];
 
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify(RELEASE_NOTES));
   button('Check reply').click();
@@ -2067,14 +2071,14 @@ test('Antigravity is never offered, including for a connected revise request', a
   for (const [ask, prompt] of [['AI security review', 'security-review'], ['AI compatibility review', 'compatibility-review']]) {
     button(ask).click();
     await until(`the ${prompt} request shows`, () => new RegExp(`${prompt} v\\d`).test(doc.querySelector('[aria-label=Request]')?.textContent ?? '') && sendButtons().length);
-    assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead'], `${prompt} offers no Antigravity Send`);
+    assert.deepEqual(await menu(), refused, `${prompt} offers no Antigravity Send`);
     assert.ok(button('Copy prompt'));
   }
   type(doc.querySelector<HTMLInputElement>('input[aria-label="What to change"]')!, 'Add a step that runs the tests');
   button('Ask for changes').click();
   await until('the revise request shows', () => /revise v\d/.test(doc.querySelector('[aria-label=Request]')?.textContent ?? ''));
   await until('Send is offered for the revise request', () => sendButtons().length);
-  assert.deepEqual(await menu(), ['Send to Claude Code: Ready · sonnet', ...off, 'Copy prompt instead'], 'a revise request carries skill files, so it offers no Antigravity Send');
+  assert.deepEqual(await menu(), refused, 'a revise request carries skill files, so it offers no Antigravity Send');
   assert.ok(button('Copy prompt'));
   assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'no Antigravity program started');
 
@@ -2118,7 +2122,8 @@ test('Antigravity is never offered, including for a connected revise request', a
   await until('the revised local copy discards the old paste', () => !change.disabled && pasteBox().value === '');
 });
 
-// Intent: Settings keeps Codex, Grok Build and Claude Code connections while PACK-233 removes Antigravity.
+// Intent: Settings keeps Codex, Grok Build and Claude Code connections, and lists Antigravity, which Packdeck never
+// signs in to.
 // The xAI and ChatGPT answers come from the recorded provider stand-in; the panel opens no page.
 test('Settings connects Grok Build with its device code, keeps a Codex sign-in across leaving Settings, cancels it, disconnects, finishes a Codex sign-in from a pasted address, and says Claude Code is signed in and Antigravity not found', async t => {
   let polls = 0;
@@ -2134,8 +2139,8 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   const rowButtons = (label: string) => [...row(label)?.querySelectorAll('button') ?? []].map(node => node.textContent);
   await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /readyFound and signed in as person@example\.com/);
-  assert.equal(row('Antigravity'), null);
-  assert.deepEqual([rowButtons('Codex'), rowButtons('Grok Build'), rowButtons('Claude Code')], [['Connect'], ['Connect'], []]);
+  assert.match(row('Antigravity')!.textContent!, /off.*The Antigravity program \(agy\) was not found/);
+  assert.deepEqual([rowButtons('Codex'), rowButtons('Grok Build'), rowButtons('Claude Code'), rowButtons('Antigravity')], [['Connect'], ['Connect'], [], []]);
 
   assert.match(row('Codex')!.querySelectorAll('td')[2].textContent!, /No Packdeck sign-in; press Connect$/, 'the row points at its own Connect button');
   row('Codex')!.querySelector('button')!.click();
@@ -2183,7 +2188,7 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   assert.deepEqual(requests['packdeck.account.list']().map((account: { route: string }) => account.route), ['codex']);
 });
 
-test('Settings says where to sign in for Claude Code and omits Antigravity', async t => {
+test('Settings says where to sign in for Claude Code and lists a found Antigravity without starting it', async t => {
   let log = '';
   let claude!: Partial<EngineOptions>;
   const { doc, nav, button, until } = await setup(t, undefined, (dir) => {
@@ -2197,7 +2202,8 @@ test('Settings says where to sign in for Claude Code and omits Antigravity', asy
   await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /off.*Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/);
   assert.equal(row('Claude Code')!.querySelectorAll('button').length, 0, 'no Connect for Claude Code');
-  assert.equal(row('Antigravity'), null);
+  assert.match(row('Antigravity')!.textContent!, /readyFound; whether it is signed in shows when you Send/);
+  assert.equal(row('Antigravity')!.querySelectorAll('button').length, 0, 'no Connect for Antigravity');
   assert.equal(fs.existsSync(log), false, 'opening Settings did not start Antigravity');
 
   // Signing in inside Claude Code while the app runs shows the next time Settings opens, which checks the routes again.
@@ -2875,7 +2881,7 @@ test('Ask and Organizer offer ready Send routes during history loading and prefe
   await until('the Organizer can send to the remembered route', () => ready('Send to Claude Code'), 2 * STORAGE_CHECK_TIMEOUT_MS);
   const offered = await menu();
   assert.ok(offered.some(item => item.startsWith('Send to Codex: Ready')));
-  assert.ok(!offered.some(item => item.includes('Antigravity')));
+  assert.ok(offered.includes('Send to Antigravity: Not offered for this request (off)'), 'the organizer never goes to Antigravity');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'Where can I add tags?');
   button('Show request').click();
