@@ -6,7 +6,7 @@ Packdeck manages the skills and plugins of AI coding agents, such as Claude Code
 
 ## See it
 
-Watch the [70-second intro video](https://github.com/albertc71/packdeck/releases/latest) on the latest release page.
+https://github.com/user-attachments/assets/53f14bc1-fff9-40a3-ae85-5eb54a3e01d2
 
 See the main features in the screenshots under [What it does](#what-it-does).
 
