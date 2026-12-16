@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check as platform_check
 import hosted
 from hosted import publish
 
@@ -108,6 +109,29 @@ class TargetSelection(unittest.TestCase):
                  patch.dict(os.environ, {'TARGET': 'xcode-27'}):
                 with self.assertRaises(ValueError):
                     hosted.target()
+
+
+class TreeStaging(unittest.TestCase):
+    def test_rejects_case_and_unicode_normalization_aliases(self):
+        for pair in (('ReadMe.md', 'readme.md'), ('caf\u00e9.txt', 'cafe\u0301.txt'), ('Docs/a.txt', 'docs/b.txt')):
+            with self.subTest(pair=pair), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / 'repo'
+                repo.mkdir()
+                subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+                env = dict(os.environ, GIT_AUTHOR_NAME='test', GIT_AUTHOR_EMAIL='t@e', GIT_COMMITTER_NAME='test', GIT_COMMITTER_EMAIL='t@e')
+                for idx, rel in enumerate(pair):
+                    blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], cwd=repo, input=f'body-{idx}'.encode()).decode().strip()
+                    subprocess.run(['git', 'update-index', '--add', '--cacheinfo', '100644', blob, rel], cwd=repo, check=True)
+                tree = subprocess.check_output(['git', 'write-tree'], cwd=repo, text=True).strip()
+                commit = subprocess.check_output(['git', 'commit-tree', tree, '-m', 'alias'], cwd=repo, env=env, text=True).strip()
+                out = Path(tmp) / 'staged'
+                prev = os.getcwd()
+                os.chdir(repo)
+                try:
+                    with self.assertRaises(ValueError):
+                        platform_check.stage_repo(commit, out)
+                finally:
+                    os.chdir(prev)
 
 
 if __name__ == '__main__':

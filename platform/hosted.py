@@ -120,7 +120,8 @@ def main(out):
         cache = Path(tmp) / 'seed'
         inputs = Path(tmp) / 'inputs'
         (inputs / 'desktop').mkdir(parents=True)
-        for folder in ([''] if mode == 'cli' else ['', 'desktop/']):
+        cli_only = mode in ('cli', 'guards')
+        for folder in ([''] if cli_only else ['', 'desktop/']):
             file = folder + 'package-lock.json'
             blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
             (inputs / file).write_bytes(blob)
@@ -129,11 +130,14 @@ def main(out):
         if (broad or source_worker) and sys.platform == 'linux':
             (inputs / 'runner').mkdir()
             (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
-        prepare(inputs, cache, broad, mode == 'cli', source_worker=source_worker)
+        prepare(inputs, cache, broad, cli_only, source_worker=source_worker)
         with tempfile.TemporaryFile() as failures:
             fd = failures.fileno()
-            result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
-                                     '--root-failures-fd', str(fd)], pass_fds=(fd,), capture_output=True, text=True)
+            cmd = [sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
+                   '--root-failures-fd', str(fd)]
+            if sys.platform == 'darwin':
+                cmd.append('--disposable-macos-host')
+            result = subprocess.run(cmd, pass_fds=(fd,), capture_output=True, text=True)
             publish(result, out, failures, tree)
 
 
