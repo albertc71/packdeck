@@ -42,35 +42,45 @@ def main():
     parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
     parser.add_argument('--attempts-fd', type=int,
-                        help="write a Windows round's unexpected network attempts, one JSON line each, to this inherited file")
+                        help="write a Windows or macOS round's unexpected network attempts, one JSON line each, to this inherited file")
     options = parser.parse_args()
-    if sys.platform != 'linux':
+    machine = platform.machine().lower()
+    if sys.platform == 'linux':
+        if machine != 'x86_64':
+            parser.error('Expected Linux x64')
+    elif sys.platform == 'darwin':
+        if machine != 'arm64':
+            parser.error('Expected macOS arm64')
+    else:
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
-    if platform.machine() != 'x86_64':
-        parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
-    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full'):
-        parser.error('The Windows guest runs guards, cli, smoke and full')
+    if options.windows_guest and (sys.platform != 'linux' or options.mode not in ('guards', 'cli', 'smoke', 'full')):
+        parser.error('The Windows guest runs guards, cli, smoke and full from Linux x64')
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     with contextlib.ExitStack() as stack:
         guest = None
+        sandbox = None
         if options.windows_guest:
             # Only this path imports the Windows adapter, so a Linux round never depends on it.
             from windows import Guest
             guest = stack.enter_context(Guest(options.windows_guest))
             image = guest.os
+        elif sys.platform == 'darwin':
+            from macos import Isolation
+            sandbox = stack.enter_context(Isolation())
+            image = sandbox.os
         else:
             node = Path(shutil.which('node')).resolve()
             release = platform.freedesktop_os_release()
             image = release['ID'] + '-' + release.get('VERSION_ID', 'rolling')
         if not re.fullmatch('[a-zA-Z0-9_.-]+', image):
             raise ValueError('Unexpected OS identifier')
-        print('CHECK OS ' + image + ' x64')
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
-        (work / 'home').mkdir(mode=0o700)
+        print('CHECK OS ' + image + (' arm64' if sandbox else ' x64'))
+        work = sandbox.work if sandbox else Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
+        (work / 'home').mkdir(mode=0o700, exist_ok=True)
         repo = work / 'repo'
         fingerprint = hashlib.sha256()
         # Read committed blobs, never an index, smudge filter, symlink or edited working file.
@@ -96,13 +106,15 @@ def main():
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
             outside.accept()[0].close()
-        if not guest:
+        if not guest and not sandbox:
             from linux import command
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
         print(f'tree {revision} {"win32" if guest else sys.platform} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         if guest:
             result = guest.run(work, options.mode, port, revision)
+        elif sandbox:
+            result = sandbox.run(work, options.mode, port, revision)
         else:
             result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
                                     timeout=ROUND_SECONDS)
@@ -112,16 +124,17 @@ def main():
                 for line in result.stderr.splitlines():
                     if line.startswith(b'ROOT '):
                         failures.write(line[5:] + b'\n')
+        controller = guest or sandbox
         for line in result.stdout.splitlines():
-            # In a guest, drained workers and completion are this controller's to report, once its own trace agrees.
-            if line.startswith(b'CHECK ') and not (guest and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):
+            # In a guest or macOS round, drained workers and completion are this controller's to report once its own trace agrees.
+            if line.startswith(b'CHECK ') and not (controller and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):
                 print(checked(line.decode('ascii').rstrip('\r')))
         if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
-        if guest:
+        if controller:
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
             with attempts or contextlib.nullcontext():
-                guest.contained(attempts)
+                controller.contained(attempts)
             print('CHECK workers-drained')
             print('CHECK complete')
 

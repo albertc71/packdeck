@@ -15,6 +15,12 @@ from output import checked
 
 def target():
     machine = platform.machine().lower()
+    if sys.platform == 'darwin' and machine == 'arm64':
+        version = platform.mac_ver()[0]
+        expected_major = {'macos-26': '26', 'xcode-27': '27'}.get(os.environ['TARGET'])
+        if not expected_major or not re.fullmatch(r'\d+(?:\.\d+)+', version) or version.split('.')[0] != expected_major:
+            raise ValueError('Target drift')
+        return f'{os.environ["TARGET"]} {version} {machine}'
     if sys.platform != 'linux' or machine != 'x86_64':
         raise ValueError('No supported isolation adapter')
     info = platform.freedesktop_os_release()
@@ -119,10 +125,11 @@ def main(out):
             blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
             (inputs / file).write_bytes(blob)
         broad = mode in ('broad', 'unpacked')
-        if broad or mode == 'full':
+        source_worker = mode == 'full' and sys.platform == 'linux'
+        if (broad or source_worker) and sys.platform == 'linux':
             (inputs / 'runner').mkdir()
             (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
-        prepare(inputs, cache, broad, mode == 'cli', source_worker=mode == 'full')
+        prepare(inputs, cache, broad, mode == 'cli', source_worker=source_worker)
         with tempfile.TemporaryFile() as failures:
             fd = failures.fileno()
             result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,

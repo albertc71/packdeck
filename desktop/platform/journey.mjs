@@ -109,6 +109,7 @@ async function windowCheck(action) {
 
 async function run() {
   assert.ok(win ? home === 'C:\\Trial\\home' && repo === 'C:\\Trial\\repo'
+    : mac ? home === path.join(path.resolve(repo, '..'), 'home') && path.dirname(repo).startsWith('/private/tmp/packdeck-')
     : process.platform === 'linux' && home === '/trial/home' && repo === '/trial/repo');
   const boundary = JSON.parse(fs.readFileSync(path.join(home, 'boundary.json')));
   assert.equal(boundary.contained, true);
