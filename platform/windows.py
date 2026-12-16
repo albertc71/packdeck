@@ -476,6 +476,17 @@ foreach ($group in 'S-1-5-32-544', 'S-1-5-32-547', 'S-1-5-32-551') {
 }
 if ($sid -in 'S-1-5-18', 'S-1-5-19', 'S-1-5-20') { throw 'The interactive user is a service account' }
 if (@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up').Count) { throw 'A network adapter is connected' }
+# The Linux boundary clears the environment, so Chromium there has no proxy setting. Give the user the same direct
+# connection: Windows detects a proxy by default, which makes Chromium look up the name wpad. Flags sit at byte 8.
+$connections = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"
+# New-Item -Force would empty a key that exists.
+if (-not (Test-Path $connections)) { New-Item $connections -Force | Out-Null }
+foreach ($name in 'DefaultConnectionSettings', 'SavedLegacySettings') {
+  $settings = (Get-ItemProperty $connections).$name
+  if ($settings.Count -lt 24) { $settings = [byte[]](@(0x46) + @(0) * 55) }
+  $settings[8] = 1; $settings[9] = 0; $settings[10] = 0; $settings[11] = 0
+  New-ItemProperty $connections -Name $name -PropertyType Binary -Value ([byte[]]$settings) -Force | Out-Null
+}
 foreach ($folder in $in.trial, $in.control) { if (Test-Path $folder) { throw 'A trial folder already exists' } }
 New-Item -ItemType Directory $in.trial, $in.control, "$($in.control)\out", "$($in.control)\etw" | Out-Null
 # A native command's failure stops nothing in Windows PowerShell, so read each exit status.
