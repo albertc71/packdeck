@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hosted
 from hosted import publish
 
 
@@ -91,6 +92,22 @@ class RootReport(unittest.TestCase):
             result = subprocess.CompletedProcess(['check'], 1, record + '\n', '')
             with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
+
+
+class TargetSelection(unittest.TestCase):
+    def test_accepts_matching_darwin_arm64_targets_and_rejects_drift(self):
+        with patch.object(hosted.sys, 'platform', 'darwin'), \
+             patch.object(hosted.platform, 'machine', return_value='arm64'):
+            with patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
+                 patch.dict(os.environ, {'TARGET': 'macos-26'}):
+                self.assertEqual(hosted.target(), 'macos-26 26.1 arm64')
+            with patch.object(hosted.platform, 'mac_ver', return_value=('27.0.1', ('', '', ''), 'arm64')), \
+                 patch.dict(os.environ, {'TARGET': 'xcode-27'}):
+                self.assertEqual(hosted.target(), 'xcode-27 27.0.1 arm64')
+            with patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
+                 patch.dict(os.environ, {'TARGET': 'xcode-27'}):
+                with self.assertRaises(ValueError):
+                    hosted.target()
 
 
 if __name__ == '__main__':

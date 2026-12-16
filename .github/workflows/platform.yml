@@ -39,14 +39,22 @@ jobs:
               if result.returncode not in (0, 1):
                   raise SystemExit('Could not determine packaging changes')
               broad = result.returncode == 1
-          rows = [dict(node='24', mode='full')]
+          rows = [
+              dict(node='24', mode='full', target='ubuntu-26.04'),
+              dict(node='24', mode='full', target='macos-26'),
+              dict(node='24', mode='full', target='xcode-27'),
+          ]
           if broad:
-              rows.append(dict(node='24', mode='unpacked'))
-              rows.extend(dict(node=node, mode='cli') for node in ('22.18.0', '26'))
+              rows.append(dict(node='24', mode='unpacked', target='ubuntu-26.04'))
+              rows.extend(dict(node='24', mode='broad', target=target) for target in ('macos-26', 'xcode-27'))
+              rows.extend(dict(node=node, mode='cli', target='ubuntu-26.04') for node in ('22.18.0', '26'))
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27). No verified private desktop and loopback adapter.', file=summary)
+              print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025). No verified hosted Windows private desktop and loopback adapter.', file=summary)
               print('Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.', file=summary)
-              print('No Windows installer or copied Mac disk image was exercised.', file=summary)
+              if not broad:
+                  print('No Windows installer or copied Mac disk image was exercised.', file=summary)
+              else:
+                  print('No Windows installer was exercised.', file=summary)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('matrix=' + json.dumps({'include': rows}), file=output)
               print('changed=' + str(changed).lower(), file=output)
@@ -57,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.target }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -92,7 +100,7 @@ jobs:
         shell: bash
         env:
           HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          TARGET: ubuntu-26.04
+          TARGET: ${{ matrix.target }}
           MODE: ${{ matrix.mode }}
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         working-directory: ${{ runner.temp }}
@@ -100,15 +108,21 @@ jobs:
           set -eu
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
-          # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
+          # Never import a proposed controller. For an introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           bootstrap=0eb584b2cecc4dff7f40078ef31d87714cdd31df
+          macos_bootstrap=ffb618948dd7b39b3ba94bac31499cb854e3d340
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$bootstrap"
             revision=HEAD
+          elif ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
+            test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
+            revision=HEAD
           fi
-          for file in hosted check prepare linux output candidate; do
-            git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
+          for file in hosted check prepare linux macos output candidate; do
+            if git cat-file -e "$revision:platform/$file.py" 2>/dev/null; then
+              git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
+            fi
           done
           # While the original controller is the base, supply only the new desktop tools and summary labels.
           # No proposed Python runs outside the sandbox.
