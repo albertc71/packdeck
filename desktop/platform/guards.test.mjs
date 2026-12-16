@@ -58,10 +58,40 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
   };
   for (const { target, suite, pass, exe } of suites) {
     for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
-      const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe);
+      const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'linux');
       if (target === allowed) assert.doesNotThrow(() => check(row), row);
       else assert.throws(() => check(row), /unexpected skip/, row);
       assert.throws(() => check(row + ' (unexpected reason)'), /unexpected skip/, row);
+    }
+  }
+});
+
+// The Windows guest runs the same suites. Only tests that need POSIX processes or a built file of the unpacked app
+// may skip there; a Windows-only test, a missing worker or a Linux-only exception is a failure.
+test('Windows accepts only its POSIX-only and source-only skips, never missing tools', () => {
+  const records = {
+    root: ['ok 186 - cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing # SKIP'],
+    any: [
+      'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
+      "ok 274 - packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended # SKIP needs macOS or Linux",
+    ],
+    package: [
+      "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
+      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+    ],
+    never: [
+      'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
+      'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
+      "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
+    ],
+  };
+  for (const { target, suite, pass } of suites) {
+    const exe = target === 'package' ? 'win-unpacked\\Packdeck.exe' : undefined;
+    for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
+      const check = skip => report([pass, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'win32');
+      if (target === allowed || allowed === 'any') assert.doesNotThrow(() => check(row), row);
+      else assert.throws(() => check(row), /unexpected skip/, row);
+      assert.throws(() => check(row.replace(/# SKIP ?/, '# SKIP unexpected reason ')), /unexpected skip/, row);
     }
   }
 });
@@ -98,7 +128,7 @@ test('an unexpected root skip identifies the rejected test and still fails', () 
 // A numbered X display alone no longer identifies the private launcher used by the clipboard check.
 test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
   for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {
-    const check = line => report([pass, line, '# tests 1', '# pass 1', '# skipped 0'].join('\n'), suite, exe);
+    const check = line => report([pass, line, '# tests 1', '# pass 1', '# skipped 0'].join('\n'), suite, exe, undefined, 'linux');
     assert.doesNotThrow(() => check(clipboard));
     for (const line of ['', clipboard.replace(/\/tmp\/.+$/, ':0'), clipboard.replace(/\/tmp\/.+$/, '/tmp/.X11-unix/X0'), clipboard + ' failed']) {
       assert.throws(() => check(line), assert.AssertionError);
@@ -123,6 +153,14 @@ test('ignored denied request is visible outside the child', async () => {
   const { deniedRoutes, requireNoAttempts } = await import('./boundary.mjs');
   const { execFileSync } = await import('node:child_process');
   const { networkInterfaces } = await import('node:os');
+  if (process.platform === 'win32') {
+    // A Windows guest's controller traces the guest as SYSTEM and fails the round unless it sees exactly this connect
+    // and this lookup from the trial, and nothing else. Their absence fails the round as surely as an extra attempt.
+    assert.ok(Object.values(networkInterfaces()).flat().every(address => address.internal));
+    execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
+    execFileSync(process.execPath, ['-e', `require('node:dns').lookup('blocked.invalid', () => {})`]);
+    return;
+  }
   assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
   const before = deniedRoutes();
   execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
