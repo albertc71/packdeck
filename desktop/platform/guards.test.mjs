@@ -139,7 +139,7 @@ test('the private root report takes only failed test events, not printed lookali
   assert.match(result.stdout, /# pass 1\b/);
 });
 
-test('the reporter names bare skips only in the Linux x64 files, so another bare skip cannot borrow that exception', async t => {
+test('the reporter names bare skips only of the Linux x64 tests, so another bare skip cannot borrow that exception', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
   const folder = fs.mkdtempSync(`${tmpdir()}/reporter-`);
@@ -147,17 +147,31 @@ test('the reporter names bare skips only in the Linux x64 files, so another bare
   fs.writeFileSync(`${folder}/code-views.test.ts`, `import test from 'node:test';
     test('accept exactly one bounded local contract and no built-in alias or script', { skip: true }, () => {});
     test('the CLI shows the destination without fetching and refuses any other one', { skip: 'the isolated worker is not built' }, () => {});`);
+  // These two files also hold tests for every platform, which must not skip there.
+  fs.writeFileSync(`${folder}/lock-cleanup-result.test.ts`, `import test from 'node:test';
+    test('code view add keeps its success with normal lock cleanup', { skip: true }, () => {});
+    test('skill switch apply keeps its refusal with rename lock cleanup', { skip: true }, () => {});
+    test('organizer check keeps its success with normal lock cleanup', { skip: true }, () => {});`);
+  fs.writeFileSync(`${folder}/harness-switch-property.test.ts`, `import test from 'node:test';
+    test('in random orders of switching, editing, Undo and Restore the settings match a plain model', { skip: true }, () => {});
+    test("json-disabled-list: in generated settings a switch changes only the chosen skill's entry", { skip: true }, () => {});`);
   fs.writeFileSync(`${folder}/claude-send.test.ts`, `import test from 'node:test';
     test('the Windows job launcher never runs a command whose cancel came before it started, and runs it without one', { skip: true }, () => {});`);
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const result = spawnSync(process.execPath, ['--test', `--test-reporter=${new URL('./reporter.mjs', import.meta.url)}`,
-    `${folder}/code-views.test.ts`, `${folder}/claude-send.test.ts`], { env, encoding: 'utf8', cwd: folder });
+    ...['code-views', 'lock-cleanup-result', 'harness-switch-property', 'claude-send'].map(name => `${folder}/${name}.test.ts`)],
+    { env, encoding: 'utf8', cwd: folder });
   assert.equal(result.status, 0, result.stderr);
   const skips = [...result.stdout.matchAll(/^ok \d+ - (.+) # SKIP ?(.*)$/gm)].map(match => match.slice(1));
   assert.deepEqual(Object.fromEntries(skips), {
     'accept exactly one bounded local contract and no built-in alias or script': 'runs only on Linux x64',
     'the CLI shows the destination without fetching and refuses any other one': 'the isolated worker is not built',
+    'code view add keeps its success with normal lock cleanup': 'runs only on Linux x64',
+    'skill switch apply keeps its refusal with rename lock cleanup': 'runs only on Linux x64',
+    'organizer check keeps its success with normal lock cleanup': '',
+    'in random orders of switching, editing, Undo and Restore the settings match a plain model': 'runs only on Linux x64',
+    "json-disabled-list: in generated settings a switch changes only the chosen skill's entry": '',
     'the Windows job launcher never runs a command whose cancel came before it started, and runs it without one': '',
   });
 });
