@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -33,6 +34,42 @@ def listen(taken):
     raise RuntimeError('No controller port free in the guest')
 
 
+def stage_repo(revision, repo):
+    """Unpack committed blobs at revision into repo, rejecting case or Unicode aliases."""
+    fingerprint = hashlib.sha256()
+    seen_files = {}
+    seen_dirs = {}
+    listing = subprocess.check_output(['git', 'ls-tree', '-rz', revision])
+    for entry in listing.rstrip(b'\0').split(b'\0'):
+        if not entry:
+            continue
+        header, raw_name = entry.split(b'\t', 1)
+        mode, kind, oid = header.decode().split()
+        name = Path(raw_name.decode())
+        if mode not in ('100644', '100755') or kind != 'blob' or name.is_absolute() or '..' in name.parts or not name.parts:
+            raise ValueError('Expected regular committed files')
+        folded = tuple(unicodedata.normalize('NFD', part).casefold() for part in name.parts)
+        for depth in range(1, len(folded)):
+            prefix = folded[:depth]
+            if prefix in seen_files:
+                raise ValueError('Colliding file and folder path in repository tree')
+            existing = seen_dirs.setdefault(prefix, name.parts[:depth])
+            if existing != name.parts[:depth]:
+                raise ValueError('Colliding normalized folder path in repository tree')
+        if folded in seen_dirs:
+            raise ValueError('Colliding file and folder path in repository tree')
+        existing_file = seen_files.setdefault(folded, name.parts)
+        if existing_file != name.parts:
+            raise ValueError('Colliding normalized file path in repository tree')
+        data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
+        location = repo / name
+        location.parent.mkdir(parents=True, exist_ok=True)
+        location.write_bytes(data)
+        location.chmod(int(mode, 8) & 0o777)
+        fingerprint.update(entry + b'\0')
+    return fingerprint.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
@@ -41,6 +78,8 @@ def main():
     parser.add_argument('--root-failures-fd', type=int)
     parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
+    parser.add_argument('--disposable-macos-host', action='store_true',
+                        help='confirm this macOS computer is disposable before configuring pf and an ephemeral trial user')
     parser.add_argument('--attempts-fd', type=int,
                         help="write a Windows or macOS round's unexpected network attempts, one JSON line each, to this inherited file")
     options = parser.parse_args()
@@ -70,7 +109,7 @@ def main():
             image = guest.os
         elif sys.platform == 'darwin':
             from macos import Isolation
-            sandbox = stack.enter_context(Isolation())
+            sandbox = stack.enter_context(Isolation(disposable=options.disposable_macos_host))
             image = sandbox.os
         else:
             node = Path(shutil.which('node')).resolve()
@@ -80,46 +119,38 @@ def main():
             raise ValueError('Unexpected OS identifier')
         print('CHECK OS ' + image + (' arm64' if sandbox else ' x64'))
         work = sandbox.work if sandbox else Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
-        (work / 'home').mkdir(mode=0o700, exist_ok=True)
-        repo = work / 'repo'
-        fingerprint = hashlib.sha256()
-        # Read committed blobs, never an index, smudge filter, symlink or edited working file.
-        listing = subprocess.check_output(['git', 'ls-tree', '-rz', revision])
-        for entry in listing.rstrip(b'\0').split(b'\0'):
-            header, raw_name = entry.split(b'\t', 1)
-            mode, kind, oid = header.decode().split()
-            name = Path(raw_name.decode())
-            if mode not in ('100644', '100755') or kind != 'blob' or name.is_absolute() or '..' in name.parts:
-                raise ValueError('Expected regular committed files')
-            data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
-            location = repo / name
-            location.parent.mkdir(parents=True, exist_ok=True)
-            location.write_bytes(data)
-            location.chmod(int(mode, 8) & 0o777)
-            fingerprint.update(entry + b'\0')
-        shutil.copytree(options.cache, work / 'cache')
+        trial_root = sandbox.trial_dir if sandbox else work
+        (trial_root / 'home').mkdir(mode=0o700, exist_ok=True)
+        repo = trial_root / 'repo'
+        content_digest = stage_repo(revision, repo)
+        shutil.copytree(options.cache, trial_root / 'cache')
         kind = None
         if options.manifest:
             from candidate import stage
-            kind = stage(options.manifest, work, revision)
+            kind = stage(options.manifest, trial_root, revision)
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
+        outside2 = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
+        port2 = outside2.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
             outside.accept()[0].close()
+        with socket.create_connection(('127.0.0.1', port2), 2):
+            outside2.accept()[0].close()
         if not guest and not sandbox:
             from linux import command
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
         print(f'tree {revision} {"win32" if guest else sys.platform} {options.mode}', flush=True)
-        print('CHECK content ' + fingerprint.hexdigest(), flush=True)
+        print('CHECK content ' + content_digest, flush=True)
         if guest:
             result = guest.run(work, options.mode, port, revision)
         elif sandbox:
-            result = sandbox.run(work, options.mode, port, revision)
+            result = sandbox.run(work, options.mode, port, revision, extra_port=port2)
         else:
-            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
+            env = dict(os.environ, PACKDECK_OUTSIDE_PORT_2=str(port2))
+            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, env=env, capture_output=True,
                                     timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
-        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
+        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode in ('full', 'broad') and result.returncode:
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
                 for line in result.stderr.splitlines():
                     if line.startswith(b'ROOT '):

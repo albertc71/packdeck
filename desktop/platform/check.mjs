@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { deniedRoutes, requireNoAttempts, decoys, requireDenied, requireDrained } from './boundary.mjs';
 import os from 'node:os';
+import net from 'node:net';
+import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { roundDeadline, runStage, stageCap } from './stage.mjs';
 
@@ -63,6 +65,25 @@ async function isolate() {
     assert.notEqual(process.getgid?.(), 0);
     assert.ok(!process.getgroups?.().some(gid => gid === 20 || gid === 80));
     assert.equal(fs.statSync(home).mode & 0o077, 0);
+    assert.notEqual(spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore' }).status, 0);
+    assert.ok(!process.env.SECURITYSESSIONID);
+    for (const entry of fs.readdirSync('/Users')) {
+      if (entry === 'Shared' || entry.startsWith('.')) continue;
+      for (const priv of ['Library/Keychains', '.ssh']) {
+        assert.throws(() => fs.readdirSync(path.join('/Users', entry, priv)));
+      }
+    }
+    const mgr = spawnSync('/bin/launchctl', ['managername'], { encoding: 'utf8' });
+    assert.equal(mgr.status, 0);
+    const manager = mgr.stdout.trim();
+    const guiSession = spawnSync('/bin/launchctl', ['print', `gui/${process.getuid()}`], { encoding: 'utf8' });
+    assert.ok(!(manager === 'Aqua' && guiSession.status !== 0), 'shared host Aqua session');
+    if (!['guards', 'cli'].includes(mode)) {
+      assert.equal(manager, 'Aqua', 'missing private Aqua session');
+      assert.equal(guiSession.status, 0, 'missing user Aqua domain');
+      const appkit = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); $.NSApplication.sharedApplication; "ok"'], { encoding: 'utf8' });
+      assert.equal(appkit.status, 0, 'Aqua WindowServer unavailable');
+    }
   }
   if (linux) {
     for (const ns of ['net', 'pid']) {
@@ -90,6 +111,29 @@ async function isolate() {
     assert.throws(() => fs.openSync('\\\\.\\Global\\org.qemu.guest_agent.0', 'r+'));
   }
   await requireDenied(port);
+  if (process.env.PACKDECK_OUTSIDE_PORT_2) {
+    await requireDenied(process.env.PACKDECK_OUTSIDE_PORT_2);
+  }
+  const internal = net.createServer(socket => socket.end('ok')).listen(0, '127.0.0.1');
+  await once(internal, 'listening');
+  try {
+    const reply = await new Promise((resolve, reject) => {
+      const sock = net.connect(internal.address().port, '127.0.0.1');
+      let body = '';
+      sock.setEncoding('utf8');
+      sock.setTimeout(3000, () => { sock.destroy(); reject(Error('loopback timed out')); });
+      sock.on('data', chunk => { body += chunk; });
+      sock.on('end', () => resolve(body));
+      sock.on('error', reject);
+    });
+    assert.equal(reply, 'ok');
+  } finally { internal.close(); }
+  if (mac && fs.existsSync(path.join(cache, 'electron'))) {
+    // electron-builder's @electron/get cache reads ~/Library/Caches/electron rather than electron_config_cache.
+    const libCache = path.join(home, 'Library/Caches');
+    fs.mkdirSync(libCache, { recursive: true });
+    fs.cpSync(path.join(cache, 'electron'), path.join(libCache, 'electron'), { recursive: true });
+  }
   Object.assign(process.env, {
     PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
@@ -130,7 +174,7 @@ async function main() {
   const routes = linux ? deniedRoutes() : 0;
   async function finish() {
     phase = 'cleanup';
-    if (linux) await requireDrained();
+    if (linux || mac) await requireDrained();
     checkDecoys();
     // In a Windows guest the controller traces the drain and every attempt after this process ends, and reports both.
     if (linux) {
