@@ -6,7 +6,7 @@ STAGES = ('containment login-path guards npm git rustc cargo worker root-install
           'source-journey package-journey package-integrity dist cleanup mount copy eject install compare-deb').split()
 EVENTS = set(STAGES + 'unpacked-only linked enabled reopened restored preserved quit decoys-intact workers-drained complete'.split())
 REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', 'mac-acl', 'disconnected',
-           'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix'}
+           'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
 
 
 def checked(line):

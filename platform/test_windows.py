@@ -322,6 +322,134 @@ class Names(unittest.TestCase):
                 windows.windows_names(self.staged(*names))
 
 
+# The control exchange of one headless round on a private copy of the Windows 11 VM, with its folder renamed /vm. The
+# display servers' replies come from a later boot of the same copy. After the deletion QEMU still listed net0 beside
+# the card and still named it as the card's backend, and only a second deletion was refused.
+NIC_LISTING = ('virtio-net-pci.0: index=0,type=nic,model=virtio-net-pci,macaddr=52:54:00:12:34:56\r\n'
+               ' \\ net0: index=0,type=passt,stream,connected to pid 599433\r\n')
+QEMU_REPLIES = [
+    ('qom-list', {'path': '/machine/peripheral'}, [
+        {'name': 'type', 'type': 'string'}, {'name': 'scsi0', 'type': 'child<virtio-scsi-pci>'},
+        {'name': 'xhci', 'type': 'child<qemu-xhci>'}, {'name': 'spare-cd', 'type': 'child<ide-cd>'}]),
+    ('qom-list', {'path': '/machine/peripheral-anon'}, [
+        {'name': 'type', 'type': 'string'}, {'name': 'device[0]', 'type': 'child<tpm-crb>'},
+        {'name': 'device[1]', 'type': 'child<scsi-hd>'}, {'name': 'device[2]', 'type': 'child<virtio-net-pci>'},
+        {'name': 'device[3]', 'type': 'child<virtio-serial-pci>'}, {'name': 'device[4]', 'type': 'child<virtserialport>'},
+        {'name': 'device[5]', 'type': 'child<usb-tablet>'}, {'name': 'device[6]', 'type': 'child<VGA>'}]),
+    ('qom-get', {'path': '/machine/peripheral-anon/device[4]', 'property': 'name'}, 'org.qemu.guest_agent.0'),
+    ('query-chardev', {}, [
+        {'frontend-open': False, 'filename': 'unix:/vm/run/swtpm.sock', 'label': 'chrtpm'},
+        {'frontend-open': True, 'filename': 'unix:/vm/run/qmp.sock,server=on', 'label': 'compat_monitor0'},
+        {'frontend-open': False, 'filename': 'disconnected:unix:/vm/run/qga.sock,server=on', 'label': 'qga0'}]),
+    ('query-block', {}, [
+        {'device': 'pflash0', 'qdev': '/machine/system.flash0', 'locked': False, 'removable': False, 'type': 'unknown',
+         'inserted': {'drv': 'raw', 'ro': True, 'file': '/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd'}},
+        {'device': 'pflash1', 'qdev': '/machine/system.flash1', 'locked': False, 'removable': False, 'type': 'unknown',
+         'inserted': {'drv': 'raw', 'ro': False, 'file': '/vm/OVMF_VARS.fd'}},
+        {'device': 'hd0', 'qdev': '/machine/peripheral-anon/device[1]', 'locked': False, 'removable': False,
+         'type': 'unknown', 'io-status': 'ok', 'inserted': {'drv': 'qcow2', 'ro': False, 'file': '/vm/disk.qcow2'}},
+        {'device': 'spare', 'qdev': 'spare-cd', 'locked': False, 'removable': True, 'tray_open': False, 'type': 'unknown',
+         'io-status': 'ok'}]),
+    ('query-display-options', {}, {'type': 'none'}),
+    ('query-vnc', {}, {'enabled': False}),
+    ('query-spice', {}, {'migrated': False, 'enabled': False, 'mouse-mode': 'client'}),
+    ('qom-get', {'path': '/machine/peripheral-anon/device[2]', 'property': 'netdev'}, 'net0'),
+    ('human-monitor-command', {'command-line': 'info network'}, NIC_LISTING),
+]
+
+
+class Qemu:
+    """QEMU's end of the control socket, answering as the recorded VM did. A backend exists until it is deleted."""
+
+    def __init__(self, changes=(), backends=('net0',), survives=False):
+        self.answers = {(command, json.dumps(arguments, sort_keys=True)): reply for command, arguments, reply in QEMU_REPLIES}
+        for command, arguments, change in changes:
+            key = command, json.dumps(arguments, sort_keys=True)
+            self.answers[key] = change(json.loads(json.dumps(self.answers.get(key))))
+        self.backends = set(backends)
+        self.survives = survives
+        self.calls = []
+        self.pending = []
+
+    def write(self, data):
+        request = json.loads(data)
+        command, arguments = request['execute'], request['arguments']
+        self.calls.append((command, arguments))
+        if command in ('netdev_del', 'set_link'):
+            name = arguments.get('id') or arguments.get('name')
+            if name not in self.backends:
+                reply = {'error': {'class': 'DeviceNotFound', 'desc': f"Device '{name}' not found"}}
+            else:
+                reply = {'return': {}}
+                if command == 'netdev_del' and not self.survives:
+                    self.backends.discard(name)
+        else:
+            reply = {'return': self.answers[command, json.dumps(arguments, sort_keys=True)]}
+        self.pending.append(json.dumps(reply).encode() + b'\n')
+
+    def flush(self):
+        pass
+
+    def readline(self):
+        return self.pending.pop(0)
+
+
+def connected(qemu):
+    control = object.__new__(windows.Control)
+    control.file = qemu
+    return control
+
+
+def added(item):
+    return lambda value: value + [item]
+
+
+class NetworkRemoval(unittest.TestCase):
+    """The guest gets no network and shares nothing with this computer before the check runs, and the VM shows no
+    window on the desktop (docs/platform-checks.md, Windows x64)."""
+
+    def test_recorded_vm_loses_its_backend(self):
+        qemu = Qemu()
+        windows.disconnect(connected(qemu))
+        self.assertEqual(qemu.backends, set())
+        self.assertEqual([arguments['id'] for command, arguments in qemu.calls if command == 'netdev_del'], ['net0', 'net0'])
+
+    def test_every_listed_backend_type_is_removed(self):
+        listing = ('human-monitor-command', {'command-line': 'info network'},
+                   lambda value: value + 'user1: index=0,type=user,net=10.0.2.0,restrict=off\r\n'
+                                         'xdp0: index=0,type=af-xdp,af-xdp to eth0\r\n')
+        qemu = Qemu([listing], backends=('net0', 'user1', 'xdp0'))
+        windows.disconnect(connected(qemu))
+        self.assertEqual(qemu.backends, set())
+
+    def test_refuses_what_could_reach_this_computer(self):
+        anon = ('qom-list', {'path': '/machine/peripheral-anon'})
+        listing = ('human-monitor-command', {'command-line': 'info network'})
+        cases = {
+            'shared folder': [(*anon, added({'name': 'device[9]', 'type': 'child<virtio-9p-pci>'}))],
+            'sound device': [(*anon, added({'name': 'device[9]', 'type': 'child<virtio-sound-pci>'}))],
+            'host USB device': [(*anon, added({'name': 'device[9]', 'type': 'child<usb-host>'}))],
+            'second serial channel': [(*anon, added({'name': 'device[9]', 'type': 'child<virtserialport>'})),
+                                      ('qom-get', {'path': '/machine/peripheral-anon/device[9]', 'property': 'name'},
+                                       lambda value: 'com.redhat.spice.0')],
+            'terminal character device': [('query-chardev', {}, added({'frontend-open': True, 'filename': 'pty:/dev/pts/3', 'label': 'serial0'}))],
+            'inserted disc': [('query-block', {}, lambda value: value[:3] + [{**value[3], 'inserted': {'drv': 'raw', 'ro': True, 'file': '/vm/tools.iso'}}])],
+            'window on the desktop': [('query-display-options', {}, lambda value: {**value, 'type': 'gtk'})],
+            'VNC server': [('query-vnc', {}, lambda value: {'enabled': True, 'host': '127.0.0.1', 'service': '5900', 'family': 'ipv4', 'auth': 'none', 'clients': []})],
+            'SPICE server': [('query-spice', {}, lambda value: {**value, 'enabled': True, 'host': '127.0.0.1', 'port': 5930})],
+            'network hub': [(*listing, lambda value: value + 'hub 0\r\n \\ hub0port0: index=0,type=hubport,hub0port0\r\n')],
+            'network filter': [(*listing, lambda value: value.replace('macaddr=52:54:00:12:34:56\r\n', 'macaddr=52:54:00:12:34:56\r\nfilters:\r\n'
+                                                                       '  - f0: type=filter-mirror,netdev=net0,queue=all,status=on,position=tail,insert=behind,outdev=mirror0\r\n'))],
+        }
+        for name, changes in cases.items():
+            with self.subTest(name), self.assertRaises(Unsupported):
+                windows.disconnect(connected(Qemu(changes)))
+
+    def test_refuses_a_backend_that_survives_deletion(self):
+        with self.assertRaises(Unsupported):
+            windows.disconnect(connected(Qemu(survives=True)))
+
+
 class Lock(unittest.TestCase):
     """Another project's adapter takes the same lock on the same VM folder, so a round never starts or reverts the
     VM while another round holds it."""

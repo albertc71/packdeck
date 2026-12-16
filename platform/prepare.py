@@ -1,4 +1,5 @@
 """Networked staging only. Never execute checkout, dependency or installer code here."""
+import argparse
 import base64
 import hashlib
 import json
@@ -19,6 +20,12 @@ RUST_ARCHIVES = {
     'cargo': 'f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638',
     'rust-std': '27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1',
 }
+
+
+# Microsoft's Visual C++ x64 runtime installer, which a Windows guest round installs before smoke and full: Electron's
+# installer loads a module built against that runtime, and Windows does not ship it. The address names its SHA-256.
+VC_RUNTIME = ('https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/'
+              'CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe')
 
 
 class RegistryOnly(urllib.request.HTTPRedirectHandler):
@@ -113,6 +120,8 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, t
     target = target or TARGETS[sys.platform]
     if target not in TARGETS.values():
         raise ValueError('Unknown target')
+    if rust and target != 'linux-x64':
+        raise ValueError('The staged Rust toolchain serves only the Linux x64 adapter')
     cache.mkdir(mode=0o700)
     archives = {}
     for folder in ([root] if cli else [root, root / 'desktop']):
@@ -154,6 +163,12 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, t
         if hashlib.file_digest(stream, 'sha256').hexdigest() != checks[name]:
             raise ValueError('Electron archive mismatch')
     (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
+    if target == 'win32-x64':
+        runtime = cache / 'vcruntime' / 'VC_redist.x64.exe'
+        fetch(VC_RUNTIME, runtime)
+        with runtime.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != VC_RUNTIME.split('/')[-2].lower():
+                raise ValueError('Visual C++ runtime installer mismatch')
     if (broad or source_worker) and target == 'linux-x64':
         worker(root, cache)
     if rust:
@@ -171,6 +186,14 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, t
 
 
 if __name__ == '__main__':
-    options = sys.argv[2:]
-    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in options, '--cli' in options, rust='--rust' in options,
-            target=options[options.index('--target') + 1] if '--target' in options else None)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('cache', type=Path)
+    parser.add_argument('--broad', action='store_true')
+    parser.add_argument('--cli', action='store_true')
+    parser.add_argument('--rust', action='store_true')
+    parser.add_argument('--target', choices=sorted(TARGETS.values()),
+                        help="stage for another computer's check, such as the Windows guest check.py --windows-guest runs")
+    options = parser.parse_args()
+    if options.rust and (options.target or TARGETS[sys.platform]) != 'linux-x64':
+        parser.error('--rust stages the Linux x64 toolchain only')
+    prepare(Path.cwd(), options.cache.resolve(), options.broad, options.cli, rust=options.rust, target=options.target)

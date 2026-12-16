@@ -109,8 +109,8 @@ def main():
                     if line.startswith(b'ROOT '):
                         failures.write(line[5:] + b'\n')
         for line in result.stdout.splitlines():
-            # In a guest, completion is this controller's to report, once its own trace agrees.
-            if line.startswith(b'CHECK ') and not (guest and line.rstrip() == b'CHECK complete'):
+            # In a guest, drained workers and completion are this controller's to report, once its own trace agrees.
+            if line.startswith(b'CHECK ') and not (guest and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):
                 print(checked(line.decode('ascii').rstrip('\r')))
         if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
