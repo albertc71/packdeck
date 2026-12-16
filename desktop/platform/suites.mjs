@@ -15,6 +15,23 @@ const windowsOnly = new Map([
   ['private files refuse an unsafe temporary file before writing, and anything changed after its check', 'the check is changed through Windows access lists'],
 ]);
 
+// Tests that run only on Linux x64 and skip with no reason elsewhere. The reporter names whole files of them.
+const linuxOnly = new Set([
+  'Linux account reads tolerate competing lock claims but not shared permissions',
+  'local view approval, explicit open and CLI withdrawal',
+  'harness skill switch: approval, preview, Apply and Undo',
+  'an AI route shows its choice before Send, and a link parser its destination before fetching',
+]);
+const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux']);
+// Tests of process groups, POSIX file modes and names that skip with no reason on Windows.
+const posixOnly = new Set([
+  'proofs disconnect and quit main first, retaining both UI and exit failures',
+  'an early main exit sweeps the surviving helper during the journey',
+  'a wrapper exit does not signal the live Electron group',
+  'Studio keeps literal POSIX backslashes separate and refuses trimmed tagging aliases',
+  'a recovery leaves an unreadable folder Packdeck did not publish alone and still finishes',
+]);
+
 // A skipped assertion has to name a known limitation. Never print a test name or its diagnostic in a public job.
 function category(name, reason, suite, exe, platform) {
   const win = platform === 'win32';
@@ -24,15 +41,19 @@ function category(name, reason, suite, exe, platform) {
     if (!win && windowsOnly.get(name) === reason) return 'windows';
     if (!win && platform !== 'darwin' && name === 'Cancel during account privacy checks prevents Codex and Grok Send before dispatch'
         && reason === 'privacy checks run a subprocess on Windows and macOS') return 'windows-or-mac';
-    if (/^(this volume tells letter case apart|the disk tells letter cases apart|only a volume that treats letter case|no case-sensitive folder)/i.test(reason)) return 'volume-case';
+    if (/^(this volume tells letter case apart|the disk tells letter cases apart|only a volume that treats letter case|no case-sensitive folder|requires a case-sensitive)/i.test(reason)) return 'volume-case';
     if (reason.startsWith('set PACKDECK_TEST_NO_BIRTH_TIME_DIR')) return 'volume-birthtime';
     if (reason === 'macOS access entries' && platform !== 'darwin') return 'mac-acl';
     if (reason === 'disconnected Antigravity') return 'disconnected';
     if (!win && !reason && /^(the Windows job launcher|when Packdeck cannot confirm claude stopped)/.test(name)) return 'windows-job';
     if (win && !reason && /^(cancelling a Claude Code Send|a Claude Code Send whose output)/.test(name)) return 'posix-group';
+    // A standard Windows account may not make symbolic links.
+    if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here)$/.test(reason)) return 'links';
   }
+  if (platform !== 'linux' && (reason ? linuxReasons.has(reason) : linuxOnly.has(name))) return 'linux-only';
+  if (win && !reason && posixOnly.has(name)) return 'posix';
   if (!win && /^(only Windows|folder owners apart|the job launcher runs only on Windows|jobs exist only on Windows|Git's read-only object)/.test(reason)) return 'windows';
-  if (win && /^(Windows (has no|reads no|finds only)|a Windows console|the watcher runs only|the (slow git|stuck git|login shell)|POSIX stand-in|needs macOS or Linux|needs script\(1\))/.test(reason)) return 'posix';
+  if (win && /^(Windows (has no|reads no|finds only)|a Windows console|the watcher runs only|the (slow git|stuck git|login shell)|POSIX (stand-in|executable search|access bits)|needs macOS or Linux|needs script\(1\)|the [\d.]+ personal command has no native Windows launcher)/.test(reason)) return 'posix';
 }
 
 // The guard suite passes another platform to check that platform's rules wherever it runs.

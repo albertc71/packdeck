@@ -60,7 +60,12 @@ async function isolate() {
     assert.equal(fs.existsSync('/run/user/' + process.getuid()), false);
   }
   if (win) {
-    const whoami = flag => spawnSync(path.join(process.env.SystemRoot, 'System32', 'whoami.exe'), [flag, '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout;
+    const whoami = flag => {
+      const result = spawnSync(path.join(process.env.SystemRoot, 'System32', 'whoami.exe'), [flag, '/fo', 'csv', '/nh'], { encoding: 'utf8' });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0);
+      return result.stdout;
+    };
     const identity = whoami('/user') + whoami('/groups');
     // A filtered administrator still lists Administrators as a deny-only group, so any mention of it fails.
     assert.doesNotMatch(identity, /"S-1-5-(18|19|20|32-544)"/);

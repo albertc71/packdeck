@@ -22,6 +22,8 @@ import subprocess
 import tarfile
 import time
 
+from prepare import VC_RUNTIME
+
 SNAPSHOT = 'clean'
 TRIAL = 'C:\\Trial'
 CONTROL = 'C:\\TrialControl'
@@ -70,16 +72,34 @@ class WorkerRemained(RuntimeError):
     """A trial process was still running after the check ended."""
 
 
-class Control:
+class Channel:
+    """A line channel on a local socket."""
+
+    file = None
+
+    def close(self):
+        # The socket's descriptor stays open until the file made from it is closed as well.
+        try:
+            if self.file:
+                self.file.close()
+        finally:
+            self.socket.close()
+
+
+class Control(Channel):
     """QEMU's machine protocol on the VM's control socket."""
 
     def __init__(self, path):
         self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(30)
-        self.socket.connect(str(path))
-        self.file = self.socket.makefile('rwb')
-        self._reply()
-        self.call('qmp_capabilities')
+        try:
+            self.socket.settimeout(30)
+            self.socket.connect(str(path))
+            self.file = self.socket.makefile('rwb')
+            self._reply()
+            self.call('qmp_capabilities')
+        except BaseException:
+            self.close()
+            raise
 
     def _reply(self):
         while True:
@@ -100,11 +120,8 @@ class Control:
             raise Unsupported(f'QEMU refused {command}: {reply["error"].get("class")}')
         return reply['return']
 
-    def close(self):
-        self.socket.close()
 
-
-class Agent:
+class Agent(Channel):
     """The QEMU guest agent, which runs commands in the guest as SYSTEM."""
 
     def __init__(self, path, deadline):
@@ -119,6 +136,7 @@ class Agent:
 
     def _connect(self, path):
         self.socket = socket.socket(socket.AF_UNIX)
+        self.file = None
         self.socket.settimeout(10)
         try:
             self.socket.connect(str(path))
@@ -128,7 +146,7 @@ class Agent:
             self.file.write(b'\xff')
             self._send({'execute': 'guest-sync-delimited', 'arguments': {'id': token}}, token)
         except BaseException:
-            self.socket.close()
+            self.close()
             raise
         self.socket.settimeout(120)
 
@@ -204,9 +222,6 @@ class Agent:
         finally:
             self.call('guest-file-close', handle=handle)
 
-    def close(self):
-        self.socket.close()
-
 
 def windows_names(root):
     """Refuse staged names Windows would change or refuse, so the guest runs exactly the committed tree."""
@@ -267,26 +282,33 @@ def disconnect(control):
             raise Unsupported('The VM has a disc inserted')
     if control.call('query-display-options')['type'] != 'none':
         raise Unsupported('The VM has a display a person or program could share')
-    backends = set()
-    for path, kind in devices.items():
-        if kind in NICS:
-            backend = control.call('qom-get', {'path': path, 'property': 'netdev'})
-            if backend:
-                backends.add(backend)
-    listing = control.call('human-monitor-command', {'command-line': 'info network'})
-    for line in listing.splitlines():
-        entry = re.fullmatch(r'\s*(\\ )?([\w.-]+): index=\d+,type=(\w+).*', line)
-        if not entry:
-            continue
-        if entry[3] in ('hubport', 'hub'):
-            raise Unsupported('The VM uses a network hub')
-        if entry[3] != 'nic':
-            backends.add(entry[2])
-    for backend in sorted(backends):
+    for server in ('query-vnc', 'query-spice'):
+        if (control.call(server, missing_ok=True) or {}).get('enabled'):
+            raise Unsupported('The VM shares its screen')
+    nics = [path for path, kind in devices.items() if kind in NICS]
+    for backend in sorted(backends(control, nics)):
         control.call('set_link', {'name': backend, 'up': False}, missing_ok=True)
         control.call('netdev_del', {'id': backend})
+    # QEMU keeps listing a deleted backend beside its card, so only a refused deletion shows it is gone.
+    for backend in sorted(backends(control, nics)):
         if control.call('netdev_del', {'id': backend}, missing_ok=True) is not None:
             raise Unsupported('A network backend survived its removal')
+
+
+def backends(control, nics):
+    """Name every network backend: each card's and each in QEMU's listing, refusing any line this cannot read."""
+    found = {control.call('qom-get', {'path': path, 'property': 'netdev'}) for path in nics} - {None, ''}
+    listing = control.call('human-monitor-command', {'command-line': 'info network'})
+    for line in listing.splitlines():
+        if not line.strip():
+            continue
+        entry = re.fullmatch(r'(?: \\ )?([\w.-]+): index=\d+,type=([\w-]+)(?:,.*)?', line)
+        # A hub joins backends to each other, and a filter can copy traffic to a character device.
+        if not entry or entry[2] in ('hub', 'hubport'):
+            raise Unsupported('The VM has a network part this adapter does not accept')
+        if entry[2] != 'nic':
+            found.add(entry[1])
+    return found
 
 
 def address(hexed):
@@ -456,10 +478,12 @@ if ($sid -in 'S-1-5-18', 'S-1-5-19', 'S-1-5-20') { throw 'The interactive user i
 if (@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up').Count) { throw 'A network adapter is connected' }
 foreach ($folder in $in.trial, $in.control) { if (Test-Path $folder) { throw 'A trial folder already exists' } }
 New-Item -ItemType Directory $in.trial, $in.control, "$($in.control)\out", "$($in.control)\etw" | Out-Null
-& icacls $in.trial /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)M" | Out-Null
-& icacls $in.control /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" | Out-Null
-& icacls "$($in.control)\out" /grant "*${sid}:(OI)(CI)M" | Out-Null
-& icacls "$($in.control)\etw" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+# A native command's failure stops nothing in Windows PowerShell, so read each exit status.
+function Grant { & icacls @args | Out-Null; if ($LASTEXITCODE) { throw 'Setting access on a trial folder failed' } }
+Grant $in.trial /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)M"
+Grant $in.control /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX"
+Grant "$($in.control)\out" /grant "*${sid}:(OI)(CI)M"
+Grant "$($in.control)\etw" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 $listening = @(Get-NetTCPConnection -State Listen | ForEach-Object LocalPort | Sort-Object -Unique)
 [pscustomobject]@{ account = $account; sid = $sid; computer = $env:COMPUTERNAME; listening = $listening } | ConvertTo-Json -Compress
 """
@@ -469,6 +493,16 @@ New-Item -ItemType Directory "$($in.trial)\home", "$($in.trial)\tmp" | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $in.archive -C $in.trial
 if ($LASTEXITCODE) { throw 'Unpacking the staged tree failed' }
 Remove-Item $in.archive
+if ($in.runtime) {
+  # Electron's installer loads a module built against the Visual C++ runtime, which Windows does not ship. Install it
+  # from the staged cache before the trial starts; reverting the guest removes it again.
+  $setup = "$($in.trial)\cache\vcruntime\VC_redist.x64.exe"
+  if (-not (Test-Path $setup) -or (Get-FileHash -Algorithm SHA256 $setup).Hash -ne $in.runtime) {
+    throw 'The cache has no Visual C++ runtime installer; prepare a new one'
+  }
+  $install = Start-Process -FilePath $setup -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+  if ($install.ExitCode -or -not (Test-Path "$env:SystemRoot\System32\vcruntime140.dll")) { throw 'Installing the Visual C++ runtime failed' }
+}
 """
 
 TRACE_START = r"""
@@ -483,15 +517,20 @@ $action = New-ScheduledTaskAction -Execute $in.node -Argument $in.arguments -Wor
 $principal = New-ScheduledTaskPrincipal -UserId $in.account -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $in.seconds) -MultipleInstances IgnoreNew `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4
+# Task Scheduler keeps run times to the second.
+$registered = [datetime]::Parse((Get-Date).ToString('s'))
 Register-ScheduledTask -TaskName $in.task -Action $action -Principal $principal -Settings $settings | Out-Null
 Start-ScheduledTask -TaskName $in.task
 $deadline = (Get-Date).AddSeconds($in.seconds)
+# Just after the start the task can still read Ready with no run yet (267011) or a run under way (267009).
 do {
   Start-Sleep 2
-  $task = Get-ScheduledTask -TaskName $in.task
-} while ($task.State -ne 'Ready' -and (Get-Date) -lt $deadline)
-if ($task.State -ne 'Ready') { Stop-ScheduledTask -TaskName $in.task; throw 'The check did not finish in time' }
-(Get-ScheduledTaskInfo -TaskName $in.task).LastTaskResult
+  $state = (Get-ScheduledTask -TaskName $in.task).State
+  $info = Get-ScheduledTaskInfo -TaskName $in.task
+  $done = $state -eq 'Ready' -and $info.LastRunTime -ge $registered -and $info.LastTaskResult -notin 267009, 267011
+} while (-not $done -and (Get-Date) -lt $deadline)
+if (-not $done) { Stop-ScheduledTask -TaskName $in.task; throw 'The check did not finish in time' }
+$info.LastTaskResult
 """
 
 TRACE_STOP = r"""
@@ -597,7 +636,8 @@ class Guest:
         with archive.open('rb') as stream:
             self.agent.write(CONTROL + '\\stage.tar', stream)
         archive.unlink()
-        self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar')
+        self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar',
+                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full') else '')
         self.agent.write(CONTROL + '\\launch.mjs', io.BytesIO(LAUNCHER.lstrip().encode()))
         # Process starts and ends, every socket call a program makes, every name lookup, and Task Scheduler's
         # record of the process it started for the trial.
