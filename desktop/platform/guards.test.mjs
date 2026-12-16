@@ -54,14 +54,65 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 847 - the CLI shows the destination without fetching and refuses any other one # SKIP the isolated worker is not built',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP this computer refuses unprivileged user namespaces',
+      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
+      'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP runs only on Linux x64',
+      'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
+      'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
+      'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
     ],
   };
   for (const { target, suite, pass, exe } of suites) {
     for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
-      const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe);
+      const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'linux');
       if (target === allowed) assert.doesNotThrow(() => check(row), row);
       else assert.throws(() => check(row), /unexpected skip/, row);
       assert.throws(() => check(row + ' (unexpected reason)'), /unexpected skip/, row);
+    }
+  }
+});
+
+// The Windows guest runs the same suites. Only tests that need POSIX processes, modes or links, Linux x64 or a built
+// file of the unpacked app may skip there; a Windows-only test, a missing worker or a missing tool is a failure.
+test('Windows accepts only its POSIX-only, Linux-only and source-only skips, never missing tools', () => {
+  const records = {
+    root: [
+      'ok 186 - cancelling a Claude Code Send, by its signal or by cancelling the draft, ends the claude program and applies nothing # SKIP',
+      'ok 512 - Ask preserves other Codex entries when the skill paths differ only in case # SKIP requires a case-sensitive skill folder',
+      'ok 655 - the Organizer leaves a skill out of the audit when its folder cannot be fingerprinted completely, and an Improve refuses a skill with a link # SKIP this computer cannot make links',
+      'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
+      "ok 433 - a plugins folder that is a dangling link keeps the copy's settings and record on restore # SKIP links cannot be made here",
+    ],
+    any: [
+      'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
+      "ok 274 - packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended # SKIP needs macOS or Linux",
+      'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
+      'ok 12 - profile and pack tests use only their own agent commands or none # SKIP POSIX executable search',
+      'ok 640 - crew source invokes only the exact Infinitary settings read and reports unavailable answers # SKIP the 0.8.18 personal command has no native Windows launcher',
+      'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP runs only on Linux x64',
+      'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
+      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
+      "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
+      'ok 40 - local view approval, explicit open and CLI withdrawal # SKIP',
+    ],
+    package: [
+      "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
+      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+    ],
+    never: [
+      'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
+      'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
+      "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
+      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP Xvfb is not installed',
+      'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP',
+    ],
+  };
+  for (const { target, suite, pass } of suites) {
+    const exe = target === 'package' ? 'win-unpacked\\Packdeck.exe' : undefined;
+    for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
+      const check = skip => report([pass, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'win32');
+      if (target === allowed || allowed === 'any') assert.doesNotThrow(() => check(row), row);
+      else assert.throws(() => check(row), /unexpected skip/, row);
+      assert.throws(() => check(row.replace(/# SKIP ?/, '# SKIP unexpected reason ')), /unexpected skip/, row);
     }
   }
 });
@@ -88,6 +139,43 @@ test('the private root report takes only failed test events, not printed lookali
   assert.match(result.stdout, /# pass 1\b/);
 });
 
+test('the reporter names bare skips only of the Linux x64 tests, so another bare skip cannot borrow that exception', async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/reporter-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  fs.writeFileSync(`${folder}/code-views.test.ts`, `import test from 'node:test';
+    test('accept exactly one bounded local contract and no built-in alias or script', { skip: true }, () => {});
+    test('the CLI shows the destination without fetching and refuses any other one', { skip: 'the isolated worker is not built' }, () => {});`);
+  // These two files also hold tests for every platform, which must not skip there.
+  fs.writeFileSync(`${folder}/lock-cleanup-result.test.ts`, `import test from 'node:test';
+    test('code view add keeps its success with normal lock cleanup', { skip: true }, () => {});
+    test('skill switch apply keeps its refusal with rename lock cleanup', { skip: true }, () => {});
+    test('organizer check keeps its success with normal lock cleanup', { skip: true }, () => {});`);
+  fs.writeFileSync(`${folder}/harness-switch-property.test.ts`, `import test from 'node:test';
+    test('in random orders of switching, editing, Undo and Restore the settings match a plain model', { skip: true }, () => {});
+    test("json-disabled-list: in generated settings a switch changes only the chosen skill's entry", { skip: true }, () => {});`);
+  fs.writeFileSync(`${folder}/claude-send.test.ts`, `import test from 'node:test';
+    test('the Windows job launcher never runs a command whose cancel came before it started, and runs it without one', { skip: true }, () => {});`);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, ['--test', `--test-reporter=${new URL('./reporter.mjs', import.meta.url)}`,
+    ...['code-views', 'lock-cleanup-result', 'harness-switch-property', 'claude-send'].map(name => `${folder}/${name}.test.ts`)],
+    { env, encoding: 'utf8', cwd: folder });
+  assert.equal(result.status, 0, result.stderr);
+  const skips = [...result.stdout.matchAll(/^ok \d+ - (.+) # SKIP ?(.*)$/gm)].map(match => match.slice(1));
+  assert.deepEqual(Object.fromEntries(skips), {
+    'accept exactly one bounded local contract and no built-in alias or script': 'runs only on Linux x64',
+    'the CLI shows the destination without fetching and refuses any other one': 'the isolated worker is not built',
+    'code view add keeps its success with normal lock cleanup': 'runs only on Linux x64',
+    'skill switch apply keeps its refusal with rename lock cleanup': 'runs only on Linux x64',
+    'organizer check keeps its success with normal lock cleanup': '',
+    'in random orders of switching, editing, Undo and Restore the settings match a plain model': 'runs only on Linux x64',
+    "json-disabled-list: in generated settings a switch changes only the chosen skill's entry": '',
+    'the Windows job launcher never runs a command whose cancel came before it started, and runs it without one': '',
+  });
+});
+
 test('an unexpected root skip identifies the rejected test and still fails', () => {
   const unexpected = [];
   const tap = 'ok 1 - passing\nok 2 - missing prerequisite # SKIP unavailable\n# tests 2\n# pass 1\n# skipped 1';
@@ -98,7 +186,7 @@ test('an unexpected root skip identifies the rejected test and still fails', () 
 // A numbered X display alone no longer identifies the private launcher used by the clipboard check.
 test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
   for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {
-    const check = line => report([pass, line, '# tests 1', '# pass 1', '# skipped 0'].join('\n'), suite, exe);
+    const check = line => report([pass, line, '# tests 1', '# pass 1', '# skipped 0'].join('\n'), suite, exe, undefined, 'linux');
     assert.doesNotThrow(() => check(clipboard));
     for (const line of ['', clipboard.replace(/\/tmp\/.+$/, ':0'), clipboard.replace(/\/tmp\/.+$/, '/tmp/.X11-unix/X0'), clipboard + ' failed']) {
       assert.throws(() => check(line), assert.AssertionError);
@@ -123,6 +211,14 @@ test('ignored denied request is visible outside the child', async () => {
   const { deniedRoutes, requireNoAttempts } = await import('./boundary.mjs');
   const { execFileSync } = await import('node:child_process');
   const { networkInterfaces } = await import('node:os');
+  if (process.platform === 'win32') {
+    // A Windows guest's controller traces the guest as SYSTEM and fails the round unless it sees exactly this connect
+    // and this lookup from the trial, and nothing else. Their absence fails the round as surely as an extra attempt.
+    assert.ok(Object.values(networkInterfaces()).flat().every(address => address.internal));
+    execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
+    execFileSync(process.execPath, ['-e', `require('node:dns').lookup('blocked.invalid', () => {})`]);
+    return;
+  }
   assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
   const before = deniedRoutes();
   execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
