@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 import re
@@ -106,7 +105,14 @@ def toolchain(cache):
             raise ValueError('Empty Rust component')
 
 
-def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False):
+TARGETS = {'linux': 'linux-x64', 'win32': 'win32-x64', 'darwin': 'darwin-arm64'}
+
+
+def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, target=None):
+    # A target other than this computer's stages a cache for a guest, such as the Windows VM check.py --windows-guest runs.
+    target = target or TARGETS[sys.platform]
+    if target not in TARGETS.values():
+        raise ValueError('Unknown target')
     cache.mkdir(mode=0o700)
     archives = {}
     for folder in ([root] if cli else [root, root / 'desktop']):
@@ -135,7 +141,6 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False):
     version = lock['packages']['node_modules/electron']['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('Expected a stable locked Electron release')
-    target = {'linux': 'linux-x64', 'win32': 'win32-x64', 'darwin': 'darwin-arm64'}[sys.platform]
     base = f'https://github.com/electron/electron/releases/download/v{version}'
     name = f'electron-v{version}-{target}.zip'
     archive = cache / 'electron' / hashlib.sha256(base.encode()).hexdigest() / name
@@ -149,16 +154,16 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False):
         if hashlib.file_digest(stream, 'sha256').hexdigest() != checks[name]:
             raise ValueError('Electron archive mismatch')
     (archive.parent.parent / 'SHASUMS256.txt').write_text(f'{checks[name]}  {name}\n')
-    if (broad or source_worker) and sys.platform == 'linux':
+    if (broad or source_worker) and target == 'linux-x64':
         worker(root, cache)
     if rust:
         toolchain(cache)
     if broad:
         # The locked builder verifies these archives against its own checksums before extraction.
         tools = [('7zip@1.0.0', '7zip-' + target.replace('win32', 'win') + '.tar.gz')]
-        if sys.platform == 'linux':
+        if target == 'linux-x64':
             tools += [('appimage-12.0.1', 'appimage-12.0.1.7z'), ('fpm@2.1.4', 'fpm-1.17.0-ruby-3.4.3-linux-amd64.7z')]
-        if os.name == 'nt':
+        if target == 'win32-x64':
             tools += [(name, name + '.7z') for name in ('nsis-3.0.4.1', 'nsis-resources-3.4.1', 'winCodeSign-2.6.0')]
         for tag, name in tools:
             fetch(f'https://github.com/electron-userland/electron-builder-binaries/releases/download/{tag}/{name}', cache / 'builder' / tag / name)
@@ -166,4 +171,6 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False):
 
 
 if __name__ == '__main__':
-    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in sys.argv, '--cli' in sys.argv, rust='--rust' in sys.argv)
+    options = sys.argv[2:]
+    prepare(Path.cwd(), Path(sys.argv[1]).resolve(), '--broad' in options, '--cli' in options, rust='--rust' in options,
+            target=options[options.index('--target') + 1] if '--target' in options else None)

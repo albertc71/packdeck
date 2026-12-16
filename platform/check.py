@@ -1,5 +1,6 @@
 """Run from a trusted checkout. Only the staged tree is writable inside the test."""
 import argparse
+import contextlib
 import hashlib
 import os
 import platform
@@ -17,12 +18,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from output import checked
 
 
+def listen(taken):
+    # The child must find nothing on the controller's port. A Windows guest has its own listeners, so skip theirs.
+    for _ in range(50):
+        outside = socket.socket()
+        outside.bind(('127.0.0.1', 0))
+        if not taken(outside.getsockname()[1]):
+            outside.listen()
+            return outside
+        outside.close()
+    raise RuntimeError('No controller port free in the guest')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
     parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'])
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--root-failures-fd', type=int)
+    parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
+                        help='run in the disposable Windows VM this launcher manages, instead of on this computer')
+    parser.add_argument('--attempts-fd', type=int,
+                        help="write a Windows round's unexpected network attempts, one JSON line each, to this inherited file")
     options = parser.parse_args()
     if sys.platform != 'linux':
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
@@ -30,17 +47,26 @@ def main():
         parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
+    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full'):
+        parser.error('The Windows guest runs guards, cli, smoke and full')
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
-    node = Path(shutil.which('node')).resolve()
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    release = platform.freedesktop_os_release()
-    image = release['ID'] + '-' + release.get('VERSION_ID', 'rolling')
-    if not re.fullmatch('[a-zA-Z0-9_.-]+', image):
-        raise ValueError('Unexpected OS identifier')
-    print('CHECK OS ' + image + ' x64')
-    with tempfile.TemporaryDirectory(prefix='packdeck-') as tmp, socket.socket() as outside:
-        work = Path(tmp).resolve()
+    with contextlib.ExitStack() as stack:
+        guest = None
+        if options.windows_guest:
+            # Only this path imports the Windows adapter, so a Linux round never depends on it.
+            from windows import Guest
+            guest = stack.enter_context(Guest(options.windows_guest))
+            image = guest.os
+        else:
+            node = Path(shutil.which('node')).resolve()
+            release = platform.freedesktop_os_release()
+            image = release['ID'] + '-' + release.get('VERSION_ID', 'rolling')
+        if not re.fullmatch('[a-zA-Z0-9_.-]+', image):
+            raise ValueError('Unexpected OS identifier')
+        print('CHECK OS ' + image + ' x64')
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
         (work / 'home').mkdir(mode=0o700)
         repo = work / 'repo'
         fingerprint = hashlib.sha256()
@@ -63,16 +89,19 @@ def main():
         if options.manifest:
             from candidate import stage
             kind = stage(options.manifest, work, revision)
-        outside.bind(('127.0.0.1', 0))
-        outside.listen()
+        outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
             outside.accept()[0].close()
-        from linux import command
-        cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
-        print(f'tree {revision} {sys.platform} {options.mode}', flush=True)
+        if not guest:
+            from linux import command
+            cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
+        print(f'tree {revision} {"win32" if guest else sys.platform} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
-        result = subprocess.run([*cmd, options.mode, str(port), revision], cwd=repo, capture_output=True, timeout=5400)
+        if guest:
+            result = guest.run(work, options.mode, port, revision)
+        else:
+            result = subprocess.run([*cmd, options.mode, str(port), revision], cwd=repo, capture_output=True, timeout=5400)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
         if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
@@ -80,10 +109,17 @@ def main():
                     if line.startswith(b'ROOT '):
                         failures.write(line[5:] + b'\n')
         for line in result.stdout.splitlines():
-            if line.startswith(b'CHECK '):
-                print(checked(line.decode('ascii')))
-        if result.returncode or b'CHECK complete' not in result.stdout.splitlines():
+            # In a guest, completion is this controller's to report, once its own trace agrees.
+            if line.startswith(b'CHECK ') and not (guest and line.rstrip() == b'CHECK complete'):
+                print(checked(line.decode('ascii').rstrip('\r')))
+        if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
+        if guest:
+            attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
+            with attempts or contextlib.nullcontext():
+                guest.contained(attempts)
+            print('CHECK workers-drained')
+            print('CHECK complete')
 
 
 if __name__ == '__main__':

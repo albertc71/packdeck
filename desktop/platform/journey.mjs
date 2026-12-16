@@ -91,8 +91,9 @@ async function windowCheck(action) {
     // A wrapper can exit successfully after its Electron child crashed. Its status is not the child's.
     assert.equal(main, child.pid, 'Electron quit unverified through a separate runtime');
   }
-  if (!exe?.endsWith('.AppImage')) return runElectronProof(executable, args, options, check);
-  const wrapper = spawn(executable, args, { ...options, detached: true });
+  // The direct proof helper is POSIX only; on Windows the shared cleanup stops the app's whole tree with taskkill.
+  if (!exe?.endsWith('.AppImage') && !win) return runElectronProof(executable, args, options, check);
+  const wrapper = spawn(executable, args, { ...options, detached: !win });
   await once(wrapper, 'spawn');
   const stop = watchElectron(wrapper, () => main);
   let browser;
@@ -103,11 +104,12 @@ async function windowCheck(action) {
     const { normal, ended } = await stop();
     assert.ok(normal, ended);
   } catch (error) { failures.push(error); }
-  if (failures.length) throw new AggregateError(failures, 'AppImage proof or cleanup failed');
+  if (failures.length) throw new AggregateError(failures, 'Electron proof or cleanup failed');
 }
 
 async function run() {
-  assert.ok(process.platform === 'linux' && home === '/trial/home' && repo === '/trial/repo');
+  assert.ok(win ? home === 'C:\\Trial\\home' && repo === 'C:\\Trial\\repo'
+    : process.platform === 'linux' && home === '/trial/home' && repo === '/trial/repo');
   const boundary = JSON.parse(fs.readFileSync(path.join(home, 'boundary.json')));
   assert.equal(boundary.contained, true);
   await requireDenied(boundary.port);

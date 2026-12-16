@@ -18,7 +18,7 @@ let localLookups = 0;
 let phase = 'containment';
 function run(label, args, env = process.env) {
   phase = label;
-  const graphical = ['icons', 'ui', 'e2e', 'source-journey', 'package-journey'].includes(label) && mode !== 'cli';
+  const graphical = linux && ['icons', 'ui', 'e2e', 'source-journey', 'package-journey'].includes(label) && mode !== 'cli';
   const audit = path.join(home, 'connect.log');
   if (graphical) {
     fs.rmSync(audit, { force: true });
@@ -45,7 +45,8 @@ function run(label, args, env = process.env) {
 }
 
 async function isolate() {
-  assert.ok(linux && process.arch === 'x64' && home === '/trial/home');
+  // A Windows guest has no namespaces to compare: its controller removes the network device and traces every attempt.
+  assert.ok(process.arch === 'x64' && (linux ? home === '/trial/home' : win && home === 'C:\\Trial\\home'));
   assert.equal(process.env.HOME, home);
   assert.notEqual(process.getuid?.(), 0);
   assert.match(revision, /^[a-f0-9]{40}$/);
@@ -57,6 +58,17 @@ async function isolate() {
     assert.match(fs.readFileSync('/proc/self/status', 'utf8'), /^CapEff:\s*0+$/m);
     assert.deepEqual(Object.keys(os.networkInterfaces()), ['lo']);
     assert.equal(fs.existsSync('/run/user/' + process.getuid()), false);
+  }
+  if (win) {
+    const whoami = flag => spawnSync(path.join(process.env.SystemRoot, 'System32', 'whoami.exe'), [flag, '/fo', 'csv', '/nh'], { encoding: 'utf8' }).stdout;
+    const identity = whoami('/user') + whoami('/groups');
+    // A filtered administrator still lists Administrators as a deny-only group, so any mention of it fails.
+    assert.doesNotMatch(identity, /"S-1-5-(18|19|20|32-544)"/);
+    assert.match(identity, /"S-1-16-8192"/);
+    assert.doesNotMatch(identity, /"S-1-16-(12288|16384)"/);
+    assert.ok(Object.values(os.networkInterfaces()).flat().every(address => address.internal));
+    // The guest agent runs commands as SYSTEM; its channel must stay closed to the check.
+    assert.throws(() => fs.openSync('\\\\.\\Global\\org.qemu.guest_agent.0', 'r+'));
   }
   await requireDenied(port);
   Object.assign(process.env, {
@@ -96,13 +108,16 @@ async function main() {
   const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
   const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
   report(run('guards', [node, '--test', '--test-reporter=tap', 'desktop/platform/guards.test.mjs']), 'guards');
-  const routes = deniedRoutes();
+  const routes = linux ? deniedRoutes() : 0;
   async function finish() {
     phase = 'cleanup';
-    await requireDrained();
+    if (linux) await requireDrained();
     checkDecoys();
-    requireNoAttempts(routes + localLookups);
-    console.log('CHECK workers-drained');
+    // In a Windows guest the controller traces the drain and every attempt after this process ends, and reports both.
+    if (linux) {
+      requireNoAttempts(routes + localLookups);
+      console.log('CHECK workers-drained');
+    }
   }
   if (mode === 'guards') return finish();
   for (const tool of ['npm', 'git']) {
