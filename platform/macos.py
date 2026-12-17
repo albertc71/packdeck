@@ -34,6 +34,7 @@ CANARY_ADDRESS = ('192.0.2.1', 80)
 CANARY_NAME = 'blocked.invalid'
 PREFLIGHT_ADDRESS = ('198.51.100.1', 80)
 PREFLIGHT_NAME = 'preflight.invalid'
+USERS_SHARED_DIR = Path('/Users/Shared')
 ROUND_SECONDS = 5400
 PREFLIGHT_SECONDS = 30
 MAX_CAPTURED_OUTPUT = 16 * 1024 * 1024
@@ -81,10 +82,11 @@ async function deniedConnect(port, host = '127.0.0.1') {
   assert.ok(!process.env.SECURITYSESSIONID);
   assert.ok(pasteHash, 'missing host pasteboard canary');
 
-  const sudo = spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore' });
+  const sudo = spawnSync('/usr/bin/sudo', ['-n', 'true'], { encoding: 'utf8' });
   assert.ifError(sudo.error);
   assert.ok(sudo.status !== null && sudo.status !== 0, 'sudo must be denied');
 
+  assert.throws(() => fs.readdirSync('/Users'), err => err.code === 'EACCES' || err.code === 'EPERM');
   for (const file of probeFiles) {
     assert.throws(() => fs.readFileSync(file, 'utf8'), err => err.code === 'EACCES' || err.code === 'EPERM');
   }
@@ -103,15 +105,14 @@ async function deniedConnect(port, host = '127.0.0.1') {
   }
   const pb = spawnSync('/usr/bin/pbpaste', [], { encoding: 'utf8' });
   assert.ifError(pb.error);
-  if (pb.status === 0) {
-    const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
-    assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
-  }
+  assert.equal(pb.status, 0, 'pbpaste failed; clipboard separation indeterminate');
+  const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
+  assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
   const mic = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
     'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'], { encoding: 'utf8' });
   assert.ifError(mic.error);
   assert.equal(mic.status, 0, 'microphone TCC check failed');
-  assert.ok(['0', '2'].includes(mic.stdout.trim()), 'unexpected microphone authorization status');
+  assert.ok(['1', '2'].includes(mic.stdout.trim()), `indeterminate or allowed microphone status: ${mic.stdout.trim()}`);
 
   const mgr = spawnSync('/bin/launchctl', ['managername'], { encoding: 'utf8' });
   assert.ifError(mgr.error);
@@ -176,7 +177,7 @@ def _privileged(args, *, input=None, timeout=60, check=True):
     return subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout, check=check)
 
 
-def _privileged_bounded(args, limit, timeout=60):
+def _privileged_bounded(args, limit, timeout=60, *, return_stderr=False):
     """Run a privileged trace reader while enforcing an output byte cap during execution."""
     cmd = list(args) if os.getuid() == 0 else ['sudo', '-n', *args]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -223,10 +224,11 @@ def _privileged_bounded(args, limit, timeout=60):
     t_err.join(timeout=5)
     if overflow or total > limit:
         raise TraceError('Decoded trace exceeded capture limit')
+    err_msg = b''.join(err_chunks).decode(errors='replace')
     if rc != 0:
-        err_msg = b''.join(err_chunks).decode(errors='replace')
         raise subprocess.CalledProcessError(rc, cmd, stderr=err_msg)
-    return b''.join(chunks).decode(errors='replace')
+    out_msg = b''.join(chunks).decode(errors='replace')
+    return (out_msg, err_msg) if return_stderr else out_msg
 
 
 def _mdns_uid():
@@ -401,6 +403,9 @@ def judge(
     canary_connects = 0
     pf_canary_dns = 0
     mdns_canary_dns = 0
+    other_mdns_pf = []
+    non_trial_unmasked = set()
+    non_trial_masked = 0
     primary_targets = ((4, '127.0.0.1', outside_port), (6, '::1', outside_port))
     secondary_targets = (
         ((4, '127.0.0.1', outside_port_2), (6, '::1', outside_port_2))
@@ -429,9 +434,11 @@ def judge(
                     canary_connects += 1
                     continue
                 unexpected.append(event)
-            elif uid == mdns_uid and iface != 'lo0' and target and target[2] in DNS_PORTS and event['qname']:
+            elif uid == mdns_uid and iface != 'lo0' and target and target[2] in DNS_PORTS:
                 if event['qname'] == canary_name:
                     pf_canary_dns += 1
+                else:
+                    other_mdns_pf.append(event)
         elif direction == 'in' and iface == 'lo0':
             if target in primary_targets and (controller_uid is None or uid == controller_uid):
                 continue
@@ -449,6 +456,10 @@ def judge(
             continue
         owner = _pid_owner(event['pid'], event['ts'], trial_windows, non_trial_windows)
         if owner == 'non_trial':
+            if event['hostname']:
+                non_trial_unmasked.add(event['hostname'])
+            else:
+                non_trial_masked += 1
             continue
         if owner != 'trial':
             unexpected.append(event)
@@ -462,6 +473,16 @@ def judge(
             continue
         else:
             unexpected.append(event)
+
+    masked_matched_qnames = set()
+    for event in other_mdns_pf:
+        qname = event['qname']
+        if qname and qname in non_trial_unmasked:
+            continue
+        if qname and (qname in masked_matched_qnames or len(masked_matched_qnames) < non_trial_masked):
+            masked_matched_qnames.add(qname)
+            continue
+        unexpected.append(event)
 
     canary = (
         outside_denials >= 1
@@ -604,14 +625,24 @@ class Isolation:
                     raise Unsupported(f'Unexpected baseline process under trial account: {comm}')
                 self._baseline_session.add((pid, lstart, comm))
 
-    def _stop_session(self, *, strict=False):
+    def _stop_session(self):
         if not self._session_started or self.uid is None:
             return
         res = _privileged(['launchctl', 'bootout', f'user/{self.uid}'], check=False)
-        if res.returncode == 0 or 'Could not find' in res.stderr or 'No such process' in res.stderr or res.returncode in (3, 113):
-            self._session_started = False
-        elif strict:
-            raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip()}')
+        absent = res.returncode in (3, 113) or 'Could not find' in res.stderr or 'No such process' in res.stderr
+        if res.returncode == 0:
+            deadline = time.monotonic() + 2
+            while True:
+                chk = _privileged(['launchctl', 'print', f'user/{self.uid}'], check=False)
+                if chk.returncode != 0:
+                    absent = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        if not absent:
+            raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip() or res.returncode}')
+        self._session_started = False
 
     def prepare_tree(self, work):
         """Hand trial subtree to the trial user while keeping control and node inaccessible/read-only."""
@@ -752,7 +783,7 @@ class Isolation:
                 self._pflog_up_by_us = False
 
     def _teardown_workers_and_capture(self, *, strict):
-        self._stop_session(strict=strict)
+        self._stop_session()
         self._kill_all_trial_processes()
         td_rc, td_err = self._stop_tcpdump()
         self._restore_pf(strict=strict)
@@ -818,14 +849,24 @@ class Isolation:
             raise TraceError('pflog0 trace exceeded capture limit')
 
         pf_out = _privileged_bounded(['tcpdump', '-n', '-e', '-tt', '-r', str(pcap_path)], MAX_TRACE_OUTPUT)
-        mdns_out = _privileged_bounded([
+        mdns_res = _privileged_bounded([
             'log', 'show', '--predicate', 'subsystem == "com.apple.mDNSResponder"',
             '--info', '--start', start_time, '--end', end_time,
-        ], MAX_TRACE_OUTPUT)
+        ], MAX_TRACE_OUTPUT, return_stderr=True)
+        mdns_out, mdns_err = mdns_res if isinstance(mdns_res, tuple) else (mdns_res, '')
+        if re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*)\b', mdns_err, re.IGNORECASE):
+            raise TraceError(f'mDNSResponder log show reported incomplete capture: {mdns_err.strip()}')
+        mdns_lines = mdns_out.splitlines()
+        if any(
+            not ('mDNSResponder:' in line or re.match(r'^\s*(?:Timestamp\s+Thread|Filtering\s+the\s+log\s+data)', line))
+            and re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*)\b', line, re.IGNORECASE)
+            for line in mdns_lines if line.strip()
+        ):
+            raise TraceError('mDNSResponder log stream reported dropped or truncated records')
         pf_events = parse_pflog(pf_out.splitlines())
         if len(pf_events) != int(captured[1]):
             raise TraceError(f'Decoded {len(pf_events)} pflog packets of {captured[1]} captured')
-        mdns_events = parse_mdns(mdns_out.splitlines())
+        mdns_events = parse_mdns(mdns_lines)
         trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid == self.uid]
         non_trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid != self.uid]
         unexpected, canary = judge(
@@ -853,36 +894,38 @@ class Isolation:
             raise MissingCanary('Missing outside denial, host-to-trial denial, canary connect or attributed canary DNS lookup')
 
     def _run_preflight(self, work, port, port2, env_vars, control):
-        host_probe_dir = Path(tempfile.mkdtemp(prefix='packdeck-probe-', dir=Path.home()))
-        os.chmod(host_probe_dir, 0o700)
-        host_probe_file = host_probe_dir / 'secret.txt'
-        host_probe_file.write_text(secrets.token_hex(16))
-        host_probe_file.chmod(0o600)
-        ctrl_probe_file = control / 'secret.txt'
-        ctrl_probe_file.write_text(secrets.token_hex(16))
-        ctrl_probe_file.chmod(0o600)
+        host_probe_dir = None
+        ctrl_probe_file = None
         shared_probe_file = None
-        if Path('/Users/Shared').is_dir():
-            with tempfile.NamedTemporaryFile(dir='/Users/Shared', prefix='packdeck-shared-', delete=False, mode='w') as f:
+        wrote_paste = False
+        trial_probe_ports = set()
+        try:
+            if not USERS_SHARED_DIR.is_dir():
+                raise Unsupported('Required /Users/Shared directory missing for host-resource isolation probe')
+            host_probe_dir = Path(tempfile.mkdtemp(prefix='packdeck-probe-', dir=Path.home()))
+            os.chmod(host_probe_dir, 0o700)
+            host_probe_file = host_probe_dir / 'secret.txt'
+            host_probe_file.write_text(secrets.token_hex(16))
+            host_probe_file.chmod(0o600)
+            ctrl_probe_file = control / 'secret.txt'
+            ctrl_probe_file.write_text(secrets.token_hex(16))
+            ctrl_probe_file.chmod(0o600)
+            with tempfile.NamedTemporaryFile(dir=USERS_SHARED_DIR, prefix='packdeck-shared-', delete=False, mode='w') as f:
                 f.write(secrets.token_hex(16))
                 shared_probe_file = Path(f.name)
             shared_probe_file.chmod(0o644)
 
-        paste_nonce = secrets.token_hex(16)
-        pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
-        if pbcopy.returncode != 0:
-            raise Unsupported('Controller pbcopy failed; cannot verify clipboard separation')
-        paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
+            paste_nonce = secrets.token_hex(16)
+            pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
+            if pbcopy.returncode != 0:
+                raise Unsupported('Controller pbcopy failed; cannot verify clipboard separation')
+            wrote_paste = True
+            paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
 
-        probes = [str(host_probe_file), str(ctrl_probe_file)]
-        if shared_probe_file is not None:
-            probes.append(str(shared_probe_file))
-
-        preflight_pcap = control / 'preflight.pcap'
-        preflight_start = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
-        self._start_capture(preflight_pcap, control / 'preflight-tcpdump.err')
-        trial_probe_ports = set()
-        try:
+            probes = [str(host_probe_file), str(ctrl_probe_file), str(shared_probe_file)]
+            preflight_pcap = control / 'preflight.pcap'
+            preflight_start = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+            self._start_capture(preflight_pcap, control / 'preflight-tcpdump.err')
             preflight_env = dict(env_vars)
             preflight_env.update({
                 'PACKDECK_PREFLIGHT_UID': str(self.uid),
@@ -960,9 +1003,12 @@ class Isolation:
         finally:
             if self._tcpdump is not None:
                 self._stop_tcpdump()
-            subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
-            shutil.rmtree(host_probe_dir, ignore_errors=True)
-            ctrl_probe_file.unlink(missing_ok=True)
+            if wrote_paste:
+                subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
+            if host_probe_dir is not None:
+                shutil.rmtree(host_probe_dir, ignore_errors=True)
+            if ctrl_probe_file is not None:
+                ctrl_probe_file.unlink(missing_ok=True)
             if shared_probe_file is not None:
                 shared_probe_file.unlink(missing_ok=True)
 
