@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { descriptorReader } from "./descriptor-reader.ts";
 import { PackdeckError } from "./store.ts";
 
 export type RouteId = "codex" | "grok";
@@ -99,10 +100,10 @@ function windowsUserSid(): string {
   return rememberUserSid(run.status === 0 ? run.stdout : null);
 }
 
-async function privacyCommand(file: string, args: string[], signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<string | null> {
+async function privacyCommand(file: string, args: string[], signal?: AbortSignal): Promise<string | null> {
   throwIfCancelled(signal);
   const output = await new Promise<string | null>((resolve) => {
-    execFile(file, args, { ...privacyRunOptions, signal, env }, (error, stdout) => resolve(error ? null : stdout));
+    execFile(file, args, { ...privacyRunOptions, signal }, (error, stdout) => resolve(error ? null : stdout));
   });
   throwIfCancelled(signal);
   return output;
@@ -135,18 +136,36 @@ export interface PrivacyHooks {
   descriptor?: (target: string, sddl: string) => string;
 }
 
-// The owner and access list of each Windows file or folder, read in one PowerShell start, since each start
-// takes about half a second. icacls cannot show an owner. The paths go through the environment, never the
-// command line, so no path can be read as PowerShell.
+// The owner and access list of each Windows file or folder are read through PowerShell, since icacls cannot show an
+// owner. One check's files and folders go in one request, one per line, each with its kind.
+function windowsListing(targets: string[]): string {
+  return targets.map((target) => `${fs.lstatSync(target).isDirectory() ? "Directory" : "File"}|${target}`).join("\n");
+}
+
+const powershell = () => system32("WindowsPowerShell\\v1.0\\powershell");
+
+// A synchronous check cannot wait on the shared reader below, so it starts PowerShell for itself. The paths go
+// through the environment, never the command line, so no path can be read as PowerShell.
 function windowsDescriptorCommand(targets: string[]) {
-  const listed = targets.map((target) => `${fs.lstatSync(target).isDirectory() ? "Directory" : "File"}|${target}`).join("\n");
   const script = "$ErrorActionPreference = 'Stop'; foreach ($line in $env:PACKDECK_SECURITY_PATHS -split [char]10) { $kind, $target = $line -split '\\|', 2; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }";
   return {
-    file: system32("WindowsPowerShell\\v1.0\\powershell"),
+    file: powershell(),
     args: ["-NoProfile", "-NonInteractive", "-Command", script],
-    options: { encoding: "utf8" as const, windowsHide: true, env: { SystemRoot: process.env.SystemRoot, PACKDECK_SECURITY_PATHS: listed } },
+    options: { encoding: "utf8" as const, windowsHide: true, env: { SystemRoot: process.env.SystemRoot, PACKDECK_SECURITY_PATHS: windowsListing(targets) } },
   };
 }
+
+// A PowerShell start can take two seconds, and Ask checks its private files several times for every press, so the
+// asynchronous checks of a process share one PowerShell, which reads each request's owners and access lists as the
+// files stand when it reads them. A request reaches it as a line of base64 on its input, never as code; an unknown
+// kind or any error fails the whole request.
+export const READER_IDLE_MS = 10_000;
+const readerScript = "$ErrorActionPreference = 'Stop'; while ($null -ne ($line = [Console]::In.ReadLine())) { $reply = try { foreach ($item in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) -split [char]10) { $kind, $target = $item -split '\\|', 2; if ($kind -cne 'File' -and $kind -cne 'Directory') { throw 'unknown kind' }; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }; 'END' } catch { 'FAILED' }; [Console]::Out.Write((@($reply) -join [char]10) + [char]10); [Console]::Out.Flush() }";
+const windowsReader = descriptorReader(() => ({
+  file: powershell(),
+  args: ["-NoProfile", "-NonInteractive", "-Command", readerScript],
+  env: { SystemRoot: process.env.SystemRoot },
+}), { timeoutMs: CHECK_TIMEOUT_MS, idleMs: READER_IDLE_MS });
 
 function windowsDescriptorLines(targets: string[], output: string, hooks?: PrivacyHooks): string[] {
   const lines = output.split(/\r?\n/).filter((line) => line.startsWith("O:"));
@@ -207,8 +226,8 @@ async function assertPrivateYielding(items: [target: string, what: string][], ho
   if (process.platform === "win32") {
     const sid = await windowsUserSidYielding(signal);
     const targets = items.map(([target]) => target);
-    const { file, args, options } = windowsDescriptorCommand(targets);
-    const output = await privacyCommand(file, args, signal, options.env);
+    const output = await windowsReader.read(windowsListing(targets), signal);
+    throwIfCancelled(signal);
     descriptors = output === null ? [] : windowsDescriptorLines(targets, output, hooks);
     judgeWindows(items, descriptors, sid);
   } else {
