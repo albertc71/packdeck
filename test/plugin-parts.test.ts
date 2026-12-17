@@ -50,9 +50,13 @@ function standInSh(): string {
   return sh;
 }
 const shWord = shPath ? pathWord(shPath) : null;
-// A POSIX shell gets the program quoted only when its path has a space or other special character, and Antigravity is
-// then not given the hook; PowerShell always quotes it.
-const shPlain = !shPath || /^[\w.\/:+-]+$/.test(shPath.replaceAll("\\", "/"));
+// Decide from the path before replacing it with a placeholder: a space in Program Files needs POSIX quotes
+// and rules the hook out for Antigravity. PowerShell always quotes the program; server commands are not shell text.
+const plainProgram = (file: string) => /^[\w./:@%+=,-]+$/.test(file.replaceAll("\\", "/"));
+const needsQuoting = { leftOut: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" };
+const nodePlain = plainProgram(nodePath);
+const nodeRun = nodePlain ? "<node>" : "'<node>'";
+const shPlain = !shPath || plainProgram(shPath);
 const guardRun = !shPath ? "" : shPlain ? "<sh> " : "'<sh>' ";
 const guardRunWindows = shPath ? "& '<sh>' (" : "& (";
 function named<T>(value: T): T {
@@ -250,9 +254,9 @@ test("parts lists each hook and tool server with its exact command, refusing pac
     {
       label: "hook on PostToolUse matching Edit|Write", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", launch: ["node", "${CLAUDE_PLUGIN_ROOT}/hooks/format.js"], host: undefined, status: "needs-yes", refused: undefined,
       writes: {
-        claude: { matcher: "Edit|Write", type: "command", command: `<node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js` },
-        codex: { matcher: "Edit|Write", type: "command", command: `<node> "$PLUGIN_ROOT"/parts/${alias}/hooks/format.js`, commandWindows: `& '<node>' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/format.js')` },
-        antigravity: { matcher: "replace_file_content|edit_file|write_to_file|write_file", type: "command", command: `<node> ./parts/${alias}/hooks/format.js` },
+        claude: { matcher: "Edit|Write", type: "command", command: `${nodeRun} "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js` },
+        codex: { matcher: "Edit|Write", type: "command", command: `${nodeRun} "$PLUGIN_ROOT"/parts/${alias}/hooks/format.js`, commandWindows: `& '<node>' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/format.js')` },
+        antigravity: nodePlain ? { matcher: "replace_file_content|edit_file|write_to_file|write_file", type: "command", command: `<node> ./parts/${alias}/hooks/format.js` } : needsQuoting,
       },
     },
     {
@@ -260,7 +264,7 @@ test("parts lists each hook and tool server with its exact command, refusing pac
       writes: {
         claude: { matcher: "Bash", type: "command", command: `${guardRun}"\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh` },
         codex: { matcher: "Bash", type: "command", command: `${guardRun}"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `${guardRunWindows}$env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` },
-        antigravity: shPlain ? { matcher: "run_command", type: "command", command: `${guardRun}./parts/${alias}/hooks/guard.sh` } : { leftOut: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" },
+        antigravity: shPlain ? { matcher: "run_command", type: "command", command: `${guardRun}./parts/${alias}/hooks/guard.sh` } : needsQuoting,
       },
     },
     { label: "hook on PreToolUse matching Bash", command: "npx -y toolkit-guard", launch: ["npx", "-y", "toolkit-guard"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time", writes: undefined },
@@ -297,7 +301,7 @@ test("a yes switches on exactly that hook or tool server, with the files it was 
   const docs = byLabel("tool server docs");
   engine.allowPart(docs.id, docs.hash);
 
-  assert.deepEqual(hookCommands(), [`PostToolUse: <node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`]);
+  assert.deepEqual(hookCommands(), [`PostToolUse: ${nodeRun} "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`]);
   assert.deepEqual(servers(), {
     notes: { command: "<node>", args: [`\${CLAUDE_PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
     docs: { type: "http", url: "https://docs.example.com/mcp" },
@@ -735,7 +739,7 @@ test("bounded check: only a current yes on a part that is not refused reaches th
   const refused = new Set(["npx -y toolkit-guard", "npx -y @modelcontextprotocol/server-github", "toolkit-lint-server --stdio"]);
   // What each part looks like once written, typed from the fixture with its files under its parts folder.
   const written = new Map([
-    ["node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", `hook PostToolUse: <node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`],
+    ["node ${CLAUDE_PLUGIN_ROOT}/hooks/format.js", `hook PostToolUse: ${nodeRun} "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`],
     ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh", `hook PreToolUse: ${guardRun}"\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/guard.sh`],
     ["npx -y toolkit-guard", "hook PreToolUse: npx -y toolkit-guard"],
     ["node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", "server notes"],
@@ -774,29 +778,36 @@ test("bounded check: only a current yes on a part that is not refused reaches th
   assert.deepEqual(seen(), []);
 });
 
-// Antigravity reads its own hooks.json and mcp_config.json at the plugin root; the same yes switches a part on there.
+// Antigravity reads its own files at the plugin root. A yes still covers a hook omitted here for quoting:
+// the other agents can use it, and the record must retain the exact hash the person approved.
 test("a yes writes Antigravity's own hook and tool server files with its tool names", (t) => {
-  const { engine, pack, json, byLabel } = setup(t);
+  const { engine, pack, plugin, json, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const format = byLabel("hook on PostToolUse matching Edit|Write");
   const notes = byLabel("tool server notes");
   const docs = byLabel("tool server docs");
-  for (const part of [format, notes, docs]) engine.allowPart(part.id, part.hash);
+  const approved = [format, notes, docs];
+  for (const part of approved) engine.allowPart(part.id, part.hash);
 
-  assert.deepEqual(json("hooks.json"), {
-    [format.id]: {
-      PostToolUse: [{ matcher: "replace_file_content|edit_file|write_to_file|write_file", hooks: [{ type: "command", command: `<node> ./parts/${alias}/hooks/format.js` }] }],
-    },
-  });
+  if (nodePlain) {
+    assert.deepEqual(json("hooks.json"), {
+      [format.id]: {
+        PostToolUse: [{ matcher: "replace_file_content|edit_file|write_to_file|write_file", hooks: [{ type: "command", command: `<node> ./parts/${alias}/hooks/format.js` }] }],
+      },
+    });
+  } else {
+    assert.ok(!fs.existsSync(path.join(plugin, "hooks.json")), "Antigravity must not get a hook that needs shell quoting");
+  }
   assert.deepEqual(json("mcp_config.json"), {
     mcpServers: {
       notes: { command: "<node>", args: [`\${PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
       docs: { url: "https://docs.example.com/mcp" },
     },
   });
-  assert.deepEqual(json(".packdeck-parts.json").parts.map((part: { id: string }) => part.id).sort(), [format.id, notes.id, docs.id].sort());
+  const identities = (parts: { id: string; hash: string }[]) => parts.map(({ id, hash }) => [id, hash]).sort();
+  assert.deepEqual(identities(json(".packdeck-parts.json").parts), identities(approved));
   engine.denyPart(format.id);
   assert.equal(json("hooks.json"), null);
 });
@@ -843,7 +854,7 @@ test("hooks and tool servers declared in front matter each wait for their own ye
 
   const watch = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
   engine.allowPart(watch.id, watch.hash);
-  const watchHooks = { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `<node> "\${CLAUDE_PLUGIN_ROOT}"/parts/${embeddedAlias}/scripts/notify.js` }] }] };
+  const watchHooks = { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `${nodeRun} "\${CLAUDE_PLUGIN_ROOT}"/parts/${embeddedAlias}/scripts/notify.js` }] }] };
   assert.equal(read("skills/watch-tests/SKILL.md"), `---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\nhooks: ${JSON.stringify(watchHooks)}\n---\n\nAfter each edit, read the test output and fix the first failure.\n`);
   assert.deepEqual(fs.readFileSync(path.join(plugin, "parts", embeddedAlias, "scripts", "notify.js")), fs.readFileSync(path.join(embedded, "scripts", "notify.js")));
   // The refused declarations are not written back, and the skill's hook runs only where it was declared, so the
@@ -1559,7 +1570,7 @@ test("a yes writes Codex's own hook file and points the Codex manifest at it", (
 
   assert.deepEqual(json("hooks/codex-hooks.json"), {
     hooks: {
-      PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `<node> "$PLUGIN_ROOT"/parts/${alias}/hooks/format.js`, commandWindows: `& '<node>' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/format.js')` }] }],
+      PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `${nodeRun} "$PLUGIN_ROOT"/parts/${alias}/hooks/format.js`, commandWindows: `& '<node>' ($env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/format.js')` }] }],
       PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${guardRun}"$PLUGIN_ROOT"/parts/${alias}/hooks/guard.sh`, commandWindows: `${guardRunWindows}$env:PLUGIN_ROOT + '/parts/${alias}' + '/hooks/guard.sh')` }] }],
     },
   });
