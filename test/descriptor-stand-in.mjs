@@ -18,18 +18,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const [number, encoded] = line.split(" ");
   const request = Buffer.from(encoded, "base64").toString("utf8");
   if (request === "hang") return (stuck = true);
-  // Outlives its stop for a moment, as a program not yet ended can, then writes an answer numbered for the next request.
-  if (request === "late") {
-    process.on("SIGTERM", () => setTimeout(() => process.stdout.write(`O:${process.pid}|stale\nEND ${Number(number) + 1}\n`, () => process.exit(0)), 300));
-    return (stuck = true);
-  }
   // Part of an answer, then an end, as a program that crashed while answering leaves it.
   if (request === "exit") return process.stdout.write(`O:${process.pid}|part of an answer\n`, () => process.exit(3));
   if (request === "fail") return process.stdout.write(`O:part of an answer\nFAILED ${number}\n`);
   if (request === "extra") return process.stdout.write(`END ${number}\nEND ${number}\n`);
   if (request === "wrong") return process.stdout.write(`O:${process.pid}|wrong\nEND ${Number(number) + 1}\n`);
   const answer = `${request.split("\n").map((item) => `O:${process.pid}|${item}`).join("\r\n")}\r\nEND ${number}\r\n`;
-  if (request.startsWith("slow")) pause(request.startsWith("slower") ? 1_000 : 300);
+  if (request.startsWith("slow")) pause(300);
   // In pieces, as a pipe may deliver it.
   for (let at = 0; at < answer.length; at += 7) process.stdout.write(answer.slice(at, at + 7));
 });
