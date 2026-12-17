@@ -46,6 +46,14 @@ export async function requireDrained() {
   const { setTimeout: delay } = await import('node:timers/promises');
   if (process.platform === 'darwin') {
     const uid = process.getuid();
+    const baseline = new Set(
+      (process.env.PACKDECK_SESSION_BASELINE_PIDS || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(Number)
+        .filter(Number.isSafeInteger),
+    );
     for (let attempt = 0; attempt <= 100; attempt++) {
       const output = execFileSync('/bin/sh', ['-c', 'echo $$ && exec ps -axo pid=,uid='], { encoding: 'utf8' });
       const lines = output.trim().split(/\r?\n/);
@@ -54,7 +62,7 @@ export async function requireDrained() {
         const parts = line.trim().split(/\s+/);
         if (parts.length !== 2) return false;
         const pid = Number(parts[0]);
-        return Number(parts[1]) === uid && pid !== process.pid && pid !== selfPs;
+        return Number(parts[1]) === uid && pid !== process.pid && pid !== selfPs && !baseline.has(pid);
       });
       if (!remaining.length) return;
       await delay(100);

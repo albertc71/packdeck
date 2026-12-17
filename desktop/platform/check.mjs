@@ -65,23 +65,44 @@ async function isolate() {
     assert.notEqual(process.getgid?.(), 0);
     assert.ok(!process.getgroups?.().some(gid => gid === 20 || gid === 80));
     assert.equal(fs.statSync(home).mode & 0o077, 0);
-    assert.notEqual(spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore' }).status, 0);
+    const sudoProbe = spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore' });
+    assert.ifError(sudoProbe.error);
+    assert.ok(sudoProbe.status !== null && sudoProbe.status !== 0, 'sudo must be refused');
     assert.ok(!process.env.SECURITYSESSIONID);
     for (const entry of fs.readdirSync('/Users')) {
       if (entry === 'Shared' || entry.startsWith('.')) continue;
-      for (const priv of ['Library/Keychains', '.ssh']) {
-        assert.throws(() => fs.readdirSync(path.join('/Users', entry, priv)));
+      for (const priv of ['Library/Keychains', '.ssh', '.claude', '.codex', '.gemini', 'Desktop', 'Documents']) {
+        assert.throws(
+          () => fs.readdirSync(path.join('/Users', entry, priv)),
+          err => err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'ENOENT',
+        );
       }
     }
+    if (process.env.PACKDECK_HOST_PROBE_FILE) {
+      assert.throws(
+        () => fs.readFileSync(process.env.PACKDECK_HOST_PROBE_FILE, 'utf8'),
+        err => err.code === 'EACCES' || err.code === 'EPERM',
+      );
+    }
+    const keychains = spawnSync('/usr/bin/security', ['list-keychains'], { encoding: 'utf8' });
+    assert.ifError(keychains.error);
+    assert.equal(keychains.status, 0);
+    for (const line of keychains.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      assert.ok(!line.includes('/Users/') || line.includes(home), 'shared user keychain visible');
+    }
     const mgr = spawnSync('/bin/launchctl', ['managername'], { encoding: 'utf8' });
+    assert.ifError(mgr.error);
     assert.equal(mgr.status, 0);
     const manager = mgr.stdout.trim();
     const guiSession = spawnSync('/bin/launchctl', ['print', `gui/${process.getuid()}`], { encoding: 'utf8' });
+    assert.ifError(guiSession.error);
     assert.ok(!(manager === 'Aqua' && guiSession.status !== 0), 'shared host Aqua session');
     if (!['guards', 'cli'].includes(mode)) {
       assert.equal(manager, 'Aqua', 'missing private Aqua session');
       assert.equal(guiSession.status, 0, 'missing user Aqua domain');
       const appkit = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); $.NSApplication.sharedApplication; "ok"'], { encoding: 'utf8' });
+      assert.ifError(appkit.error);
       assert.equal(appkit.status, 0, 'Aqua WindowServer unavailable');
     }
   }

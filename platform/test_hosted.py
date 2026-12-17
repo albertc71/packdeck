@@ -112,6 +112,9 @@ class TargetSelection(unittest.TestCase):
 
 
 class TreeStaging(unittest.TestCase):
+    def test_preflight_status_line_is_accepted(self):
+        self.assertEqual(hosted.checked('CHECK preflight'), 'CHECK preflight')
+
     def test_rejects_case_and_unicode_normalization_aliases(self):
         for pair in (('ReadMe.md', 'readme.md'), ('caf\u00e9.txt', 'cafe\u0301.txt'), ('Docs/a.txt', 'docs/b.txt')):
             with self.subTest(pair=pair), tempfile.TemporaryDirectory() as tmp:
