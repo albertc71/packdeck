@@ -3,7 +3,7 @@ parsing, bounded process-lifetime trace judgement, capture/teardown error paths 
 requiring macOS hardware."""
 import contextlib
 from datetime import datetime, timezone
-from itertools import product
+from itertools import count, product
 import errno
 import io
 import os
@@ -381,6 +381,8 @@ class LifecycleAndBounds(unittest.TestCase):
                 events.append(tuple(args))
                 if args == ['pfctl', '-sr']:
                     return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                if args == ['launchctl', 'print', 'user/550']:
+                    return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
                 return subprocess.CompletedProcess(args, 0, '', '')
 
             with patch('macos._privileged', side_effect=fake_priv), \
@@ -401,7 +403,7 @@ class LifecycleAndBounds(unittest.TestCase):
             iso2._pf_rules_loaded = True
             iso2._tcpdump = Mock()
             events2 = []
-            with patch('macos._privileged', side_effect=lambda args, **kw: (events2.append(tuple(args)), subprocess.CompletedProcess(args, 0, '', ''))[1]), \
+            with patch('macos._privileged', side_effect=lambda args, **kw: (events2.append(tuple(args)), subprocess.CompletedProcess(args, 3 if args[:2] == ['launchctl', 'print'] else 0, '', ''))[1]), \
                  patch.object(iso2, '_list_processes', side_effect=subprocess.CalledProcessError(1, ['ps'])):
                 with self.assertRaises(subprocess.CalledProcessError):
                     iso2._cleanup()
@@ -443,6 +445,34 @@ class LifecycleAndBounds(unittest.TestCase):
                     )
             with patch('macos._privileged_bounded', side_effect=[valid_pf, 'Timestamp\n']):
                 with self.assertRaises(macos.MissingCanary):
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            valid_mdns = '\n'.join([SAMPLE_MDNS[0], SAMPLE_MDNS[1]]) + '\n'
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, (valid_mdns, 'log: 2 entries dropped\n')]):
+                with self.assertRaisesRegex(macos.TraceError, 'incomplete capture'):
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, (valid_mdns + '=== warning: lost 3 log records\n', '')]):
+                with self.assertRaisesRegex(macos.TraceError, 'dropped or truncated'):
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            extra_wire_pf = valid_pf + '1797444000.350000 rule 8/0(match) [uid 65, pid 210]: block out on en0: 192.168.64.5.51237 > 8.8.8.8.53: 12346+ A? leaked.invalid. (34)\n'
+            extra_summary = '4 packets captured\n4 packets received by filter\n0 packets dropped by kernel\n'
+            with patch('macos._privileged_bounded', side_effect=[extra_wire_pf, (valid_mdns, '')]):
+                with self.assertRaisesRegex(macos.UnexpectedAttempt, '1 unexpected network attempts'):
+                    iso._judge_capture(
+                        pcap, 0, extra_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            partial_ambiguous_mdns = valid_mdns + 'mDNSResponder: [com.apple.mDNSResponder:Default] [R3] getaddrinfo start -- hostname: other.invalid, client pid: 4103 (node)\n'
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, (partial_ambiguous_mdns, '')]):
+                with self.assertRaisesRegex(macos.UnexpectedAttempt, '1 unexpected network attempts'):
                     iso._judge_capture(
                         pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
                         canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
@@ -553,9 +583,17 @@ class LifecycleAndBounds(unittest.TestCase):
                 elif args == ['ifconfig', 'pflog0']:
                     rc = 0 if pf_state['pflog_exists'] else 1
                     return subprocess.CompletedProcess(args, rc, 'pflog0: flags=0<> mtu 33152\n' if rc == 0 else '', '')
+                elif args == ['launchctl', 'print', 'user/550']:
+                    return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
                 return subprocess.CompletedProcess(args, 0, '', '')
 
+            shared_dir = work / 'users-shared'
+            shared_dir.mkdir()
+            fake_home = work / 'host-home'
+            fake_home.mkdir()
             with patch('macos._privileged', side_effect=fake_priv), \
+                 patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
+                 patch('macos.Path.home', return_value=fake_home), \
                  patch.object(os, 'getuid', return_value=501), \
                  patch.object(os, 'getgid', return_value=20), \
                  patch.object(iso, '_start_capture', side_effect=fake_start_capture), \
@@ -612,6 +650,8 @@ class LifecycleAndBounds(unittest.TestCase):
                 priv_calls.append(tuple(args))
                 if args == ['pfctl', '-sr']:
                     return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                if args == ['launchctl', 'print', 'user/550']:
+                    return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
                 return subprocess.CompletedProcess(args, 0, '', '')
 
             with patch('macos._privileged', side_effect=fake_priv), \
@@ -630,6 +670,140 @@ class LifecycleAndBounds(unittest.TestCase):
             self.assertIn(('dscl', '.', '-delete', '/Groups/pd_trial_test_550'), priv_calls)
             mock_flock.assert_called_once()
             self.assertTrue(iso._lock_file is None)
+
+    def test_every_shutdown_failure_order_keeps_isolation_active(self):
+        for strict in (False, True):
+            for bootout_ok, ps_ok, kill_resists in product((False, True), (False, True), (False, True)):
+                with self.subTest(strict=strict, bootout_ok=bootout_ok, ps_ok=ps_ok, kill_resists=kill_resists), \
+                     tempfile.TemporaryDirectory() as tmp:
+                    work = Path(tmp)
+                    iso = self._make_isolation(work)
+                    iso._session_started = True
+                    iso._user_created = True
+                    iso._group_created = True
+                    iso._pf_rules_loaded = True
+                    iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+                    lock_path = work / 'lock'
+                    iso._lock_file = lock_path.open('w')
+                    fake_td = Mock()
+                    fake_td.poll.return_value = None
+                    fake_td.returncode = 0
+                    fake_td.pid = 88888
+                    iso._tcpdump = fake_td
+
+                    priv_calls = []
+
+                    def fake_priv(args, **kw):
+                        priv_calls.append(tuple(args))
+                        if args == ['launchctl', 'bootout', 'user/550']:
+                            rc = 0 if bootout_ok else 1
+                            err = '' if bootout_ok else 'Operation not permitted'
+                            return subprocess.CompletedProcess(args, rc, '', err)
+                        if args == ['launchctl', 'print', 'user/550']:
+                            return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
+                        if args == ['pfctl', '-sr']:
+                            return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                        return subprocess.CompletedProcess(args, 0, '', '')
+
+                    def fake_ps():
+                        if not ps_ok:
+                            raise subprocess.CalledProcessError(1, ['ps'])
+                        return [(9005, 550, 100.0)] if kill_resists else []
+
+                    all_ok = bootout_ok and ps_ok and not kill_resists
+                    with patch('macos._privileged', side_effect=fake_priv), \
+                         patch.object(iso, '_list_processes', side_effect=fake_ps), \
+                         patch('macos.time.monotonic', side_effect=count(0.0, 5.0)), \
+                         patch('macos.time.sleep'), \
+                         patch('macos.fcntl.flock'):
+                        try:
+                            if strict:
+                                if all_ok:
+                                    iso._teardown_workers_and_capture(strict=True)
+                                else:
+                                    with self.assertRaises((macos.WorkerRemained, subprocess.CalledProcessError)):
+                                        iso._teardown_workers_and_capture(strict=True)
+                            else:
+                                if all_ok:
+                                    iso._cleanup()
+                                else:
+                                    with self.assertRaises((macos.WorkerRemained, subprocess.CalledProcessError)):
+                                        iso._cleanup()
+                        finally:
+                            if iso._lock_file is not None:
+                                iso._lock_file.close()
+                                iso._lock_file = None
+
+                    if all_ok:
+                        self.assertIn(('kill', '-TERM', '88888'), priv_calls)
+                        self.assertIn(('pfctl', '-f', '/etc/pf.conf'), priv_calls)
+                    else:
+                        self.assertFalse(any(c[0] == 'pfctl' for c in priv_calls))
+                        self.assertFalse(any(c[:2] == ('kill', '-TERM') for c in priv_calls))
+                        self.assertFalse(any(c[0] == 'dscl' for c in priv_calls))
+
+    def test_preflight_cleans_probes_on_early_and_inconclusive_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            control = work / 'control'
+            control.mkdir()
+            (work / 'trial').mkdir()
+            shared_dir = work / 'users-shared'
+            fake_home = work / 'host-home'
+            fake_home.mkdir()
+            iso = self._make_isolation(work)
+
+            # 1) Missing /Users/Shared fails cleanly before creating probes.
+            with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
+                 patch('macos.Path.home', return_value=fake_home):
+                with self.assertRaisesRegex(macos.Unsupported, '/Users/Shared directory missing'):
+                    iso._run_preflight(work, 50123, 50124, {}, control)
+            self.assertEqual(list(fake_home.iterdir()), [])
+            self.assertEqual(list(control.iterdir()), [])
+
+            # 2) Controller pbcopy failure removes host, control, and /Users/Shared probe files.
+            shared_dir.mkdir()
+            with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
+                 patch('macos.Path.home', return_value=fake_home), \
+                 patch('macos.subprocess.run', return_value=subprocess.CompletedProcess(['pbcopy'], 1, '', 'no pasteboard')):
+                with self.assertRaisesRegex(macos.Unsupported, 'Controller pbcopy failed'):
+                    iso._run_preflight(work, 50123, 50124, {}, control)
+            self.assertEqual(list(fake_home.iterdir()), [])
+            self.assertEqual(list(shared_dir.iterdir()), [])
+            self.assertEqual(list(control.iterdir()), [])
+
+            # 3) Indeterminate preflight probe exit (rc=1) cleans probes, stops tcpdump, and clears pasteboard.
+            r_fd, w_fd = os.pipe()
+            os.close(w_fd)
+            bad_proc = Mock()
+            bad_proc.stdout = os.fdopen(r_fd, 'r')
+            bad_proc.returncode = 1
+            bad_proc.poll.return_value = 1
+            bad_proc.communicate.return_value = ('', 'indeterminate or allowed microphone status: 0\n')
+            run_calls = []
+
+            def fake_run(args, **kw):
+                run_calls.append((args, kw.get('input')))
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            try:
+                with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
+                     patch('macos.Path.home', return_value=fake_home), \
+                     patch.object(iso, '_start_capture'), \
+                     patch.object(iso, '_stop_tcpdump', return_value=(0, '')) as mock_stop, \
+                     patch.object(iso, '_sample_processes'), \
+                     patch('macos.subprocess.run', side_effect=fake_run), \
+                     patch('macos.subprocess.Popen', return_value=bad_proc):
+                    iso._tcpdump = Mock()
+                    with self.assertRaisesRegex(macos.Unsupported, 'Isolation preflight failed'):
+                        iso._run_preflight(work, 50123, 50124, {}, control)
+            finally:
+                bad_proc.stdout.close()
+            self.assertEqual(list(fake_home.iterdir()), [])
+            self.assertEqual(list(shared_dir.iterdir()), [])
+            self.assertEqual(list(control.iterdir()), [])
+            mock_stop.assert_called()
+            self.assertEqual(run_calls[-1], (['/usr/bin/pbcopy'], ''))
 
 
 if __name__ == '__main__':
