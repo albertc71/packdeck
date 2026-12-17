@@ -17,6 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from output import checked
 
+# A Linux round's length. The check hears it too, so it can stop and name a stage that runs out of time before this ends it.
+ROUND_SECONDS = 5400
+
 
 def listen(taken):
     # The child must find nothing on the controller's port. A Windows guest has its own listeners, so skip theirs.
@@ -101,7 +104,8 @@ def main():
         if guest:
             result = guest.run(work, options.mode, port, revision)
         else:
-            result = subprocess.run([*cmd, options.mode, str(port), revision], cwd=repo, capture_output=True, timeout=5400)
+            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
+                                    timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
         if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
