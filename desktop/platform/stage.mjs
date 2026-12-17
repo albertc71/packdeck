@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
 
 // The controller ends the whole check when its round is over, and whatever the check has not printed by then is lost.
-// Every stage therefore stops this long before the round ends, leaving the check time to name the stage that ran out.
+// The check counts its round from its own start, which comes after the controller's, and a stopped command can take a
+// while to exit, so this reserve leaves the check time to name the stage that ran out but promises no exact margin.
 const RESERVE_MS = 2 * 60 * 1000;
 const STAGE_MS = 30 * 60 * 1000;
 // A controller from before the round length was passed on ends a Linux round after 5,400 seconds.
