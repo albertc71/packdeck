@@ -823,13 +823,22 @@ class LifecycleAndBounds(unittest.TestCase):
             def fake_judge(pcap, rc, err, start, end, **kw):
                 events.append(('judge_end', end))
 
+            real_dt = datetime
+
+            class FakeDatetime:
+                @classmethod
+                def now(cls):
+                    events.append('capture_end_time')
+                    return real_dt(2026, 12, 16, 18, 0, 5)
+
             with patch.object(iso, '_sample_processes'), \
                  patch.object(iso, '_non_baseline_trial_pids', return_value=[]), \
                  patch.object(iso, '_teardown_workers_and_capture', side_effect=fake_teardown), \
-                 patch.object(iso, '_judge_capture', side_effect=fake_judge):
+                 patch.object(iso, '_judge_capture', side_effect=fake_judge), \
+                 patch('macos.datetime', FakeDatetime):
                 iso.contained()
-            self.assertEqual(events[0], 'teardown_done')
-            self.assertEqual(events[1][0], 'judge_end')
+            self.assertEqual(events[:2], ['teardown_done', 'capture_end_time'])
+            self.assertEqual(events[2][0], 'judge_end')
 
     def test_preflight_cleans_probes_on_early_and_inconclusive_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
