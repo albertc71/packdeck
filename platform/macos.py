@@ -1,13 +1,12 @@
-"""Run one offline non-GUI round on macOS inside an ephemeral unprivileged account and Seatbelt + pf boundary.
+"""Run one standalone offline macOS isolation probe inside an ephemeral unprivileged account and Seatbelt + pf boundary.
 
 An ephemeral standard user (non-admin, dedicated group, private home) owns only trial/ inside work.
 Two-way Packet Filter (pf) removes lo0 skipping, tags trial-originating loopback traffic so lo0 sockets only
 connect between matching trial UID sockets while denying host-to-trial and trial-to-host connects, blocks
 non-loopback outbound traffic for the trial user with user/PID logging, and blocks outbound DNS for the trial
 user and _mdnsresponder. A Seatbelt sandbox denies /Users (including /Users/Shared), /Library/Keychains, and
-sibling /private/tmp entries. GUI modes (smoke, full, broad, unpacked, installed) remain blocked unless a
-private gui/<uid> Aqua login domain exists. Before proposed repository code starts, a trusted controller
-preflight verifies host resource isolation, two-way loopback, and pflog0/mDNS denial of live external probes.
+sibling /private/tmp entries. All Packdeck workload and GUI modes (cli, smoke, full, broad, unpacked, installed)
+remain blocked until standalone isolation probes pass on hosted macos-26 and xcode-27 runners.
 """
 import contextlib
 from datetime import datetime, timedelta
@@ -405,7 +404,6 @@ def judge(
     mdns_canary_dns = 0
     other_mdns_pf = []
     non_trial_unmasked = set()
-    non_trial_masked = 0
     primary_targets = ((4, '127.0.0.1', outside_port), (6, '::1', outside_port))
     secondary_targets = (
         ((4, '127.0.0.1', outside_port_2), (6, '::1', outside_port_2))
@@ -458,8 +456,6 @@ def judge(
         if owner == 'non_trial':
             if event['hostname']:
                 non_trial_unmasked.add(event['hostname'])
-            else:
-                non_trial_masked += 1
             continue
         if owner != 'trial':
             unexpected.append(event)
@@ -474,13 +470,9 @@ def judge(
         else:
             unexpected.append(event)
 
-    masked_matched_qnames = set()
     for event in other_mdns_pf:
         qname = event['qname']
         if qname and qname in non_trial_unmasked:
-            continue
-        if qname and (qname in masked_matched_qnames or len(masked_matched_qnames) < non_trial_masked):
-            masked_matched_qnames.add(qname)
             continue
         unexpected.append(event)
 
@@ -525,6 +517,7 @@ class Isolation:
         self._pflog_created = False
         self._pflog_up_by_us = False
         self._tcpdump = None
+        self._pflog_pcap = None
         self._tcpdump_err = None
         self._tcpdump_err_path = None
         self._start_time = None
@@ -598,14 +591,9 @@ class Isolation:
 
     def _stage_node(self):
         node_bin = Path(shutil.which('node')).resolve()
-        node_root = node_bin.parent.parent
-        npm_dir = node_root / 'lib/node_modules/npm'
         staged = self.work / 'node'
         (staged / 'bin').mkdir(parents=True)
-        (staged / 'lib/node_modules').mkdir(parents=True)
         shutil.copy2(node_bin, staged / 'bin/node')
-        shutil.copytree(npm_dir, staged / 'lib/node_modules/npm', symlinks=True)
-        (staged / 'bin/npm').symlink_to('../lib/node_modules/npm/bin/npm-cli.js')
         _privileged(['chown', '-R', '0:0', str(staged)])
         _privileged(['chmod', '-R', 'a+rX,go-w', str(staged)])
 
@@ -634,11 +622,15 @@ class Isolation:
             deadline = time.monotonic() + 2
             while True:
                 chk = _privileged(['launchctl', 'print', f'user/{self.uid}'], check=False)
-                if chk.returncode != 0:
+                if chk.returncode in (3, 113) or 'Could not find' in chk.stderr or 'No such process' in chk.stderr:
                     absent = True
                     break
+                if chk.returncode != 0:
+                    raise WorkerRemained(
+                        f'launchctl print user/{self.uid} failed ({chk.returncode}): {chk.stderr.strip()}'
+                    )
                 if time.monotonic() >= deadline:
-                    break
+                    raise WorkerRemained(f'launchctl user/{self.uid} remained active after bootout')
                 time.sleep(0.05)
         if not absent:
             raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip() or res.returncode}')
@@ -898,7 +890,7 @@ class Isolation:
         ctrl_probe_file = None
         shared_probe_file = None
         wrote_paste = False
-        trial_probe_ports = set()
+        proc = None
         try:
             if not USERS_SHARED_DIR.is_dir():
                 raise Unsupported('Required /Users/Shared directory missing for host-resource isolation probe')
@@ -923,9 +915,6 @@ class Isolation:
             paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
 
             probes = [str(host_probe_file), str(ctrl_probe_file), str(shared_probe_file)]
-            preflight_pcap = control / 'preflight.pcap'
-            preflight_start = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
-            self._start_capture(preflight_pcap, control / 'preflight-tcpdump.err')
             preflight_env = dict(env_vars)
             preflight_env.update({
                 'PACKDECK_PREFLIGHT_UID': str(self.uid),
@@ -953,6 +942,10 @@ class Isolation:
             ready = ''
             while time.monotonic() < deadline:
                 self._sample_processes()
+                if self._pflog_pcap and self._pflog_pcap.exists() and self._pflog_pcap.stat().st_size > MAX_TRACE_OUTPUT:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise TraceError('pflog0 trace exceeded capture limit')
                 chunk = proc.stdout.read(4096)
                 if chunk:
                     buf += chunk
@@ -977,7 +970,7 @@ class Isolation:
                 _, err = proc.communicate(timeout=5)
                 raise Unsupported(f'Isolation preflight failed: {err[:1024].strip() or ready or proc.returncode}')
             inner_port = int(match[1])
-            trial_probe_ports.add(inner_port)
+            self._trial_probe_ports.add(inner_port)
             try:
                 with socket.create_connection(('127.0.0.1', inner_port), 2) as conn:
                     conn.close()
@@ -989,20 +982,14 @@ class Isolation:
             _, err = proc.communicate(timeout=15)
             if proc.returncode != 0:
                 raise Unsupported(f'Isolation preflight rejected boundary: {err[:1024].strip()}')
-            preflight_end = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
             if self._tcpdump is None or self._tcpdump.poll() is not None:
                 raise TraceError('tcpdump on pflog0 exited during preflight')
-            td_rc, td_err = self._stop_tcpdump()
-            self._judge_capture(
-                preflight_pcap, td_rc, td_err, preflight_start, preflight_end,
-                canary_address=PREFLIGHT_ADDRESS,
-                canary_name=PREFLIGHT_NAME,
-                outside_port_2=self._outside_port_2,
-                trial_probe_ports=trial_probe_ports,
-            )
+            return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
         finally:
-            if self._tcpdump is not None:
-                self._stop_tcpdump()
+            if proc is not None and proc.poll() is None:
+                _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
             if wrote_paste:
                 subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
             if host_probe_dir is not None:
@@ -1013,12 +1000,13 @@ class Isolation:
                 shared_probe_file.unlink(missing_ok=True)
 
     def run(self, work, mode, port, revision, *, extra_port=None):
-        if mode not in ('guards', 'cli'):
-            raise Unsupported('macOS supports only guards and cli offline isolation rounds')
+        if mode != 'guards':
+            raise Unsupported('macOS supports only standalone guards isolation probes before Packdeck workloads')
         if extra_port is None:
             raise Unsupported('Second independent outside listener is required on macOS')
         self._outside_port = int(port)
         self._outside_port_2 = int(extra_port)
+        self._trial_probe_ports = set()
         self.prepare_tree(work)
 
         control = work / 'control'
@@ -1053,55 +1041,17 @@ class Isolation:
             'USER': self.user,
             'LOGNAME': self.user,
             'XDG_CACHE_HOME': str(trial / 'cache'),
-            'PACKDECK_SESSION_BASELINE_PIDS': ','.join(str(p) for p, _, _ in sorted(self._baseline_session)),
         }
-        concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
-        if re.fullmatch(r'[1-9][0-9]*', concurrency):
-            env_vars['PACKDECK_TEST_CONCURRENCY'] = concurrency
 
-        self._sample_processes()
-        self._run_preflight(work, port, extra_port, env_vars, control)
-
-        # Reset process tracking window after preflight trace verification, then capture continuously for workload.
         self._process_windows.clear()
-        pcap = control / 'pflog.pcap'
+        self._pflog_pcap = control / 'pflog.pcap'
         self._start_time = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
-        self._start_capture(pcap, control / 'tcpdump.err')
+        self._start_capture(self._pflog_pcap, control / 'tcpdump.err')
         self._sample_processes()
-        print('CHECK preflight', flush=True)
-
-        cmd = [*self._trial_command_prefix(work, env_vars), str(work / 'node/bin/node'),
-               'desktop/platform/check.mjs', mode, str(int(port)), revision]
-        out_path = control / 'stdout.log'
-        err_path = control / 'stderr.log'
-        with out_path.open('w+b') as out_f, err_path.open('w+b') as err_f:
-            os.chmod(out_path, 0o600)
-            os.chmod(err_path, 0o600)
-            proc = subprocess.Popen(cmd, cwd=trial / 'repo', stdout=out_f, stderr=err_f)
-            deadline = time.monotonic() + ROUND_SECONDS
-            while proc.poll() is None:
-                self._sample_processes()
-                if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
-                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
-                    proc.wait(timeout=10)
-                    raise TraceError('Trial output exceeded capture limit')
-                if pcap.exists() and pcap.stat().st_size > MAX_TRACE_OUTPUT:
-                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
-                    proc.wait(timeout=10)
-                    raise TraceError('pflog0 trace exceeded capture limit')
-                if time.monotonic() > deadline:
-                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
-                    proc.wait(timeout=10)
-                    raise TimeoutError('A macOS check round did not finish in time')
-                time.sleep(0.05)
-        if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
-            raise TraceError('Trial output exceeded capture limit')
-        stdout = out_path.read_bytes()
-        stderr = err_path.read_bytes()
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        return self._run_preflight(work, port, extra_port, env_vars, control)
 
     def contained(self, attempts=None):
-        """Wait for trial workers to drain, run unified teardown, and judge pflog0 + mDNSResponder trace."""
+        """Wait for probe workers to drain, run unified teardown, and judge pflog0 + mDNSResponder trace."""
         if self._tcpdump is None or self._tcpdump.poll() is not None:
             raise TraceError('tcpdump on pflog0 exited before worker drain')
 
@@ -1118,8 +1068,10 @@ class Isolation:
         td_rc, td_err = self._teardown_workers_and_capture(strict=True)
         self._judge_capture(
             self.work / 'control/pflog.pcap', td_rc, td_err, self._start_time, end_time,
-            canary_address=CANARY_ADDRESS,
-            canary_name=CANARY_NAME,
+            canary_address=PREFLIGHT_ADDRESS,
+            canary_name=PREFLIGHT_NAME,
+            outside_port_2=self._outside_port_2,
+            trial_probe_ports=self._trial_probe_ports,
             attempts=attempts,
         )
         if remaining:

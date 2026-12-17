@@ -212,21 +212,11 @@ test('ignored denied request is visible outside the child', async () => {
   const { execFileSync } = await import('node:child_process');
   const { networkInterfaces } = await import('node:os');
   if (process.platform === 'win32') {
-    // The Windows controller traces every external connect and lookup outside the trial process.
+    // A Windows guest's controller traces the guest as SYSTEM and fails the round unless it sees exactly this connect
+    // and this lookup from the trial, and nothing else. Their absence fails the round as surely as an extra attempt.
     assert.ok(Object.values(networkInterfaces()).flat().every(address => address.internal));
     execFileSync(process.execPath, ['-e', `require('node:net').connect(80, '192.0.2.1').on('error', () => {})`]);
     execFileSync(process.execPath, ['-e', `require('node:dns').lookup('blocked.invalid', () => {})`]);
-    return;
-  }
-  if (process.platform === 'darwin') {
-    // On macOS, run both external canary probes from this long-lived trial child PID so process sampling attributes them cleanly.
-    const [net, dns] = await Promise.all([import('node:net'), import('node:dns')]);
-    await new Promise(resolve => {
-      const sock = net.connect(80, '192.0.2.1');
-      sock.on('error', resolve);
-      sock.setTimeout(2000, () => { sock.destroy(); resolve(); });
-    });
-    await new Promise(resolve => dns.lookup('blocked.invalid', () => resolve()));
     return;
   }
   assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);

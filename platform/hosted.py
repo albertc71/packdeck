@@ -118,19 +118,25 @@ def main(out):
         raise ValueError('Checkout mismatch')
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp) / 'seed'
-        inputs = Path(tmp) / 'inputs'
-        (inputs / 'desktop').mkdir(parents=True)
-        cli_only = mode in ('cli', 'guards')
-        for folder in ([''] if cli_only else ['', 'desktop/']):
-            file = folder + 'package-lock.json'
-            blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
-            (inputs / file).write_bytes(blob)
-        broad = mode in ('broad', 'unpacked')
-        source_worker = mode == 'full' and sys.platform == 'linux'
-        if (broad or source_worker) and sys.platform == 'linux':
-            (inputs / 'runner').mkdir()
-            (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
-        prepare(inputs, cache, broad, cli_only, source_worker=source_worker)
+        if sys.platform == 'darwin':
+            if mode != 'guards':
+                raise ValueError('Blocked: macOS runs only standalone isolation guards before permitting Packdeck workloads')
+            cache.mkdir()
+            (cache / 'ready').write_text('probe\n', encoding='ascii')
+        else:
+            inputs = Path(tmp) / 'inputs'
+            (inputs / 'desktop').mkdir(parents=True)
+            cli_only = mode == 'cli'
+            for folder in ([''] if cli_only else ['', 'desktop/']):
+                file = folder + 'package-lock.json'
+                blob = subprocess.check_output(['git', 'cat-file', 'blob', tree + ':' + file])
+                (inputs / file).write_bytes(blob)
+            broad = mode in ('broad', 'unpacked')
+            source_worker = mode == 'full' and sys.platform == 'linux'
+            if (broad or source_worker) and sys.platform == 'linux':
+                (inputs / 'runner').mkdir()
+                (inputs / 'runner/Cargo.lock').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', tree + ':runner/Cargo.lock']))
+            prepare(inputs, cache, broad, cli_only, source_worker=source_worker)
         with tempfile.TemporaryFile() as failures:
             fd = failures.fileno()
             cmd = [sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
