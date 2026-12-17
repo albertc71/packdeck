@@ -157,10 +157,10 @@ function windowsDescriptorCommand(targets: string[]) {
 
 // A PowerShell start can take two seconds, and Ask checks its private files several times for every press, so the
 // asynchronous checks of a process share one PowerShell, which reads each request's owners and access lists as the
-// files stand when it reads them. A request reaches it as a line of base64 on its input, never as code; an unknown
-// kind or any error fails the whole request.
+// files stand when it reads them. A request reaches it as a line on its input, its number and then its text in base64,
+// never as code, and the answer repeats the number; an unknown kind or any error fails the whole request.
 export const READER_IDLE_MS = 10_000;
-const readerScript = "$ErrorActionPreference = 'Stop'; while ($null -ne ($line = [Console]::In.ReadLine())) { $reply = try { foreach ($item in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) -split [char]10) { $kind, $target = $item -split '\\|', 2; if ($kind -cne 'File' -and $kind -cne 'Directory') { throw 'unknown kind' }; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }; 'END' } catch { 'FAILED' }; [Console]::Out.Write((@($reply) -join [char]10) + [char]10); [Console]::Out.Flush() }";
+const readerScript = "$ErrorActionPreference = 'Stop'; while ($null -ne ($line = [Console]::In.ReadLine())) { $number, $request = $line -split ' ', 2; $reply = try { foreach ($item in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)) -split [char]10) { $kind, $target = $item -split '\\|', 2; if ($kind -cne 'File' -and $kind -cne 'Directory') { throw 'unknown kind' }; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }; \"END $number\" } catch { \"FAILED $number\" }; [Console]::Out.Write((@($reply) -join [char]10) + [char]10); [Console]::Out.Flush() }";
 const windowsReader = descriptorReader(() => ({
   file: powershell(),
   args: ["-NoProfile", "-NonInteractive", "-Command", readerScript],
