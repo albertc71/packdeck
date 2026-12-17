@@ -156,16 +156,29 @@ test("a review of a source@skill import leaves out a skill nested inside the cho
 test("saving a staged plugin keeps its hook files but never one the repository stores as a link", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // With format.js excluded, only guard.sh brings the hooks folder. Windows must find its /bin/sh on PATH;
+  // Git for Windows need not expose it. Save checks the program header but never runs this stand-in.
+  if (process.platform === "win32") {
+    const previous = process.env.PATH;
+    fs.copyFileSync(path.join(process.env.SystemRoot!, "System32", "whoami.exe"), path.join(dir, "sh.exe"));
+    process.env.PATH = [dir, previous].join(path.delimiter);
+    t.after(() => {
+      if (previous === undefined) delete process.env.PATH;
+      else process.env.PATH = previous;
+    });
+  }
   const repo = localGithubFixture(dir, undefined, path.join(root, "fixtures", "toolkit"), [["hooks/format.js", "../servers/notes.js"]]);
   const preview = await stageLocalGithub(env, repo);
+  assert.deepEqual(preview.links, ["hooks/format.js"]);
   assert.deepEqual(preview.pluginParts, { kept: ["commands", "agents", "hooks", "mcpServers"], listedOnly: [] });
   const engine = engineFromEnv(env);
   engine.validateDraft(preview.id, { selection: preview.choices.map((choice) => choice.code) });
   const saved = engine.confirmDraft(preview.id);
   const files = packFilesRoot(env.PACKDECK_HOME!, saved.id);
-  assert.ok(fs.existsSync(path.join(files, "hooks", "guard.sh")), "a plain hook file is kept");
-  assert.ok(fs.existsSync(path.join(files, "servers", "notes.js")), "a plain server file is kept");
-  assert.equal(fs.existsSync(path.join(files, "hooks", "format.js")), false);
+  for (const file of ["hooks/guard.sh", "servers/notes.js"]) {
+    assert.deepEqual(fs.readFileSync(path.join(files, file)), fs.readFileSync(path.join(repo, file)), file);
+  }
+  assert.equal(fs.lstatSync(path.join(files, "hooks", "format.js"), { throwIfNoEntry: false }), undefined);
 });
 
 // Validate refuses a link by the path the disk spells, so Save matches links the same way: on a folder that tells case
