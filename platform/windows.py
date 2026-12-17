@@ -434,7 +434,7 @@ LAUNCHER = r"""
 // Runs as the guest's standard user. Starts the check with an environment of its own and nothing the profile set.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-const [mode, port, revision, concurrency] = process.argv.slice(2);
+const [mode, port, revision, concurrency, seconds] = process.argv.slice(2);
 const root = 'C:\\Trial';
 const home = root + '\\home';
 const system = process.env.SystemRoot;
@@ -454,7 +454,7 @@ if (/^[1-9][0-9]*$/.test(concurrency)) env.PACKDECK_TEST_CONCURRENCY = concurren
 for (const folder of [env.APPDATA, env.LOCALAPPDATA, env.TEMP]) fs.mkdirSync(folder, { recursive: true });
 const out = fs.openSync('C:\\TrialControl\\out\\stdout', 'w');
 const err = fs.openSync('C:\\TrialControl\\out\\stderr', 'w');
-const child = spawn(process.execPath, ['desktop\\platform\\check.mjs', mode, port, revision],
+const child = spawn(process.execPath, ['desktop\\platform\\check.mjs', mode, port, revision, seconds],
   { cwd: root + '\\repo', env, stdio: ['ignore', out, err] });
 child.on('exit', code => { process.exitCode = code ?? 1; });
 """
@@ -656,7 +656,8 @@ class Guest:
                      f'{{{DNS_CLIENT}}} 0xffffffffffffffff 0x4', f'{{{TASK_SCHEDULER}}} 0x8000000000000000 0x4']
         self.agent.powershell(TRACE_START, control=CONTROL, name=TRACE, providers=providers)
         concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
-        arguments = f'{CONTROL}\\launch.mjs {mode} {int(port)} {revision} {concurrency if re.fullmatch(r"[1-9][0-9]*", concurrency) else "-"}'
+        arguments = (f'{CONTROL}\\launch.mjs {mode} {int(port)} {revision} '
+                     f'{concurrency if re.fullmatch(r"[1-9][0-9]*", concurrency) else "-"} {ROUND_SECONDS}')
         if not re.fullmatch(r'[a-z]+', mode) or not re.fullmatch(r'[0-9a-f]{40}', revision):
             raise ValueError('Unexpected round arguments')
         code = int(self.agent.powershell(RUN_TASK, timeout=ROUND_SECONDS + 300, node=NODE, arguments=arguments,

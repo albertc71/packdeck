@@ -13,7 +13,8 @@ def checked(line):
     if not line.startswith('CHECK ') or not line.isascii() or len(line) > 512:
         raise ValueError('Invalid summary record')
     event = line[6:]
-    if event in EVENTS or (event.startswith('failed ') and event[7:] in STAGES):
+    word, _, stage = event.partition(' ')
+    if event in EVENTS or (word in ('failed', 'timeout') and stage in STAGES):
         return line
     if re.fullmatch(r'(content|cargo-lock|worker-binary|worker-client|deb-built-only|candidate (AppImage|deb|exe|dmg)|unpacked) [0-9a-f]{64}', event):
         return line

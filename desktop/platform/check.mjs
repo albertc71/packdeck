@@ -7,8 +7,10 @@ import path from 'node:path';
 import { deniedRoutes, requireNoAttempts, decoys, requireDenied, requireDrained } from './boundary.mjs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { roundDeadline, runStage, stageCap } from './stage.mjs';
 
-const [mode, port, revision] = process.argv.slice(2);
+const [mode, port, revision, seconds] = process.argv.slice(2);
+const deadline = roundDeadline(seconds);
 const root = path.resolve('..');
 const cache = path.join(root, 'cache');
 const home = path.join(root, 'home');
@@ -24,15 +26,19 @@ function run(label, args, env = process.env) {
     fs.rmSync(audit, { force: true });
     args = ['strace', '-f', '--seccomp-bpf', '-qq', '-yy', '-e', 'status=failed', '-e', 'trace=connect', '-o', audit, ...args];
   }
-  const result = spawnSync(win && args[0] === 'npm' ? 'cmd.exe' : args[0],
+  const result = runStage(stageCap(label, process.platform, process.env.PACKDECK_TEST_CONCURRENCY),
+    win && args[0] === 'npm' ? 'cmd.exe' : args[0],
     win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
-    { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 1800000 });
-  if (label === 'root' && result.status !== 0) {
+    { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, deadline);
+  // A controller that passes no round length predates this record and refuses it, which would also drop the private
+  // root report that follows CHECK failed root.
+  if (result.timedOut && seconds !== undefined) console.log('CHECK timeout ' + label);
+  if (label === 'root' && result.failed) {
     for (const line of (result.stderr || '').split('\n')) {
       if (line.startsWith('ROOT ')) process.stderr.write(line + '\n');
     }
   }
-  assert.equal(result.status, 0, label);
+  assert.ok(!result.failed, label);
   if (graphical) {
     // Chromium probes for a local IPv6 source address via UDP connect. No packet is sent. Never exempt
     // a TCP connection, sendto, another destination, or a route miss without that exact syscall.
