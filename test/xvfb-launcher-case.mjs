@@ -1,7 +1,8 @@
 // One case of the Xvfb launcher's bounded check, run as root of a throwaway user, mount and network namespace whose /tmp
 // is an empty tmpfs: `case <layout of :0> <layout of :1> <launcher>` lays out stand-in X servers' names, runs the
 // launcher with this file's `probe` as its command, and prints what each step saw as JSON.
-import { execFile } from "node:child_process";
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -136,6 +137,14 @@ if (mode === "probe") {
   console.log(JSON.stringify({ during, display, testDisplay: process.env.PACKDECK_TEST_DISPLAY, admitted, without, reached }));
 } else if (mode === "case") {
   const [first, second, launcher] = rest;
+  // Parallel cases can pick the same display number. In the Linux trial Xvfb writes and unlinks
+  // server-<number>.xkm here, outside the private /tmp, even while another server needs it.
+  const keymaps = "/var/lib/xkb";
+  const shared = fs.statSync(keymaps, { throwIfNoEntry: false });
+  if (shared?.isDirectory()) {
+    execFileSync("mount", ["-t", "tmpfs", "tmpfs", keymaps]);
+    assert.notEqual(fs.statSync(keymaps).dev, shared.dev, "each case needs a private keymap filesystem");
+  }
   fs.mkdirSync(folder, { mode: 0o1777 });
   await layouts[first](0);
   await layouts[second](1);
