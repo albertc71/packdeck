@@ -239,35 +239,41 @@ test('a new sibling in a protected tree fails even with intact decoys', async t 
 });
 
 // One-worker root in a Windows guest outlived a fixed 30-minute command limit, and the round reported only "failed
-// root". The rule: every stage gets a limit above zero that ends no later than two minutes before the round does, root
-// may use all of that time, any other stage at most 30 minutes, and a stage with no time left is named without starting.
-test('no stage runs unbounded or past its round, and only root may take all the time left', async () => {
-  const { roundDeadline, stageLimit } = await import('./stage.mjs');
-  const minute = 60_000;
+// root". The rule: a stage with time left gets a limit above zero that ends by the check's deadline and within its cap,
+// and only that cap or that deadline cuts it short; a stage with no time left gets no limit at all, so it never starts.
+test('no stage runs unbounded or past the deadline, and only its cap or the deadline cuts it short', async () => {
+  const { roundDeadline, stageCap, stageLimit } = await import('./stage.mjs');
   const start = Date.UTC(2026, 11, 17, 15);
-  const steps = ['guards', 'root', 'e2e'].flatMap(label =>
-    [0, 1, 30 * minute - 1, 30 * minute, 30 * minute + 1, 2 * 60 * minute, Infinity].map(duration => [label, duration]));
+  // A 5,400-second round leaves 88 minutes once its two-minute reserve is set aside.
+  const deadline = roundDeadline('5400', start);
+  assert.equal(deadline, start + 88 * 60_000);
+  const serial = stageCap('root', 'win32', '1');
+  const other = stageCap('e2e', 'win32', '1');
+  assert.deepEqual([serial, other], [Infinity, 1_800_000]);
+  for (const args of [['root', 'win32', '4'], ['root', 'win32', undefined], ['root', 'win32', '01'], ['root', 'linux', '1'],
+    ['root', 'darwin', '1'], ['guards', 'win32', '1'], ['icons', 'win32', '1'], ['Root', 'win32', '1']]) {
+    assert.equal(stageCap(...args), 1_800_000, JSON.stringify(args));
+  }
+  assert.equal(stageLimit(serial, deadline, start), 5_280_000);
+  assert.equal(stageLimit(other, deadline, start), 1_800_000);
+  assert.equal(stageLimit(serial, deadline, deadline - 1_800_001), 1_800_001);
+  assert.equal(stageLimit(other, deadline, deadline - 1_800_001), 1_800_000);
+  assert.equal(stageLimit(other, deadline, deadline - 1), 1);
+  for (const now of [deadline, deadline + 1, deadline + 60_000]) assert.equal(stageLimit(serial, deadline, now), 0);
+  // Every whole millisecond within 3 of the deadline, of each cap and of the whole round, for each kind of cap.
+  const edges = [0, 1, 1_800_000, 5_280_000].flatMap(edge => [-3, -2, -1, 0, 1, 2, 3].map(step => edge + step));
   let cases = 0;
-  for (const seconds of [1, 119, 120, 121, 1800, 5400, 14400]) for (const a of steps) for (const b of steps) for (const c of steps) {
-    const end = start + seconds * 1000 - 2 * minute;
-    const deadline = roundDeadline(String(seconds), start);
-    assert.equal(deadline, end);
-    let now = start;
-    for (const [label, duration] of [a, b, c]) {
-      const limit = stageLimit(label, deadline, now);
-      const left = end - now;
-      if (left < 1) {
-        assert.equal(limit, 0);
-        break;
-      }
-      assert.equal(limit, label === 'root' ? left : Math.min(30 * minute, left));
-      now += Math.min(duration, limit);
-      if (duration > limit) break;
+  for (const cap of [1, 1_800_000, Infinity]) for (const left of edges) {
+    const now = deadline - left;
+    const limit = stageLimit(cap, deadline, now);
+    if (left < 1) assert.equal(limit, 0);
+    else {
+      assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= cap && now + limit <= deadline, `${cap} ${left}`);
+      assert.ok(limit === cap || now + limit === deadline, `${cap} ${left}`);
     }
-    assert.ok(now <= Math.max(start, end));
     cases++;
   }
-  assert.equal(cases, 7 * 21 ** 3);
+  assert.equal(cases, 3 * 28);
 });
 
 test('a controller that passes no round length gets the 5,400-second Linux round it always had', async () => {
@@ -278,19 +284,21 @@ test('a controller that passes no round length gets the 5,400-second Linux round
   }
 });
 
-test('a stage that outlives its limit is stopped and reported, and one with no time left never starts', async t => {
+test('a stage that outlives its limit fails even if it exits 0, and one with no time left never starts', async t => {
   const { runStage } = await import('./stage.mjs');
+  // Left alone, the stand-in ends by itself after 20 seconds with status 7, so a missing limit fails instead of hanging.
+  const slow = runStage(Infinity, process.execPath,
+    ['-e', `process.on('SIGTERM', () => process.exit(0)); setTimeout(() => process.exit(7), 20000)`], { encoding: 'utf8' },
+    Date.now() + 2000);
+  assert.deepEqual([slow.timedOut, slow.failed, slow.error?.code], [true, true, 'ETIMEDOUT']);
   const { tmpdir } = await import('node:os');
   const folder = fs.mkdtempSync(`${tmpdir()}/stage-`);
   t.after(() => fs.rmSync(folder, { recursive: true }));
   const marker = `${folder}/started`;
-  // Left alone, the stand-in ends by itself after 20 seconds with status 7, so a missing limit fails instead of hanging.
-  const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, ''); setTimeout(() => process.exit(7), 20000)`;
-  const slow = runStage('root', process.execPath, ['-e', script], { encoding: 'utf8' }, Date.now() + 5000);
-  assert.deepEqual([slow.timedOut, slow.status, fs.existsSync(marker)], [true, null, true]);
-  fs.rmSync(marker);
-  const late = runStage('root', process.execPath, ['-e', script], { encoding: 'utf8' }, Date.now() - 1);
-  assert.deepEqual([late.timedOut, late.status, fs.existsSync(marker)], [true, null, false]);
-  const quick = runStage('guards', process.execPath, ['-e', 'process.stdout.write("done")'], { encoding: 'utf8' }, Date.now() + 60_000);
-  assert.deepEqual([quick.timedOut, quick.status, quick.stdout], [false, 0, 'done']);
+  const write = ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`];
+  const late = runStage(Infinity, process.execPath, write, { encoding: 'utf8' }, Date.now() - 1);
+  assert.deepEqual([late.timedOut, late.failed, late.status, fs.existsSync(marker)], [true, true, null, false]);
+  // The same command with time left does write its marker, so the missing marker above means it never started.
+  const control = runStage(1_800_000, process.execPath, write, { encoding: 'utf8' }, Date.now() + 60_000);
+  assert.deepEqual([control.timedOut, control.failed, control.status, fs.readFileSync(marker, 'utf8')], [false, false, 0, 'started']);
 });

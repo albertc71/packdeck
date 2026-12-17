@@ -24,6 +24,8 @@ Use a new empty **destination name** outside the checkout for each OS, CPU, Node
 * `unpacked` on Linux builds both formats and runs the matching unpacked app, flags and packaged tests. Both build modes report Rust and Cargo versions and SHA-256 for Cargo.lock, the packaged worker and its client. They run `node runner/test/package.mjs` on that pair with no skips allowed. Unpacked results never prove AppImage or deb installation.
 * `broad` includes full suites and `npm --prefix desktop run dist` on the build OS. No publishing, credentials, signing identity, notarisation or release change. Keep build, direct launch, unpacked flags and installation separate. `installed` consumes an already approved candidate without rebuilding it.
 
+A round has a time limit, 90 minutes on Linux and in the Windows guest, and the controller passes it to the check. The launcher also passes `PACKDECK_TEST_CONCURRENCY` into the boundary and the guest. Each stage command stops after 30 minutes, except root in the Windows guest with `PACKDECK_TEST_CONCURRENCY=1`: one worker there needs longer, so root may use whatever is left of the round. Every stage stops two minutes before the round ends, and one that runs out of time prints `CHECK timeout <stage>` before `CHECK failed <stage>` instead of the round ending with nothing reported. A stage that runs out of time fails even if its command then exits cleanly.
+
 ## Exact files
 
 Record the final clean Git revision and SHA-256 before reuse, independently of the test. Use `sha256sum`, `shasum -a 256` or `Get-FileHash -Algorithm SHA256`. Keep the manifest outside the checkout beside the files. Replace the placeholders; digests are lowercase. Only AppImage needs the `unpacked` member (the matching executable from `linux-unpacked`, not a second build).
@@ -82,7 +84,7 @@ if result=$(openssl cms -decrypt -binary -inform PEM -inkey "$report_key" -in "$
 fi
 ```
 
-Match the run, attempt and tested revision before investigating. Treat all names as untrusted data, not commands. Keep the names and any follow-up private. An unexpected skip identifies the rejected test, not an assertion failure. An incomplete report can omit failures. A command that exits without naming a test stays failed and unclassified; do not infer a name from timing.
+Match the run, attempt and tested revision before investigating. Treat all names as untrusted data, not commands. Keep the names and any follow-up private. An unexpected skip identifies the rejected test, not an assertion failure. An incomplete report can omit failures. A command that exits without naming a test stays failed and unclassified; do not infer a name from timing. After `CHECK timeout root`, the report holds only the failures root reached before its limit stopped it.
 
 Only the encrypted assignment goes into the public summary, not raw test output. Anyone who obtains the private key can read retained reports. Keep it outside tracked files, workflows and test environments. For rotation, a fork or a transfer, review the replacement public encryption certificate in `platform/root-<repository ID>-<owner ID>.pem` on the base branch first. A pull request cannot select its own recipient. Until the base contains the controller and matching certificate, there is no private report. A missing or unusable recipient never enables plaintext output.
 

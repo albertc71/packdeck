@@ -12,17 +12,23 @@ export function roundDeadline(seconds = LEGACY_SECONDS, start = Date.now()) {
   return start + Number(seconds) * 1000 - RESERVE_MS;
 }
 
-// Root with one worker in a Windows guest needs longer than any fixed share of a round, so it may use all that is left.
-export function stageLimit(label, deadline, now = Date.now()) {
-  const left = Math.floor(deadline - now);
-  if (left < 1) return 0;
-  return label === 'root' ? left : Math.min(STAGE_MS, left);
+// Root with one worker in a Windows guest needs longer than any fixed share of a round, so there it may use all that is
+// left. Every other stage, and root anywhere else, keeps 30 minutes, so a hang there fails as soon as it always did.
+export function stageCap(label, platform, concurrency) {
+  return label === 'root' && platform === 'win32' && concurrency === '1' ? Infinity : STAGE_MS;
 }
 
-// A spawnSync timeout of 0 means no limit, so a stage with no time left never starts.
-export function runStage(label, file, args, options, deadline) {
-  const timeout = stageLimit(label, deadline);
-  if (!timeout) return { status: null, signal: null, stdout: '', stderr: '', timedOut: true };
+export function stageLimit(cap, deadline, now = Date.now()) {
+  const left = Math.floor(deadline - now);
+  return left < 1 ? 0 : Math.min(cap, left);
+}
+
+// A spawnSync timeout of 0 means no limit, so a stage with no time left never starts. A child that handles the stop
+// signal can still exit 0, but a stage that ran out of time never passes.
+export function runStage(cap, file, args, options, deadline) {
+  const timeout = stageLimit(cap, deadline);
+  if (!timeout) return { status: null, signal: null, stdout: '', stderr: '', timedOut: true, failed: true };
   const result = spawnSync(file, args, { ...options, timeout });
-  return { ...result, timedOut: result.error?.code === 'ETIMEDOUT' };
+  const timedOut = result.error?.code === 'ETIMEDOUT';
+  return { ...result, timedOut, failed: timedOut || result.status !== 0 };
 }
