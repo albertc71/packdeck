@@ -8,6 +8,7 @@ import errno
 import io
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,9 +57,10 @@ class PfAndParsing(unittest.TestCase):
             'pass out quick on lo0 proto { tcp, udp } from any to any user 550 tag PACKDECK_TRIAL no state',
             'pass in quick on lo0 proto { tcp, udp } from any to any user 550 tagged PACKDECK_TRIAL no state',
             'block return in log (user) quick on lo0 proto { tcp, udp } from any to any tagged PACKDECK_TRIAL',
-            'block return in log (user) quick on lo0 proto { tcp, udp } from any to any user 550',
+            'block return in log (user) quick on lo0 from any to any user 550',
             'block return out log (user) quick on lo0 from any to any user 550',
             'pass quick on lo0 all',
+            'block return in log (user) quick on !lo0 from any to any user 550',
             'block return out log (user) quick on !lo0 from any to any user 550',
             'block return out log (user) quick on !lo0 proto { tcp, udp } from any to any port { 53, 853, 5353 } user { 550, 65 }',
         ]
@@ -71,11 +73,14 @@ class PfAndParsing(unittest.TestCase):
         profile = macos._sandbox_profile(Path('/private/tmp/packdeck-test'))
         self.assertIn('(deny file-read* file-write* (subpath "/Users"))', profile)
         self.assertIn('(deny file-read* file-write* (subpath "/Library/Keychains"))', profile)
+        self.assertIn('(deny file-read-data file-write* (subpath "/private/var/tmp"))', profile)
         self.assertIn('(require-not (subpath "/private/tmp/packdeck-test"))', profile)
 
     def test_parse_pflog_rejects_unparseable_lines_and_missing_targets(self):
         with self.assertRaises(ValueError):
             macos.parse_pflog(['corrupted tcpdump line without rule header'])
+        with self.assertRaises(ValueError):
+            macos.parse_pflog(['rule 0/0(match) [uid 550]: block out on en0: 192.168.64.5.1 > 192.0.2.1.80: Flags [S]'])
         with self.assertRaises(ValueError):
             macos.parse_pflog(['1797444000.1 rule 0/0(match) [uid 550]: block out on en0: Flags [S]'])
 
@@ -221,6 +226,9 @@ class NetworkRule(unittest.TestCase):
                 'trial_external',
                 'ambiguous_mdns',
                 'hidden_non_trial_wire_dns',
+                'udp_replacing_loopback_tcp',
+                'missing_pf_ts',
+                'inbound_non_lo0_trial',
             ),
         ):
             cases += 1
@@ -247,6 +255,14 @@ class NetworkRule(unittest.TestCase):
                 pf_events.append(_pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', 9222, direction='in'))
             elif extra == 'hidden_non_trial_wire_dns':
                 pf_events.append(_pf('block', 'en0', MDNS_UID, 'UDP', '8.8.8.8', 53, qname='evil.invalid'))
+            elif extra == 'udp_replacing_loopback_tcp':
+                pf_events.append(_pf('block', 'lo0', TRIAL_UID, 'UDP', '127.0.0.1', OUTSIDE_PORT))
+            elif extra == 'missing_pf_ts':
+                ev = _pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', OUTSIDE_PORT)
+                ev['ts'] = None
+                pf_events.append(ev)
+            elif extra == 'inbound_non_lo0_trial':
+                pf_events.append(_pf('block', 'en0', TRIAL_UID, 'TCP', '192.168.1.10', 8080, direction='in'))
             pf_events.append(_pf('block', 'en0', OTHER_UID, 'TCP', '198.51.100.10', 443))
 
             mdns_events = []
@@ -303,6 +319,9 @@ class NetworkRule(unittest.TestCase):
                 'trial_external',
                 'ambiguous_mdns',
                 'hidden_non_trial_wire_dns',
+                'udp_replacing_loopback_tcp',
+                'missing_pf_ts',
+                'inbound_non_lo0_trial',
             ))
             expected_unexpected = bad_out2 + bad_dns + bad_extra
             expected_canary = (
@@ -314,7 +333,7 @@ class NetworkRule(unittest.TestCase):
             )
             self.assertEqual(len(unexpected), expected_unexpected)
             self.assertEqual(canary, expected_canary)
-        self.assertEqual(cases, 4212)
+        self.assertEqual(cases, 5184)
 
 
 class LifecycleAndBounds(unittest.TestCase):
@@ -332,7 +351,8 @@ class LifecycleAndBounds(unittest.TestCase):
 
     def test_judge_capture_rejects_dropped_or_incomplete_packets_without_privileged_kill(self):
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp) / 'iso1'
+            work.mkdir()
             iso = self._make_isolation(work)
             pcap = work / 'control/pflog.pcap'
             pcap.write_bytes(b'pcap-header')
@@ -353,7 +373,8 @@ class LifecycleAndBounds(unittest.TestCase):
 
     def test_contained_fails_if_tcpdump_exited_before_drain(self):
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp) / 'iso1'
+            work.mkdir()
             iso = self._make_isolation(work)
             fake_proc = Mock()
             fake_proc.poll.return_value = 0
@@ -365,7 +386,8 @@ class LifecycleAndBounds(unittest.TestCase):
 
     def test_cleanup_teardown_order_and_failure_keeps_pf_and_capture_active(self):
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp) / 'iso1'
+            work.mkdir()
             iso = self._make_isolation(work)
             iso._session_started = True
             iso._pf_rules_loaded = True
@@ -389,6 +411,8 @@ class LifecycleAndBounds(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
                 if args == ['launchctl', 'print', 'user/550']:
                     return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
+                if args[:2] == ['rm', '-rf']:
+                    shutil.rmtree(args[2], ignore_errors=True)
                 return subprocess.CompletedProcess(args, 0, '', '')
 
             with patch('macos._privileged', side_effect=fake_priv), \
@@ -404,7 +428,9 @@ class LifecycleAndBounds(unittest.TestCase):
             self.assertLess(term_idx, pf_idx)
 
             # Failed ps inventory during _cleanup must raise and MUST NOT stop tcpdump or restore PF.
-            iso2 = self._make_isolation(work)
+            work2 = Path(tmp) / 'iso2'
+            work2.mkdir()
+            iso2 = self._make_isolation(work2)
             iso2._session_started = True
             iso2._pf_rules_loaded = True
             iso2._tcpdump = Mock()
@@ -418,7 +444,8 @@ class LifecycleAndBounds(unittest.TestCase):
 
     def test_judge_capture_rejects_lost_or_incomplete_capture_and_missing_dns(self):
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
+            work = Path(tmp) / 'iso1'
+            work.mkdir()
             iso = self._make_isolation(work)
             iso._outside_port = 50123
             iso._process_windows[(4103, 1797444000.0, 550)] = [1797444000.0, 1797444002.0]
@@ -535,6 +562,7 @@ class LifecycleAndBounds(unittest.TestCase):
                     return None if self._polled == 1 else 0
 
                 def communicate(self, timeout=None):
+                    self.stdout.close()
                     return ('', '')
 
                 def wait(self, timeout=None):
@@ -583,6 +611,16 @@ class LifecycleAndBounds(unittest.TestCase):
             shared_dir.mkdir()
             fake_home = work / 'host-home'
             fake_home.mkdir()
+            clipboard = {'text': ''}
+
+            def fake_subproc_run(args, **kw):
+                if args == ['/usr/bin/pbcopy']:
+                    clipboard['text'] = kw.get('input', '')
+                    return subprocess.CompletedProcess(args, 0, '', '')
+                if args == ['/usr/bin/pbpaste']:
+                    return subprocess.CompletedProcess(args, 0, clipboard['text'], '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
             with patch('macos._privileged', side_effect=fake_priv), \
                  patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
                  patch('macos.Path.home', return_value=fake_home), \
@@ -592,7 +630,7 @@ class LifecycleAndBounds(unittest.TestCase):
                  patch.object(iso, '_stop_tcpdump', side_effect=fake_stop_tcpdump) as mock_stop, \
                  patch.object(iso, '_list_processes', return_value=[]), \
                  patch.object(iso, '_non_baseline_trial_pids', return_value=[]), \
-                 patch('macos.subprocess.run', return_value=subprocess.CompletedProcess(['pbcopy'], 0, '', '')), \
+                 patch('macos.subprocess.run', side_effect=fake_subproc_run), \
                  patch('macos.subprocess.Popen', side_effect=fake_popen), \
                  patch('macos.socket.create_connection', side_effect=OSError(errno.ECONNREFUSED, 'refused')), \
                  patch('macos._privileged_bounded', side_effect=[probe_pf, (probe_mdns, '')]):
@@ -658,9 +696,13 @@ class LifecycleAndBounds(unittest.TestCase):
 
     def test_every_shutdown_failure_order_keeps_isolation_active(self):
         for strict in (False, True):
-            for print_status, bootout_ok, ps_ok, kill_resists in product(('absent', 'error', 'active'), (False, True), (False, True), (False, True)):
-                with self.subTest(strict=strict, print_status=print_status, bootout_ok=bootout_ok, ps_ok=ps_ok, kill_resists=kill_resists), \
-                     tempfile.TemporaryDirectory() as tmp:
+            for pf_restore_ok, print_status, bootout_ok, ps_ok, kill_resists in product(
+                (False, True), ('absent', 'error', 'active'), (False, True), (False, True), (False, True)
+            ):
+                with self.subTest(
+                    strict=strict, pf_restore_ok=pf_restore_ok, print_status=print_status,
+                    bootout_ok=bootout_ok, ps_ok=ps_ok, kill_resists=kill_resists,
+                ), tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
                     iso = self._make_isolation(work)
                     iso._session_started = True
@@ -668,6 +710,8 @@ class LifecycleAndBounds(unittest.TestCase):
                     iso._group_created = True
                     iso._pf_rules_loaded = True
                     iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+                    iso._pre_pf_nat = ''
+                    iso._pre_pf_anchors = 'com.apple\n'
                     lock_path = work / 'lock'
                     iso._lock_file = lock_path.open('w')
                     fake_td = Mock()
@@ -691,7 +735,14 @@ class LifecycleAndBounds(unittest.TestCase):
                                 return subprocess.CompletedProcess(args, 0, 'session active', '')
                             return subprocess.CompletedProcess(args, 1, '', 'unexpected inspection error')
                         if args == ['pfctl', '-sr']:
-                            return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                            out = 'anchor "com.apple/*"\n' if pf_restore_ok else 'block return out quick on !lo0 all\n'
+                            return subprocess.CompletedProcess(args, 0, out, '')
+                        if args == ['pfctl', '-sn']:
+                            return subprocess.CompletedProcess(args, 0, '', '')
+                        if args == ['pfctl', '-s', 'Anchors']:
+                            return subprocess.CompletedProcess(args, 0, 'com.apple\n', '')
+                        if args[:2] == ['rm', '-rf']:
+                            shutil.rmtree(args[2], ignore_errors=True)
                         return subprocess.CompletedProcess(args, 0, '', '')
 
                     def fake_ps():
@@ -699,7 +750,8 @@ class LifecycleAndBounds(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, ['ps'])
                         return [(9005, 550, 100.0)] if kill_resists else []
 
-                    all_ok = bootout_ok and print_status == 'absent' and ps_ok and not kill_resists
+                    session_and_workers_ok = bootout_ok and print_status == 'absent' and ps_ok and not kill_resists
+                    all_ok = session_and_workers_ok and pf_restore_ok
                     with patch('macos._privileged', side_effect=fake_priv), \
                          patch.object(iso, '_list_processes', side_effect=fake_ps), \
                          patch('macos.time.monotonic', side_effect=count(0.0, 5.0)), \
@@ -710,13 +762,13 @@ class LifecycleAndBounds(unittest.TestCase):
                                 if all_ok:
                                     iso._teardown_workers_and_capture(strict=True)
                                 else:
-                                    with self.assertRaises((macos.WorkerRemained, subprocess.CalledProcessError)):
+                                    with self.assertRaises((macos.WorkerRemained, macos.TraceError, subprocess.CalledProcessError)):
                                         iso._teardown_workers_and_capture(strict=True)
                             else:
                                 if all_ok:
                                     iso._cleanup()
                                 else:
-                                    with self.assertRaises((macos.WorkerRemained, subprocess.CalledProcessError)):
+                                    with self.assertRaises((macos.WorkerRemained, macos.TraceError, subprocess.CalledProcessError)):
                                         iso._cleanup()
                         finally:
                             if iso._lock_file is not None:
@@ -726,10 +778,58 @@ class LifecycleAndBounds(unittest.TestCase):
                     if all_ok:
                         self.assertIn(('kill', '-TERM', '88888'), priv_calls)
                         self.assertIn(('pfctl', '-f', '/etc/pf.conf'), priv_calls)
-                    else:
+                    elif not session_and_workers_ok:
                         self.assertFalse(any(c[0] == 'pfctl' for c in priv_calls))
                         self.assertFalse(any(c[:2] == ('kill', '-TERM') for c in priv_calls))
                         self.assertFalse(any(c[0] == 'dscl' for c in priv_calls))
+                    else:
+                        # Session & workers stopped cleanly, but PF restore failed -> dscl user/group must NOT delete.
+                        self.assertIn(('pfctl', '-f', '/etc/pf.conf'), priv_calls)
+                        self.assertFalse(any(c[0] == 'dscl' for c in priv_calls))
+
+    def test_refuses_active_custom_pf_state_and_bounds_teardown_log_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for sub in ('control', 'trial/home', 'trial/tmp'):
+                (work / sub).mkdir(parents=True, exist_ok=True)
+            iso = self._make_isolation(work)
+            iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+            iso._pre_pf_nat = 'nat on en0 from 10.0.0.0/8 -> (en0)\n'
+            iso._pre_pf_anchors = 'com.apple\n'
+            with self.assertRaisesRegex(macos.Unsupported, 'PF NAT/rdr'):
+                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+
+            iso._pre_pf_nat = ''
+            iso._pre_pf_anchors = 'com.apple\ncustom_anchor\n'
+            with self.assertRaisesRegex(macos.Unsupported, 'custom PF anchors'):
+                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+
+            iso._pre_pf_anchors = 'com.apple\n'
+            iso._pre_pf_rules = 'block drop quick on en0 from any to any\n'
+            with self.assertRaisesRegex(macos.Unsupported, 'custom PF filter rules'):
+                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+
+            # Verify contained() captures log show --end AFTER _teardown_workers_and_capture() finishes.
+            events = []
+            td = Mock()
+            td.poll.return_value = None
+            iso._tcpdump = td
+            iso._start_time = '2026-12-16 18:00:00'
+
+            def fake_teardown(*, strict):
+                events.append('teardown_done')
+                return (0, '0 packets captured\n0 packets received by filter\n0 packets dropped by kernel\n')
+
+            def fake_judge(pcap, rc, err, start, end, **kw):
+                events.append(('judge_end', end))
+
+            with patch.object(iso, '_sample_processes'), \
+                 patch.object(iso, '_non_baseline_trial_pids', return_value=[]), \
+                 patch.object(iso, '_teardown_workers_and_capture', side_effect=fake_teardown), \
+                 patch.object(iso, '_judge_capture', side_effect=fake_judge):
+                iso.contained()
+            self.assertEqual(events[0], 'teardown_done')
+            self.assertEqual(events[1][0], 'judge_end')
 
     def test_preflight_cleans_probes_on_early_and_inconclusive_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
