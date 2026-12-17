@@ -6,6 +6,8 @@ on:
     - cron: '37 3 * * *'
 permissions:
   contents: read
+env:
+  MACOS_BOOTSTRAP: cba33e7be8593057479e824cebbac8693f927b66
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
@@ -110,12 +112,11 @@ jobs:
           # Never import a proposed controller. For an introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           bootstrap=0eb584b2cecc4dff7f40078ef31d87714cdd31df
-          macos_bootstrap=b9e8172e53baf8fcfa27ee8bac6d06d0f0cf935e
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$bootstrap"
             revision=HEAD
           elif ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
+            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
             revision=HEAD
           fi
           for file in hosted check prepare linux macos output candidate; do
@@ -163,9 +164,8 @@ jobs:
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
           revision=$BASE_REVISION
-          macos_bootstrap=b9e8172e53baf8fcfa27ee8bac6d06d0f0cf935e
           if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
+            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
             revision=HEAD
           fi
           for file in hosted check prepare linux macos output candidate; do
@@ -206,9 +206,8 @@ jobs:
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
           revision=$BASE_REVISION
-          macos_bootstrap=b9e8172e53baf8fcfa27ee8bac6d06d0f0cf935e
           if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
+            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
             revision=HEAD
           fi
           for file in hosted check prepare linux macos output candidate; do

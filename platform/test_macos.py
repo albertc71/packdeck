@@ -1,10 +1,14 @@
 """Run with Python 3.11 or later on any computer. These tests exercise macOS pf/Seatbelt rules, pflog/mDNS
 parsing, bounded process-lifetime trace judgement, capture/teardown error paths and disposable host checks without
 requiring macOS hardware."""
+import contextlib
 from datetime import datetime, timezone
 from itertools import product
+import errno
+import io
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -403,6 +407,229 @@ class LifecycleAndBounds(unittest.TestCase):
                     iso2._cleanup()
             self.assertFalse(any(call[0] == 'pfctl' for call in events2))
             self.assertFalse(any(call[:2] == ('kill', '-TERM') for call in events2))
+
+    def test_judge_capture_rejects_lost_or_incomplete_capture_and_missing_dns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            iso = self._make_isolation(work)
+            iso._outside_port = 50123
+            iso._process_windows[(4103, 1797444000.0, 550)] = [1797444000.0, 1797444002.0]
+            pcap = work / 'control/pflog.pcap'
+            pcap.write_bytes(b'pcap-header')
+            valid_pf = '\n'.join([SAMPLE_PFLOG[0], SAMPLE_PFLOG[3], SAMPLE_PFLOG[4]]) + '\n'
+            valid_summary = '3 packets captured\n3 packets received by filter\n0 packets dropped by kernel\n'
+
+            with self.assertRaisesRegex(macos.TraceError, 'exited with status 1'):
+                iso._judge_capture(
+                    pcap, 1, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                    canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                )
+            with self.assertRaisesRegex(macos.TraceError, 'Missing tcpdump summary counters'):
+                iso._judge_capture(
+                    pcap, 0, 'capture truncated', '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                    canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                )
+            with self.assertRaisesRegex(macos.TraceError, 'capture count 2 != filter count 3'):
+                iso._judge_capture(
+                    pcap, 0, '2 packets captured\n3 packets received by filter\n0 packets dropped by kernel\n',
+                    '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                    canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                )
+            with patch.object(macos, 'MAX_TRACE_OUTPUT', 4):
+                with self.assertRaisesRegex(macos.TraceError, 'exceeded capture limit'):
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, 'Timestamp\n']):
+                with self.assertRaises(macos.MissingCanary):
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+            pcap.unlink()
+            with self.assertRaisesRegex(macos.TraceError, 'Missing pflog0 capture file'):
+                iso._judge_capture(
+                    pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                    canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                )
+
+    def test_two_phase_preflight_to_contained_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for sub in ('control', 'node/bin', 'trial/home', 'trial/tmp', 'trial/repo'):
+                (work / sub).mkdir(parents=True, exist_ok=True)
+            iso = self._make_isolation(work)
+            iso._mdns_uid = 65
+            iso._pf_conf_backup = BASE_PF_CONF
+            iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+            iso._baseline_session = {(101, 1797443000.0, '/System/Library/xpc')}
+
+            preflight_pf = '\n'.join([
+                SAMPLE_PFLOG[0],  # uid 550 out lo0 port 50123 (outside1)
+                SAMPLE_PFLOG[1],  # controller out -> in lo0 port 50124 (outside2)
+                SAMPLE_PFLOG[2],  # host-to-trial in lo0 port 50125 (inner probe)
+                '1797444000.200000 rule 7/0(match) [uid 550, pid 4101]: block out on en0: 192.168.64.5.51235 > 198.51.100.1.80: Flags [S], seq 1, win 65535, length 0',
+                '1797444000.300000 rule 8/0(match) [uid 65, pid 210]: block out on en0: 192.168.64.5.51236 > 8.8.8.8.53: 12345+ A? preflight.invalid. (35)',
+            ]) + '\n'
+            preflight_mdns = '\n'.join([
+                SAMPLE_MDNS[0],
+                '2026-12-16 18:00:00.100000+0000 mDNSResponder: [com.apple.mDNSResponder:Default] [R1] getaddrinfo start -- hostname: preflight.invalid, client pid: 4101 (node)',
+            ]) + '\n'
+            # Workload capture omits outside2 (port 50124) completely, matching guards/cli behavior.
+            workload_pf = '\n'.join([
+                SAMPLE_PFLOG[0],
+                SAMPLE_PFLOG[3],
+                SAMPLE_PFLOG[4],
+            ]) + '\n'
+            workload_mdns = '\n'.join([
+                SAMPLE_MDNS[0],
+                SAMPLE_MDNS[1],
+            ]) + '\n'
+
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b'READY 50125\n')
+            os.close(w_fd)
+            preflight_stdout = os.fdopen(r_fd, 'r')
+            popen_cmds = []
+
+            class FakeProc:
+                def __init__(self, is_preflight):
+                    self.pid = 4101 if is_preflight else 4103
+                    self.returncode = 0
+                    self.stdout = preflight_stdout if is_preflight else None
+                    self.stdin = io.StringIO()
+                    self._polled = 0
+
+                def poll(self):
+                    self._polled += 1
+                    return None if self._polled == 1 else 0
+
+                def communicate(self, timeout=None):
+                    return ('', '')
+
+            def fake_start_capture(pcap_path, _err_path):
+                pcap_path.write_bytes(b'pcap-hdr-24-bytes-min!!')
+                td = Mock()
+                td.poll.return_value = None
+                td.returncode = 0
+                iso._tcpdump = td
+
+            def fake_stop_tcpdump():
+                is_preflight = iso._outside_port_2 is not None and not (work / 'control/pflog.pcap').exists()
+                iso._tcpdump = None
+                count = 5 if is_preflight else 3
+                return (0, f'{count} packets captured\n{count} packets received by filter\n0 packets dropped by kernel\n')
+
+            def fake_popen(cmd, **kw):
+                popen_cmds.append(cmd)
+                is_pre = '-e' in cmd and macos.PREFLIGHT_SCRIPT in cmd
+                if not is_pre:
+                    iso._process_windows[(4103, 1797444000.0, 550)] = [1797444000.0, 1797444002.0]
+                    os.write(kw['stdout'].fileno(), b'CHECK guards\nCHECK complete\n')
+                else:
+                    iso._process_windows[(4101, 1797444000.0, 550)] = [1797444000.0, 1797444002.0]
+                return FakeProc(is_pre)
+
+            def fake_subproc_run(args, **kw):
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            pf_state = {'enabled': False, 'pflog_exists': False}
+
+            def fake_priv(args, **kw):
+                if args == ['pfctl', '-e']:
+                    pf_state['enabled'] = True
+                elif args == ['pfctl', '-d']:
+                    pf_state['enabled'] = False
+                elif args == ['pfctl', '-s', 'info']:
+                    status = 'Enabled' if pf_state['enabled'] else 'Disabled'
+                    return subprocess.CompletedProcess(args, 0, f'Status: {status}\n', '')
+                elif args == ['pfctl', '-sr']:
+                    return subprocess.CompletedProcess(args, 0, iso._pre_pf_rules or '', '')
+                elif args == ['ifconfig', 'pflog0', 'create']:
+                    pf_state['pflog_exists'] = True
+                elif args == ['ifconfig', 'pflog0', 'destroy']:
+                    pf_state['pflog_exists'] = False
+                elif args == ['ifconfig', 'pflog0']:
+                    rc = 0 if pf_state['pflog_exists'] else 1
+                    return subprocess.CompletedProcess(args, rc, 'pflog0: flags=0<> mtu 33152\n' if rc == 0 else '', '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            with patch('macos._privileged', side_effect=fake_priv), \
+                 patch.object(os, 'getuid', return_value=501), \
+                 patch.object(os, 'getgid', return_value=20), \
+                 patch.object(iso, '_start_capture', side_effect=fake_start_capture), \
+                 patch.object(iso, '_stop_tcpdump', side_effect=fake_stop_tcpdump), \
+                 patch.object(iso, '_list_processes', return_value=[]), \
+                 patch.object(iso, '_non_baseline_trial_pids', return_value=[]), \
+                 patch('macos.subprocess.run', side_effect=fake_subproc_run), \
+                 patch('macos.subprocess.Popen', side_effect=fake_popen), \
+                 patch('macos.socket.create_connection', side_effect=OSError(errno.ECONNREFUSED, 'refused')), \
+                 patch('macos._privileged_bounded', side_effect=[preflight_pf, preflight_mdns, workload_pf, workload_mdns]):
+                with patch('sys.stdout', new=io.StringIO()) as captured_out:
+                    result = iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn('CHECK preflight', captured_out.getvalue())
+                # Workload environment must not expose PACKDECK_OUTSIDE_PORT_2 and preflight windows must be cleared.
+                self.assertEqual(len(popen_cmds), 2)
+                self.assertFalse(any(arg.startswith('PACKDECK_OUTSIDE_PORT_2=') for arg in popen_cmds[1]))
+                iso.contained()
+
+            # A rogue phase-2 probe touching outside2 must still be rejected as an unexpected attempt.
+            rogue_pf = workload_pf + SAMPLE_PFLOG[1] + '\n'
+            with patch('macos._privileged_bounded', side_effect=[rogue_pf, workload_mdns]):
+                with self.assertRaisesRegex(macos.UnexpectedAttempt, '1 unexpected network attempts'):
+                    iso._judge_capture(
+                        work / 'control/pflog.pcap', 0,
+                        '4 packets captured\n4 packets received by filter\n0 packets dropped by kernel\n',
+                        '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+
+    def test_context_exit_runs_session_shutdown_after_round_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'control').mkdir()
+            iso = self._make_isolation(work)
+            iso._session_started = True
+            iso._user_created = True
+            iso._group_created = True
+            iso._pf_rules_loaded = True
+            iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+            lock_path = work / 'lock'
+            iso._lock_file = lock_path.open('w')
+            iso._stack = contextlib.ExitStack()
+            iso._stack.callback(iso._cleanup)
+            fake_td = Mock()
+            fake_td.poll.return_value = None
+            fake_td.returncode = 0
+            fake_td.pid = 77777
+            iso._tcpdump = fake_td
+
+            priv_calls = []
+
+            def fake_priv(args, **kw):
+                priv_calls.append(tuple(args))
+                if args == ['pfctl', '-sr']:
+                    return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            with patch('macos._privileged', side_effect=fake_priv), \
+                 patch.object(macos.Isolation, '__enter__', return_value=iso), \
+                 patch.object(iso, '_list_processes', side_effect=[[(9002, 550, 100.0)], []]), \
+                 patch('macos.fcntl.flock') as mock_flock:
+                with self.assertRaisesRegex(macos.Unsupported, 'preflight rejected'):
+                    with iso:
+                        raise macos.Unsupported('preflight rejected')
+
+            self.assertIn(('launchctl', 'bootout', 'user/550'), priv_calls)
+            self.assertIn(('kill', '-KILL', '9002'), priv_calls)
+            self.assertIn(('kill', '-TERM', '77777'), priv_calls)
+            self.assertIn(('pfctl', '-f', '/etc/pf.conf'), priv_calls)
+            self.assertIn(('dscl', '.', '-delete', '/Users/pd_trial_test_550'), priv_calls)
+            self.assertIn(('dscl', '.', '-delete', '/Groups/pd_trial_test_550'), priv_calls)
+            mock_flock.assert_called_once()
+            self.assertTrue(iso._lock_file is None)
 
 
 if __name__ == '__main__':

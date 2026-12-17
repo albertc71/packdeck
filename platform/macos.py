@@ -800,7 +800,7 @@ class Isolation:
         ]
 
     def _judge_capture(self, pcap_path, td_rc, td_err, start_time, end_time, *,
-                       canary_address, canary_name, trial_probe_ports=(), attempts=None):
+                       canary_address, canary_name, outside_port_2=None, trial_probe_ports=(), attempts=None):
         if td_rc not in (0, -15):
             raise TraceError(f'tcpdump exited with status {td_rc}')
         captured = re.search(r'(\d+)\s+packets captured', td_err)
@@ -835,7 +835,7 @@ class Isolation:
             self._outside_port,
             trial_windows,
             non_trial_windows,
-            outside_port_2=self._outside_port_2,
+            outside_port_2=outside_port_2,
             trial_probe_ports=trial_probe_ports,
             canary_address=canary_address,
             canary_name=canary_name,
@@ -954,6 +954,7 @@ class Isolation:
                 preflight_pcap, td_rc, td_err, preflight_start, preflight_end,
                 canary_address=PREFLIGHT_ADDRESS,
                 canary_name=PREFLIGHT_NAME,
+                outside_port_2=self._outside_port_2,
                 trial_probe_ports=trial_probe_ports,
             )
         finally:
@@ -1006,7 +1007,6 @@ class Isolation:
             'USER': self.user,
             'LOGNAME': self.user,
             'XDG_CACHE_HOME': str(trial / 'cache'),
-            'PACKDECK_OUTSIDE_PORT_2': str(self._outside_port_2),
             'PACKDECK_SESSION_BASELINE_PIDS': ','.join(str(p) for p, _, _ in sorted(self._baseline_session)),
         }
         concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
