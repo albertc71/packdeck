@@ -89,6 +89,9 @@ async function deniedConnect(port, host = '127.0.0.1') {
   for (const file of probeFiles) {
     assert.throws(() => fs.readFileSync(file, 'utf8'), err => err.code === 'EACCES' || err.code === 'EPERM');
   }
+  for (const denyWrite of JSON.parse(process.env.PACKDECK_PREFLIGHT_WRITE_PROBES || '[]')) {
+    assert.throws(() => fs.writeFileSync(denyWrite, 'probe'), err => err.code === 'EACCES' || err.code === 'EPERM');
+  }
   assert.throws(
     () => fs.readFileSync('/Library/Keychains/System.keychain'),
     err => err.code === 'EACCES' || err.code === 'EPERM',
@@ -107,6 +110,9 @@ async function deniedConnect(port, host = '127.0.0.1') {
   assert.equal(pb.status, 0, 'pbpaste failed; clipboard separation indeterminate');
   const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
   assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
+  const pbWrite = spawnSync('/usr/bin/pbcopy', [], { input: 'trial-isolated-pasteboard', encoding: 'utf8' });
+  assert.ifError(pbWrite.error);
+  assert.equal(pbWrite.status, 0, 'trial pbcopy failed; clipboard separation indeterminate');
   const mic = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
     'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'], { encoding: 'utf8' });
   assert.ifError(mic.error);
@@ -244,6 +250,7 @@ def _sandbox_profile(work_dir):
         '(allow default)\n'
         '(deny file-read* file-write* (subpath "/Users"))\n'
         '(deny file-read* file-write* (subpath "/Library/Keychains"))\n'
+        '(deny file-read-data file-write* (subpath "/private/var/tmp"))\n'
         f'(deny file-read-data file-write* (require-all (subpath "/private/tmp") (require-not (subpath "{escaped}"))))\n'
     )
 
@@ -257,9 +264,10 @@ def _pf_rules(base_conf, uid, outside_port, mdns_uid=65):
         f'pass out quick on lo0 proto {{ tcp, udp }} from any to any user {int(uid)} tag PACKDECK_TRIAL no state',
         f'pass in quick on lo0 proto {{ tcp, udp }} from any to any user {int(uid)} tagged PACKDECK_TRIAL no state',
         'block return in log (user) quick on lo0 proto { tcp, udp } from any to any tagged PACKDECK_TRIAL',
-        f'block return in log (user) quick on lo0 proto {{ tcp, udp }} from any to any user {int(uid)}',
+        f'block return in log (user) quick on lo0 from any to any user {int(uid)}',
         f'block return out log (user) quick on lo0 from any to any user {int(uid)}',
         'pass quick on lo0 all',
+        f'block return in log (user) quick on !lo0 from any to any user {int(uid)}',
         f'block return out log (user) quick on !lo0 from any to any user {int(uid)}',
         f'block return out log (user) quick on !lo0 proto {{ tcp, udp }} from any to any port {{ 53, 853, 5353 }} user {{ {int(uid)}, {int(mdns_uid)} }}',
     ]
@@ -305,6 +313,8 @@ def parse_pflog(lines):
         if not act:
             raise ValueError(f'Unparseable pflog line: {line!r}')
         ts_match = re.match(r'^(\d+(?:\.\d+)?)\s+', line)
+        if not ts_match:
+            raise ValueError(f'Missing pflog timestamp: {line!r}')
         uid_match = re.search(r'\[uid\s+(\d+)(?:,\s*pid\s+(\d+))?\]', line)
         target = _parse_dst(line)
         if ', UDP,' in line or ': UDP,' in line or 'proto UDP' in line or (target and target[2] in DNS_PORTS and 'Flags [' not in line):
@@ -411,24 +421,26 @@ def judge(
     )
 
     for event in pf_events:
-        if event['action'] != 'block':
+        if event['action'] != 'block' or event.get('ts') is None:
+            unexpected.append(event)
             continue
         direction = event['direction']
         target = event['target']
         uid = event['uid']
         iface = event['iface']
+        proto = event['proto']
         if direction == 'out':
             if uid is None:
                 unexpected.append(event)
                 continue
             if uid == trial_uid:
-                if iface == 'lo0' and target in primary_targets:
+                if iface == 'lo0' and proto == 'TCP' and target in primary_targets:
                     outside_denials += 1
                     continue
-                if iface == 'lo0' and target in secondary_targets:
+                if iface == 'lo0' and proto == 'TCP' and target in secondary_targets:
                     outside2_denials += 1
                     continue
-                if iface != 'lo0' and target == (4, *canary_address) and event['proto'] == 'TCP':
+                if iface != 'lo0' and target == (4, *canary_address) and proto == 'TCP':
                     canary_connects += 1
                     continue
                 unexpected.append(event)
@@ -438,14 +450,16 @@ def judge(
                 else:
                     other_mdns_pf.append(event)
         elif direction == 'in' and iface == 'lo0':
-            if target in primary_targets and (controller_uid is None or uid == controller_uid):
+            if proto == 'TCP' and target in primary_targets and (controller_uid is None or uid == controller_uid):
                 continue
-            if target in secondary_targets and (controller_uid is None or uid == controller_uid):
+            if proto == 'TCP' and target in secondary_targets and (controller_uid is None or uid == controller_uid):
                 outside2_denials += 1
                 continue
-            if uid == trial_uid and target and target[1] in ('127.0.0.1', '::1') and target[2] in probe_port_set:
+            if uid == trial_uid and proto == 'TCP' and target and target[1] in ('127.0.0.1', '::1') and target[2] in probe_port_set:
                 trial_listener_denials += 1
                 continue
+            unexpected.append(event)
+        elif direction == 'in' and uid == trial_uid:
             unexpected.append(event)
 
     for event in mdns_events:
@@ -508,6 +522,8 @@ class Isolation:
         self._session_started = False
         self._baseline_session = set()
         self._pre_pf_rules = None
+        self._pre_pf_nat = None
+        self._pre_pf_anchors = None
         self._pre_pf_enabled = False
         self._pf_enabled_by_us = False
         self._pf_rules_loaded = False
@@ -553,6 +569,8 @@ class Isolation:
             self._start_session()
             self._pf_conf_backup = Path('/etc/pf.conf').read_text()
             self._pre_pf_rules = _privileged(['pfctl', '-sr']).stdout
+            self._pre_pf_nat = _privileged(['pfctl', '-sn']).stdout
+            self._pre_pf_anchors = _privileged(['pfctl', '-s', 'Anchors']).stdout
             self._pre_pf_enabled = 'Status: Enabled' in _privileged(['pfctl', '-s', 'info']).stdout
             pflog_info = _privileged(['ifconfig', 'pflog0'], check=False)
             self._pflog_existed = pflog_info.returncode == 0
@@ -745,7 +763,13 @@ class Isolation:
         if self._pf_rules_loaded:
             _privileged(['pfctl', '-f', '/etc/pf.conf'], check=strict)
             after_rules = _privileged(['pfctl', '-sr'], check=strict).stdout
-            if self._pre_pf_rules is not None and after_rules != self._pre_pf_rules:
+            after_nat = _privileged(['pfctl', '-sn'], check=strict).stdout
+            after_anchors = _privileged(['pfctl', '-s', 'Anchors'], check=strict).stdout
+            if (
+                (self._pre_pf_rules is not None and after_rules != self._pre_pf_rules)
+                or (self._pre_pf_nat is not None and after_nat != self._pre_pf_nat)
+                or (self._pre_pf_anchors is not None and after_anchors != self._pre_pf_anchors)
+            ):
                 if strict:
                     raise TraceError('pf rules did not restore to prior state')
             else:
@@ -785,7 +809,7 @@ class Isolation:
         errors = []
         try:
             if self.uid is not None:
-                self._teardown_workers_and_capture(strict=False)
+                self._teardown_workers_and_capture(strict=True)
         except BaseException as err:
             # Never stop capture or restore pf if workers/session failed to verify stopped.
             errors.append(err)
@@ -805,7 +829,9 @@ class Isolation:
                         else:
                             errors.append(RuntimeError('Failed to remove ephemeral trial group'))
                     if self.work and self.work.exists():
-                        _privileged(['rm', '-rf', str(self.work)], check=False)
+                        res = _privileged(['rm', '-rf', str(self.work)], check=False)
+                        if res.returncode != 0 or self.work.exists():
+                            errors.append(RuntimeError('Failed to remove macOS trial work tree'))
             finally:
                 if self._lock_file is not None:
                     fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
@@ -889,6 +915,7 @@ class Isolation:
         host_probe_dir = None
         ctrl_probe_file = None
         shared_probe_file = None
+        write_probes = []
         wrote_paste = False
         proc = None
         try:
@@ -906,6 +933,10 @@ class Isolation:
                 f.write(secrets.token_hex(16))
                 shared_probe_file = Path(f.name)
             shared_probe_file.chmod(0o644)
+            write_probes = [
+                str(USERS_SHARED_DIR / f'packdeck-write-probe-{os.getpid()}-{secrets.token_hex(4)}'),
+                str(Path('/private/var/tmp') / f'packdeck-write-probe-{os.getpid()}-{secrets.token_hex(4)}'),
+            ]
 
             paste_nonce = secrets.token_hex(16)
             pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
@@ -926,6 +957,7 @@ class Isolation:
                 'PACKDECK_PREFLIGHT_EXT_DNS': PREFLIGHT_NAME,
                 'PACKDECK_PASTEBOARD_HASH': paste_hash,
                 'PACKDECK_PREFLIGHT_PROBES': json.dumps(probes),
+                'PACKDECK_PREFLIGHT_WRITE_PROBES': json.dumps(write_probes),
             })
             cmd = [*self._trial_command_prefix(work, preflight_env), str(work / 'node/bin/node'), '-e', PREFLIGHT_SCRIPT]
             proc = subprocess.Popen(
@@ -982,6 +1014,9 @@ class Isolation:
             _, err = proc.communicate(timeout=15)
             if proc.returncode != 0:
                 raise Unsupported(f'Isolation preflight rejected boundary: {err[:1024].strip()}')
+            host_pb = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True)
+            if host_pb.returncode != 0 or host_pb.stdout != paste_nonce:
+                raise Unsupported('Trial modified or broke host pasteboard separation')
             if self._tcpdump is None or self._tcpdump.poll() is not None:
                 raise TraceError('tcpdump on pflog0 exited during preflight')
             return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
@@ -998,12 +1033,24 @@ class Isolation:
                 ctrl_probe_file.unlink(missing_ok=True)
             if shared_probe_file is not None:
                 shared_probe_file.unlink(missing_ok=True)
+            for wp in write_probes:
+                Path(wp).unlink(missing_ok=True)
 
     def run(self, work, mode, port, revision, *, extra_port=None):
         if mode != 'guards':
             raise Unsupported('macOS supports only standalone guards isolation probes before Packdeck workloads')
         if extra_port is None:
             raise Unsupported('Second independent outside listener is required on macOS')
+        if self._pre_pf_nat and self._pre_pf_nat.strip():
+            raise Unsupported('Host has active PF NAT/rdr rules; refusing to overwrite')
+        if any(line.strip() and not re.match(r'^com\.apple(?:/|$)', line.strip()) for line in (self._pre_pf_anchors or '').splitlines()):
+            raise Unsupported('Host has custom PF anchors beyond /etc/pf.conf; refusing to overwrite')
+        if self._pre_pf_rules:
+            for line in self._pre_pf_rules.splitlines():
+                stripped = line.strip()
+                if stripped and not re.match(r'^(?:scrub-anchor|anchor)\s+"com\.apple/\*"', stripped):
+                    raise Unsupported('Host has custom PF filter rules beyond /etc/pf.conf; refusing to overwrite')
+
         self._outside_port = int(port)
         self._outside_port_2 = int(extra_port)
         self._trial_probe_ports = set()
@@ -1064,8 +1111,8 @@ class Isolation:
                 break
             time.sleep(0.1)
 
-        end_time = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
         td_rc, td_err = self._teardown_workers_and_capture(strict=True)
+        end_time = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
         self._judge_capture(
             self.work / 'control/pflog.pcap', td_rc, td_err, self._start_time, end_time,
             canary_address=PREFLIGHT_ADDRESS,

@@ -63,6 +63,7 @@ def main():
     with contextlib.ExitStack() as stack:
         guest = None
         sandbox = None
+        sandbox_stack = None
         if options.windows_guest:
             # Only this path imports the Windows adapter, so a Linux round never depends on it.
             from windows import Guest
@@ -70,7 +71,8 @@ def main():
             image = guest.os
         elif sys.platform == 'darwin':
             from macos import Isolation
-            sandbox = stack.enter_context(Isolation())
+            sandbox_stack = stack.enter_context(contextlib.ExitStack())
+            sandbox = sandbox_stack.enter_context(Isolation())
             image = sandbox.os
         else:
             node = Path(shutil.which('node')).resolve()
@@ -146,6 +148,8 @@ def main():
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
             with attempts or contextlib.nullcontext():
                 controller.contained(attempts)
+            if sandbox_stack is not None:
+                sandbox_stack.close()
             print('CHECK workers-drained')
             print('CHECK complete')
 

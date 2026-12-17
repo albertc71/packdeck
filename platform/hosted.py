@@ -113,6 +113,8 @@ def main(out):
     if not all(re.fullmatch('[a-f0-9]{40}', x) for x in (head, tree)) or not re.fullmatch('[0-9.]+', image):
         raise ValueError('Missing revision or image')
     print(f'{target()} image {image} | head {head} | tested {tree}', file=out)
+    if sys.platform == 'darwin':
+        print('Mode: standalone macOS isolation probe (Packdeck CLI and GUI modes remain blocked, not passed).', file=out)
     print('Hands-on and download trust: not tested.', file=out)
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != tree:
         raise ValueError('Checkout mismatch')
