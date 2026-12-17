@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -41,34 +40,9 @@ export function decoys(home) {
   };
 }
 
-// Wait for every other process under this namespace or trial account to exit before checking decoys.
+// The PID namespace contains only Bubblewrap's reaper, the checker and its descendants.
 export async function requireDrained() {
   const { setTimeout: delay } = await import('node:timers/promises');
-  if (process.platform === 'darwin') {
-    const uid = process.getuid();
-    const baseline = new Set(
-      (process.env.PACKDECK_SESSION_BASELINE_PIDS || '')
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean)
-        .map(Number)
-        .filter(Number.isSafeInteger),
-    );
-    for (let attempt = 0; attempt <= 100; attempt++) {
-      const output = execFileSync('/bin/sh', ['-c', 'echo $$ && exec ps -axo pid=,uid='], { encoding: 'utf8' });
-      const lines = output.trim().split(/\r?\n/);
-      const selfPs = Number(lines[0]);
-      const remaining = lines.slice(1).filter(line => {
-        const parts = line.trim().split(/\s+/);
-        if (parts.length !== 2) return false;
-        const pid = Number(parts[0]);
-        return Number(parts[1]) === uid && pid !== process.pid && pid !== selfPs && !baseline.has(pid);
-      });
-      if (!remaining.length) return;
-      await delay(100);
-    }
-    throw Error('worker remained after exit');
-  }
   for (let attempt = 0; attempt <= 100; attempt++) {
     const remaining = fs.readdirSync('/proc').filter(name => {
       if (!/^\d+$/.test(name) || Number(name) === process.pid || name === '1') return false;

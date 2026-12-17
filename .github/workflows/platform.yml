@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  MACOS_BOOTSTRAP: dd3b03701997c491c50834e73f7657ec8d30a36b
+  MACOS_BOOTSTRAP: 240f52b745d0fe7453ac4dab048a2bbf9ae5dddc
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      macos_matrix: ${{ steps.matrix.outputs.macos_matrix }}
       changed: ${{ steps.matrix.outputs.changed }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -43,21 +42,16 @@ jobs:
                   raise SystemExit('Could not determine packaging changes')
               broad = result.returncode == 1
           rows = [dict(node='24', mode='full', target='ubuntu-26.04')]
-          macos_rows = [
-              dict(node='24', mode='cli', target=target)
-              for target in ('macos-26', 'xcode-27')
-          ]
           if broad:
               rows.append(dict(node='24', mode='unpacked', target='ubuntu-26.04'))
               rows.extend(dict(node=node, mode='cli', target='ubuntu-26.04') for node in ('22.18.0', '26'))
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025). No verified hosted Windows private desktop and loopback adapter.', file=summary)
-              print('**Blocked, not passed:** macOS GUI desktop modes (full, broad) on macos-26 and xcode-27. No unprivileged private Aqua session on hosted Mac runners.', file=summary)
+              print('**Blocked, not passed:** macOS Packdeck CLI and GUI modes (cli, smoke, full, broad, unpacked, installed) on macos-26 and xcode-27. Standalone isolation probes run first before enabling Packdeck workloads.', file=summary)
               print('Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.', file=summary)
-              print('No Windows installer or Mac GUI / copied DMG run was exercised.', file=summary)
+              print('No Windows installer or Mac Packdeck CLI / GUI / copied DMG run was exercised.', file=summary)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('matrix=' + json.dumps({'include': rows}), file=output)
-              print('macos_matrix=' + json.dumps({'include': macos_rows}), file=output)
               print('changed=' + str(changed).lower(), file=output)
           PY
   platform:
@@ -157,48 +151,6 @@ jobs:
           HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           TARGET: ${{ matrix.target }}
           MODE: guards
-          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -eu
-          controller=$(mktemp -d)
-          cd "$GITHUB_WORKSPACE/proposed"
-          revision=$BASE_REVISION
-          if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
-            revision=HEAD
-          fi
-          for file in hosted check prepare linux macos output candidate; do
-            if git cat-file -e "$revision:platform/$file.py" 2>/dev/null; then
-              git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
-            fi
-          done
-          python3 -I -B "$controller/hosted.py"
-  macos_platform:
-    needs: [select, macos_guards]
-    if: github.event.repository.visibility == 'public' && needs.select.outputs.changed == 'true' && needs.macos_guards.result == 'success'
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.select.outputs.macos_matrix) }}
-    runs-on: ${{ matrix.target }}
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          path: proposed
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: ${{ matrix.node }}
-          check-latest: true
-          package-manager-cache: false
-      - name: Stage locked archives, then run offline
-        shell: bash
-        env:
-          HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          TARGET: ${{ matrix.target }}
-          MODE: ${{ matrix.mode }}
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         working-directory: ${{ runner.temp }}
         run: |

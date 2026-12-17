@@ -16,7 +16,6 @@ const cache = path.join(root, 'cache');
 const home = path.join(root, 'home');
 const linux = process.platform === 'linux';
 const win = process.platform === 'win32';
-const mac = process.platform === 'darwin';
 let localLookups = 0;
 let phase = 'containment';
 function run(label, args, env = process.env) {
@@ -52,18 +51,11 @@ function run(label, args, env = process.env) {
 }
 
 async function isolate() {
-  // Windows and macOS rounds have no Linux namespaces: their controllers block external traffic and judge the trace.
-  assert.ok(linux ? process.arch === 'x64' && home === '/trial/home'
-    : win ? process.arch === 'x64' && home === 'C:\\Trial\\home'
-    : mac && process.arch === 'arm64' && root.startsWith('/private/tmp/packdeck-') && home === path.join(root, 'home'));
+  // A Windows guest has no namespaces to compare: its controller removes the network device and traces every attempt.
+  assert.ok(process.arch === 'x64' && (linux ? home === '/trial/home' : win && home === 'C:\\Trial\\home'));
   assert.equal(process.env.HOME, home);
   assert.notEqual(process.getuid?.(), 0);
   assert.match(revision, /^[a-f0-9]{40}$/);
-  if (mac) {
-    assert.notEqual(process.getgid?.(), 0);
-    assert.ok(!process.getgroups?.().some(gid => gid === 20 || gid === 80));
-    assert.equal(fs.statSync(home).mode & 0o077, 0);
-  }
   if (linux) {
     for (const ns of ['net', 'pid']) {
       const outer = process.env['OUTSIDE_' + ns.toUpperCase()];
@@ -130,7 +122,7 @@ async function main() {
   const routes = linux ? deniedRoutes() : 0;
   async function finish() {
     phase = 'cleanup';
-    if (linux || mac) await requireDrained();
+    if (linux) await requireDrained();
     checkDecoys();
     // In a Windows guest the controller traces the drain and every attempt after this process ends, and reports both.
     if (linux) {

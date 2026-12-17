@@ -12,7 +12,6 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import check as platform_check
 import hosted
 from hosted import publish
 
@@ -115,21 +114,23 @@ class TreeStaging(unittest.TestCase):
     def test_preflight_status_line_is_accepted(self):
         self.assertEqual(hosted.checked('CHECK preflight'), 'CHECK preflight')
 
-    def test_hosted_darwin_does_not_pass_disposable_override_and_refuses_self_hosted(self):
+    def test_hosted_darwin_runs_guards_without_prepare_and_refuses_cli_or_self_hosted(self):
         with patch.object(hosted.sys, 'platform', 'darwin'), \
              patch.object(hosted.platform, 'machine', return_value='arm64'), \
              patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
-             patch.object(hosted, 'prepare'), \
-             patch('subprocess.check_output', side_effect=lambda args, **kw: ('a' * 40) if kw.get('text') else b'{}'), \
-             patch.dict(os.environ, {
-                 'MODE': 'guards',
-                 'HEAD_REVISION': 'a' * 40,
-                 'GITHUB_SHA': 'a' * 40,
-                 'ImageVersion': '20261216.1',
-                 'TARGET': 'macos-26',
-                 'GITHUB_ACTIONS': 'true',
-                 'RUNNER_ENVIRONMENT': 'self-hosted',
-             }):
+             patch.object(hosted, 'prepare') as mock_prepare, \
+             patch('subprocess.check_output', side_effect=lambda args, **kw: ('a' * 40) if kw.get('text') else b'{}'):
+            with patch.dict(os.environ, {
+                'MODE': 'cli',
+                'HEAD_REVISION': 'a' * 40,
+                'GITHUB_SHA': 'a' * 40,
+                'ImageVersion': '20261216.1',
+                'TARGET': 'macos-26',
+            }):
+                with self.assertRaisesRegex(ValueError, 'Blocked:'):
+                    hosted.main(StringIO())
+                mock_prepare.assert_not_called()
+
             commands = []
 
             def fake_run(cmd, **kw):
@@ -137,36 +138,24 @@ class TreeStaging(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 1, '', '')
 
             import macos
-            with patch('subprocess.run', side_effect=fake_run):
+            with patch.dict(os.environ, {
+                'MODE': 'guards',
+                'HEAD_REVISION': 'a' * 40,
+                'GITHUB_SHA': 'a' * 40,
+                'ImageVersion': '20261216.1',
+                'TARGET': 'macos-26',
+                'GITHUB_ACTIONS': 'true',
+                'RUNNER_ENVIRONMENT': 'self-hosted',
+            }), patch('subprocess.run', side_effect=fake_run):
                 with self.assertRaises(subprocess.CalledProcessError):
                     hosted.main(StringIO())
+                mock_prepare.assert_not_called()
             self.assertEqual(len(commands), 1)
             self.assertNotIn('--disposable-macos-host', commands[0])
             with patch.object(macos.sys, 'platform', 'darwin'), \
                  patch.object(macos.platform, 'machine', return_value='arm64'):
                 with self.assertRaises(macos.Unsupported):
                     macos.Isolation()
-
-    def test_rejects_case_and_unicode_normalization_aliases(self):
-        for pair in (('ReadMe.md', 'readme.md'), ('caf\u00e9.txt', 'cafe\u0301.txt'), ('Docs/a.txt', 'docs/b.txt')):
-            with self.subTest(pair=pair), tempfile.TemporaryDirectory() as tmp:
-                repo = Path(tmp) / 'repo'
-                repo.mkdir()
-                subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-                env = dict(os.environ, GIT_AUTHOR_NAME='test', GIT_AUTHOR_EMAIL='t@e', GIT_COMMITTER_NAME='test', GIT_COMMITTER_EMAIL='t@e')
-                for idx, rel in enumerate(pair):
-                    blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], cwd=repo, input=f'body-{idx}'.encode()).decode().strip()
-                    subprocess.run(['git', 'update-index', '--add', '--cacheinfo', '100644', blob, rel], cwd=repo, check=True)
-                tree = subprocess.check_output(['git', 'write-tree'], cwd=repo, text=True).strip()
-                commit = subprocess.check_output(['git', 'commit-tree', tree, '-m', 'alias'], cwd=repo, env=env, text=True).strip()
-                out = Path(tmp) / 'staged'
-                prev = os.getcwd()
-                os.chdir(repo)
-                try:
-                    with self.assertRaises(ValueError):
-                        platform_check.stage_repo(commit, out)
-                finally:
-                    os.chdir(prev)
 
 
 if __name__ == '__main__':

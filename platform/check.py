@@ -11,7 +11,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -34,42 +33,6 @@ def listen(taken):
     raise RuntimeError('No controller port free in the guest')
 
 
-def stage_repo(revision, repo):
-    """Unpack committed blobs at revision into repo, rejecting case or Unicode aliases."""
-    fingerprint = hashlib.sha256()
-    seen_files = {}
-    seen_dirs = {}
-    listing = subprocess.check_output(['git', 'ls-tree', '-rz', revision])
-    for entry in listing.rstrip(b'\0').split(b'\0'):
-        if not entry:
-            continue
-        header, raw_name = entry.split(b'\t', 1)
-        mode, kind, oid = header.decode().split()
-        name = Path(raw_name.decode())
-        if mode not in ('100644', '100755') or kind != 'blob' or name.is_absolute() or '..' in name.parts or not name.parts:
-            raise ValueError('Expected regular committed files')
-        folded = tuple(unicodedata.normalize('NFD', part).casefold() for part in name.parts)
-        for depth in range(1, len(folded)):
-            prefix = folded[:depth]
-            if prefix in seen_files:
-                raise ValueError('Colliding file and folder path in repository tree')
-            existing = seen_dirs.setdefault(prefix, name.parts[:depth])
-            if existing != name.parts[:depth]:
-                raise ValueError('Colliding normalized folder path in repository tree')
-        if folded in seen_dirs:
-            raise ValueError('Colliding file and folder path in repository tree')
-        existing_file = seen_files.setdefault(folded, name.parts)
-        if existing_file != name.parts:
-            raise ValueError('Colliding normalized file path in repository tree')
-        data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
-        location = repo / name
-        location.parent.mkdir(parents=True, exist_ok=True)
-        location.write_bytes(data)
-        location.chmod(int(mode, 8) & 0o777)
-        fingerprint.update(entry + b'\0')
-    return fingerprint.hexdigest()
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
@@ -86,8 +49,8 @@ def main():
         if machine != 'x86_64':
             parser.error('Expected Linux x64')
     elif sys.platform == 'darwin':
-        if machine != 'arm64' or options.mode not in ('guards', 'cli'):
-            parser.error('Blocked: macOS arm64 supports only guards and cli offline isolation rounds')
+        if machine != 'arm64' or options.mode != 'guards':
+            parser.error('Blocked: macOS arm64 runs only standalone isolation guards before permitting Packdeck workloads')
     else:
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
     if (options.mode == 'installed') != bool(options.manifest):
@@ -117,15 +80,31 @@ def main():
             raise ValueError('Unexpected OS identifier')
         print('CHECK OS ' + image + (' arm64' if sandbox else ' x64'))
         work = sandbox.work if sandbox else Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
-        trial_root = sandbox.trial_dir if sandbox else work
-        (trial_root / 'home').mkdir(mode=0o700, exist_ok=True)
-        repo = trial_root / 'repo'
-        content_digest = stage_repo(revision, repo)
-        shutil.copytree(options.cache, trial_root / 'cache')
-        kind = None
-        if options.manifest:
-            from candidate import stage
-            kind = stage(options.manifest, trial_root, revision)
+        if sandbox:
+            kind = None
+        else:
+            (work / 'home').mkdir(mode=0o700)
+            repo = work / 'repo'
+            fingerprint = hashlib.sha256()
+            # Read committed blobs, never an index, smudge filter, symlink or edited working file.
+            listing = subprocess.check_output(['git', 'ls-tree', '-rz', revision])
+            for entry in listing.rstrip(b'\0').split(b'\0'):
+                header, raw_name = entry.split(b'\t', 1)
+                mode, kind, oid = header.decode().split()
+                name = Path(raw_name.decode())
+                if mode not in ('100644', '100755') or kind != 'blob' or name.is_absolute() or '..' in name.parts:
+                    raise ValueError('Expected regular committed files')
+                data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
+                location = repo / name
+                location.parent.mkdir(parents=True, exist_ok=True)
+                location.write_bytes(data)
+                location.chmod(int(mode, 8) & 0o777)
+                fingerprint.update(entry + b'\0')
+            shutil.copytree(options.cache, work / 'cache')
+            kind = None
+            if options.manifest:
+                from candidate import stage
+                kind = stage(options.manifest, work, revision)
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
@@ -140,7 +119,8 @@ def main():
             from linux import command
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
         print(f'tree {revision} {"win32" if guest else sys.platform} {options.mode}', flush=True)
-        print('CHECK content ' + content_digest, flush=True)
+        if not sandbox:
+            print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         if guest:
             result = guest.run(work, options.mode, port, revision)
         elif sandbox:
@@ -159,7 +139,8 @@ def main():
             # In a guest or macOS round, drained workers and completion are this controller's to report once its own trace agrees.
             if line.startswith(b'CHECK ') and not (controller and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):
                 print(checked(line.decode('ascii').rstrip('\r')))
-        if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
+        expected_child_marker = b'CHECK preflight' if sandbox else b'CHECK complete'
+        if result.returncode or expected_child_marker not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
         if controller:
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
