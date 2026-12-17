@@ -5,9 +5,10 @@
 // failure, a stop, a time limit or a cancel gives no answer; a request never reaches the program as code; and the
 // program neither keeps Packdeck running nor outlives it.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import child, { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +26,23 @@ function scratch(t: import("node:test").TestContext) {
   const command = () => ({ file: process.execPath, args: [standIn], env: { ...process.env, STAND_IN_RECORD: record } });
   const recorded = () => fs.existsSync(record) ? fs.readFileSync(record, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { pid: number; args?: string[]; line?: string }) : [];
   return { root, command, recorded };
+}
+
+// Every program the reader starts from here on, so a test can drive the output of one the reader has stopped.
+function started(t: import("node:test").TestContext): ChildProcess[] {
+  const programs: ChildProcess[] = [];
+  const start = child.spawn;
+  child.spawn = function (this: unknown, ...args: Parameters<typeof start>) {
+    const program = start.apply(this, args);
+    programs.push(program);
+    return program;
+  } as typeof start;
+  syncBuiltinESMExports();
+  t.after(() => {
+    child.spawn = start;
+    syncBuiltinESMExports();
+  });
+  return programs;
 }
 
 // The pid of the stand-in that gave an answer; anything but an answer fails the test.
@@ -154,13 +172,20 @@ test("a cancelled request gives nothing at once, and its late answer goes to no 
 
 test("a stopped program's late output goes to no later request", async (t) => {
   const { command } = scratch(t);
-  const reader = descriptorReader(command, { timeoutMs: 3_000, idleMs: 60_000 });
+  const programs = started(t);
+  const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
-  // Stopped at its time limit, the first program still writes an answer numbered for the next request, while the next
-  // program is still reading for it. On Windows a stop ends the program at once, so nothing late comes.
-  assert.equal(await reader.read("late"), null);
-  const answer = await reader.read("slower|C:\\next.json");
-  assert.equal(answer, `O:${answerPid(answer)}|slower|C:\\next.json`);
+  const cancelled = new AbortController();
+  const stopped = reader.read("hang", cancelled.signal);
+  cancelled.abort();
+  assert.equal(await stopped, null);
+  const next = reader.read("File|C:\\next.json");
+  assert.equal(programs.length, 2, "the next request started another program");
+  // Output the stopped program still had on its way arrives while the next program reads: a line, then an answer
+  // numbered for the next request.
+  programs[0].stdout!.emit("data", "O:stale|C:\\next.json\nEND 2\n");
+  const answer = await next;
+  assert.equal(answer, `O:${answerPid(answer)}|File|C:\\next.json`);
 });
 
 test("a program left with only cancelled requests is stopped at once, and the next request starts another", async (t) => {
@@ -208,6 +233,8 @@ test("a program that cannot start fails the request", async (t) => {
 
 test("a broken output pipe fails the request waiting on it without ending the process, and the next request starts another program", async (t) => {
   const { root, command } = scratch(t);
+  // A process of its own, since an unhandled pipe error would end it. The first request is never answered, so only the
+  // broken pipe can settle it.
   const { code, output } = await runScript(root, [
     `import child from "node:child_process";`,
     `import { syncBuiltinESMExports } from "node:module";`,
@@ -217,7 +244,7 @@ test("a broken output pipe fails the request waiting on it without ending the pr
     `syncBuiltinESMExports();`,
     `const { descriptorReader } = await import(${JSON.stringify(readerModule)});`,
     `const reader = descriptorReader(() => (${JSON.stringify(command())}), { timeoutMs: 60_000, idleMs: 60_000 });`,
-    `const first = await reader.read("File|C:\\\\one.json");`,
+    `const first = await reader.read("hang");`,
     `const second = await reader.read("File|C:\\\\two.json");`,
     `reader.close();`,
     `console.log(JSON.stringify([first, second]));`,
