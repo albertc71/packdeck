@@ -81,6 +81,17 @@ class RootReport(unittest.TestCase):
         self.assertEqual(self.summary(b'{"name":"sensitive"}'), '    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
                                                                 'Encrypted report unavailable.\n')
 
+    def test_a_stage_that_ran_out_of_time_is_named_publicly(self):
+        # One-worker root in a Windows guest once ended as an unnamed "failed root" after a fixed command limit cut it off.
+        self.assertEqual(self.summary(None, 1, 'timeout root\nCHECK failed root'),
+                         '    CHECK timeout root\n    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
+                         'No failed test identity available.\n')
+        self.assertEqual(self.summary(None, 1, 'timeout e2e\nCHECK failed e2e'), '    CHECK timeout e2e\n    CHECK failed e2e\n')
+        for record in ['CHECK timeout', 'CHECK timeout unknown-stage', 'CHECK timeout root 5400']:
+            result = subprocess.CompletedProcess(['check'], 1, record + '\n', '')
+            with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
+                publish(result, StringIO(), BytesIO(), 'a' * 40)
+
 
 if __name__ == '__main__':
     unittest.main()
