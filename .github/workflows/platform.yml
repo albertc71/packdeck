@@ -114,7 +114,7 @@ jobs:
           # Never import a proposed controller. For an introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           bootstrap=0eb584b2cecc4dff7f40078ef31d87714cdd31df
-          macos_bootstrap=01c52fc409f4ce0752071c9708b19ef7e46cfb08
+          macos_bootstrap=20905f7b893e78b818b63b839f9d0c505174997e
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$bootstrap"
             revision=HEAD
@@ -167,7 +167,7 @@ jobs:
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
           revision=$BASE_REVISION
-          macos_bootstrap=01c52fc409f4ce0752071c9708b19ef7e46cfb08
+          macos_bootstrap=20905f7b893e78b818b63b839f9d0c505174997e
           if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
             revision=HEAD
@@ -210,7 +210,7 @@ jobs:
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
           revision=$BASE_REVISION
-          macos_bootstrap=01c52fc409f4ce0752071c9708b19ef7e46cfb08
+          macos_bootstrap=20905f7b893e78b818b63b839f9d0c505174997e
           if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$macos_bootstrap"
             revision=HEAD

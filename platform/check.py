@@ -125,17 +125,26 @@ def main():
         content_digest = stage_repo(revision, repo)
         shutil.copytree(options.cache, trial_root / 'cache')
         kind = None
+        candidate_digests = {}
         if options.manifest:
             from candidate import stage
-            kind = stage(options.manifest, trial_root, revision)
+            # Keep staged candidate and manifest outside the trial-writable folder on macOS.
+            candidate_root = work if sandbox else trial_root
+            kind = stage(options.manifest, candidate_root, revision)
+            for item in sorted((candidate_root / 'candidate').rglob('*')):
+                if item.is_file():
+                    with item.open('rb') as stream:
+                        candidate_digests[item.relative_to(candidate_root)] = hashlib.file_digest(stream, 'sha256').hexdigest()
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
-        outside2 = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
-        port2 = outside2.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
             outside.accept()[0].close()
-        with socket.create_connection(('127.0.0.1', port2), 2):
-            outside2.accept()[0].close()
+        port2 = None
+        if sandbox:
+            outside2 = stack.enter_context(listen(lambda _port: False))
+            port2 = outside2.getsockname()[1]
+            with socket.create_connection(('127.0.0.1', port2), 2):
+                outside2.accept()[0].close()
         if not guest and not sandbox:
             from linux import command
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
@@ -144,10 +153,9 @@ def main():
         if guest:
             result = guest.run(work, options.mode, port, revision)
         elif sandbox:
-            result = sandbox.run(work, options.mode, port, revision, extra_port=port2)
+            result = sandbox.run(work, options.mode, port, revision, extra_port=port2, candidate_digests=candidate_digests)
         else:
-            env = dict(os.environ, PACKDECK_OUTSIDE_PORT_2=str(port2))
-            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, env=env, capture_output=True,
+            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
                                     timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
         if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode in ('full', 'broad') and result.returncode:
