@@ -115,6 +115,38 @@ class TreeStaging(unittest.TestCase):
     def test_preflight_status_line_is_accepted(self):
         self.assertEqual(hosted.checked('CHECK preflight'), 'CHECK preflight')
 
+    def test_hosted_darwin_does_not_pass_disposable_override_and_refuses_self_hosted(self):
+        with patch.object(hosted.sys, 'platform', 'darwin'), \
+             patch.object(hosted.platform, 'machine', return_value='arm64'), \
+             patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
+             patch.object(hosted, 'prepare'), \
+             patch('subprocess.check_output', side_effect=lambda args, **kw: ('a' * 40) if kw.get('text') else b'{}'), \
+             patch.dict(os.environ, {
+                 'MODE': 'guards',
+                 'HEAD_REVISION': 'a' * 40,
+                 'GITHUB_SHA': 'a' * 40,
+                 'ImageVersion': '20261216.1',
+                 'TARGET': 'macos-26',
+                 'GITHUB_ACTIONS': 'true',
+                 'RUNNER_ENVIRONMENT': 'self-hosted',
+             }):
+            commands = []
+
+            def fake_run(cmd, **kw):
+                commands.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, '', '')
+
+            import macos
+            with patch('subprocess.run', side_effect=fake_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    hosted.main(StringIO())
+            self.assertEqual(len(commands), 1)
+            self.assertNotIn('--disposable-macos-host', commands[0])
+            with patch.object(macos.sys, 'platform', 'darwin'), \
+                 patch.object(macos.platform, 'machine', return_value='arm64'):
+                with self.assertRaises(macos.Unsupported):
+                    macos.Isolation(disposable='--disposable-macos-host' in commands[0])
+
     def test_rejects_case_and_unicode_normalization_aliases(self):
         for pair in (('ReadMe.md', 'readme.md'), ('caf\u00e9.txt', 'cafe\u0301.txt'), ('Docs/a.txt', 'docs/b.txt')):
             with self.subTest(pair=pair), tempfile.TemporaryDirectory() as tmp:

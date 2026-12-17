@@ -1,14 +1,17 @@
-"""Run one offline round on macOS inside an ephemeral unprivileged account with pf network isolation.
+"""Run one offline non-GUI round on macOS inside an ephemeral unprivileged account and Seatbelt + pf boundary.
 
-An ephemeral standard user (non-admin, dedicated group, private home) owns only the trial subtree.
-Two-way Packet Filter (pf) removes lo0 skipping, tags trial-originating loopback traffic so loopback sockets only
-connect between matching trial UID sockets while host listeners and host-to-trial connects fail, blocks all
-non-loopback outbound traffic for the trial user with user/PID logging, and blocks outbound DNS for the trial user
-and _mdnsresponder while capturing pflog0 and mDNSResponder logs. A trusted controller preflight proves session,
-loopback, and host-resource boundaries inside launchctl asuser <uid> before starting proposed repository code.
+An ephemeral standard user (non-admin, dedicated group, private home) owns only trial/ inside work.
+Two-way Packet Filter (pf) removes lo0 skipping, tags trial-originating loopback traffic so lo0 sockets only
+connect between matching trial UID sockets while denying host-to-trial and trial-to-host connects, blocks
+non-loopback outbound traffic for the trial user with user/PID logging, and blocks outbound DNS for the trial
+user and _mdnsresponder. A Seatbelt sandbox denies /Users (including /Users/Shared), /Library/Keychains, and
+sibling /private/tmp entries. GUI modes (smoke, full, broad, unpacked, installed) remain blocked unless a
+private gui/<uid> Aqua login domain exists. Before proposed repository code starts, a trusted controller
+preflight verifies host resource isolation, two-way loopback, and pflog0/mDNS denial of live external probes.
 """
 import contextlib
 from datetime import datetime, timedelta
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -24,11 +27,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 CANARY_ADDRESS = ('192.0.2.1', 80)
 CANARY_NAME = 'blocked.invalid'
+PREFLIGHT_ADDRESS = ('198.51.100.1', 80)
+PREFLIGHT_NAME = 'preflight.invalid'
 ROUND_SECONDS = 5400
+PREFLIGHT_SECONDS = 30
 MAX_CAPTURED_OUTPUT = 16 * 1024 * 1024
 MAX_TRACE_OUTPUT = 32 * 1024 * 1024
 LOCK_PATH = '/private/tmp/packdeck-macos.lock'
@@ -36,11 +43,6 @@ TRIAL_ID_START = 550
 TRIAL_ID_END = 599
 DNS_PORTS = {53, 853, 5353}
 GUI_MODES = {'smoke', 'full', 'broad', 'unpacked', 'installed'}
-SYSTEM_MDNS_CLIENTS = {
-    'apsd', 'airportd', 'bird', 'cloudd', 'configd', 'identityservicesd', 'mDNSResponder',
-    'nsurlsessiond', 'rapportd', 'Runner.Listener', 'Runner.Worker', 'sharingd',
-    'softwareupdated', 'symptomsd', 'trustd',
-}
 TRUSTED_SESSION_BASES = (
     '/System/', '/usr/libexec/', '/usr/sbin/', '/usr/bin/',
     'cfprefsd', 'distnoted', 'UserEventAgent', 'lsd', 'pboard', 'trustd', 'secinitd',
@@ -50,8 +52,8 @@ PREFLIGHT_SCRIPT = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const net = require('node:net');
-const path = require('node:path');
 const crypto = require('node:crypto');
+const dns = require('node:dns');
 const { spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 
@@ -59,14 +61,16 @@ const expectedUid = Number(process.env.PACKDECK_PREFLIGHT_UID);
 const expectedGid = Number(process.env.PACKDECK_PREFLIGHT_GID);
 const port1 = Number(process.env.PACKDECK_PREFLIGHT_PORT1);
 const port2 = Number(process.env.PACKDECK_PREFLIGHT_PORT2);
-const guiMode = process.env.PACKDECK_PREFLIGHT_GUI === '1';
-const pasteHash = process.env.PACKDECK_PASTEBOARD_HASH || '';
+const extHost = process.env.PACKDECK_PREFLIGHT_EXT_HOST;
+const extPort = Number(process.env.PACKDECK_PREFLIGHT_EXT_PORT);
+const extDns = process.env.PACKDECK_PREFLIGHT_EXT_DNS;
+const pasteHash = process.env.PACKDECK_PASTEBOARD_HASH;
 const probeFiles = JSON.parse(process.env.PACKDECK_PREFLIGHT_PROBES || '[]');
 
-async function denied(port) {
+async function deniedConnect(port, host = '127.0.0.1') {
   await new Promise((resolve, reject) => {
-    const s = net.connect(port, '127.0.0.1', () => { s.destroy(); reject(Error('outside reachable: ' + port)); });
-    s.setTimeout(3000, () => { s.destroy(); reject(Error('outside probe timeout: ' + port)); });
+    const s = net.connect(port, host, () => { s.destroy(); reject(Error(`unexpected connect ${host}:${port}`)); });
+    s.setTimeout(3000, () => { s.destroy(); reject(Error(`connect probe timeout ${host}:${port}`)); });
     s.on('error', e => ['ECONNREFUSED', 'EACCES', 'EPERM'].includes(e.code) ? resolve() : reject(e));
   });
 }
@@ -76,6 +80,8 @@ async function denied(port) {
   assert.equal(process.getgid(), expectedGid);
   assert.ok(!process.getgroups().some(g => g === 0 || g === 20 || g === 80));
   assert.ok(!process.env.SECURITYSESSIONID);
+  assert.ok(pasteHash, 'missing host pasteboard canary');
+
   const sudo = spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore' });
   assert.ifError(sudo.error);
   assert.ok(sudo.status !== null && sudo.status !== 0, 'sudo must be denied');
@@ -83,53 +89,40 @@ async function denied(port) {
   for (const file of probeFiles) {
     assert.throws(() => fs.readFileSync(file, 'utf8'), err => err.code === 'EACCES' || err.code === 'EPERM');
   }
-  for (const entry of fs.readdirSync('/Users')) {
-    if (entry === 'Shared' || entry.startsWith('.')) continue;
-    for (const priv of ['Library/Keychains', '.ssh', '.claude', '.codex', '.gemini', 'Desktop', 'Documents']) {
-      assert.throws(
-        () => fs.readdirSync(path.join('/Users', entry, priv)),
-        err => err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'ENOENT',
-      );
-    }
-  }
-  const keychains = spawnSync('/usr/bin/security', ['list-keychains'], { encoding: 'utf8' });
+  assert.throws(
+    () => fs.readFileSync('/Library/Keychains/System.keychain'),
+    err => err.code === 'EACCES' || err.code === 'EPERM',
+  );
+  const keychains = spawnSync('/usr/bin/security', ['list-keychains', '-d', 'user'], { encoding: 'utf8' });
   assert.ifError(keychains.error);
   assert.equal(keychains.status, 0);
   for (const line of keychains.stdout.split(/\r?\n/)) {
-    if (line.trim() && line.includes('/Users/') && !line.includes(process.env.HOME)) {
-      throw Error('shared user keychain exposed');
+    const clean = line.trim().replace(/^"|"$/g, '');
+    if (clean && !clean.startsWith(process.env.HOME)) {
+      throw Error('shared user keychain visible');
     }
   }
-  if (pasteHash) {
-    const pb = spawnSync('/usr/bin/pbpaste', [], { encoding: 'utf8' });
-    assert.ifError(pb.error);
-    if (pb.status === 0) {
-      const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
-      assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
-    }
+  const pb = spawnSync('/usr/bin/pbpaste', [], { encoding: 'utf8' });
+  assert.ifError(pb.error);
+  if (pb.status === 0) {
+    const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
+    assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
   }
   const mic = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
     'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'], { encoding: 'utf8' });
-  if (mic.status === 0) assert.notEqual(mic.stdout.trim(), '3', 'microphone access granted');
+  assert.ifError(mic.error);
+  assert.equal(mic.status, 0, 'microphone TCC check failed');
+  assert.ok(['0', '2'].includes(mic.stdout.trim()), 'unexpected microphone authorization status');
 
   const mgr = spawnSync('/bin/launchctl', ['managername'], { encoding: 'utf8' });
   assert.ifError(mgr.error);
   assert.equal(mgr.status, 0);
-  const manager = mgr.stdout.trim();
-  const gui = spawnSync('/bin/launchctl', ['print', `gui/${expectedUid}`], { encoding: 'utf8' });
-  assert.ifError(gui.error);
-  assert.ok(!(manager === 'Aqua' && gui.status !== 0), 'inherited host Aqua session');
-  if (guiMode) {
-    assert.equal(manager, 'Aqua', 'missing private Aqua session');
-    assert.equal(gui.status, 0, 'missing user Aqua domain');
-    const appkit = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
-      'ObjC.import("AppKit"); $.NSApplication.sharedApplication; "ok"'], { encoding: 'utf8' });
-    assert.ifError(appkit.error);
-    assert.equal(appkit.status, 0, 'Aqua WindowServer unavailable');
-  }
+  assert.notEqual(mgr.stdout.trim(), 'Aqua', 'trial must not inherit host Aqua session');
 
-  await denied(port1);
-  await denied(port2);
+  await deniedConnect(port1);
+  await deniedConnect(port2);
+  await deniedConnect(extPort, extHost);
+  await new Promise((resolve, reject) => dns.lookup(extDns, (err, addr) => err ? resolve() : reject(Error('unexpected DNS resolution: ' + addr))));
 
   const server = net.createServer(sock => sock.end('ok')).listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -172,11 +165,11 @@ class MissingCanary(UnexpectedAttempt):
 
 
 class TraceError(RuntimeError):
-    """Packet capture, bounded log capture or unified logging did not record a complete trace."""
+    """Packet capture, process inventory, bounded log capture or unified logging was incomplete."""
 
 
 class WorkerRemained(RuntimeError):
-    """A trial process was still running after the check ended."""
+    """A trial process was still running or resisted termination."""
 
 
 def _privileged(args, *, input=None, timeout=60, check=True):
@@ -184,11 +177,75 @@ def _privileged(args, *, input=None, timeout=60, check=True):
     return subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout, check=check)
 
 
+def _privileged_bounded(args, limit, timeout=60):
+    """Run a privileged trace reader while enforcing an output byte cap during execution."""
+    cmd = list(args) if os.getuid() == 0 else ['sudo', '-n', *args]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    chunks = []
+    total = 0
+    overflow = False
+
+    def drain_out():
+        nonlocal total, overflow
+        while True:
+            block = proc.stdout.read(65536)
+            if not block:
+                break
+            total += len(block)
+            if total > limit:
+                overflow = True
+                _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+                break
+            chunks.append(block)
+
+    err_chunks = []
+
+    def drain_err():
+        err_total = 0
+        while True:
+            block = proc.stderr.read(65536)
+            if not block:
+                break
+            err_total += len(block)
+            if err_total <= 65536:
+                err_chunks.append(block)
+
+    t_out = threading.Thread(target=drain_out, daemon=True)
+    t_err = threading.Thread(target=drain_err, daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+        proc.wait(timeout=5)
+        raise TraceError('Privileged trace reader timed out')
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    if overflow or total > limit:
+        raise TraceError('Decoded trace exceeded capture limit')
+    if rc != 0:
+        err_msg = b''.join(err_chunks).decode(errors='replace')
+        raise subprocess.CalledProcessError(rc, cmd, stderr=err_msg)
+    return b''.join(chunks).decode(errors='replace')
+
+
 def _mdns_uid():
     try:
         return pwd.getpwnam('_mdnsresponder').pw_uid
     except KeyError:
         return 65
+
+
+def _sandbox_profile(work_dir):
+    escaped = str(work_dir).replace('\\', '\\\\').replace('"', '\\"')
+    return (
+        '(version 1)\n'
+        '(allow default)\n'
+        '(deny file-read* file-write* (subpath "/Users"))\n'
+        '(deny file-read* file-write* (subpath "/Library/Keychains"))\n'
+        f'(deny file-read-data file-write* (require-all (subpath "/private/tmp") (require-not (subpath "{escaped}"))))\n'
+    )
 
 
 def _pf_rules(base_conf, uid, outside_port, mdns_uid=65):
@@ -285,6 +342,7 @@ def parse_mdns(lines):
                     or 'hostname:' in line or 'qname:' in line or 'client pid:' in line)
         if not is_query:
             continue
+        ts = _parse_mdns_ts(line)
         pid_match = re.search(r'client pid:\s*(\d+)\s*\(([^)]+)\)', line)
         host_match = re.search(r'\b(?:hostname|qname):\s*([^\s,]+)', line)
         hostname = host_match[1].rstrip('.').casefold() if host_match else None
@@ -292,22 +350,20 @@ def parse_mdns(lines):
             hostname = None
         events.append({
             'order': order,
-            'ts': _parse_mdns_ts(line),
+            'ts': ts,
             'kind': 'lookup',
             'pid': int(pid_match[1]) if pid_match else None,
             'proc': pid_match[2].strip() if pid_match else None,
             'hostname': hostname,
-            'ambiguous': not bool(pid_match and host_match),
+            'ambiguous': not bool(ts is not None and pid_match and host_match),
         })
     return events
 
 
 def _matches_window(window, pid, ts):
     win_pid, start_ts, end_ts = window
-    if win_pid != pid:
+    if win_pid != pid or ts is None or start_ts is None or end_ts is None:
         return False
-    if ts is None or start_ts is None or end_ts is None:
-        return True
     return start_ts - 0.2 <= ts <= end_ts + 0.2
 
 
@@ -331,22 +387,12 @@ def judge(
     own_names=(),
     outside_port_2=None,
     trial_probe_ports=(),
+    canary_address=CANARY_ADDRESS,
+    canary_name=CANARY_NAME,
+    controller_uid=None,
     mdns_uid=65,
 ):
-    """Judge a macOS round's trace.
-
-    A round passes only when:
-    1. Every block event for the trial is one of:
-       - outbound loopback to 127.0.0.1:<outside_port> or ::1:<outside_port>,
-       - inbound/outbound loopback to outside_port_2 (independent host listener check),
-       - inbound loopback to trial_probe_ports targeting trial_uid (outside-to-trial denial),
-       - TCP connect to the canary address 192.0.2.1:80 on !lo0 (counted once).
-       Outbound blocks lacking a parsed UID always fail; UDP datagrams always fail.
-    2. All expected denials, exactly one canary connect, exactly one attributed trial-lifetime
-       mDNSResponder lookup for blocked.invalid, and at least one blocked _mdnsresponder query packet
-       for blocked.invalid occurred.
-    3. No trial or unattributed non-system process made any masked, duplicate, or external lookup.
-    """
+    """Judge a macOS trace (reused by both trusted preflight and final workload containment)."""
     names = {name.rstrip('.').casefold() for name in own_names} | {'localhost'}
     probe_port_set = set(trial_probe_ports)
     unexpected = []
@@ -380,39 +426,36 @@ def judge(
                 if iface == 'lo0' and target in secondary_targets:
                     outside2_denials += 1
                     continue
-                if iface != 'lo0' and target == (4, *CANARY_ADDRESS) and event['proto'] == 'TCP':
+                if iface != 'lo0' and target == (4, *canary_address) and event['proto'] == 'TCP':
                     canary_connects += 1
                     continue
                 unexpected.append(event)
             elif uid == mdns_uid and iface != 'lo0' and target and target[2] in DNS_PORTS and event['qname']:
-                if event['qname'] == CANARY_NAME:
+                if event['qname'] == canary_name:
                     pf_canary_dns += 1
         elif direction == 'in' and iface == 'lo0':
-            if target in primary_targets:
+            if target in primary_targets and (controller_uid is None or uid == controller_uid):
                 continue
-            if target in secondary_targets:
+            if target in secondary_targets and (controller_uid is None or uid == controller_uid):
                 outside2_denials += 1
                 continue
             if uid == trial_uid and target and target[1] in ('127.0.0.1', '::1') and target[2] in probe_port_set:
                 trial_listener_denials += 1
                 continue
-            if uid is not None:
-                unexpected.append(event)
+            unexpected.append(event)
 
     for event in mdns_events:
-        if event.get('ambiguous') or event['pid'] is None:
+        if event.get('ambiguous') or event['pid'] is None or event.get('ts') is None:
             unexpected.append(event)
             continue
-        owner = _pid_owner(event['pid'], event.get('ts'), trial_windows, non_trial_windows)
+        owner = _pid_owner(event['pid'], event['ts'], trial_windows, non_trial_windows)
         if owner == 'non_trial':
             continue
-        if owner == 'unknown':
-            if event['proc'] in SYSTEM_MDNS_CLIENTS:
-                continue
+        if owner != 'trial':
             unexpected.append(event)
             continue
         host = event['hostname']
-        if host == CANARY_NAME:
+        if host == canary_name:
             mdns_canary_dns += 1
             if mdns_canary_dns > 1:
                 unexpected.append(event)
@@ -433,7 +476,7 @@ def judge(
 
 
 class Isolation:
-    """One offline macOS round: ephemeral unprivileged account, isolated session, two-way pf, trace, full cleanup."""
+    """One offline non-GUI macOS round: ephemeral user, user/<uid> session, Seatbelt, two-way pf, full cleanup."""
 
     def __init__(self, disposable=False):
         if sys.platform != 'darwin' or platform.machine() != 'arm64':
@@ -451,8 +494,9 @@ class Isolation:
         self._group_created = False
         self._user_created = False
         self._session_started = False
-        self._baseline_session_pids = set()
-        self._pf_was_enabled = False
+        self._baseline_session = set()
+        self._pre_pf_rules = None
+        self._pre_pf_enabled = False
         self._pf_enabled_by_us = False
         self._pf_rules_loaded = False
         self._pf_conf_backup = None
@@ -462,6 +506,7 @@ class Isolation:
         self._pflog_up_by_us = False
         self._tcpdump = None
         self._tcpdump_err = None
+        self._tcpdump_err_path = None
         self._start_time = None
         self._outside_port = None
         self._outside_port_2 = None
@@ -494,8 +539,8 @@ class Isolation:
             self._stage_node()
             self._start_session()
             self._pf_conf_backup = Path('/etc/pf.conf').read_text()
-            info = _privileged(['pfctl', '-s', 'info']).stdout
-            self._pf_was_enabled = 'Status: Enabled' in info
+            self._pre_pf_rules = _privileged(['pfctl', '-sr']).stdout
+            self._pre_pf_enabled = 'Status: Enabled' in _privileged(['pfctl', '-s', 'info']).stdout
             pflog_info = _privileged(['ifconfig', 'pflog0'], check=False)
             self._pflog_existed = pflog_info.returncode == 0
             self._pflog_was_up = self._pflog_existed and bool(re.search(r'<[^>]*\bUP\b', pflog_info.stdout))
@@ -554,17 +599,20 @@ class Isolation:
         if probe.returncode != 0:
             raise Unsupported('Cannot start an isolated launchctl user session for trial account')
         self._session_started = True
-        for pid, uid, _lstart, comm in self._list_processes(check=True, with_comm=True):
+        for pid, uid, lstart, comm in self._list_processes(with_comm=True):
             if uid == self.uid:
                 if not any(comm.startswith(prefix) or os.path.basename(comm) == prefix for prefix in TRUSTED_SESSION_BASES):
                     raise Unsupported(f'Unexpected baseline process under trial account: {comm}')
-                self._baseline_session_pids.add(pid)
+                self._baseline_session.add((pid, lstart, comm))
 
-    def _stop_session(self, *, check=False):
-        if self._session_started and self.uid is not None:
-            _privileged(['launchctl', 'bootout', f'user/{self.uid}'], check=False)
+    def _stop_session(self, *, strict=False):
+        if not self._session_started or self.uid is None:
+            return
+        res = _privileged(['launchctl', 'bootout', f'user/{self.uid}'], check=False)
+        if res.returncode == 0 or 'Could not find' in res.stderr or 'No such process' in res.stderr or res.returncode in (3, 113):
             self._session_started = False
-        _ = check
+        elif strict:
+            raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip()}')
 
     def prepare_tree(self, work, protect_candidate=False):
         """Hand trial subtree to the trial user while protecting control, node and staged candidates."""
@@ -580,18 +628,20 @@ class Isolation:
             _privileged(['chown', '-R', '0:0', str(candidate)])
             _privileged(['chmod', '-R', 'a+rX,go-w', str(candidate)])
 
-    def _list_processes(self, *, check=True, with_comm=False):
+    def _list_processes(self, *, with_comm=False):
         fmt = 'pid=,uid=,lstart=,comm=' if with_comm else 'pid=,uid=,lstart='
-        ps = subprocess.run(['ps', '-axo', fmt], capture_output=True, text=True, check=check)
+        ps = subprocess.run(['ps', '-axo', fmt], capture_output=True, text=True, check=True)
         rows = []
         pattern = re.compile(
             r'^\s*(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})'
             + (r'\s+(.+?)\s*$' if with_comm else r'\s*$')
         )
         for line in ps.stdout.splitlines():
+            if not line.strip():
+                continue
             match = pattern.match(line)
             if not match:
-                continue
+                raise TraceError(f'Unparseable ps inventory row: {line!r}')
             pid, uid = int(match[1]), int(match[2])
             lstart = datetime.strptime(' '.join(match[3].split()), '%a %b %d %H:%M:%S %Y').timestamp()
             if with_comm:
@@ -602,32 +652,53 @@ class Isolation:
 
     def _sample_processes(self):
         now = time.time()
-        for pid, uid, lstart in self._list_processes(check=True):
+        for pid, uid, lstart in self._list_processes():
             key = (pid, lstart, uid)
             if key not in self._process_windows:
                 self._process_windows[key] = [min(now, lstart), now]
             else:
                 self._process_windows[key][1] = now
 
-    def _kill_trial_processes(self, *, include_session=True, check=True):
+    def _non_baseline_trial_pids(self):
+        return [
+            pid for pid, uid, lstart, comm in self._list_processes(with_comm=True)
+            if uid == self.uid and (pid, lstart, comm) not in self._baseline_session
+        ]
+
+    def _kill_all_trial_processes(self):
         if self.uid is None:
             return
-        rows = self._list_processes(check=check)
+        rows = self._list_processes()
         for pid, uid, _ in rows:
-            if uid == self.uid and (include_session or pid not in self._baseline_session_pids):
+            if uid == self.uid:
                 _privileged(['kill', '-KILL', str(pid)], check=False)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            remaining = [
-                pid for pid, uid, _ in self._list_processes(check=check)
-                if uid == self.uid and (include_session or pid not in self._baseline_session_pids)
-            ]
+            remaining = [pid for pid, uid, _ in self._list_processes() if uid == self.uid]
             if not remaining:
                 return
             for pid in remaining:
                 _privileged(['kill', '-KILL', str(pid)], check=False)
             time.sleep(0.05)
         raise WorkerRemained('Trial or session process resisted termination')
+
+    def _start_capture(self, pcap_path, err_path):
+        self._tcpdump_err_path = err_path
+        self._tcpdump_err = err_path.open('w+b')
+        os.chmod(err_path, 0o600)
+        self._tcpdump = subprocess.Popen(
+            ['sudo', '-n', 'tcpdump', '-i', 'pflog0', '-s', '512', '-n', '-e', '-U', '-w', str(pcap_path)]
+            if os.getuid() != 0 else ['tcpdump', '-i', 'pflog0', '-s', '512', '-n', '-e', '-U', '-w', str(pcap_path)],
+            stdout=subprocess.DEVNULL, stderr=self._tcpdump_err,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self._tcpdump.poll() is not None:
+                raise Unsupported('tcpdump on pflog0 exited early')
+            if pcap_path.exists() and pcap_path.stat().st_size >= 24:
+                return
+            time.sleep(0.05)
+        raise TraceError('tcpdump on pflog0 did not initialize pcap capture')
 
     def _stop_tcpdump(self):
         rc = None
@@ -647,89 +718,175 @@ class Isolation:
         if self._tcpdump_err is not None:
             self._tcpdump_err.close()
             self._tcpdump_err = None
-        err_path = self.work / 'control/tcpdump.err' if self.work else None
-        if err_path and err_path.exists():
-            err_text = err_path.read_text(errors='replace')
+        if self._tcpdump_err_path and self._tcpdump_err_path.exists():
+            err_text = self._tcpdump_err_path.read_text(errors='replace')
+            self._tcpdump_err_path = None
         return rc, err_text
 
     def _restore_pf(self, *, strict=False):
-        try:
-            if self._pf_rules_loaded:
-                _privileged(['pfctl', '-f', '/etc/pf.conf'], check=strict)
+        if self._pf_rules_loaded:
+            _privileged(['pfctl', '-f', '/etc/pf.conf'], check=strict)
+            after_rules = _privileged(['pfctl', '-sr'], check=strict).stdout
+            if self._pre_pf_rules is not None and after_rules != self._pre_pf_rules:
+                if strict:
+                    raise TraceError('pf rules did not restore to prior state')
+            else:
                 self._pf_rules_loaded = False
-            if self._pf_enabled_by_us:
-                _privileged(['pfctl', '-d'], check=strict)
+        if self._pf_enabled_by_us:
+            _privileged(['pfctl', '-d'], check=strict)
+            info = _privileged(['pfctl', '-s', 'info'], check=strict).stdout
+            if 'Status: Enabled' in info:
+                if strict:
+                    raise TraceError('pf firewall remained enabled after teardown')
+            else:
                 self._pf_enabled_by_us = False
-            if self._pflog_created:
-                _privileged(['ifconfig', 'pflog0', 'destroy'], check=strict)
+        if self._pflog_created:
+            _privileged(['ifconfig', 'pflog0', 'destroy'], check=strict)
+            if _privileged(['ifconfig', 'pflog0'], check=False).returncode == 0:
+                if strict:
+                    raise TraceError('pflog0 interface remained after teardown')
+            else:
                 self._pflog_created = False
-            elif self._pflog_up_by_us:
-                _privileged(['ifconfig', 'pflog0', 'down'], check=strict)
+        elif self._pflog_up_by_us:
+            _privileged(['ifconfig', 'pflog0', 'down'], check=strict)
+            info = _privileged(['ifconfig', 'pflog0'], check=False)
+            if info.returncode == 0 and re.search(r'<[^>]*\bUP\b', info.stdout):
+                if strict:
+                    raise TraceError('pflog0 remained up after teardown')
+            else:
                 self._pflog_up_by_us = False
-        finally:
-            self._pf_conf_backup = None
+
+    def _teardown_workers_and_capture(self, *, strict):
+        self._stop_session(strict=strict)
+        self._kill_all_trial_processes()
+        td_rc, td_err = self._stop_tcpdump()
+        self._restore_pf(strict=strict)
+        return td_rc, td_err
 
     def _cleanup(self):
         errors = []
         try:
-            self._stop_session()
-            try:
-                self._kill_trial_processes(include_session=True, check=False)
-            except BaseException as err:
-                errors.append(err)
+            if self.uid is not None:
+                self._teardown_workers_and_capture(strict=False)
+        except BaseException as err:
+            # Never stop capture or restore pf if workers/session failed to verify stopped.
+            errors.append(err)
         finally:
             try:
-                self._stop_tcpdump()
+                if not errors:
+                    if self._user_created and self.user:
+                        res = _privileged(['dscl', '.', '-delete', f'/Users/{self.user}'], check=False)
+                        if res.returncode == 0:
+                            self._user_created = False
+                        else:
+                            errors.append(RuntimeError('Failed to remove ephemeral trial user'))
+                    if self._group_created and self.user:
+                        res = _privileged(['dscl', '.', '-delete', f'/Groups/{self.user}'], check=False)
+                        if res.returncode == 0:
+                            self._group_created = False
+                        else:
+                            errors.append(RuntimeError('Failed to remove ephemeral trial group'))
+                    if self.work and self.work.exists():
+                        _privileged(['rm', '-rf', str(self.work)], check=False)
             finally:
-                try:
-                    self._restore_pf(strict=False)
-                finally:
-                    try:
-                        if self._user_created and self.user:
-                            res = _privileged(['dscl', '.', '-delete', f'/Users/{self.user}'], check=False)
-                            if res.returncode == 0:
-                                self._user_created = False
-                            else:
-                                errors.append(RuntimeError('Failed to remove ephemeral trial user'))
-                        if self._group_created and self.user:
-                            res = _privileged(['dscl', '.', '-delete', f'/Groups/{self.user}'], check=False)
-                            if res.returncode == 0:
-                                self._group_created = False
-                            else:
-                                errors.append(RuntimeError('Failed to remove ephemeral trial group'))
-                        if self.work and self.work.exists():
-                            _privileged(['rm', '-rf', str(self.work)], check=False)
-                    finally:
-                        if self._lock_file is not None:
-                            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
-                            self._lock_file.close()
-                            self._lock_file = None
+                if self._lock_file is not None:
+                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                    self._lock_file.close()
+                    self._lock_file = None
         if errors and sys.exc_info()[0] is None:
             raise errors[0]
 
-    def _trial_command_prefix(self, env_vars):
+    def _trial_command_prefix(self, work, env_vars):
         env_args = [f'{k}={v}' for k, v in env_vars.items()]
-        return ['sudo', '-n', 'launchctl', 'asuser', str(self.uid), 'sudo', '-n', '-u', self.user, 'env', '-i', *env_args]
+        return [
+            'sudo', '-n', 'launchctl', 'asuser', str(self.uid),
+            'sudo', '-n', '-u', self.user, 'env', '-i', *env_args,
+            '/usr/bin/sandbox-exec', '-p', _sandbox_profile(work),
+        ]
 
-    def _run_preflight(self, work, mode, port, port2, env_vars, control):
-        host_probe_dir = Path.home() / f'.packdeck-host-probe-{os.getpid()}'
-        host_probe_dir.mkdir(mode=0o700, exist_ok=True)
+    def _judge_capture(self, pcap_path, td_rc, td_err, start_time, end_time, *,
+                       canary_address, canary_name, trial_probe_ports=(), attempts=None):
+        if td_rc not in (0, -15):
+            raise TraceError(f'tcpdump exited with status {td_rc}')
+        captured = re.search(r'(\d+)\s+packets captured', td_err)
+        received = re.search(r'(\d+)\s+packets received by filter', td_err)
+        dropped = re.search(r'(\d+)\s+packets dropped by kernel', td_err)
+        if not (captured and received and dropped):
+            raise TraceError('Missing tcpdump summary counters')
+        if int(dropped[1]) > 0:
+            raise TraceError(f'pflog0 dropped {dropped[1]} packets')
+        if int(captured[1]) != int(received[1]):
+            raise TraceError(f'pflog0 capture count {captured[1]} != filter count {received[1]}')
+        if not pcap_path.is_file():
+            raise TraceError('Missing pflog0 capture file')
+        if pcap_path.stat().st_size > MAX_TRACE_OUTPUT:
+            raise TraceError('pflog0 trace exceeded capture limit')
+
+        pf_out = _privileged_bounded(['tcpdump', '-n', '-e', '-tt', '-r', str(pcap_path)], MAX_TRACE_OUTPUT)
+        mdns_out = _privileged_bounded([
+            'log', 'show', '--predicate', 'subsystem == "com.apple.mDNSResponder"',
+            '--info', '--start', start_time, '--end', end_time,
+        ], MAX_TRACE_OUTPUT)
+        pf_events = parse_pflog(pf_out.splitlines())
+        if len(pf_events) != int(captured[1]):
+            raise TraceError(f'Decoded {len(pf_events)} pflog packets of {captured[1]} captured')
+        mdns_events = parse_mdns(mdns_out.splitlines())
+        trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid == self.uid]
+        non_trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid != self.uid]
+        unexpected, canary = judge(
+            pf_events,
+            mdns_events,
+            self.uid,
+            self._outside_port,
+            trial_windows,
+            non_trial_windows,
+            outside_port_2=self._outside_port_2,
+            trial_probe_ports=trial_probe_ports,
+            canary_address=canary_address,
+            canary_name=canary_name,
+            controller_uid=os.getuid(),
+            mdns_uid=self._mdns_uid,
+        )
+        if attempts is not None:
+            for event in unexpected:
+                attempts.write(json.dumps(event).encode() + b'\n')
+        if unexpected:
+            if all(event.get('kind') == 'lookup' and event.get('hostname') is None and not event.get('ambiguous') for event in unexpected):
+                raise MaskedLookup(f'{len(unexpected)} masked trial DNS lookups')
+            raise UnexpectedAttempt(f'{len(unexpected)} unexpected network attempts')
+        if not canary:
+            raise MissingCanary('Missing outside denial, host-to-trial denial, canary connect or attributed canary DNS lookup')
+
+    def _run_preflight(self, work, port, port2, env_vars, control):
+        host_probe_dir = Path(tempfile.mkdtemp(prefix='packdeck-probe-', dir=Path.home()))
+        os.chmod(host_probe_dir, 0o700)
         host_probe_file = host_probe_dir / 'secret.txt'
         host_probe_file.write_text(secrets.token_hex(16))
         host_probe_file.chmod(0o600)
         ctrl_probe_file = control / 'secret.txt'
         ctrl_probe_file.write_text(secrets.token_hex(16))
         ctrl_probe_file.chmod(0o600)
+        shared_probe_file = None
+        if Path('/Users/Shared').is_dir():
+            with tempfile.NamedTemporaryFile(dir='/Users/Shared', prefix='packdeck-shared-', delete=False, mode='w') as f:
+                f.write(secrets.token_hex(16))
+                shared_probe_file = Path(f.name)
+            shared_probe_file.chmod(0o644)
 
-        paste_hash = ''
-        paste_set = False
-        if shutil.which('/usr/bin/pbcopy'):
-            paste_nonce = secrets.token_hex(16)
-            pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
-            if pbcopy.returncode == 0:
-                paste_set = True
-                paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
+        paste_nonce = secrets.token_hex(16)
+        pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
+        if pbcopy.returncode != 0:
+            raise Unsupported('Controller pbcopy failed; cannot verify clipboard separation')
+        paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
 
+        probes = [str(host_probe_file), str(ctrl_probe_file)]
+        if shared_probe_file is not None:
+            probes.append(str(shared_probe_file))
+
+        preflight_pcap = control / 'preflight.pcap'
+        preflight_start = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+        self._start_capture(preflight_pcap, control / 'preflight-tcpdump.err')
+        trial_probe_ports = set()
         try:
             preflight_env = dict(env_vars)
             preflight_env.update({
@@ -737,11 +894,13 @@ class Isolation:
                 'PACKDECK_PREFLIGHT_GID': str(self.gid),
                 'PACKDECK_PREFLIGHT_PORT1': str(int(port)),
                 'PACKDECK_PREFLIGHT_PORT2': str(int(port2)),
-                'PACKDECK_PREFLIGHT_GUI': '1' if mode in GUI_MODES else '0',
+                'PACKDECK_PREFLIGHT_EXT_HOST': PREFLIGHT_ADDRESS[0],
+                'PACKDECK_PREFLIGHT_EXT_PORT': str(PREFLIGHT_ADDRESS[1]),
+                'PACKDECK_PREFLIGHT_EXT_DNS': PREFLIGHT_NAME,
                 'PACKDECK_PASTEBOARD_HASH': paste_hash,
-                'PACKDECK_PREFLIGHT_PROBES': json.dumps([str(host_probe_file), str(ctrl_probe_file)]),
+                'PACKDECK_PREFLIGHT_PROBES': json.dumps(probes),
             })
-            cmd = [*self._trial_command_prefix(preflight_env), str(work / 'node/bin/node'), '-e', PREFLIGHT_SCRIPT]
+            cmd = [*self._trial_command_prefix(work, preflight_env), str(work / 'node/bin/node'), '-e', PREFLIGHT_SCRIPT]
             proc = subprocess.Popen(
                 cmd,
                 cwd=work / 'trial',
@@ -750,31 +909,66 @@ class Isolation:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            ready = proc.stdout.readline().strip()
+            os.set_blocking(proc.stdout.fileno(), False)
+            buf = ''
+            deadline = time.monotonic() + PREFLIGHT_SECONDS
+            ready = ''
+            while time.monotonic() < deadline:
+                self._sample_processes()
+                chunk = proc.stdout.read(4096)
+                if chunk:
+                    buf += chunk
+                    if len(buf) > 4096:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        raise TraceError('Preflight stdout exceeded bound')
+                    if '\n' in buf:
+                        ready = buf.splitlines()[0].strip()
+                        break
+                if proc.poll() is not None:
+                    tail = proc.stdout.read(4096)
+                    if tail:
+                        buf += tail
+                        if '\n' in buf:
+                            ready = buf.splitlines()[0].strip()
+                    break
+                time.sleep(0.05)
             match = re.fullmatch(r'READY (\d+)', ready)
             if not match:
-                err = proc.stderr.read()
                 proc.kill()
-                proc.wait(timeout=5)
-                raise Unsupported(f'Isolation preflight failed: {err.strip() or ready or proc.returncode}')
+                _, err = proc.communicate(timeout=5)
+                raise Unsupported(f'Isolation preflight failed: {err[:1024].strip() or ready or proc.returncode}')
             inner_port = int(match[1])
-            self._trial_probe_ports.add(inner_port)
+            trial_probe_ports.add(inner_port)
             try:
                 with socket.create_connection(('127.0.0.1', inner_port), 2) as conn:
                     conn.close()
                 raise Unsupported('Host outside controller reached live trial loopback listener')
-            except OSError:
-                pass
+            except OSError as exc:
+                if exc.errno not in (errno.ECONNREFUSED, errno.EACCES, errno.EPERM):
+                    raise Unsupported(f'Host-to-trial loopback probe inconclusive: {exc.errno}') from exc
             proc.stdin.close()
             _, err = proc.communicate(timeout=15)
             if proc.returncode != 0:
-                raise Unsupported(f'Isolation preflight rejected boundary: {err.strip()}')
-            return host_probe_file
+                raise Unsupported(f'Isolation preflight rejected boundary: {err[:1024].strip()}')
+            preflight_end = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+            if self._tcpdump is None or self._tcpdump.poll() is not None:
+                raise TraceError('tcpdump on pflog0 exited during preflight')
+            td_rc, td_err = self._stop_tcpdump()
+            self._judge_capture(
+                preflight_pcap, td_rc, td_err, preflight_start, preflight_end,
+                canary_address=PREFLIGHT_ADDRESS,
+                canary_name=PREFLIGHT_NAME,
+                trial_probe_ports=trial_probe_ports,
+            )
         finally:
-            if paste_set:
-                subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
+            if self._tcpdump is not None:
+                self._stop_tcpdump()
+            subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
             shutil.rmtree(host_probe_dir, ignore_errors=True)
             ctrl_probe_file.unlink(missing_ok=True)
+            if shared_probe_file is not None:
+                shared_probe_file.unlink(missing_ok=True)
 
     def _verify_candidate(self, work, candidate_digests):
         for rel, digest in candidate_digests.items():
@@ -786,6 +980,10 @@ class Isolation:
                     raise Unsupported('Staged candidate digest changed')
 
     def run(self, work, mode, port, revision, *, extra_port=None, candidate_digests=None):
+        if mode in GUI_MODES:
+            gui = _privileged(['launchctl', 'print', f'gui/{self.uid}'], check=False)
+            if gui.returncode != 0:
+                raise Unsupported('No unprivileged private Aqua session on macOS; GUI modes stay blocked')
         if extra_port is None:
             raise Unsupported('Second independent outside listener is required on macOS')
         self._outside_port = int(port)
@@ -805,33 +1003,13 @@ class Isolation:
         if not self._pflog_was_up:
             _privileged(['ifconfig', 'pflog0', 'up'])
             self._pflog_up_by_us = True
-        pcap = control / 'pflog.pcap'
-        self._tcpdump_err = (control / 'tcpdump.err').open('w+b')
-        os.chmod(control / 'tcpdump.err', 0o600)
-        self._tcpdump = subprocess.Popen(
-            ['sudo', '-n', 'tcpdump', '-i', 'pflog0', '-s', '512', '-n', '-e', '-U', '-w', str(pcap)]
-            if os.getuid() != 0 else ['tcpdump', '-i', 'pflog0', '-s', '512', '-n', '-e', '-U', '-w', str(pcap)],
-            stdout=subprocess.DEVNULL, stderr=self._tcpdump_err,
-        )
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self._tcpdump.poll() is not None:
-                raise Unsupported('tcpdump on pflog0 exited early')
-            if pcap.exists() and pcap.stat().st_size >= 24:
-                break
-            time.sleep(0.05)
-        else:
-            if not pcap.exists() or pcap.stat().st_size < 24:
-                raise TraceError('tcpdump on pflog0 did not initialize pcap capture')
-
         _privileged(['dscacheutil', '-flushcache'], check=False)
         _privileged(['killall', '-HUP', 'mDNSResponder'], check=False)
-        self._start_time = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
-        self._pf_rules_loaded = True
         _privileged(['pfctl', '-f', str(pf_file)])
-        if not self._pf_was_enabled:
-            self._pf_enabled_by_us = True
+        self._pf_rules_loaded = True
+        if not self._pre_pf_enabled:
             _privileged(['pfctl', '-e'])
+            self._pf_enabled_by_us = True
         if 'Status: Enabled' not in _privileged(['pfctl', '-s', 'info']).stdout:
             raise Unsupported('pf firewall did not enter enabled state')
 
@@ -847,7 +1025,7 @@ class Isolation:
             'LOGNAME': self.user,
             'XDG_CACHE_HOME': str(trial / 'cache'),
             'PACKDECK_OUTSIDE_PORT_2': str(self._outside_port_2),
-            'PACKDECK_SESSION_BASELINE_PIDS': ','.join(str(p) for p in sorted(self._baseline_session_pids)),
+            'PACKDECK_SESSION_BASELINE_PIDS': ','.join(str(p) for p, _, _ in sorted(self._baseline_session)),
         }
         if digests and (work / 'candidate').exists():
             env_vars['PACKDECK_CANDIDATE_DIR'] = str(work / 'candidate')
@@ -856,40 +1034,40 @@ class Isolation:
             env_vars['PACKDECK_TEST_CONCURRENCY'] = concurrency
 
         self._sample_processes()
-        # Prove isolation inside the live trial session before running any repository code.
-        host_probe_file = self._run_preflight(work, mode, port, extra_port, env_vars, control)
+        self._run_preflight(work, port, extra_port, env_vars, control)
 
-        # Recreate a fresh host file probe for check.mjs's isolate() check and remove after exit.
-        probe_dir = host_probe_file.parent
-        probe_dir.mkdir(mode=0o700, exist_ok=True)
-        host_probe_file.write_text(secrets.token_hex(16))
-        host_probe_file.chmod(0o600)
-        env_vars['PACKDECK_HOST_PROBE_FILE'] = str(host_probe_file)
+        # Reset process tracking window after preflight trace verification, then capture continuously for workload.
+        self._process_windows.clear()
+        pcap = control / 'pflog.pcap'
+        self._start_time = (datetime.now() - timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
+        self._start_capture(pcap, control / 'tcpdump.err')
+        self._sample_processes()
         print('CHECK preflight', flush=True)
 
-        cmd = [*self._trial_command_prefix(env_vars), str(work / 'node/bin/node'),
+        cmd = [*self._trial_command_prefix(work, env_vars), str(work / 'node/bin/node'),
                'desktop/platform/check.mjs', mode, str(int(port)), revision]
         out_path = control / 'stdout.log'
         err_path = control / 'stderr.log'
-        try:
-            with out_path.open('w+b') as out_f, err_path.open('w+b') as err_f:
-                os.chmod(out_path, 0o600)
-                os.chmod(err_path, 0o600)
-                proc = subprocess.Popen(cmd, cwd=trial / 'repo', stdout=out_f, stderr=err_f)
-                deadline = time.monotonic() + ROUND_SECONDS
-                while proc.poll() is None:
-                    self._sample_processes()
-                    if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
-                        _privileged(['kill', '-KILL', str(proc.pid)], check=False)
-                        proc.wait(timeout=10)
-                        raise TraceError('Trial output exceeded capture limit')
-                    if time.monotonic() > deadline:
-                        _privileged(['kill', '-KILL', str(proc.pid)], check=False)
-                        proc.wait(timeout=10)
-                        raise TimeoutError('A macOS check round did not finish in time')
-                    time.sleep(0.05)
-        finally:
-            shutil.rmtree(probe_dir, ignore_errors=True)
+        with out_path.open('w+b') as out_f, err_path.open('w+b') as err_f:
+            os.chmod(out_path, 0o600)
+            os.chmod(err_path, 0o600)
+            proc = subprocess.Popen(cmd, cwd=trial / 'repo', stdout=out_f, stderr=err_f)
+            deadline = time.monotonic() + ROUND_SECONDS
+            while proc.poll() is None:
+                self._sample_processes()
+                if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
+                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+                    proc.wait(timeout=10)
+                    raise TraceError('Trial output exceeded capture limit')
+                if pcap.exists() and pcap.stat().st_size > MAX_TRACE_OUTPUT:
+                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+                    proc.wait(timeout=10)
+                    raise TraceError('pflog0 trace exceeded capture limit')
+                if time.monotonic() > deadline:
+                    _privileged(['kill', '-KILL', str(proc.pid)], check=False)
+                    proc.wait(timeout=10)
+                    raise TimeoutError('A macOS check round did not finish in time')
+                time.sleep(0.05)
         self._verify_candidate(work, digests)
         if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
             raise TraceError('Trial output exceeded capture limit')
@@ -898,76 +1076,26 @@ class Isolation:
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     def contained(self, attempts=None):
-        """Wait for trial workers to drain, stop session, verify capture continuity, restore pf, and judge trace."""
+        """Wait for trial workers to drain, run unified teardown, and judge pflog0 + mDNSResponder trace."""
         if self._tcpdump is None or self._tcpdump.poll() is not None:
             raise TraceError('tcpdump on pflog0 exited before worker drain')
 
         drain_deadline = time.monotonic() + 10
-        remaining = set()
+        remaining = []
         while True:
             self._sample_processes()
-            remaining = {
-                pid for pid, uid, _ in self._list_processes(check=True)
-                if uid == self.uid and pid not in self._baseline_session_pids
-            }
+            remaining = self._non_baseline_trial_pids()
             if not remaining or time.monotonic() >= drain_deadline:
                 break
             time.sleep(0.1)
 
-        if remaining:
-            self._kill_trial_processes(include_session=False, check=True)
-        self._stop_session()
-        self._kill_trial_processes(include_session=True, check=True)
-
         end_time = (datetime.now() + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')
-        td_rc, td_err = self._stop_tcpdump()
-        self._restore_pf(strict=True)
-        if td_rc not in (0, -15):
-            raise TraceError(f'tcpdump exited with status {td_rc}')
-        captured = re.search(r'(\d+)\s+packets captured', td_err)
-        received = re.search(r'(\d+)\s+packets received by filter', td_err)
-        dropped = re.search(r'(\d+)\s+packets dropped by kernel', td_err)
-        if not (captured and received and dropped):
-            raise TraceError('Missing tcpdump summary counters')
-        if int(dropped[1]) > 0:
-            raise TraceError(f'pflog0 dropped {dropped[1]} packets')
-
-        pcap = self.work / 'control/pflog.pcap'
-        if not pcap.is_file():
-            raise TraceError('Missing pflog0 capture file')
-        if pcap.stat().st_size > MAX_TRACE_OUTPUT:
-            raise TraceError('pflog0 trace exceeded capture limit')
-        pf_out = _privileged(['tcpdump', '-n', '-e', '-tt', '-r', str(pcap)]).stdout
-        mdns_out = _privileged([
-            'log', 'show', '--predicate', 'subsystem == "com.apple.mDNSResponder"',
-            '--info', '--start', self._start_time, '--end', end_time,
-        ]).stdout
-        if len(pf_out.encode()) > MAX_TRACE_OUTPUT or len(mdns_out.encode()) > MAX_TRACE_OUTPUT:
-            raise TraceError('Decoded trace exceeded capture limit')
-
-        pf_events = parse_pflog(pf_out.splitlines())
-        mdns_events = parse_mdns(mdns_out.splitlines())
-        trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid == self.uid]
-        non_trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid != self.uid]
-        unexpected, canary = judge(
-            pf_events,
-            mdns_events,
-            self.uid,
-            self._outside_port,
-            trial_windows,
-            non_trial_windows,
-            outside_port_2=self._outside_port_2,
-            trial_probe_ports=self._trial_probe_ports,
-            mdns_uid=self._mdns_uid,
+        td_rc, td_err = self._teardown_workers_and_capture(strict=True)
+        self._judge_capture(
+            self.work / 'control/pflog.pcap', td_rc, td_err, self._start_time, end_time,
+            canary_address=CANARY_ADDRESS,
+            canary_name=CANARY_NAME,
+            attempts=attempts,
         )
-        if attempts is not None:
-            for event in unexpected:
-                attempts.write(json.dumps(event).encode() + b'\n')
-        if unexpected:
-            if all(event.get('kind') == 'lookup' and event.get('hostname') is None and not event.get('ambiguous') for event in unexpected):
-                raise MaskedLookup(f'{len(unexpected)} masked trial DNS lookups')
-            raise UnexpectedAttempt(f'{len(unexpected)} unexpected network attempts')
-        if not canary:
-            raise MissingCanary('Missing outside denial, host-to-trial denial, canary connect or attributed canary DNS lookup')
         if remaining:
             raise WorkerRemained('A trial process outlived the check')
