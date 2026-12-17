@@ -117,43 +117,6 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
   }
 });
 
-// macOS runs the macOS-specific privacy/ACL tests and process-group tests, accepting only Windows, Linux-only,
-// volume-case and packaged source-only skips.
-test('macOS accepts only Windows, Linux-only, volume-case and source-only skips, never macOS or missing-tool skips', () => {
-  const records = {
-    root: [
-      'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
-      'ok 417 - case check # SKIP no case-sensitive folder on this computer',
-    ],
-    any: [
-      'ok 598 - a Windows job launcher # SKIP the job launcher runs only on Windows',
-      'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP runs only on Linux x64',
-      "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
-      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
-    ],
-    package: [
-      "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
-    ],
-    never: [
-      'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
-      'ok 1161 - on macOS an accounts folder that inherits an allow entry is refused # SKIP macOS access entries',
-      'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
-    ],
-  };
-  for (const { target, suite, pass } of suites) {
-    const exe = target === 'package' ? '/private/tmp/packdeck-1/installed/Packdeck.app/Contents/MacOS/Packdeck' : undefined;
-    for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
-      const check = skip => report([pass, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'darwin');
-      if (target === allowed || allowed === 'any') assert.doesNotThrow(() => check(row), row);
-      else assert.throws(() => check(row), /unexpected skip/, row);
-      assert.throws(() => check(row.replace(/# SKIP ?/, '# SKIP unexpected reason ')), /unexpected skip/, row);
-    }
-    if (target === 'package') {
-      assert.throws(() => report([pass, 'ok 6 - the packaged app carries every configured fuse # SKIP', '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'darwin'), /unexpected skip/);
-    }
-  }
-});
-
 test('the private root report takes only failed test events, not printed lookalikes or passing neighbours', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');

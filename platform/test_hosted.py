@@ -145,7 +145,7 @@ class TreeStaging(unittest.TestCase):
             with patch.object(macos.sys, 'platform', 'darwin'), \
                  patch.object(macos.platform, 'machine', return_value='arm64'):
                 with self.assertRaises(macos.Unsupported):
-                    macos.Isolation(disposable='--disposable-macos-host' in commands[0])
+                    macos.Isolation()
 
     def test_rejects_case_and_unicode_normalization_aliases(self):
         for pair in (('ReadMe.md', 'readme.md'), ('caf\u00e9.txt', 'cafe\u0301.txt'), ('Docs/a.txt', 'docs/b.txt')):

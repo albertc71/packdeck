@@ -78,8 +78,6 @@ def main():
     parser.add_argument('--root-failures-fd', type=int)
     parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
-    parser.add_argument('--disposable-macos-host', action='store_true',
-                        help='confirm this macOS computer is disposable before configuring pf and an ephemeral trial user')
     parser.add_argument('--attempts-fd', type=int,
                         help="write a Windows or macOS round's unexpected network attempts, one JSON line each, to this inherited file")
     options = parser.parse_args()
@@ -88,8 +86,8 @@ def main():
         if machine != 'x86_64':
             parser.error('Expected Linux x64')
     elif sys.platform == 'darwin':
-        if machine != 'arm64':
-            parser.error('Expected macOS arm64')
+        if machine != 'arm64' or options.mode not in ('guards', 'cli'):
+            parser.error('Blocked: macOS arm64 supports only guards and cli offline isolation rounds')
     else:
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
     if (options.mode == 'installed') != bool(options.manifest):
@@ -109,7 +107,7 @@ def main():
             image = guest.os
         elif sys.platform == 'darwin':
             from macos import Isolation
-            sandbox = stack.enter_context(Isolation(disposable=options.disposable_macos_host))
+            sandbox = stack.enter_context(Isolation())
             image = sandbox.os
         else:
             node = Path(shutil.which('node')).resolve()
@@ -125,16 +123,9 @@ def main():
         content_digest = stage_repo(revision, repo)
         shutil.copytree(options.cache, trial_root / 'cache')
         kind = None
-        candidate_digests = {}
         if options.manifest:
             from candidate import stage
-            # Keep staged candidate and manifest outside the trial-writable folder on macOS.
-            candidate_root = work if sandbox else trial_root
-            kind = stage(options.manifest, candidate_root, revision)
-            for item in sorted((candidate_root / 'candidate').rglob('*')):
-                if item.is_file():
-                    with item.open('rb') as stream:
-                        candidate_digests[item.relative_to(candidate_root)] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            kind = stage(options.manifest, trial_root, revision)
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
@@ -153,12 +144,12 @@ def main():
         if guest:
             result = guest.run(work, options.mode, port, revision)
         elif sandbox:
-            result = sandbox.run(work, options.mode, port, revision, extra_port=port2, candidate_digests=candidate_digests)
+            result = sandbox.run(work, options.mode, port, revision, extra_port=port2)
         else:
             result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
                                     timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
-        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode in ('full', 'broad') and result.returncode:
+        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
                 for line in result.stderr.splitlines():
                     if line.startswith(b'ROOT '):

@@ -87,30 +87,29 @@ class PfAndParsing(unittest.TestCase):
         self.assertTrue(events[1]['ambiguous'])
         self.assertIsNone(events[1]['ts'])
 
-    def test_disposable_host_opt_in_rejects_personal_and_self_hosted_macs(self):
+    def test_hosted_only_opt_in_rejects_personal_and_self_hosted_macs(self):
         with patch.object(macos.sys, 'platform', 'darwin'), \
              patch.object(macos.platform, 'machine', return_value='arm64'):
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(macos.Unsupported):
-                    macos.Isolation(disposable=False)
+                    macos.Isolation()
             with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted'}, clear=True):
                 with self.assertRaises(macos.Unsupported):
-                    macos.Isolation(disposable=False)
+                    macos.Isolation()
             with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True):
-                iso = macos.Isolation(disposable=False)
+                iso = macos.Isolation()
                 self.assertIsNotNone(iso)
 
-    def test_gui_modes_fail_closed_before_pf_when_no_private_aqua(self):
+    def test_unsupported_gui_and_installed_modes_fail_before_pf(self):
         with patch.object(macos.sys, 'platform', 'darwin'), \
              patch.object(macos.platform, 'machine', return_value='arm64'), \
              patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True):
             iso = macos.Isolation()
-            iso.uid = 550
-            with patch('macos._privileged', return_value=subprocess.CompletedProcess([], 113, '', 'no gui')) as priv:
+            with patch('macos._privileged') as priv:
                 for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed'):
                     with self.assertRaises(macos.Unsupported):
                         iso.run(Path('/private/tmp/w'), mode, 50123, 'a' * 40, extra_port=50124)
-                self.assertTrue(all(call.args[0][:2] == ['launchctl', 'print'] for call in priv.call_args_list))
+                priv.assert_not_called()
 
     def test_sample_round_passes_and_ignores_non_trial_traffic(self):
         pf_events = macos.parse_pflog(SAMPLE_PFLOG)
@@ -320,16 +319,6 @@ class LifecycleAndBounds(unittest.TestCase):
         iso.work = work
         (work / 'control').mkdir(exist_ok=True)
         return iso
-
-    def test_verify_candidate_rejects_modified_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            iso = self._make_isolation(work)
-            cand = work / 'candidate'
-            cand.mkdir()
-            (cand / 'Packdeck.dmg').write_bytes(b'original')
-            with self.assertRaises(macos.Unsupported):
-                iso._verify_candidate(work, {Path('candidate/Packdeck.dmg'): '0' * 64})
 
     def test_judge_capture_rejects_dropped_or_incomplete_packets_without_privileged_kill(self):
         with tempfile.TemporaryDirectory() as tmp:
