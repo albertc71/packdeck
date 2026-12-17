@@ -85,6 +85,7 @@ Access:
 - It refuses to read or save accounts in a folder or file another user may open, including through a macOS access entry, or, on Windows, in a folder or file another account owns.
 - It checks the folder and any saved account files before a sign-in starts, and checks the new account file again before writing to it. So on Windows a sign-in can still be refused at that last step in a folder that does not pass its access on to new files.
 - It does not change the access of a folder it finds.
+- On Windows it reads owners and access lists with Windows PowerShell. Each Packdeck process keeps one running for most of these checks, from its first check until 10 seconds after its last or until that process ends. Each check still reads the folder and files as they stand at that moment.
 
 ## The Antigravity route
 
