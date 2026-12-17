@@ -2,7 +2,7 @@
 
 Run only reviewed code. Use the launcher, **not** a test file, `npm test` or an installer directly on a personal desktop. The test can write settings and launch programs. A different `HOME`, a VM snapshot or a network proxy alone is not isolation. Use an empty unprivileged identity, no agents or sign-ins, private display, no shared clipboard, folders, microphone, host services or key stores. Never use the real Antigravity program, even to check its version. Disposable stand-ins in the existing tests are intentional.
 
-**Current limits:** Linux has a verified isolation adapter, a Linux x64 host can run `guards`, `cli`, `smoke` and `full` in a disposable Windows 11 guest (below), and macOS arm64 runs `guards` and `cli` in an ephemeral unprivileged `launchctl` user session under two-way Packet Filter (`pf`) and Seatbelt isolation on GitHub-hosted (`RUNNER_ENVIRONMENT=github-hosted`) runners. Hosted Windows Server 2025 and hosted macOS GUI checks (`smoke`, `full`, `broad`, `unpacked`, `installed`) remain blocked before running project code: standard hosted Windows images lack a private loopback and unprivileged desktop, and standard hosted Mac runners have only a single console `Aqua` session (`runner`) without an unprivileged private `gui/<uid>` desktop. Do not remove a guard to run blocked targets.
+**Current limits:** Linux has a verified isolation adapter, a Linux x64 host can run `guards`, `cli`, `smoke` and `full` in a disposable Windows 11 guest (below), and macOS arm64 configures `guards` and `cli` in an ephemeral unprivileged `launchctl` user session under two-way Packet Filter (`pf`) and Seatbelt isolation on GitHub-hosted (`RUNNER_ENVIRONMENT=github-hosted`) runners (measured per run). Hosted Windows Server 2025 and hosted macOS GUI checks (`smoke`, `full`, `broad`, `unpacked`, `installed`) remain blocked before running project code: standard hosted Windows images lack a private loopback and unprivileged desktop, and standard hosted Mac runners have only a single console `Aqua` session (`runner`) without an unprivileged private `gui/<uid>` desktop. Do not remove a guard to run blocked targets.
 
 ## Prepare once, run offline
 
@@ -104,7 +104,7 @@ Copy this sheet per candidate. `—` means **not run**, never passed. Replace ce
 | Debian 13 x64 | — | — | deb — / AppImage — | — | — |
 | Fedora 45 x64 | — | — | AppImage — | — | — |
 | Windows 11 26H2 x64 | — | — | NSIS blocked | — | — |
-| macOS 26 arm64 | blocked | blocked | copied DMG blocked | — | — |
-| macOS 27 arm64 | blocked | blocked | same DMG blocked | — | — |
+| macOS 26 arm64 | — | blocked | copied DMG blocked | — | — |
+| macOS 27 arm64 | — | blocked | same DMG blocked | — | — |
 
 Record hosted Windows Server 2025 separately: CLI blocked, window blocked, NSIS blocked. Neither a container, a cross-build nor a waiver fills an installation cell.
