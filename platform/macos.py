@@ -42,7 +42,6 @@ LOCK_PATH = '/private/tmp/packdeck-macos.lock'
 TRIAL_ID_START = 550
 TRIAL_ID_END = 599
 DNS_PORTS = {53, 853, 5353}
-GUI_MODES = {'smoke', 'full', 'broad', 'unpacked', 'installed'}
 TRUSTED_SESSION_BASES = (
     '/System/', '/usr/libexec/', '/usr/sbin/', '/usr/bin/',
     'cfprefsd', 'distnoted', 'UserEventAgent', 'lsd', 'pboard', 'trustd', 'secinitd',
@@ -478,13 +477,13 @@ def judge(
 class Isolation:
     """One offline non-GUI macOS round: ephemeral user, user/<uid> session, Seatbelt, two-way pf, full cleanup."""
 
-    def __init__(self, disposable=False):
+    def __init__(self):
         if sys.platform != 'darwin' or platform.machine() != 'arm64':
             raise Unsupported('Expected macOS arm64')
         hosted_ci = (os.environ.get('GITHUB_ACTIONS') == 'true'
                      and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted')
-        if not disposable and not hosted_ci:
-            raise Unsupported('macOS pf and account changes require --disposable-macos-host or a GitHub-hosted runner')
+        if not hosted_ci:
+            raise Unsupported('macOS pf and account changes require a GitHub-hosted runner')
         self.uid = None
         self.gid = None
         self.user = None
@@ -614,8 +613,8 @@ class Isolation:
         elif strict:
             raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip()}')
 
-    def prepare_tree(self, work, protect_candidate=False):
-        """Hand trial subtree to the trial user while protecting control, node and staged candidates."""
+    def prepare_tree(self, work):
+        """Hand trial subtree to the trial user while keeping control and node inaccessible/read-only."""
         _privileged(['chown', f'{os.getuid()}:{os.getgid()}', str(work), str(work / 'control')])
         _privileged(['chmod', '0755', str(work)])
         _privileged(['chmod', '0700', str(work / 'control')])
@@ -623,10 +622,6 @@ class Isolation:
         _privileged(['chmod', '-R', '-N', str(work / 'trial')], check=False)
         _privileged(['chmod', '0755', str(work / 'trial')])
         _privileged(['chmod', '0700', str(work / 'trial/home'), str(work / 'trial/tmp')])
-        candidate = work / 'candidate'
-        if protect_candidate and candidate.exists():
-            _privileged(['chown', '-R', '0:0', str(candidate)])
-            _privileged(['chmod', '-R', 'a+rX,go-w', str(candidate)])
 
     def _list_processes(self, *, with_comm=False):
         fmt = 'pid=,uid=,lstart=,comm=' if with_comm else 'pid=,uid=,lstart='
@@ -970,27 +965,14 @@ class Isolation:
             if shared_probe_file is not None:
                 shared_probe_file.unlink(missing_ok=True)
 
-    def _verify_candidate(self, work, candidate_digests):
-        for rel, digest in candidate_digests.items():
-            target = work / rel
-            if not target.is_file():
-                raise Unsupported('Staged candidate file disappeared')
-            with target.open('rb') as stream:
-                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
-                    raise Unsupported('Staged candidate digest changed')
-
-    def run(self, work, mode, port, revision, *, extra_port=None, candidate_digests=None):
-        if mode in GUI_MODES:
-            gui = _privileged(['launchctl', 'print', f'gui/{self.uid}'], check=False)
-            if gui.returncode != 0:
-                raise Unsupported('No unprivileged private Aqua session on macOS; GUI modes stay blocked')
+    def run(self, work, mode, port, revision, *, extra_port=None):
+        if mode not in ('guards', 'cli'):
+            raise Unsupported('macOS supports only guards and cli offline isolation rounds')
         if extra_port is None:
             raise Unsupported('Second independent outside listener is required on macOS')
         self._outside_port = int(port)
         self._outside_port_2 = int(extra_port)
-        digests = dict(candidate_digests or {})
-        self.prepare_tree(work, protect_candidate=bool(digests))
-        self._verify_candidate(work, digests)
+        self.prepare_tree(work)
 
         control = work / 'control'
         pf_file = control / 'pf.conf'
@@ -1027,8 +1009,6 @@ class Isolation:
             'PACKDECK_OUTSIDE_PORT_2': str(self._outside_port_2),
             'PACKDECK_SESSION_BASELINE_PIDS': ','.join(str(p) for p, _, _ in sorted(self._baseline_session)),
         }
-        if digests and (work / 'candidate').exists():
-            env_vars['PACKDECK_CANDIDATE_DIR'] = str(work / 'candidate')
         concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
         if re.fullmatch(r'[1-9][0-9]*', concurrency):
             env_vars['PACKDECK_TEST_CONCURRENCY'] = concurrency
@@ -1068,7 +1048,6 @@ class Isolation:
                     proc.wait(timeout=10)
                     raise TimeoutError('A macOS check round did not finish in time')
                 time.sleep(0.05)
-        self._verify_candidate(work, digests)
         if out_path.stat().st_size > MAX_CAPTURED_OUTPUT or err_path.stat().st_size > MAX_CAPTURED_OUTPUT:
             raise TraceError('Trial output exceeded capture limit')
         stdout = out_path.read_bytes()

@@ -90,12 +90,6 @@ async function isolate() {
     assert.throws(() => fs.openSync('\\\\.\\Global\\org.qemu.guest_agent.0', 'r+'));
   }
   await requireDenied(port);
-  if (mac && fs.existsSync(path.join(cache, 'electron'))) {
-    // electron-builder's @electron/get cache reads ~/Library/Caches/electron rather than electron_config_cache.
-    const libCache = path.join(home, 'Library/Caches');
-    fs.mkdirSync(libCache, { recursive: true });
-    fs.cpSync(path.join(cache, 'electron'), path.join(libCache, 'electron'), { recursive: true });
-  }
   Object.assign(process.env, {
     PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
@@ -190,19 +184,17 @@ async function main() {
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
-      if (linux) {
-        for (const tool of ['rustc', 'cargo']) {
-          const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
-          console.log(`CHECK ${tool} ${version}`);
-        }
-        console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
+      for (const tool of ['rustc', 'cargo']) {
+        const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
+        console.log(`CHECK ${tool} ${version}`);
       }
+      console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       run('dist', npm('run', 'dist'));
     }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
     const candidate = await install(input, run);
-    if (linux && (mode !== 'installed' || input.kind === 'deb')) {
+    if (mode !== 'installed' || input.kind === 'deb') {
       const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
       console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
       console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);

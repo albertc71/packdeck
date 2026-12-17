@@ -27,7 +27,7 @@ export function built() {
 }
 
 export function staged() {
-  const folder = process.env.PACKDECK_CANDIDATE_DIR || path.join(work, 'candidate');
+  const folder = path.join(work, 'candidate');
   const manifest = JSON.parse(fs.readFileSync(path.join(folder, 'manifest.json')));
   return { kind: manifest.kind, file: path.join(folder, 'Packdeck.' + manifest.kind), sha256: manifest.package.sha256,
     unpacked: path.join(folder, 'unpacked'), unpackedHash: manifest.unpacked?.sha256 };
