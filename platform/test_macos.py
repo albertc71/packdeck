@@ -1,5 +1,5 @@
-"""Run with Python 3.11 or later on any computer. These tests exercise macOS pf rule generation, pflog/mDNS
-parsing, bounded process-lifetime trace judgement, capture/teardown order and disposable host checks without
+"""Run with Python 3.11 or later on any computer. These tests exercise macOS pf/Seatbelt rules, pflog/mDNS
+parsing, bounded process-lifetime trace judgement, capture/teardown error paths and disposable host checks without
 requiring macOS hardware."""
 from datetime import datetime, timezone
 from itertools import product
@@ -63,20 +63,29 @@ class PfAndParsing(unittest.TestCase):
         self.assertEqual(indices, sorted(indices))
         self.assertLess(indices[-1], anchor_idx)
 
+    def test_sandbox_profile_blocks_shared_host_paths_while_keeping_work(self):
+        profile = macos._sandbox_profile(Path('/private/tmp/packdeck-test'))
+        self.assertIn('(deny file-read* file-write* (subpath "/Users"))', profile)
+        self.assertIn('(deny file-read* file-write* (subpath "/Library/Keychains"))', profile)
+        self.assertIn('(require-not (subpath "/private/tmp/packdeck-test"))', profile)
+
     def test_parse_pflog_rejects_unparseable_lines_and_missing_targets(self):
         with self.assertRaises(ValueError):
             macos.parse_pflog(['corrupted tcpdump line without rule header'])
         with self.assertRaises(ValueError):
             macos.parse_pflog(['1797444000.1 rule 0/0(match) [uid 550]: block out on en0: Flags [S]'])
 
-    def test_parse_mdns_retains_missing_client_records_as_ambiguous(self):
+    def test_parse_mdns_marks_missing_timestamp_or_client_as_ambiguous(self):
         events = macos.parse_mdns([
             'Timestamp                       Thread     Type        Activity             PID    TTL',
             '2026-12-16 18:00:00.100000+0000 mDNSResponder: [com.apple.mDNSResponder:Default] getaddrinfo start -- hostname: example.org',
+            'mDNSResponder: [com.apple.mDNSResponder:Default] getaddrinfo start -- hostname: blocked.invalid, client pid: 4103 (node)',
         ])
-        self.assertEqual(len(events), 1)
+        self.assertEqual(len(events), 2)
         self.assertTrue(events[0]['ambiguous'])
         self.assertIsNone(events[0]['pid'])
+        self.assertTrue(events[1]['ambiguous'])
+        self.assertIsNone(events[1]['ts'])
 
     def test_disposable_host_opt_in_rejects_personal_and_self_hosted_macs(self):
         with patch.object(macos.sys, 'platform', 'darwin'), \
@@ -91,6 +100,18 @@ class PfAndParsing(unittest.TestCase):
                 iso = macos.Isolation(disposable=False)
                 self.assertIsNotNone(iso)
 
+    def test_gui_modes_fail_closed_before_pf_when_no_private_aqua(self):
+        with patch.object(macos.sys, 'platform', 'darwin'), \
+             patch.object(macos.platform, 'machine', return_value='arm64'), \
+             patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True):
+            iso = macos.Isolation()
+            iso.uid = 550
+            with patch('macos._privileged', return_value=subprocess.CompletedProcess([], 113, '', 'no gui')) as priv:
+                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed'):
+                    with self.assertRaises(macos.Unsupported):
+                        iso.run(Path('/private/tmp/w'), mode, 50123, 'a' * 40, extra_port=50124)
+                self.assertTrue(all(call.args[0][:2] == ['launchctl', 'print'] for call in priv.call_args_list))
+
     def test_sample_round_passes_and_ignores_non_trial_traffic(self):
         pf_events = macos.parse_pflog(SAMPLE_PFLOG)
         mdns_events = macos.parse_mdns(SAMPLE_MDNS)
@@ -104,6 +125,7 @@ class PfAndParsing(unittest.TestCase):
             non_trial_windows=[(312, ts - 5.0, ts + 5.0)],
             outside_port_2=50124,
             trial_probe_ports={50125},
+            controller_uid=501,
             mdns_uid=65,
         )
         self.assertEqual(unexpected, [])
@@ -111,11 +133,10 @@ class PfAndParsing(unittest.TestCase):
 
 
 # Bounded check of the macOS round trace rule:
-# A macOS round's trace passes only when the trial user made at least one denial against each outside controller
-# port on loopback, at least one outside-to-trial loopback denial on the live trial probe port, exactly one canary
-# TCP connect to 192.0.2.1:80, exactly one attributed trial-lifetime mDNSResponder lookup for blocked.invalid, and at
-# least one blocked _mdnsresponder query packet for blocked.invalid; and no unattributed outbound block, UDP
-# datagram, other host-to-trial/trial-to-host loopback hit, or ambiguous/masked/extra/unknown lookup occurred.
+# A trace passes only when outside_port and outside_port_2 denials (from controller_uid), host-to-trial
+# loopback denial, single TCP canary connect, single attributed trial-lifetime DNS lookup for canary_name, and
+# blocked _mdnsresponder DNS packet all exist, and zero unattributed outbound/inbound blocks, UDP datagrams,
+# missing-timestamp/overlapping/unknown-named/duplicate/masked/external/ambiguous lookups exist.
 TRIAL_UID = 550
 OTHER_UID = 501
 MDNS_UID = 65
@@ -150,24 +171,26 @@ class NetworkRule(unittest.TestCase):
         trial_windows = [
             (1001, 995.0, 1005.0),
             (1002, 995.0, 1005.0),
-            # Reused PID 50 belonged to non-trial earlier [900, 950], then trial [995, 1005].
             (50, 995.0, 1005.0),
+            (77, 995.0, 1005.0),
         ]
         non_trial_windows = [
             (200, 990.0, 1010.0),
             (201, 990.0, 1010.0),
             (50, 900.0, 950.0),
+            # PID 77 overlaps both windows at NOW.
+            (77, 995.0, 1005.0),
         ]
         for (
             outside_denials,
-            outside2_denials,
+            outside2_mode,
             trial_listener_denials,
             canary_connects,
             canary_dns,
             extra,
         ) in product(
             (0, 1),
-            (0, 1),
+            ('none', 'controller', 'wrong_uid_in'),
             (0, 1),
             (0, 1, 2),
             (
@@ -175,6 +198,7 @@ class NetworkRule(unittest.TestCase):
                 'pflog_mdns',
                 'mdns_only',
                 'unknown_pid_mdns',
+                'missing_ts_mdns',
                 'reused_pid_both',
                 'other_uid_with_mdns',
                 'duplicate_mdns',
@@ -185,9 +209,11 @@ class NetworkRule(unittest.TestCase):
                 'udp_probe',
                 'other_connect',
                 'unattributed_pf_out',
+                'unattributed_pf_in',
                 'host_hit_other_trial_port',
-                'system_daemon',
-                'non_trial_masked',
+                'non_trial_known',
+                'unknown_named_client',
+                'overlapping_pid',
                 'trial_masked',
                 'trial_external',
                 'ambiguous_mdns',
@@ -195,10 +221,13 @@ class NetworkRule(unittest.TestCase):
         ):
             cases += 1
             pf_events = [_pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', OUTSIDE_PORT)] * outside_denials
-            pf_events += [_pf('block', 'lo0', OTHER_UID, 'TCP', '127.0.0.1', OUTSIDE_PORT_2, direction='in')] * outside2_denials
+            if outside2_mode == 'controller':
+                pf_events.append(_pf('block', 'lo0', OTHER_UID, 'TCP', '127.0.0.1', OUTSIDE_PORT_2, direction='in'))
+            elif outside2_mode == 'wrong_uid_in':
+                pf_events.append(_pf('block', 'lo0', None, 'TCP', '127.0.0.1', OUTSIDE_PORT_2, direction='in'))
             pf_events += [_pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', TRIAL_PROBE_PORT, direction='in')] * trial_listener_denials
             pf_events += [_pf('block', 'en0', TRIAL_UID, 'TCP', '192.0.2.1', 80)] * canary_connects
-            if canary_dns in ('pflog_mdns', 'unknown_pid_mdns', 'reused_pid_both', 'duplicate_mdns', 'both'):
+            if canary_dns in ('pflog_mdns', 'unknown_pid_mdns', 'missing_ts_mdns', 'reused_pid_both', 'duplicate_mdns', 'both'):
                 pf_events.append(_pf('block', 'en0', MDNS_UID, 'UDP', '8.8.8.8', 53, qname='blocked.invalid'))
             elif canary_dns == 'other_uid_with_mdns':
                 pf_events.append(_pf('block', 'en0', OTHER_UID, 'UDP', '8.8.8.8', 53, qname='blocked.invalid'))
@@ -208,6 +237,8 @@ class NetworkRule(unittest.TestCase):
                 pf_events.append(_pf('block', 'en0', TRIAL_UID, 'TCP', '198.51.100.10', 443))
             elif extra == 'unattributed_pf_out':
                 pf_events.append(_pf('block', 'en0', None, 'TCP', '198.51.100.10', 443))
+            elif extra == 'unattributed_pf_in':
+                pf_events.append(_pf('block', 'lo0', None, 'TCP', '127.0.0.1', 9223, direction='in'))
             elif extra == 'host_hit_other_trial_port':
                 pf_events.append(_pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', 9222, direction='in'))
             pf_events.append(_pf('block', 'en0', OTHER_UID, 'TCP', '198.51.100.10', 443))
@@ -216,17 +247,21 @@ class NetworkRule(unittest.TestCase):
             if canary_dns in ('mdns_only', 'other_uid_with_mdns', 'both'):
                 mdns_events.append(_mdns(1001, 'node', 'blocked.invalid'))
             elif canary_dns == 'unknown_pid_mdns':
-                mdns_events.append(_mdns(9999, 'node', 'blocked.invalid'))
+                mdns_events.append(_mdns(9999, 'cloudd', 'blocked.invalid'))
+            elif canary_dns == 'missing_ts_mdns':
+                mdns_events.append(_mdns(1001, 'node', 'blocked.invalid', ts=None))
             elif canary_dns == 'reused_pid_both':
                 mdns_events.append(_mdns(50, 'node', 'blocked.invalid', ts=NOW))
             elif canary_dns == 'duplicate_mdns':
                 mdns_events.append(_mdns(1001, 'node', 'blocked.invalid'))
                 mdns_events.append(_mdns(1002, 'node', 'blocked.invalid'))
 
-            if extra == 'system_daemon':
+            if extra == 'non_trial_known':
                 mdns_events.append(_mdns(200, 'cloudd', 'gateway.icloud.com'))
-            elif extra == 'non_trial_masked':
-                mdns_events.append(_mdns(201, 'node', None))
+            elif extra == 'unknown_named_client':
+                mdns_events.append(_mdns(8888, 'cloudd', 'gateway.icloud.com'))
+            elif extra == 'overlapping_pid':
+                mdns_events.append(_mdns(77, 'node', 'localhost'))
             elif extra == 'trial_masked':
                 mdns_events.append(_mdns(1002, 'node', None))
             elif extra == 'trial_external':
@@ -243,109 +278,142 @@ class NetworkRule(unittest.TestCase):
                 non_trial_windows=non_trial_windows,
                 outside_port_2=OUTSIDE_PORT_2,
                 trial_probe_ports={TRIAL_PROBE_PORT},
+                controller_uid=OTHER_UID,
                 mdns_uid=MDNS_UID,
             )
-            bad_dns = (
-                int(canary_dns == 'unknown_pid_mdns')
-                + int(canary_dns == 'duplicate_mdns')
-            )
+            bad_out2 = int(outside2_mode == 'wrong_uid_in')
+            bad_dns = int(canary_dns in ('unknown_pid_mdns', 'missing_ts_mdns', 'duplicate_mdns'))
             bad_extra = int(extra in (
                 'udp_probe',
                 'other_connect',
                 'unattributed_pf_out',
+                'unattributed_pf_in',
                 'host_hit_other_trial_port',
+                'unknown_named_client',
+                'overlapping_pid',
                 'trial_masked',
                 'trial_external',
                 'ambiguous_mdns',
             ))
-            expected_unexpected = bad_dns + bad_extra
+            expected_unexpected = bad_out2 + bad_dns + bad_extra
             expected_canary = (
                 outside_denials == 1
-                and outside2_denials == 1
+                and outside2_mode == 'controller'
                 and trial_listener_denials == 1
                 and canary_connects == 1
                 and canary_dns in ('reused_pid_both', 'both')
             )
             self.assertEqual(len(unexpected), expected_unexpected)
             self.assertEqual(canary, expected_canary)
-        self.assertEqual(cases, 1920)
+        self.assertEqual(cases, 3888)
 
 
 class LifecycleAndBounds(unittest.TestCase):
-    def test_verify_candidate_rejects_modified_file(self):
+    def _make_isolation(self, work):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
              patch.object(macos.sys, 'platform', 'darwin'), \
-             patch.object(macos.platform, 'machine', return_value='arm64'), \
-             tempfile.TemporaryDirectory() as tmp:
+             patch.object(macos.platform, 'machine', return_value='arm64'):
             iso = macos.Isolation()
+        iso.uid = 550
+        iso.gid = 550
+        iso.user = 'pd_trial_test_550'
+        iso.work = work
+        (work / 'control').mkdir(exist_ok=True)
+        return iso
+
+    def test_verify_candidate_rejects_modified_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            iso = self._make_isolation(work)
             cand = work / 'candidate'
             cand.mkdir()
-            dmg = cand / 'Packdeck.dmg'
-            dmg.write_bytes(b'original')
+            (cand / 'Packdeck.dmg').write_bytes(b'original')
             with self.assertRaises(macos.Unsupported):
                 iso._verify_candidate(work, {Path('candidate/Packdeck.dmg'): '0' * 64})
 
-    def test_contained_fails_if_tcpdump_exited_early_or_dropped_packets(self):
-        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
-             patch.object(macos.sys, 'platform', 'darwin'), \
-             patch.object(macos.platform, 'machine', return_value='arm64'), \
-             tempfile.TemporaryDirectory() as tmp:
-            iso = macos.Isolation()
-            iso.uid = 550
-            iso.work = Path(tmp)
-            (iso.work / 'control').mkdir()
+    def test_judge_capture_rejects_dropped_or_incomplete_packets_without_privileged_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            iso = self._make_isolation(work)
+            pcap = work / 'control/pflog.pcap'
+            pcap.write_bytes(b'pcap-header')
+            with patch('macos._privileged_bounded', return_value=SAMPLE_PFLOG[0] + '\n'), \
+                 patch('macos.judge', return_value=([], True)):
+                with self.assertRaisesRegex(macos.TraceError, 'dropped 1 packets'):
+                    iso._judge_capture(
+                        pcap, 0, '1 packets captured\n1 packets received by filter\n1 packets dropped by kernel\n',
+                        '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+                with self.assertRaisesRegex(macos.TraceError, 'Decoded 1 pflog packets of 2 captured'):
+                    iso._judge_capture(
+                        pcap, 0, '2 packets captured\n2 packets received by filter\n0 packets dropped by kernel\n',
+                        '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+
+    def test_contained_fails_if_tcpdump_exited_before_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            iso = self._make_isolation(work)
             fake_proc = Mock()
             fake_proc.poll.return_value = 0
             iso._tcpdump = fake_proc
-            with patch.object(iso, '_stop_session') as stop_sess:
-                with self.assertRaises(macos.TraceError):
+            with patch.object(iso, '_teardown_workers_and_capture') as teardown:
+                with self.assertRaisesRegex(macos.TraceError, 'exited before worker drain'):
                     iso.contained()
-                stop_sess.assert_not_called()
+                teardown.assert_not_called()
 
-            fake_proc.poll.return_value = None
-            fake_proc.returncode = 0
-            (iso.work / 'control/tcpdump.err').write_text('2 packets captured\n2 packets received by filter\n1 packets dropped by kernel\n')
-            iso._tcpdump = fake_proc
+    def test_cleanup_teardown_order_and_failure_keeps_pf_and_capture_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            iso = self._make_isolation(work)
             iso._session_started = True
-            with patch.object(iso, '_list_processes', return_value=[]), \
-                 patch.object(iso, '_stop_session'), \
-                 patch.object(iso, '_kill_trial_processes'), \
-                 patch.object(iso, '_restore_pf'):
-                with self.assertRaises(macos.TraceError):
-                    iso.contained()
-
-    def test_restore_pf_only_runs_when_rules_loaded_and_shutdown_stops_workers_before_pf(self):
-        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True), \
-             patch.object(macos.sys, 'platform', 'darwin'), \
-             patch.object(macos.platform, 'machine', return_value='arm64'), \
-             tempfile.TemporaryDirectory() as tmp:
-            iso = macos.Isolation()
-            iso.uid = 550
-            iso.work = Path(tmp)
-            (iso.work / 'control').mkdir()
-            with patch('macos._privileged') as priv:
-                iso._restore_pf(strict=True)
-                priv.assert_not_called()
-
-            events = []
-            fake_proc = Mock()
-            fake_proc.poll.return_value = None
-            fake_proc.returncode = 0
-            iso._tcpdump = fake_proc
-            (iso.work / 'control/tcpdump.err').write_text('1 packets captured\n1 packets received by filter\n0 packets dropped by kernel\n')
-            (iso.work / 'control/pflog.pcap').write_bytes(b'pcap')
-            iso._start_time = '2026-12-16 18:00:00'
             iso._pf_rules_loaded = True
-            with patch.object(iso, '_list_processes', return_value=[]), \
-                 patch.object(iso, '_stop_session', side_effect=lambda: events.append('stop_session')), \
-                 patch.object(iso, '_kill_trial_processes', side_effect=lambda **kw: events.append('kill')), \
-                 patch.object(iso, '_stop_tcpdump', side_effect=lambda: (events.append('stop_tcpdump'), (0, '1 packets captured\n1 packets received by filter\n0 packets dropped by kernel'))[1]), \
-                 patch.object(iso, '_restore_pf', side_effect=lambda **kw: events.append('restore_pf')), \
-                 patch('macos._privileged', return_value=subprocess.CompletedProcess([], 0, '', '')):
-                with self.assertRaises(macos.MissingCanary):
-                    iso.contained()
-            self.assertEqual(events, ['stop_session', 'kill', 'stop_tcpdump', 'restore_pf'])
+            iso._pre_pf_rules = 'anchor "com.apple/*"\n'
+            fake_tcpdump = Mock()
+            fake_tcpdump.poll.return_value = None
+            fake_tcpdump.returncode = 0
+            fake_tcpdump.pid = 424242
+            iso._tcpdump = fake_tcpdump
+
+            # Success / interrupted worker path: bootout -> kill -> stop_tcpdump -> pfctl restore.
+            events = []
+            inventory_calls = [
+                [(9001, 550, 100.0)],  # surviving worker seen on initial kill
+                [],                    # gone after SIGKILL
+            ]
+
+            def fake_priv(args, **kw):
+                events.append(tuple(args))
+                if args == ['pfctl', '-sr']:
+                    return subprocess.CompletedProcess(args, 0, 'anchor "com.apple/*"\n', '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            with patch('macos._privileged', side_effect=fake_priv), \
+                 patch.object(iso, '_list_processes', side_effect=inventory_calls):
+                iso._cleanup()
+
+            boot_idx = events.index(('launchctl', 'bootout', 'user/550'))
+            kill_idx = events.index(('kill', '-KILL', '9001'))
+            term_idx = events.index(('kill', '-TERM', '424242'))
+            pf_idx = events.index(('pfctl', '-f', '/etc/pf.conf'))
+            self.assertLess(boot_idx, kill_idx)
+            self.assertLess(kill_idx, term_idx)
+            self.assertLess(term_idx, pf_idx)
+
+            # Failed ps inventory during _cleanup must raise and MUST NOT stop tcpdump or restore PF.
+            iso2 = self._make_isolation(work)
+            iso2._session_started = True
+            iso2._pf_rules_loaded = True
+            iso2._tcpdump = Mock()
+            events2 = []
+            with patch('macos._privileged', side_effect=lambda args, **kw: (events2.append(tuple(args)), subprocess.CompletedProcess(args, 0, '', ''))[1]), \
+                 patch.object(iso2, '_list_processes', side_effect=subprocess.CalledProcessError(1, ['ps'])):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    iso2._cleanup()
+            self.assertFalse(any(call[0] == 'pfctl' for call in events2))
+            self.assertFalse(any(call[:2] == ('kill', '-TERM') for call in events2))
 
 
 if __name__ == '__main__':

@@ -135,8 +135,6 @@ def main(out):
             fd = failures.fileno()
             cmd = [sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
                    '--root-failures-fd', str(fd)]
-            if sys.platform == 'darwin':
-                cmd.append('--disposable-macos-host')
             result = subprocess.run(cmd, pass_fds=(fd,), capture_output=True, text=True)
             publish(result, out, failures, tree)
 
