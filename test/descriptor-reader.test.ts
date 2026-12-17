@@ -1,8 +1,9 @@
 // Intent: on Windows every owner-and-access check of Packdeck's private files reads the file's owner and access
 // list as it stands, but a PowerShell start for each check made serial test runs take hours. One PowerShell per
 // process now answers check after check. These tests hold the reader to what the per-check starts gave: each request
-// is answered by the program, in order, from what it reads then; a failure, a stop, a time limit or a cancel gives
-// no answer; a request never reaches the program as code; and the program neither keeps Packdeck running nor outlives it.
+// is answered by the program, in order, from what it reads then, and takes only the answer bearing its own number; a
+// failure, a stop, a time limit or a cancel gives no answer; a request never reaches the program as code; and the
+// program neither keeps Packdeck running nor outlives it.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -15,6 +16,7 @@ import { READER_IDLE_MS } from "../src/accounts.ts";
 import { descriptorReader } from "../src/descriptor-reader.ts";
 
 const standIn = path.join(import.meta.dirname, "descriptor-stand-in.mjs");
+const readerModule = pathToFileURL(path.join(import.meta.dirname, "..", "src", "descriptor-reader.ts")).href;
 
 function scratch(t: import("node:test").TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reader-"));
@@ -25,7 +27,12 @@ function scratch(t: import("node:test").TestContext) {
   return { root, command, recorded };
 }
 
-const answerPid = (answer: string | null) => Number(/^O:(\d+)\|/.exec(answer ?? "")?.[1]);
+// The pid of the stand-in that gave an answer; anything but an answer fails the test.
+function answerPid(answer: string | null): number {
+  const pid = Number(/^O:(\d+)\|/.exec(answer ?? "")?.[1]);
+  assert.ok(Number.isSafeInteger(pid) && pid > 0, `an answer from the stand-in, not ${JSON.stringify(answer)}`);
+  return pid;
+}
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -41,28 +48,43 @@ async function gone(pid: number, within: number): Promise<boolean> {
   return !alive(pid);
 }
 
-test("one program answers every request with its own lines, in order, and a request reaches it only as a base64 line", async (t) => {
+// Runs a script in a Node process of its own and gives its exit code, its first output and how long after that output
+// it exited, so a slow start cannot fail a test of how soon it ends.
+async function runScript(root: string, lines: string[], args: string[] = []) {
+  const script = path.join(fs.mkdtempSync(path.join(root, "script-")), "reads.mts");
+  fs.writeFileSync(script, lines.join("\n"));
+  const child = spawn(process.execPath, [script, ...args], { stdio: ["ignore", "pipe", "inherit"] });
+  let output = "";
+  let printed = 0;
+  child.stdout.on("data", (chunk: Buffer) => {
+    printed ||= performance.now();
+    output += chunk;
+  });
+  const [code] = await once(child, "close");
+  return { code, output: output.trim(), endedAfter: performance.now() - printed };
+}
+
+test("one program answers every request with its own lines, in order, and a request reaches it only as a numbered base64 line", async (t) => {
   const { command, recorded } = scratch(t);
   const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
   const requests = ["File|C:\\one.json", "Directory|C:\\two\nFile|C:\\two\\three.json", "File|C:\\Ünïcødé 名前 a'$(whoami)`b\\c.json"];
   const answers = await Promise.all(requests.map((request) => reader.read(request)));
   const pid = answerPid(answers[0]);
-  assert.ok(pid > 0);
   assert.deepEqual(answers, requests.map((request) => request.split("\n").map((item) => `O:${pid}|${item}`).join("\n")));
-  assert.equal(answerPid(await reader.read("File|C:\\four.json")), pid, "a later request goes to the same program");
+  assert.equal(await reader.read("File|C:\\four.json"), `O:${pid}|File|C:\\four.json`, "a later request goes to the same program");
   const lines = recorded();
   assert.deepEqual(lines.filter((entry) => entry.args).map((entry) => entry.args), [[]], "one program started, with no request in its arguments");
-  assert.deepEqual(lines.filter((entry) => entry.line !== undefined).map((entry) => entry.line), [...requests, "File|C:\\four.json"].map((request) => Buffer.from(request, "utf8").toString("base64")));
+  assert.deepEqual(lines.filter((entry) => entry.line !== undefined).map((entry) => entry.line), [...requests, "File|C:\\four.json"].map((request, index) => `${index + 1} ${Buffer.from(request, "utf8").toString("base64")}`));
 });
 
-test("a failed answer gives nothing, and the same program still answers the next request", async (t) => {
+test("a failed answer gives nothing, and the same program answers the next request with only its own lines", async (t) => {
   const { command } = scratch(t);
   const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
-  const first = answerPid(await reader.read("File|C:\\before.json"));
+  const pid = answerPid(await reader.read("File|C:\\before.json"));
   assert.equal(await reader.read("fail"), null);
-  assert.equal(answerPid(await reader.read("File|C:\\after.json")), first);
+  assert.equal(await reader.read("File|C:\\after.json"), `O:${pid}|File|C:\\after.json`);
 });
 
 test("a program that stops answering is stopped after the time limit, failing every request waiting on it", async (t) => {
@@ -77,25 +99,35 @@ test("a program that stops answering is stopped after the time limit, failing ev
   for (const { pid } of recorded().filter((entry) => entry.args)) assert.ok(await gone(pid, 10_000), "the stopped program has ended");
 });
 
-test("a program that ends while a request waits fails that request, and the next request starts another", async (t) => {
+test("a program that ends part way through an answer fails that request, and the next request gets only its own answer from another", async (t) => {
   const { command } = scratch(t);
   const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
   const first = answerPid(await reader.read("File|C:\\before.json"));
+  const asked = performance.now();
   assert.equal(await reader.read("exit"), null);
-  const second = answerPid(await reader.read("File|C:\\after.json"));
-  assert.ok(second > 0 && second !== first);
+  assert.ok(performance.now() - asked < 10_000, "the end, not the minute's time limit, failed the request");
+  const answer = await reader.read("File|C:\\after.json");
+  const second = answerPid(answer);
+  assert.notEqual(second, first);
+  assert.equal(answer, `O:${second}|File|C:\\after.json`);
 });
 
-test("an answer nobody asked for stops the program, and the next request starts another", async (t) => {
+test("an answer bearing another request's number stops the program, failing every request waiting on it", async (t) => {
   const { command } = scratch(t);
   const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
   const first = answerPid(await reader.read("File|C:\\before.json"));
-  assert.equal(await reader.read("extra"), "");
+  // The program answers the first request twice; the second answer, and every answer after it, is out of step.
+  assert.deepEqual(await Promise.all([reader.read("extra"), reader.read("File|C:\\second.json"), reader.read("File|C:\\third.json")]), ["", null, null]);
   assert.ok(await gone(first, 10_000), "the program out of step with its requests has ended");
-  const second = answerPid(await reader.read("File|C:\\after.json"));
-  assert.ok(second > 0 && second !== first);
+  const answer = await reader.read("File|C:\\after.json");
+  const second = answerPid(answer);
+  assert.notEqual(second, first);
+  assert.equal(answer, `O:${second}|File|C:\\after.json`);
+  // An answer numbered for the next request, given before that request's own.
+  assert.deepEqual(await Promise.all([reader.read("wrong"), reader.read("File|C:\\next.json")]), [null, null]);
+  assert.ok(await gone(second, 10_000));
 });
 
 test("a cancelled request gives nothing at once, and its late answer goes to no other request", async (t) => {
@@ -111,6 +143,50 @@ test("a cancelled request gives nothing at once, and its late answer goes to no 
   assert.equal(await next, `O:${pid}|File|C:\\next.json`);
   assert.equal(await reader.read("File|C:\\cancelled-first.json", AbortSignal.abort()), null);
   assert.equal(await reader.read("File|C:\\last.json"), `O:${pid}|File|C:\\last.json`);
+  // A cancelled request answered with the number of the request behind it: had the cancel taken it out of line, that
+  // answer would have gone to the request behind.
+  const misnumbered = new AbortController();
+  const wrong = reader.read("wrong", misnumbered.signal);
+  const behind = reader.read("File|C:\\behind.json");
+  misnumbered.abort();
+  assert.deepEqual(await Promise.all([wrong, behind]), [null, null]);
+});
+
+test("a stopped program's late output goes to no later request", async (t) => {
+  const { command } = scratch(t);
+  const reader = descriptorReader(command, { timeoutMs: 3_000, idleMs: 60_000 });
+  t.after(() => reader.close());
+  // Stopped at its time limit, the first program still writes an answer numbered for the next request, while the next
+  // program is still reading for it. On Windows a stop ends the program at once, so nothing late comes.
+  assert.equal(await reader.read("late"), null);
+  const answer = await reader.read("slower|C:\\next.json");
+  assert.equal(answer, `O:${answerPid(answer)}|slower|C:\\next.json`);
+});
+
+test("a program left with only cancelled requests is stopped at once, and the next request starts another", async (t) => {
+  const { command } = scratch(t);
+  const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
+  t.after(() => reader.close());
+  const first = answerPid(await reader.read("File|C:\\warm.json"));
+  const cancelled = new AbortController();
+  const hung = reader.read("hang", cancelled.signal);
+  cancelled.abort();
+  assert.equal(await hung, null);
+  // Well inside the minute the request's time limit would have taken.
+  assert.ok(await gone(first, 5_000), "the program nobody waits on has ended");
+  // A live request answered while a cancelled one waits behind it: that answer ends the last live wait.
+  const live = reader.read("slow|C:\\live.json");
+  const behind = new AbortController();
+  const hungBehind = reader.read("hang", behind.signal);
+  behind.abort();
+  assert.equal(await hungBehind, null);
+  const answer = await live;
+  const second = answerPid(answer);
+  assert.notEqual(second, first);
+  assert.equal(answer, `O:${second}|slow|C:\\live.json`);
+  assert.ok(await gone(second, 5_000), "the program left with only a cancelled request has ended");
+  const third = answerPid(await reader.read("File|C:\\after.json"));
+  assert.ok(third !== first && third !== second);
 });
 
 test("a program idle for the idle limit ends, and the next request starts another", async (t) => {
@@ -120,7 +196,7 @@ test("a program idle for the idle limit ends, and the next request starts anothe
   const first = answerPid(await reader.read("File|C:\\one.json"));
   assert.ok(await gone(first, 10_000), "the idle program has ended");
   const second = answerPid(await reader.read("File|C:\\two.json"));
-  assert.ok(second > 0 && second !== first);
+  assert.notEqual(second, first);
 });
 
 test("a program that cannot start fails the request", async (t) => {
@@ -130,34 +206,56 @@ test("a program that cannot start fails the request", async (t) => {
   assert.equal(await reader.read("File|C:\\one.json"), null);
 });
 
-test("an idle program never keeps its process running, and ends once that process has ended", async (t) => {
+test("a broken output pipe fails the request waiting on it without ending the process, and the next request starts another program", async (t) => {
   const { root, command } = scratch(t);
-  const script = path.join(root, "reads.mts");
-  fs.writeFileSync(script, [
-    `import { descriptorReader } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", "src", "descriptor-reader.ts")).href)};`,
+  const { code, output } = await runScript(root, [
+    `import child from "node:child_process";`,
+    `import { syncBuiltinESMExports } from "node:module";`,
+    `const start = child.spawn;`,
+    `let breaks = 1;`,
+    `child.spawn = function (...args) { const started = start.apply(this, args); if (breaks-- > 0) setImmediate(() => started.stdout.destroy(new Error("broken pipe"))); return started; };`,
+    `syncBuiltinESMExports();`,
+    `const { descriptorReader } = await import(${JSON.stringify(readerModule)});`,
     `const reader = descriptorReader(() => (${JSON.stringify(command())}), { timeoutMs: 60_000, idleMs: 60_000 });`,
-    `console.log(await reader.read("File|C:\\\\one.json"));`,
-  ].join("\n"));
-  const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "inherit"] });
-  const exited = once(child, "exit");
-  const [chunk] = await once(child.stdout, "data");
-  const answered = performance.now();
-  const [code] = await exited;
+    `const first = await reader.read("File|C:\\\\one.json");`,
+    `const second = await reader.read("File|C:\\\\two.json");`,
+    `reader.close();`,
+    `console.log(JSON.stringify([first, second]));`,
+  ]);
   assert.equal(code, 0);
-  // Measured from the answer, so a slow start cannot fail it; the idle limit is a minute.
-  assert.ok(performance.now() - answered < 10_000, "the process ended while its program waited for more requests");
-  const pid = answerPid(String(chunk).trim());
-  assert.ok(pid > 0);
-  assert.ok(await gone(pid, 10_000), "the program ended with its process");
+  const [first, second] = JSON.parse(output) as [string | null, string | null];
+  assert.equal(first, null);
+  assert.equal(second, `O:${answerPid(second)}|File|C:\\two.json`);
+});
+
+test("an idle program, or one left with a cancelled request, never keeps its process running, and ends once that process has ended", { timeout: 120_000 }, async (t) => {
+  const { root, command } = scratch(t);
+  for (const cancelLast of [false, true]) {
+    const { code, output, endedAfter } = await runScript(root, [
+      `import { descriptorReader } from ${JSON.stringify(readerModule)};`,
+      `const reader = descriptorReader(() => (${JSON.stringify(command())}), { timeoutMs: 60_000, idleMs: 60_000 });`,
+      `const answer = await reader.read("File|C:\\\\one.json");`,
+      `let late = null;`,
+      `if (${cancelLast}) { const cancel = new AbortController(); late = reader.read("hang", cancel.signal); cancel.abort(); }`,
+      `console.log(JSON.stringify([answer, await late]));`,
+    ]);
+    assert.equal(code, 0);
+    // The idle limit and the cancelled request's time limit are each a minute.
+    assert.ok(endedAfter < 10_000, `the process ended while its program waited, ${cancelLast ? "with a cancelled request" : "idle"}`);
+    const [answer, late] = JSON.parse(output) as [string, string | null];
+    assert.equal(late, null);
+    assert.ok(await gone(answerPid(answer), 10_000), "the program ended with its process");
+  }
 });
 
 // The checks of one process share one PowerShell, which sees an access list changed between two reads, and a process
-// with nothing left to do ends at once, long before the reader's idle limit, taking its PowerShell with it.
-test("on Windows, private files' checks share one PowerShell, see each access change, and end with their process", { skip: process.platform !== "win32" && "only Windows reads access lists through PowerShell" }, async (t) => {
+// with nothing left to do ends at once, long before the reader's idle limit, taking its PowerShell with it. A standard
+// account cannot give a file to another account, so the descriptor hook stands in for another owner of the file and
+// then of its folder, after the same PowerShell has answered for them.
+test("on Windows, private files' checks share one PowerShell, see each access and owner change, and end with their process", { skip: process.platform !== "win32" && "only Windows reads access lists through PowerShell" }, async (t) => {
   const { root } = scratch(t);
   const accountsHome = path.join(root, "accounts");
-  const script = path.join(root, "reads.mts");
-  fs.writeFileSync(script, [
+  const { code, output, endedAfter } = await runScript(root, [
     `import child from "node:child_process";`,
     `import { syncBuiltinESMExports } from "node:module";`,
     `import path from "node:path";`,
@@ -167,9 +265,12 @@ test("on Windows, private files' checks share one PowerShell, see each access ch
     `syncBuiltinESMExports();`,
     `const { openAccounts } = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, "..", "src", "accounts.ts")).href)});`,
     `const [accountsHome, library] = process.argv.slice(2);`,
-    `const files = openAccounts(accountsHome, library).privateFiles("conversations");`,
+    `const foreign = new Set();`,
+    `const descriptor = (target, sddl) => foreign.has(target) ? sddl.replace(/^O:S-1-[0-9-]+/, "O:S-1-5-21-1000-1000-1000-1001") : sddl;`,
+    `const files = openAccounts(accountsHome, library, { descriptor }).privateFiles("conversations");`,
     `const icacls = path.join(process.env.SystemRoot, "System32", "icacls.exe");`,
-    `const file = path.join(accountsHome, "conversations", "a.json");`,
+    `const folder = path.join(accountsHome, "conversations");`,
+    `const file = path.join(folder, "a.json");`,
     `const read = async () => { try { return (await files.read(["a.json"])).map((found) => found.text).join(); } catch (error) { return error.message; } };`,
     `await files.locked(undefined, () => files.write("a.json", "{}"));`,
     `const reads = [await read()];`,
@@ -177,19 +278,25 @@ test("on Windows, private files' checks share one PowerShell, see each access ch
     `reads.push(await read());`,
     `child.spawnSync(icacls, [file, "/remove:g", "*S-1-1-0", "/q"]);`,
     `reads.push(await read());`,
+    `for (const owned of [file, folder]) {`,
+    `  foreign.add(owned);`,
+    `  reads.push(await read());`,
+    `  foreign.delete(owned);`,
+    `  reads.push(await read());`,
+    `}`,
     `console.log(JSON.stringify({ reads, starts }));`,
-  ].join("\n"));
-  const child = spawn(process.execPath, [script, accountsHome, path.join(root, "library")], { stdio: ["ignore", "pipe", "inherit"] });
-  const exited = once(child, "exit");
-  const [chunk] = await once(child.stdout, "data");
-  const done = performance.now();
-  const [code] = await exited;
+  ], [accountsHome, path.join(root, "library")]);
   assert.equal(code, 0);
-  assert.ok(performance.now() - done < READER_IDLE_MS / 2, "the process ended while its PowerShell waited for more checks");
-  const { reads, starts } = JSON.parse(String(chunk)) as { reads: string[]; starts: number[] };
+  assert.ok(endedAfter < READER_IDLE_MS / 2, "the process ended while its PowerShell waited for more checks");
+  const { reads, starts } = JSON.parse(output) as { reads: string[]; starts: number[] };
+  assert.equal(reads.length, 7);
   assert.equal(reads[0], "{}");
-  assert.match(reads[1], /the file .* can be opened by other accounts/);
+  assert.match(reads[1], /^the file .*a\.json can be opened by other accounts/);
   assert.equal(reads[2], "{}");
-  assert.equal(starts.length, 1, "one PowerShell answered every check of the write and the three reads");
+  assert.match(reads[3], /^the file .*a\.json belongs to another account/);
+  assert.equal(reads[4], "{}");
+  assert.match(reads[5], /^the conversations folder .* belongs to another account/);
+  assert.equal(reads[6], "{}");
+  assert.equal(starts.length, 1, "one PowerShell answered every check of the write and the seven reads");
   assert.ok(await gone(starts[0], 10_000), "the PowerShell ended with its process");
 });
