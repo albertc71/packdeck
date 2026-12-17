@@ -237,3 +237,60 @@ test('a new sibling in a protected tree fails even with intact decoys', async t 
   fs.writeFileSync(`${home}/.packdeck/profiles.json`, '[]');
   assert.throws(check, /default tree changed/);
 });
+
+// One-worker root in a Windows guest outlived a fixed 30-minute command limit, and the round reported only "failed
+// root". The rule: every stage gets a limit above zero that ends no later than two minutes before the round does, root
+// may use all of that time, any other stage at most 30 minutes, and a stage with no time left is named without starting.
+test('no stage runs unbounded or past its round, and only root may take all the time left', async () => {
+  const { roundDeadline, stageLimit } = await import('./stage.mjs');
+  const minute = 60_000;
+  const start = Date.UTC(2026, 11, 17, 15);
+  const steps = ['guards', 'root', 'e2e'].flatMap(label =>
+    [0, 1, 30 * minute - 1, 30 * minute, 30 * minute + 1, 2 * 60 * minute, Infinity].map(duration => [label, duration]));
+  let cases = 0;
+  for (const seconds of [1, 119, 120, 121, 1800, 5400, 14400]) for (const a of steps) for (const b of steps) for (const c of steps) {
+    const end = start + seconds * 1000 - 2 * minute;
+    const deadline = roundDeadline(String(seconds), start);
+    assert.equal(deadline, end);
+    let now = start;
+    for (const [label, duration] of [a, b, c]) {
+      const limit = stageLimit(label, deadline, now);
+      const left = end - now;
+      if (left < 1) {
+        assert.equal(limit, 0);
+        break;
+      }
+      assert.equal(limit, label === 'root' ? left : Math.min(30 * minute, left));
+      now += Math.min(duration, limit);
+      if (duration > limit) break;
+    }
+    assert.ok(now <= Math.max(start, end));
+    cases++;
+  }
+  assert.equal(cases, 7 * 21 ** 3);
+});
+
+test('a controller that passes no round length gets the 5,400-second Linux round it always had', async () => {
+  const { roundDeadline } = await import('./stage.mjs');
+  assert.equal(roundDeadline(undefined, 0), 5_280_000);
+  for (const seconds of ['', '0', '-1', '1.5', '1e3', ' 60', '60 ', '1000000']) {
+    assert.throws(() => roundDeadline(seconds, 0), /whole seconds/, JSON.stringify(seconds));
+  }
+});
+
+test('a stage that outlives its limit is stopped and reported, and one with no time left never starts', async t => {
+  const { runStage } = await import('./stage.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/stage-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const marker = `${folder}/started`;
+  // Left alone, the stand-in ends by itself after 20 seconds with status 7, so a missing limit fails instead of hanging.
+  const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, ''); setTimeout(() => process.exit(7), 20000)`;
+  const slow = runStage('root', process.execPath, ['-e', script], { encoding: 'utf8' }, Date.now() + 5000);
+  assert.deepEqual([slow.timedOut, slow.status, fs.existsSync(marker)], [true, null, true]);
+  fs.rmSync(marker);
+  const late = runStage('root', process.execPath, ['-e', script], { encoding: 'utf8' }, Date.now() - 1);
+  assert.deepEqual([late.timedOut, late.status, fs.existsSync(marker)], [true, null, false]);
+  const quick = runStage('guards', process.execPath, ['-e', 'process.stdout.write("done")'], { encoding: 'utf8' }, Date.now() + 60_000);
+  assert.deepEqual([quick.timedOut, quick.status, quick.stdout], [false, 0, 'done']);
+});
