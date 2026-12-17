@@ -2016,6 +2016,8 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
 // or show draft Sending indicators on AI Studio.
 test('a running Ask Send stays out of the Live tab and draft Sending indicators', async t => {
   const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
+  // Opening Ask, showing the request and cancelling the Send each run Windows storage checks in turn.
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   nav('settings');
   await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
   button('In a Live tab').click();
@@ -2024,7 +2026,8 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   button('Show request').click();
-  await until('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
+  // Settings already preloaded routes, so the Send button renders disabled while Show request finishes its busy refresh.
+  await wait('Send is offered', () => [...doc.querySelectorAll<HTMLButtonElement>('button')].some(node => node.textContent?.trim() === 'Send to Claude Code' && !node.disabled));
   button('Send to Claude Code').click();
   await until('the Ask Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"] .count')?.textContent ?? '', '', 'Live tab badge ignores non-draft Sends');
@@ -2033,7 +2036,7 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
   assert.ok(!doc.querySelector('[aria-label="Live Send for draft"]'), 'no broken Draft card is drawn for Ask');
   nav('studio');
   button('Cancel').click();
-  await until('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
+  await wait('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
 });
 
 // Intent: a cancelled Send whose stop Packdeck could not confirm says so instead of "Nothing was applied", as a program

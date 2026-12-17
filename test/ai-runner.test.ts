@@ -1233,6 +1233,134 @@ test("Ask can read a private transcript while earlier holders clean up their loc
   assert.ok(removed > 0, "a previous holder really removed its marker during the transcript inspection");
 });
 
+// Formal verification, bounded check. Rule: on Windows first use, opening the private accounts folder across
+// concurrent callers, cancellation or an outside replacement never exposes an unsecured folder at that path and
+// never fails a surviving caller, while any existing open folder or link at that path is refused unchanged.
+test("bounded: Windows accounts folder first-use publication across concurrent openers, cancel and replacements", { skip: process.platform !== "win32" && "only Windows inherits parent permissions when creating the accounts folder" }, async (t) => {
+  const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
+  const acl = (target: string) => {
+    const run = spawnSync(icacls, [target], { encoding: "utf8", windowsHide: true });
+    assert.equal(run.status, 0);
+    return run.stdout;
+  };
+  const noCandidates = (parent: string) => assert.deepEqual(fs.readdirSync(parent).filter((name) => name.startsWith(".accounts-")), []);
+
+  for (const kind of ["open-folder", "junction"] as const) await t.test(`preexisting ${kind}`, async (sub) => {
+    const { root, homes, accountsHome } = scratch(sub);
+    const outside = path.join(root, "notes");
+    if (kind === "open-folder") fs.mkdirSync(accountsHome);
+    else {
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "checklist.md"), "Keep untouched.\n");
+      fs.symlinkSync(outside, accountsHome, "junction");
+    }
+    const beforeAcl = kind === "open-folder" ? acl(accountsHome) : "";
+    let prepared = false;
+    const files = openAccounts(accountsHome, homes.packdeck, { preparingHome: () => { prepared = true; } }).privateFiles("conversations");
+    await assert.rejects(
+      files.locked(undefined, async () => assert.fail("an unsafe accounts folder let Ask enter")),
+      kind === "open-folder" ? /the accounts folder .* can be opened by other accounts/ : /the accounts folder .* is a link/,
+    );
+    assert.equal(prepared, false);
+    if (kind === "open-folder") assert.equal(acl(accountsHome), beforeAcl);
+    else {
+      assert.equal(fs.lstatSync(accountsHome).isSymbolicLink(), true);
+      assert.deepEqual(fs.readdirSync(outside), ["checklist.md"]);
+    }
+    noCandidates(root);
+  });
+
+  for (const competing of ["none", "second-opener", "outside-open", "outside-junction"] as const) {
+    for (const outcome of ["continue", "cancel"] as const) await t.test(`before-secure ${competing} + ${outcome}`, async (sub) => {
+      const { root, homes, accountsHome } = scratch(sub);
+      const outside = path.join(root, "notes");
+      const controller = new AbortController();
+      const paused = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const first = openAccounts(accountsHome, homes.packdeck, {
+        preparingHome: () => {
+          paused.resolve();
+          return resume.promise;
+        },
+      }).privateFiles("conversations");
+      const opening = first.locked(controller.signal, () => first.read([]));
+      // Keep the rejection handled until the assertion reads it when Opener 1 cancels or hits an outside replacement.
+      opening.catch(() => undefined);
+      let beforeAcl = "";
+      try {
+        await Promise.race([paused.promise, opening.then(() => assert.fail("Opener 1 did not pause before securing"))]);
+        assert.equal(fs.existsSync(accountsHome), false, "the accounts path is not exposed before securing");
+        if (competing === "second-opener") {
+          const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+          assert.deepEqual(await second.locked(undefined, () => second.read([])), []);
+        } else if (competing === "outside-open") {
+          fs.mkdirSync(accountsHome);
+          beforeAcl = acl(accountsHome);
+        } else if (competing === "outside-junction") {
+          fs.mkdirSync(outside);
+          fs.writeFileSync(path.join(outside, "checklist.md"), "Keep untouched.\n");
+          fs.symlinkSync(outside, accountsHome, "junction");
+        }
+        if (outcome === "cancel") controller.abort();
+      } finally {
+        resume.resolve();
+      }
+      if (outcome === "cancel") {
+        await assert.rejects(opening, /Send cancelled/);
+        if (competing === "none") assert.equal(fs.existsSync(accountsHome), false);
+        else if (competing === "second-opener") {
+          const check = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+          assert.deepEqual(await check.locked(undefined, () => check.read([])), []);
+        }
+      } else if (competing === "none" || competing === "second-opener") {
+        assert.deepEqual(await opening, []);
+      } else if (competing === "outside-open") {
+        await assert.rejects(opening, /the accounts folder .* can be opened by other accounts/);
+      } else {
+        await assert.rejects(opening, /the accounts folder .* is a link/);
+      }
+      if (competing === "outside-open") assert.equal(acl(accountsHome), beforeAcl);
+      if (competing === "outside-junction") {
+        assert.equal(fs.lstatSync(accountsHome).isSymbolicLink(), true);
+        assert.deepEqual(fs.readdirSync(outside), ["checklist.md"]);
+      }
+      noCandidates(root);
+    });
+  }
+
+  for (const kind of ["open-folder", "junction"] as const) await t.test(`after-secure ${kind}`, async (sub) => {
+    const { root, homes, accountsHome } = scratch(sub);
+    const outside = path.join(root, "notes");
+    let planted = false;
+    let beforeAcl = "";
+    const first = openAccounts(accountsHome, homes.packdeck, {
+      checking: (target) => {
+        if (planted || !path.basename(target).startsWith(".accounts-")) return;
+        planted = true;
+        if (kind === "open-folder") {
+          fs.mkdirSync(accountsHome);
+          beforeAcl = acl(accountsHome);
+        } else {
+          fs.mkdirSync(outside);
+          fs.writeFileSync(path.join(outside, "checklist.md"), "Keep untouched.\n");
+          fs.symlinkSync(outside, accountsHome, "junction");
+        }
+      },
+    }).privateFiles("conversations");
+    await assert.rejects(
+      first.locked(undefined, async () => assert.fail("a replacement planted before publish let Ask enter")),
+      kind === "open-folder" ? /the accounts folder .* can be opened by other accounts/ : /the accounts folder .* is a link/,
+    );
+    assert.equal(planted, true);
+    if (kind === "open-folder") assert.equal(acl(accountsHome), beforeAcl);
+    else {
+      assert.equal(fs.lstatSync(accountsHome).isSymbolicLink(), true);
+      assert.deepEqual(fs.readdirSync(outside), ["checklist.md"]);
+    }
+    noCandidates(root);
+  });
+});
+
 test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {
   const { root, homes, accountsHome } = scratch(t);
   const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };

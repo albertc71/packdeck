@@ -368,10 +368,12 @@ export function isRoute(value: string): value is RouteId {
 
 // recovery lets a test stop one process between the steps of recovering a dead holder's lock and run
 // others there, to replay an order of steps exactly; cleanup runs just before each of a lock's leftovers is
-// removed, so a test can make that removal fail. preparingPrivateLock lets a second store start before setup finishes.
+// removed, so a test can make that removal fail. preparingHome and preparingPrivateLock let a second store
+// start before Windows first-use setup finishes.
 export interface AccountHooks extends PrivacyHooks {
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
   cleanup?: (leftover: string) => void;
+  preparingHome?: (candidate: string) => void | Promise<void>;
   preparingPrivateLock?: (candidate: string) => void | Promise<void>;
 }
 
@@ -471,10 +473,59 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     verifyHome(seen);
   }
 
+  // A Windows directory inherits access at mkdir. Publish a new accounts folder only after securing it at a sibling name.
+  async function publishHomeYielding(signal?: AbortSignal): Promise<fs.BigIntStats | undefined> {
+    const what = `the accounts folder ${home}`;
+    assertOutsideLibrary();
+    const candidate = fs.mkdtempSync(path.join(path.dirname(home), ".accounts-"));
+    const made = fs.lstatSync(candidate, { bigint: true });
+    const verify = () => {
+      assertOutsideLibrary();
+      const current = plainStat(candidate);
+      if (!current?.isDirectory() || !sameObject(made, current)) throw changed(what);
+      return current;
+    };
+    const occupied = Symbol();
+    let ready: fs.BigIntStats | undefined;
+    try {
+      await hooks?.preparingHome?.(candidate);
+      verify();
+      await makePrivateYielding(candidate, what, signal);
+      await renameYielding(candidate, home, signal, async () => {
+        if (plainStat(home)) throw occupied;
+        const checked = verify();
+        await assertPrivateYielding([[candidate, what]], hooks, signal);
+        return () => {
+          if (!unchanged(checked, verify())) throw changed(what);
+          if (plainStat(home)) throw occupied;
+          ready = checked;
+        };
+      });
+      return ready;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (error !== occupied && !(ready && (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") && plainStat(home))) throw error;
+      return undefined;
+    } finally {
+      try { verify(); fs.rmdirSync(candidate); } catch { /* Leave an unverified or busy candidate alone. */ }
+    }
+  }
+
   async function secureHomeYielding(signal?: AbortSignal): Promise<fs.BigIntStats> {
     throwIfCancelled(signal);
-    if (createHome()) await makePrivateYielding(home, `the accounts folder ${home}`, signal);
-    const seen = fs.lstatSync(home, { bigint: true });
+    let published: fs.BigIntStats | undefined;
+    if (process.platform === "win32") {
+      assertOutsideLibrary();
+      if (!plainStat(home)) {
+        fs.mkdirSync(path.dirname(home), { recursive: true });
+        assertOutsideLibrary();
+        if (!plainStat(home)) published = await publishHomeYielding(signal);
+      }
+      assertPlainFolder();
+    } else if (createHome()) {
+      await makePrivateYielding(home, `the accounts folder ${home}`, signal);
+    }
+    const seen = published ?? fs.lstatSync(home, { bigint: true });
     await checkHome(seen, signal);
     return seen;
   }
