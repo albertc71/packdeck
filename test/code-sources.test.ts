@@ -191,8 +191,18 @@ test("another destination, a disabled source kind, a revoked parser and a cancel
 test("the CLI shows the destination without fetching and refuses any other one", { skip: supported.skip || (!fs.existsSync(path.join(here, "../desktop/dist-runner/client.mjs")) && "the isolated worker is not built") }, async (t) => {
   const { dir, home, engine, install, drafts } = setup(t);
   install({ source: archive });
+  // The route CLI test can run in parallel. The native worker locks its executable, so separate homes
+  // alone cannot give the two tests independent installations. Keep the CLI's normal relative lookup.
+  const cliRoot = path.join(dir, "cli");
+  for (const folder of ["src", "desktop/dist-runner"]) {
+    fs.cpSync(path.resolve(here, "..", folder), path.join(cliRoot, folder), { recursive: true });
+  }
+  for (const name of ["package.json", "node_modules", "runner"]) {
+    fs.symlinkSync(path.resolve(here, "..", name), path.join(cliRoot, name));
+  }
+  const entry = path.join(cliRoot, "src", "cli.ts");
   const env = { HOME: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0", PATH: "" };
-  const cli = (...args: string[]) => execFileSync(process.execPath, [path.resolve(here, "../src/cli.ts"), ...args], { env, encoding: "utf8", stdio: "pipe" });
+  const cli = (...args: string[]) => execFileSync(process.execPath, [entry, ...args], { env, encoding: "utf8", stdio: "pipe" });
   assert.deepEqual(JSON.parse(cli("stage", "import", link, "--source", id, "--json")), await engine.sourceChoice(link, id));
   assert.throws(() => cli("stage", "import", link, "--source", id, "--destination", "0".repeat(64)), /differs from the one shown/);
   assert.throws(() => cli("stage", "import", link, "--destination", "0".repeat(64)), /goes with --source/);
@@ -207,7 +217,7 @@ test("the CLI shows the destination without fetching and refuses any other one",
   const resolver = path.join(dir, "resolver.mjs");
   fs.writeFileSync(resolver, `import dns from "node:dns"; import fs from "node:fs";
 dns.promises.lookup = async (host) => { fs.appendFileSync(${JSON.stringify(names)}, host + "\\n"); throw new Error("no network here"); };`);
-  const observed = (...args: string[]) => execFileSync(process.execPath, ["--import", resolver, path.resolve(here, "../src/cli.ts"), ...args], { env, encoding: "utf8", stdio: "pipe" });
+  const observed = (...args: string[]) => execFileSync(process.execPath, ["--import", resolver, entry, ...args], { env, encoding: "utf8", stdio: "pipe" });
   assert.deepEqual(JSON.parse(observed("stage", "import", link, "--text", "--source", id, "--json")), await engine.sourceChoice(link, id));
   for (const parser of [["--source", id], [`--source=${id}`]]) {
     assert.throws(() => observed("stage", "import", link, "--entry", ...parser), /--entry needs a value/);
