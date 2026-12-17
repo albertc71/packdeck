@@ -1233,10 +1233,9 @@ test("Ask can read a private transcript while earlier holders clean up their loc
   assert.ok(removed > 0, "a previous holder really removed its marker during the transcript inspection");
 });
 
-// Formal verification, bounded check. Rule: on Windows first use, opening the private accounts folder across
-// concurrent callers, cancellation or an outside replacement never exposes an unsecured folder at that path and
-// never fails a surviving caller, while any existing open folder or link at that path is refused unchanged.
-test("bounded: Windows accounts folder first-use publication across concurrent openers, cancel and replacements", { skip: process.platform !== "win32" && "only Windows inherits parent permissions when creating the accounts folder" }, async (t) => {
+// Windows Ask first use and VISION.md: publish only an empty private folder, leave outside edits in place,
+// and keep the winning store when a competing opener finishes or cancels.
+test("bounded: Windows accounts folder first-use publication across concurrent openers, cancel, populated staging and replacements", { skip: process.platform !== "win32" && "only Windows inherits parent permissions when creating the accounts folder" }, async (t) => {
   const icacls = path.join(process.env.SystemRoot!, "System32", "icacls.exe");
   const acl = (target: string) => {
     const run = spawnSync(icacls, [target], { encoding: "utf8", windowsHide: true });
@@ -1287,12 +1286,15 @@ test("bounded: Windows accounts folder first-use publication across concurrent o
       // Keep the rejection handled until the assertion reads it when Opener 1 cancels or hits an outside replacement.
       opening.catch(() => undefined);
       let beforeAcl = "";
+      let winnerStat: fs.BigIntStats | undefined;
       try {
         await Promise.race([paused.promise, opening.then(() => assert.fail("Opener 1 did not pause before securing"))]);
         assert.equal(fs.existsSync(accountsHome), false, "the accounts path is not exposed before securing");
         if (competing === "second-opener") {
           const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
           assert.deepEqual(await second.locked(undefined, () => second.read([])), []);
+          winnerStat = fs.lstatSync(accountsHome, { bigint: true });
+          assert.ok(winnerStat.isDirectory() && winnerStat.ino !== 0n);
         } else if (competing === "outside-open") {
           fs.mkdirSync(accountsHome);
           beforeAcl = acl(accountsHome);
@@ -1308,16 +1310,23 @@ test("bounded: Windows accounts folder first-use publication across concurrent o
       if (outcome === "cancel") {
         await assert.rejects(opening, /Send cancelled/);
         if (competing === "none") assert.equal(fs.existsSync(accountsHome), false);
-        else if (competing === "second-opener") {
-          const check = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
-          assert.deepEqual(await check.locked(undefined, () => check.read([])), []);
-        }
       } else if (competing === "none" || competing === "second-opener") {
         assert.deepEqual(await opening, []);
       } else if (competing === "outside-open") {
         await assert.rejects(opening, /the accounts folder .* can be opened by other accounts/);
       } else {
         await assert.rejects(opening, /the accounts folder .* is a link/);
+      }
+      if (competing === "second-opener") {
+        // Opening another lock would silently recreate a missing accounts folder.
+        assert.ok(winnerStat);
+        const after = fs.lstatSync(accountsHome, { bigint: true });
+        assert.equal(after.dev, winnerStat.dev);
+        assert.equal(after.ino, winnerStat.ino);
+        if (outcome === "cancel") {
+          const check = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
+          assert.deepEqual(await check.locked(undefined, () => check.read([])), []);
+        }
       }
       if (competing === "outside-open") assert.equal(acl(accountsHome), beforeAcl);
       if (competing === "outside-junction") {
@@ -1359,6 +1368,31 @@ test("bounded: Windows accounts folder first-use publication across concurrent o
     }
     noCandidates(root);
   });
+
+  for (const folder of ["accounts", "private-locks"]) {
+    for (const stage of ["before-secure", "at-publication"]) await t.test(`populated ${folder} staging ${stage}`, async (sub) => {
+      const { homes, accountsHome } = scratch(sub);
+      const target = folder === "accounts" ? accountsHome : path.join(accountsHome, folder);
+      const note = "Review the release notes.\n";
+      let staged = "";
+      let beforeAcl = "";
+      const plant = (candidate: string) => {
+        if (staged || !path.basename(candidate).startsWith(`.${folder}-`)) return;
+        staged = candidate;
+        fs.writeFileSync(path.join(candidate, "checklist.md"), note);
+        beforeAcl = acl(candidate);
+      };
+      const hooks = stage === "before-secure" ? { preparingHome: plant, preparingPrivateLock: plant } : { checking: plant };
+      const files = openAccounts(accountsHome, homes.packdeck, hooks).privateFiles("conversations");
+      await assert.rejects(files.locked(undefined, async () => assert.fail("a populated staging folder let Ask enter")), (error) => {
+        assert.ok(error instanceof Error && staged && error.message.includes(`staging folder ${staged} is not empty`));
+        return true;
+      });
+      assert.equal(fs.existsSync(target), false);
+      assert.equal(fs.readFileSync(path.join(staged, "checklist.md"), "utf8"), note);
+      assert.equal(acl(staged), beforeAcl);
+    });
+  }
 });
 
 test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {

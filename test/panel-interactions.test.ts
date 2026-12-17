@@ -2018,23 +2018,33 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
   const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
   // Opening Ask, showing the request and cancelling the Send each run Windows storage checks in turn.
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
-  nav('settings');
-  await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
-  button('In a Live tab').click();
-  await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
   nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   button('Show request').click();
-  // Settings already preloaded routes, so the Send button renders disabled while Show request finishes its busy refresh.
+  // Wait for Send to be enabled so clicking it does not race Show request's trailing snapshot refresh.
   await wait('Send is offered', () => [...doc.querySelectorAll<HTMLButtonElement>('button')].some(node => node.textContent?.trim() === 'Send to Claude Code' && !node.disabled));
   button('Send to Claude Code').click();
   await until('the Ask Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
+  // Check before switching to the Live tab, which hides the sidebar markers even for draft Sends.
+  const checkStudio = () => {
+    assert.ok(doc.querySelector('[aria-label="Ask"] [aria-label="Send progress"]'), 'the Ask Send is still running');
+    const item = button('AI Studio').closest('li');
+    assert.ok(item);
+    assert.doesNotMatch(item.textContent ?? '', /Sending/, 'no draft Sending text in AI Studio');
+    assert.ok(!item.querySelector('[role="img"][aria-label="Sending"]'), 'no draft Sending mark on the collapsed rail');
+  };
+  checkStudio();
+  nav('settings');
+  await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
+  button('In a Live tab').click();
+  await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"] .count')?.textContent ?? '', '', 'Live tab badge ignores non-draft Sends');
   nav('live');
   await until('the Live tab stays empty for non-draft Sends', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
   assert.ok(!doc.querySelector('[aria-label="Live Send for draft"]'), 'no broken Draft card is drawn for Ask');
   nav('studio');
+  checkStudio();
   button('Cancel').click();
   await wait('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
 });

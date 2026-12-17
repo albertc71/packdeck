@@ -439,11 +439,12 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     takeOwnership(folder, what);
   }
 
-  async function makePrivateYielding(folder: string, what: string, signal?: AbortSignal): Promise<void> {
+  async function makePrivateYielding(folder: string, what: string, signal?: AbortSignal, verifyStaging?: () => void): Promise<void> {
     if (process.platform !== "win32") return;
     const made = fs.lstatSync(folder, { bigint: true });
     const verify = () => {
       if (!made.isDirectory() || !sameObject(made, fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }))) throw new PackdeckError(`${what} changed while it was being prepared`);
+      verifyStaging?.();
     };
     const prepared = preparing(folder);
     try {
@@ -473,41 +474,53 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     verifyHome(seen);
   }
 
-  // A Windows directory inherits access at mkdir. Publish a new accounts folder only after securing it at a sibling name.
-  async function publishHomeYielding(signal?: AbortSignal): Promise<fs.BigIntStats | undefined> {
-    const what = `the accounts folder ${home}`;
-    assertOutsideLibrary();
-    const candidate = fs.mkdtempSync(path.join(path.dirname(home), ".accounts-"));
+  // A Windows directory inherits access at mkdir. Publish a new folder only after securing an empty sibling.
+  async function publishWindowsDirectory(options: {
+    target: string;
+    prefix: string;
+    what: string;
+    verifyParent: () => void;
+    ancestors?: [string, string][];
+    prepare?: (candidate: string) => void | Promise<void>;
+    signal?: AbortSignal;
+  }): Promise<fs.BigIntStats | undefined> {
+    const { target, prefix, what, verifyParent, ancestors = [], prepare, signal } = options;
+    verifyParent();
+    const candidate = fs.mkdtempSync(prefix);
     const made = fs.lstatSync(candidate, { bigint: true });
     const verify = () => {
-      assertOutsideLibrary();
+      verifyParent();
       const current = plainStat(candidate);
       if (!current?.isDirectory() || !sameObject(made, current)) throw changed(what);
+      if (fs.readdirSync(candidate).length) throw new PackdeckError(`cannot publish ${what}: staging folder ${candidate} is not empty; its contents were left in place`);
       return current;
     };
     const occupied = Symbol();
     let ready: fs.BigIntStats | undefined;
     try {
-      await hooks?.preparingHome?.(candidate);
+      await prepare?.(candidate);
+      throwIfCancelled(signal);
       verify();
-      await makePrivateYielding(candidate, what, signal);
-      await renameYielding(candidate, home, signal, async () => {
-        if (plainStat(home)) throw occupied;
+      if (plainStat(target)) throw occupied;
+      await makePrivateYielding(candidate, what, signal, verify);
+      await renameYielding(candidate, target, signal, async () => {
+        ready = undefined;
         const checked = verify();
-        await assertPrivateYielding([[candidate, what]], hooks, signal);
+        if (plainStat(target)) throw occupied;
+        await assertPrivateYielding([...ancestors, [candidate, what]], hooks, signal);
         return () => {
           if (!unchanged(checked, verify())) throw changed(what);
-          if (plainStat(home)) throw occupied;
+          if (plainStat(target)) throw occupied;
           ready = checked;
         };
       });
       return ready;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (error !== occupied && !(ready && (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") && plainStat(home))) throw error;
+      if (error !== occupied && !(ready && (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM" || code === "EACCES") && plainStat(target))) throw error;
       return undefined;
     } finally {
-      try { verify(); fs.rmdirSync(candidate); } catch { /* Leave an unverified or busy candidate alone. */ }
+      try { verify(); fs.rmdirSync(candidate); } catch { /* Leave an unverified, populated or busy candidate alone. */ }
     }
   }
 
@@ -519,7 +532,16 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       if (!plainStat(home)) {
         fs.mkdirSync(path.dirname(home), { recursive: true });
         assertOutsideLibrary();
-        if (!plainStat(home)) published = await publishHomeYielding(signal);
+        if (!plainStat(home)) {
+          published = await publishWindowsDirectory({
+            target: home,
+            prefix: path.join(path.dirname(home), ".accounts-"),
+            what: `the accounts folder ${home}`,
+            verifyParent: assertOutsideLibrary,
+            prepare: hooks?.preparingHome,
+            signal,
+          });
+        }
       }
       assertPlainFolder();
     } else if (createHome()) {
@@ -683,7 +705,15 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     let published: fs.BigIntStats | undefined;
     if (!plainStat(folder)) {
       if (process.platform === "win32") {
-        published = await publishPrivateLockParent(seenHome, folder, what, signal);
+        published = await publishWindowsDirectory({
+          target: folder,
+          prefix: path.join(home, ".private-locks-"),
+          what,
+          verifyParent: () => verifyHome(seenHome),
+          ancestors: [[home, `the accounts folder ${home}`]],
+          prepare: hooks?.preparingPrivateLock,
+          signal,
+        });
       } else {
         try { fs.mkdirSync(folder, { mode: 0o700 }); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
@@ -702,42 +732,6 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     };
     await check(signal);
     return { path: folder, verify, check };
-  }
-
-  // A Windows directory inherits access at mkdir. Publish only after securing it at a name nobody uses for locking.
-  async function publishPrivateLockParent(seenHome: fs.BigIntStats, folder: string, what: string, signal?: AbortSignal): Promise<fs.BigIntStats | undefined> {
-    const candidate = fs.mkdtempSync(path.join(home, ".private-locks-"));
-    const made = fs.lstatSync(candidate, { bigint: true });
-    const verify = () => {
-      verifyHome(seenHome);
-      const current = plainStat(candidate);
-      if (!current?.isDirectory() || !sameObject(made, current)) throw changed(what);
-      return current;
-    };
-    const occupied = Symbol();
-    let ready: fs.BigIntStats | undefined;
-    try {
-      await hooks?.preparingPrivateLock?.(candidate);
-      verify();
-      await makePrivateYielding(candidate, what, signal);
-      await renameYielding(candidate, folder, signal, async () => {
-        if (plainStat(folder)) throw occupied;
-        const checked = verify();
-        await assertPrivateYielding([[home, `the accounts folder ${home}`], [candidate, what]], hooks, signal);
-        return () => {
-          if (!unchanged(checked, verify())) throw changed(what);
-          if (plainStat(folder)) throw occupied;
-          ready = checked;
-        };
-      });
-      return ready;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (error !== occupied && !(ready && (code === "EEXIST" || code === "ENOTEMPTY") && plainStat(folder))) throw error;
-      return undefined;
-    } finally {
-      try { verify(); fs.rmdirSync(candidate); } catch { /* Leave an unverified or busy candidate alone. */ }
-    }
   }
 
   // Publish a claim with its owner record in one rename; a competing process never sees an ownerless lock.
