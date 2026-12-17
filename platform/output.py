@@ -7,6 +7,19 @@ STAGES = ('containment login-path preflight guards npm git rustc cargo worker ro
 EVENTS = set(STAGES + 'unpacked-only linked enabled reopened restored preserved quit decoys-intact workers-drained complete'.split())
 REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', 'mac-acl', 'disconnected',
            'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
+BLOCK_REASONS = {
+    'non-hosted-mac', 'bad-arch', 'unsupported-mode', 'no-sudo', 'bad-macos-version', 'no-free-uid',
+    'admin-group', 'launchctl-session', 'baseline-process', 'custom-pf-state', 'pf-enable-failed',
+    'pf-rules-invalid', 'tcpdump-failed', 'missing-users-shared', 'host-service-failed',
+    'host-defaults-failed', 'pbcopy-failed', 'sudo-allowed', 'users-dir-exposed',
+    'shared-file-exposed', 'shared-write-exposed', 'host-service-exposed', 'host-defaults-exposed',
+    'host-launchd-exposed', 'keychain-exposed', 'pbpaste-indeterminate', 'clipboard-exposed',
+    'microphone-indeterminate', 'aqua-session', 'outside-port-reachable', 'external-connect-allowed',
+    'external-dns-resolved', 'host-to-trial-reachable', 'host-to-trial-nonloopback-reachable',
+    'preflight-timeout', 'preflight-failed', 'pflog-dropped', 'pflog-mismatch',
+    'mdns-log-incomplete', 'masked-lookup', 'unexpected-attempt', 'missing-canary',
+    'worker-remained', 'pf-restore-failed', 'cleanup-failed',
+}
 
 
 def checked(line):
@@ -15,6 +28,8 @@ def checked(line):
     event = line[6:]
     word, _, stage = event.partition(' ')
     if event in EVENTS or (word in ('failed', 'timeout') and stage in STAGES):
+        return line
+    if event.startswith('blocked ') and event[8:] in BLOCK_REASONS:
         return line
     if re.fullmatch(r'(content|cargo-lock|worker-binary|worker-client|deb-built-only|candidate (AppImage|deb|exe|dmg)|unpacked) [0-9a-f]{64}', event):
         return line

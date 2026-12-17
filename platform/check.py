@@ -158,5 +158,11 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print('BLOCKED or FAILED:', type(error).__name__)
+        reason = getattr(error, 'reason', None)
+        if reason:
+            try:
+                print(checked(f'CHECK blocked {reason}'), flush=True)
+            except ValueError:
+                reason = None
+        print('BLOCKED or FAILED:', type(error).__name__, reason or '')
         sys.exit(1)

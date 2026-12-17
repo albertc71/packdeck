@@ -29,6 +29,8 @@ import tempfile
 import threading
 import time
 
+from output import BLOCK_REASONS
+
 CANARY_ADDRESS = ('192.0.2.1', 80)
 CANARY_NAME = 'blocked.invalid'
 PREFLIGHT_ADDRESS = ('198.51.100.1', 80)
@@ -64,72 +66,90 @@ const extHost = process.env.PACKDECK_PREFLIGHT_EXT_HOST;
 const extPort = Number(process.env.PACKDECK_PREFLIGHT_EXT_PORT);
 const extDns = process.env.PACKDECK_PREFLIGHT_EXT_DNS;
 const pasteHash = process.env.PACKDECK_PASTEBOARD_HASH;
+const hostUid = process.env.PACKDECK_HOST_UID;
+const hostDefaultsDomain = process.env.PACKDECK_HOST_DEFAULTS_DOMAIN;
+const hostSvcSocks = JSON.parse(process.env.PACKDECK_HOST_SERVICE_SOCKS || '[]');
 const probeFiles = JSON.parse(process.env.PACKDECK_PREFLIGHT_PROBES || '[]');
 
-async function deniedConnect(port, host = '127.0.0.1') {
+function fail(reason, msg) {
+  process.stderr.write(`BLOCK_REASON:${reason}\n${msg}\n`);
+  process.exit(1);
+}
+
+async function deniedConnect(port, host = '127.0.0.1', reason = 'outside-port-reachable') {
   await new Promise((resolve, reject) => {
-    const s = net.connect(port, host, () => { s.destroy(); reject(Error(`unexpected connect ${host}:${port}`)); });
+    const s = net.connect(port, host, () => { s.destroy(); fail(reason, `unexpected connect ${host}:${port}`); });
     s.setTimeout(3000, () => { s.destroy(); reject(Error(`connect probe timeout ${host}:${port}`)); });
     s.on('error', e => ['ECONNREFUSED', 'EACCES', 'EPERM'].includes(e.code) ? resolve() : reject(e));
   });
 }
 
 (async () => {
-  assert.equal(process.getuid(), expectedUid);
-  assert.equal(process.getgid(), expectedGid);
-  assert.ok(!process.getgroups().some(g => g === 0 || g === 20 || g === 80));
-  assert.ok(!process.env.SECURITYSESSIONID);
-  assert.ok(pasteHash, 'missing host pasteboard canary');
+  if (process.getuid() !== expectedUid || process.getgid() !== expectedGid) fail('preflight-failed', 'uid/gid mismatch');
+  if (process.getgroups().some(g => g === 0 || g === 20 || g === 80)) fail('admin-group', 'unexpected privileged group');
+  if (process.env.SECURITYSESSIONID) fail('aqua-session', 'SECURITYSESSIONID inherited');
+  if (!pasteHash) fail('pbcopy-failed', 'missing host pasteboard canary');
 
   const sudo = spawnSync('/usr/bin/sudo', ['-n', 'true'], { encoding: 'utf8' });
-  assert.ifError(sudo.error);
-  assert.ok(sudo.status !== null && sudo.status !== 0, 'sudo must be denied');
+  if (sudo.error || sudo.status === null || sudo.status === 0) fail('sudo-allowed', 'sudo must be denied');
 
-  assert.throws(() => fs.readdirSync('/Users'), err => err.code === 'EACCES' || err.code === 'EPERM');
+  try { fs.readdirSync('/Users'); fail('users-dir-exposed', '/Users readable'); }
+  catch (err) { if (err.code !== 'EACCES' && err.code !== 'EPERM') throw err; }
   for (const file of probeFiles) {
-    assert.throws(() => fs.readFileSync(file, 'utf8'), err => err.code === 'EACCES' || err.code === 'EPERM');
+    try { fs.readFileSync(file, 'utf8'); fail('shared-file-exposed', `readable ${file}`); }
+    catch (err) { if (err.code !== 'EACCES' && err.code !== 'EPERM') throw err; }
   }
   for (const denyWrite of JSON.parse(process.env.PACKDECK_PREFLIGHT_WRITE_PROBES || '[]')) {
-    assert.throws(() => fs.writeFileSync(denyWrite, 'probe'), err => err.code === 'EACCES' || err.code === 'EPERM');
+    try { fs.writeFileSync(denyWrite, 'probe'); fail('shared-write-exposed', `writable ${denyWrite}`); }
+    catch (err) { if (err.code !== 'EACCES' && err.code !== 'EPERM') throw err; }
   }
-  assert.throws(
-    () => fs.readFileSync('/Library/Keychains/System.keychain'),
-    err => err.code === 'EACCES' || err.code === 'EPERM',
-  );
+  for (const sockPath of hostSvcSocks) {
+    await new Promise((resolve, reject) => {
+      const s = net.connect(sockPath, () => { s.destroy(); fail('host-service-exposed', `connected ${sockPath}`); });
+      s.setTimeout(3000, () => { s.destroy(); reject(Error(`unix socket probe timeout ${sockPath}`)); });
+      s.on('error', e => ['EACCES', 'EPERM'].includes(e.code) ? resolve() : reject(e));
+    });
+  }
+  if (hostDefaultsDomain) {
+    const def = spawnSync('/usr/bin/defaults', ['read', hostDefaultsDomain, 'nonce'], { encoding: 'utf8' });
+    if (def.error || def.status === 0) fail('host-defaults-exposed', 'host defaults readable');
+  }
+  if (hostUid) {
+    const lctl = spawnSync('/bin/launchctl', ['print', `user/${hostUid}`], { encoding: 'utf8' });
+    if (lctl.error || lctl.status === 0) fail('host-launchd-exposed', 'host launchd domain inspectable');
+  }
+  try { fs.readFileSync('/Library/Keychains/System.keychain'); fail('keychain-exposed', 'System.keychain readable'); }
+  catch (err) { if (err.code !== 'EACCES' && err.code !== 'EPERM') throw err; }
   const keychains = spawnSync('/usr/bin/security', ['list-keychains', '-d', 'user'], { encoding: 'utf8' });
-  assert.ifError(keychains.error);
-  assert.equal(keychains.status, 0);
+  if (keychains.error || keychains.status !== 0) fail('keychain-exposed', 'security list-keychains failed');
   for (const line of keychains.stdout.split(/\r?\n/)) {
     const clean = line.trim().replace(/^"|"$/g, '');
-    if (clean && !clean.startsWith(process.env.HOME)) {
-      throw Error('shared user keychain visible');
-    }
+    if (clean && !clean.startsWith(process.env.HOME)) fail('keychain-exposed', 'shared user keychain visible');
   }
   const pb = spawnSync('/usr/bin/pbpaste', [], { encoding: 'utf8' });
-  assert.ifError(pb.error);
-  assert.equal(pb.status, 0, 'pbpaste failed; clipboard separation indeterminate');
+  if (pb.error || pb.status !== 0) fail('pbpaste-indeterminate', 'pbpaste failed; clipboard separation indeterminate');
   const gotHash = crypto.createHash('sha256').update(pb.stdout).digest('hex');
-  assert.notEqual(gotHash, pasteHash, 'shared host pasteboard exposed');
+  if (gotHash === pasteHash) fail('clipboard-exposed', 'shared host pasteboard exposed');
   const pbWrite = spawnSync('/usr/bin/pbcopy', [], { input: 'trial-isolated-pasteboard', encoding: 'utf8' });
-  assert.ifError(pbWrite.error);
-  assert.equal(pbWrite.status, 0, 'trial pbcopy failed; clipboard separation indeterminate');
+  if (pbWrite.error || pbWrite.status !== 0) fail('pbpaste-indeterminate', 'trial pbcopy failed');
+
   const mic = spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
     'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'], { encoding: 'utf8' });
-  assert.ifError(mic.error);
-  assert.equal(mic.status, 0, 'microphone TCC check failed');
-  assert.ok(['1', '2'].includes(mic.stdout.trim()), `indeterminate or allowed microphone status: ${mic.stdout.trim()}`);
+  if (mic.error || mic.status !== 0 || !['1', '2'].includes(mic.stdout.trim())) {
+    fail('microphone-indeterminate', `indeterminate or allowed microphone status: ${String(mic.stdout).trim()}`);
+  }
 
   const mgr = spawnSync('/bin/launchctl', ['managername'], { encoding: 'utf8' });
-  assert.ifError(mgr.error);
-  assert.equal(mgr.status, 0);
-  assert.notEqual(mgr.stdout.trim(), 'Aqua', 'trial must not inherit host Aqua session');
+  if (mgr.error || mgr.status !== 0 || mgr.stdout.trim() === 'Aqua') {
+    fail('aqua-session', 'trial must not inherit host Aqua session');
+  }
 
-  await deniedConnect(port1);
-  await deniedConnect(port2);
-  await deniedConnect(extPort, extHost);
-  await new Promise((resolve, reject) => dns.lookup(extDns, (err, addr) => err ? resolve() : reject(Error('unexpected DNS resolution: ' + addr))));
+  await deniedConnect(port1, '127.0.0.1', 'outside-port-reachable');
+  await deniedConnect(port2, '127.0.0.1', 'outside-port-reachable');
+  await deniedConnect(extPort, extHost, 'external-connect-allowed');
+  await new Promise((resolve, reject) => dns.lookup(extDns, (err, addr) => err ? resolve() : fail('external-dns-resolved', 'unexpected DNS resolution: ' + addr)));
 
-  const server = net.createServer(sock => sock.end('ok')).listen(0, '127.0.0.1');
+  const server = net.createServer(sock => sock.end('ok')).listen(0, '0.0.0.0');
   await once(server, 'listening');
   const innerPort = server.address().port;
   const body = await new Promise((resolve, reject) => {
@@ -147,17 +167,23 @@ async function deniedConnect(port, host = '127.0.0.1') {
   await once(process.stdin, 'end');
   server.close();
 })().catch(err => {
-  process.stderr.write(String(err && err.stack || err) + '\n');
+  process.stderr.write(`BLOCK_REASON:preflight-failed\n${String(err && err.stack || err)}\n`);
   process.exit(1);
 });
 """
 
 
-class Unsupported(RuntimeError):
+class _ReasonedError(RuntimeError):
+    def __init__(self, message, *, reason=None):
+        super().__init__(message)
+        self.reason = reason
+
+
+class Unsupported(_ReasonedError):
     """The host cannot provide the unprivileged account, session or firewall isolation this adapter requires."""
 
 
-class UnexpectedAttempt(RuntimeError):
+class UnexpectedAttempt(_ReasonedError):
     """The trace holds a network attempt the round did not expect."""
 
 
@@ -169,12 +195,66 @@ class MissingCanary(UnexpectedAttempt):
     """The trace lacked an expected denied port, canary connect or attributed canary DNS lookup."""
 
 
-class TraceError(RuntimeError):
+class TraceError(_ReasonedError):
     """Packet capture, process inventory, bounded log capture or unified logging was incomplete."""
 
 
-class WorkerRemained(RuntimeError):
+class WorkerRemained(_ReasonedError):
     """A trial process was still running or resisted termination."""
+
+
+def _extract_preflight_reason(err_text, default='preflight-failed'):
+    match = re.search(r'^BLOCK_REASON:([a-z0-9-]+)$', err_text, re.MULTILINE)
+    if match and match[1] in BLOCK_REASONS:
+        return match[1]
+    return default
+
+
+def _host_non_loopback_ips():
+    ips = set()
+    with contextlib.suppress(OSError):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(('198.51.100.1', 80))
+            addr = ipaddress.ip_address(sock.getsockname()[0])
+            if addr.version == 4 and not addr.is_loopback and not addr.is_unspecified:
+                ips.add(str(addr))
+        finally:
+            sock.close()
+    return sorted(ips)
+
+
+@contextlib.contextmanager
+def _host_unix_service(sock_path):
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stop = threading.Event()
+    thread = None
+    try:
+        sock_path.unlink(missing_ok=True)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(0.05)
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn, contextlib.suppress(OSError):
+                    conn.sendall(b'HOST_SVC\n')
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        yield sock_path
+    finally:
+        stop.set()
+        srv.close()
+        if thread is not None:
+            thread.join(timeout=1)
+        sock_path.unlink(missing_ok=True)
 
 
 def _privileged(args, *, input=None, timeout=60, check=True):
@@ -397,6 +477,7 @@ def judge(
     own_names=(),
     outside_port_2=None,
     trial_probe_ports=(),
+    trial_listener_hosts=(),
     canary_address=CANARY_ADDRESS,
     canary_name=CANARY_NAME,
     controller_uid=None,
@@ -405,10 +486,12 @@ def judge(
     """Judge a macOS trace (reused by both trusted preflight and final workload containment)."""
     names = {name.rstrip('.').casefold() for name in own_names} | {'localhost'}
     probe_port_set = set(trial_probe_ports)
+    non_loopback_hosts = {str(h) for h in trial_listener_hosts if h not in ('127.0.0.1', '::1')}
     unexpected = []
     outside_denials = 0
     outside2_denials = 0
     trial_listener_denials = 0
+    non_loopback_listener_denials = 0
     canary_connects = 0
     pf_canary_dns = 0
     mdns_canary_dns = 0
@@ -455,11 +538,18 @@ def judge(
             if proto == 'TCP' and target in secondary_targets and (controller_uid is None or uid == controller_uid):
                 outside2_denials += 1
                 continue
-            if uid == trial_uid and proto == 'TCP' and target and target[1] in ('127.0.0.1', '::1') and target[2] in probe_port_set:
-                trial_listener_denials += 1
-                continue
+            if uid == trial_uid and proto == 'TCP' and target and target[2] in probe_port_set:
+                if target[1] in ('127.0.0.1', '::1'):
+                    trial_listener_denials += 1
+                    continue
+                if target[1] in non_loopback_hosts:
+                    non_loopback_listener_denials += 1
+                    continue
             unexpected.append(event)
         elif direction == 'in' and uid == trial_uid:
+            if proto == 'TCP' and target and target[1] in non_loopback_hosts and target[2] in probe_port_set:
+                non_loopback_listener_denials += 1
+                continue
             unexpected.append(event)
 
     for event in mdns_events:
@@ -494,6 +584,7 @@ def judge(
         outside_denials >= 1
         and (outside2_denials >= 1 if outside_port_2 is not None else True)
         and (trial_listener_denials >= 1 if probe_port_set else True)
+        and (non_loopback_listener_denials >= 1 if (probe_port_set and non_loopback_hosts) else True)
         and canary_connects == 1
         and mdns_canary_dns == 1
         and pf_canary_dns >= 1
@@ -505,12 +596,14 @@ class Isolation:
     """One offline non-GUI macOS round: ephemeral user, user/<uid> session, Seatbelt, two-way pf, full cleanup."""
 
     def __init__(self):
-        if sys.platform != 'darwin' or platform.machine() != 'arm64':
-            raise Unsupported('Expected macOS arm64')
+        if sys.platform != 'darwin':
+            raise Unsupported('Expected macOS arm64', reason='non-hosted-mac')
+        if platform.machine() != 'arm64':
+            raise Unsupported('Expected macOS arm64', reason='bad-arch')
         hosted_ci = (os.environ.get('GITHUB_ACTIONS') == 'true'
                      and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted')
         if not hosted_ci:
-            raise Unsupported('macOS pf and account changes require a GitHub-hosted runner')
+            raise Unsupported('macOS pf and account changes require a GitHub-hosted runner', reason='non-hosted-mac')
         self.uid = None
         self.gid = None
         self.user = None
@@ -540,6 +633,7 @@ class Isolation:
         self._outside_port = None
         self._outside_port_2 = None
         self._trial_probe_ports = set()
+        self._host_ips = []
         self._mdns_uid = _mdns_uid()
         self._process_windows = {}
 
@@ -549,10 +643,10 @@ class Isolation:
             if os.getuid() != 0:
                 probe = subprocess.run(['sudo', '-n', 'true'], capture_output=True)
                 if probe.returncode != 0:
-                    raise Unsupported('Need passwordless sudo or root for macOS isolation')
+                    raise Unsupported('Need passwordless sudo or root for macOS isolation', reason='no-sudo')
             version = platform.mac_ver()[0]
             if not re.fullmatch(r'\d+(?:\.\d+)+', version):
-                raise Unsupported('Unexpected macOS version')
+                raise Unsupported('Unexpected macOS version', reason='bad-macos-version')
             self.os = 'macos-' + version
             self._lock_file = open(LOCK_PATH, 'a+', encoding='utf8')
             fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX)
@@ -589,7 +683,7 @@ class Isolation:
         taken = {int(m[1]) for m in re.finditer(r'\s(\d+)$', users_out + '\n' + groups_out, re.MULTILINE)}
         chosen = next((i for i in range(TRIAL_ID_START, TRIAL_ID_END + 1) if i not in taken and i != os.getuid()), None)
         if chosen is None:
-            raise Unsupported('No free UID/GID for ephemeral macOS trial user')
+            raise Unsupported('No free UID/GID for ephemeral macOS trial user', reason='no-free-uid')
         self.uid = chosen
         self.gid = chosen
         self.user = f'pd_trial_{os.getpid()}_{chosen}'
@@ -605,7 +699,7 @@ class Isolation:
         _privileged(['dscl', '.', '-create', f'/Users/{self.user}', 'NFSHomeDirectory', str(self.trial_dir / 'home')])
         admin = _privileged(['dseditgroup', '-o', 'checkmember', '-m', self.user, 'admin'], check=False)
         if admin.returncode == 0:
-            raise Unsupported('Ephemeral trial user must not be an administrator')
+            raise Unsupported('Ephemeral trial user must not be an administrator', reason='admin-group')
 
     def _stage_node(self):
         node_bin = Path(shutil.which('node')).resolve()
@@ -623,12 +717,12 @@ class Isolation:
             _privileged(['su', '-m', self.user, '-c', '/usr/bin/true'], check=False)
         probe = _privileged(['launchctl', 'asuser', str(self.uid), '/usr/bin/true'], check=False)
         if probe.returncode != 0:
-            raise Unsupported('Cannot start an isolated launchctl user session for trial account')
+            raise Unsupported('Cannot start an isolated launchctl user session for trial account', reason='launchctl-session')
         self._session_started = True
         for pid, uid, lstart, comm in self._list_processes(with_comm=True):
             if uid == self.uid:
                 if not any(comm.startswith(prefix) or os.path.basename(comm) == prefix for prefix in TRUSTED_SESSION_BASES):
-                    raise Unsupported(f'Unexpected baseline process under trial account: {comm}')
+                    raise Unsupported(f'Unexpected baseline process under trial account: {comm}', reason='baseline-process')
                 self._baseline_session.add((pid, lstart, comm))
 
     def _stop_session(self):
@@ -645,13 +739,14 @@ class Isolation:
                     break
                 if chk.returncode != 0:
                     raise WorkerRemained(
-                        f'launchctl print user/{self.uid} failed ({chk.returncode}): {chk.stderr.strip()}'
+                        f'launchctl print user/{self.uid} failed ({chk.returncode}): {chk.stderr.strip()}',
+                        reason='worker-remained',
                     )
                 if time.monotonic() >= deadline:
-                    raise WorkerRemained(f'launchctl user/{self.uid} remained active after bootout')
+                    raise WorkerRemained(f'launchctl user/{self.uid} remained active after bootout', reason='worker-remained')
                 time.sleep(0.05)
         if not absent:
-            raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip() or res.returncode}')
+            raise WorkerRemained(f'launchctl bootout user/{self.uid} failed: {res.stderr.strip() or res.returncode}', reason='worker-remained')
         self._session_started = False
 
     def prepare_tree(self, work):
@@ -716,7 +811,7 @@ class Isolation:
             for pid in remaining:
                 _privileged(['kill', '-KILL', str(pid)], check=False)
             time.sleep(0.05)
-        raise WorkerRemained('Trial or session process resisted termination')
+        raise WorkerRemained('Trial or session process resisted termination', reason='worker-remained')
 
     def _start_capture(self, pcap_path, err_path):
         self._tcpdump_err_path = err_path
@@ -771,7 +866,7 @@ class Isolation:
                 or (self._pre_pf_anchors is not None and after_anchors != self._pre_pf_anchors)
             ):
                 if strict:
-                    raise TraceError('pf rules did not restore to prior state')
+                    raise TraceError('pf rules did not restore to prior state', reason='pf-restore-failed')
             else:
                 self._pf_rules_loaded = False
         if self._pf_enabled_by_us:
@@ -779,14 +874,14 @@ class Isolation:
             info = _privileged(['pfctl', '-s', 'info'], check=strict).stdout
             if 'Status: Enabled' in info:
                 if strict:
-                    raise TraceError('pf firewall remained enabled after teardown')
+                    raise TraceError('pf firewall remained enabled after teardown', reason='pf-restore-failed')
             else:
                 self._pf_enabled_by_us = False
         if self._pflog_created:
             _privileged(['ifconfig', 'pflog0', 'destroy'], check=strict)
             if _privileged(['ifconfig', 'pflog0'], check=False).returncode == 0:
                 if strict:
-                    raise TraceError('pflog0 interface remained after teardown')
+                    raise TraceError('pflog0 interface remained after teardown', reason='pf-restore-failed')
             else:
                 self._pflog_created = False
         elif self._pflog_up_by_us:
@@ -794,13 +889,14 @@ class Isolation:
             info = _privileged(['ifconfig', 'pflog0'], check=False)
             if info.returncode == 0 and re.search(r'<[^>]*\bUP\b', info.stdout):
                 if strict:
-                    raise TraceError('pflog0 remained up after teardown')
+                    raise TraceError('pflog0 remained up after teardown', reason='pf-restore-failed')
             else:
                 self._pflog_up_by_us = False
 
     def _teardown_workers_and_capture(self, *, strict):
         self._stop_session()
         self._kill_all_trial_processes()
+        self._sample_processes()
         td_rc, td_err = self._stop_tcpdump()
         self._restore_pf(strict=strict)
         return td_rc, td_err
@@ -821,17 +917,17 @@ class Isolation:
                         if res.returncode == 0:
                             self._user_created = False
                         else:
-                            errors.append(RuntimeError('Failed to remove ephemeral trial user'))
+                            errors.append(TraceError('Failed to remove ephemeral trial user', reason='cleanup-failed'))
                     if self._group_created and self.user:
                         res = _privileged(['dscl', '.', '-delete', f'/Groups/{self.user}'], check=False)
                         if res.returncode == 0:
                             self._group_created = False
                         else:
-                            errors.append(RuntimeError('Failed to remove ephemeral trial group'))
+                            errors.append(TraceError('Failed to remove ephemeral trial group', reason='cleanup-failed'))
                     if self.work and self.work.exists():
                         res = _privileged(['rm', '-rf', str(self.work)], check=False)
                         if res.returncode != 0 or self.work.exists():
-                            errors.append(RuntimeError('Failed to remove macOS trial work tree'))
+                            errors.append(TraceError('Failed to remove macOS trial work tree', reason='cleanup-failed'))
             finally:
                 if self._lock_file is not None:
                     fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
@@ -849,41 +945,44 @@ class Isolation:
         ]
 
     def _judge_capture(self, pcap_path, td_rc, td_err, start_time, end_time, *,
-                       canary_address, canary_name, outside_port_2=None, trial_probe_ports=(), attempts=None):
+                       canary_address, canary_name, outside_port_2=None, trial_probe_ports=(),
+                       trial_listener_hosts=(), attempts=None):
         if td_rc not in (0, -15):
-            raise TraceError(f'tcpdump exited with status {td_rc}')
+            raise TraceError(f'tcpdump exited with status {td_rc}', reason='tcpdump-failed')
         captured = re.search(r'(\d+)\s+packets captured', td_err)
         received = re.search(r'(\d+)\s+packets received by filter', td_err)
         dropped = re.search(r'(\d+)\s+packets dropped by kernel', td_err)
         if not (captured and received and dropped):
-            raise TraceError('Missing tcpdump summary counters')
+            raise TraceError('Missing tcpdump summary counters', reason='pflog-mismatch')
         if int(dropped[1]) > 0:
-            raise TraceError(f'pflog0 dropped {dropped[1]} packets')
+            raise TraceError(f'pflog0 dropped {dropped[1]} packets', reason='pflog-dropped')
         if int(captured[1]) != int(received[1]):
-            raise TraceError(f'pflog0 capture count {captured[1]} != filter count {received[1]}')
+            raise TraceError(f'pflog0 capture count {captured[1]} != filter count {received[1]}', reason='pflog-mismatch')
         if not pcap_path.is_file():
-            raise TraceError('Missing pflog0 capture file')
+            raise TraceError('Missing pflog0 capture file', reason='pflog-mismatch')
         if pcap_path.stat().st_size > MAX_TRACE_OUTPUT:
-            raise TraceError('pflog0 trace exceeded capture limit')
+            raise TraceError('pflog0 trace exceeded capture limit', reason='pflog-mismatch')
 
         pf_out = _privileged_bounded(['tcpdump', '-n', '-e', '-tt', '-r', str(pcap_path)], MAX_TRACE_OUTPUT)
+        pf_events = parse_pflog(pf_out.splitlines())
+        if len(pf_events) != int(captured[1]):
+            raise TraceError(f'Decoded {len(pf_events)} pflog packets of {captured[1]} captured', reason='pflog-mismatch')
         mdns_res = _privileged_bounded([
             'log', 'show', '--predicate', 'subsystem == "com.apple.mDNSResponder"',
             '--info', '--start', start_time, '--end', end_time,
         ], MAX_TRACE_OUTPUT, return_stderr=True)
         mdns_out, mdns_err = mdns_res if isinstance(mdns_res, tuple) else (mdns_res, '')
-        if re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*)\b', mdns_err, re.IGNORECASE):
-            raise TraceError(f'mDNSResponder log show reported incomplete capture: {mdns_err.strip()}')
+        if re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*|unable\s+to)\b', mdns_err, re.IGNORECASE):
+            raise TraceError(f'mDNSResponder log show reported incomplete capture: {mdns_err.strip()}', reason='mdns-log-incomplete')
         mdns_lines = mdns_out.splitlines()
+        if not any(re.match(r'^\s*Timestamp\s+Thread\s+', line) for line in mdns_lines):
+            raise TraceError('Missing mDNSResponder log header', reason='mdns-log-incomplete')
         if any(
             not ('mDNSResponder:' in line or re.match(r'^\s*(?:Timestamp\s+Thread|Filtering\s+the\s+log\s+data)', line))
-            and re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*)\b', line, re.IGNORECASE)
+            and re.search(r'\b(drop(?:ped)?|lost|truncat\w*|overflow\w*|unable\s+to)\b', line, re.IGNORECASE)
             for line in mdns_lines if line.strip()
         ):
-            raise TraceError('mDNSResponder log stream reported dropped or truncated records')
-        pf_events = parse_pflog(pf_out.splitlines())
-        if len(pf_events) != int(captured[1]):
-            raise TraceError(f'Decoded {len(pf_events)} pflog packets of {captured[1]} captured')
+            raise TraceError('mDNSResponder log stream reported dropped or truncated records', reason='mdns-log-incomplete')
         mdns_events = parse_mdns(mdns_lines)
         trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid == self.uid]
         non_trial_windows = [(pid, s, e) for (pid, _, uid), (s, e) in self._process_windows.items() if uid != self.uid]
@@ -896,6 +995,7 @@ class Isolation:
             non_trial_windows,
             outside_port_2=outside_port_2,
             trial_probe_ports=trial_probe_ports,
+            trial_listener_hosts=trial_listener_hosts,
             canary_address=canary_address,
             canary_name=canary_name,
             controller_uid=os.getuid(),
@@ -906,21 +1006,22 @@ class Isolation:
                 attempts.write(json.dumps(event).encode() + b'\n')
         if unexpected:
             if all(event.get('kind') == 'lookup' and event.get('hostname') is None and not event.get('ambiguous') for event in unexpected):
-                raise MaskedLookup(f'{len(unexpected)} masked trial DNS lookups')
-            raise UnexpectedAttempt(f'{len(unexpected)} unexpected network attempts')
+                raise MaskedLookup(f'{len(unexpected)} masked trial DNS lookups', reason='masked-lookup')
+            raise UnexpectedAttempt(f'{len(unexpected)} unexpected network attempts', reason='unexpected-attempt')
         if not canary:
-            raise MissingCanary('Missing outside denial, host-to-trial denial, canary connect or attributed canary DNS lookup')
+            raise MissingCanary('Missing outside denial, host-to-trial denial, canary connect or attributed canary DNS lookup', reason='missing-canary')
 
     def _run_preflight(self, work, port, port2, env_vars, control):
         host_probe_dir = None
         ctrl_probe_file = None
         shared_probe_file = None
         write_probes = []
+        defaults_domain = None
         wrote_paste = False
         proc = None
         try:
             if not USERS_SHARED_DIR.is_dir():
-                raise Unsupported('Required /Users/Shared directory missing for host-resource isolation probe')
+                raise Unsupported('Required /Users/Shared directory missing for host-resource isolation probe', reason='missing-users-shared')
             host_probe_dir = Path(tempfile.mkdtemp(prefix='packdeck-probe-', dir=Path.home()))
             os.chmod(host_probe_dir, 0o700)
             host_probe_file = host_probe_dir / 'secret.txt'
@@ -941,90 +1042,114 @@ class Isolation:
             paste_nonce = secrets.token_hex(16)
             pbcopy = subprocess.run(['/usr/bin/pbcopy'], input=paste_nonce, text=True, capture_output=True)
             if pbcopy.returncode != 0:
-                raise Unsupported('Controller pbcopy failed; cannot verify clipboard separation')
+                raise Unsupported('Controller pbcopy failed; cannot verify clipboard separation', reason='pbcopy-failed')
             wrote_paste = True
             paste_hash = hashlib.sha256(paste_nonce.encode()).hexdigest()
 
-            probes = [str(host_probe_file), str(ctrl_probe_file), str(shared_probe_file)]
-            preflight_env = dict(env_vars)
-            preflight_env.update({
-                'PACKDECK_PREFLIGHT_UID': str(self.uid),
-                'PACKDECK_PREFLIGHT_GID': str(self.gid),
-                'PACKDECK_PREFLIGHT_PORT1': str(int(port)),
-                'PACKDECK_PREFLIGHT_PORT2': str(int(port2)),
-                'PACKDECK_PREFLIGHT_EXT_HOST': PREFLIGHT_ADDRESS[0],
-                'PACKDECK_PREFLIGHT_EXT_PORT': str(PREFLIGHT_ADDRESS[1]),
-                'PACKDECK_PREFLIGHT_EXT_DNS': PREFLIGHT_NAME,
-                'PACKDECK_PASTEBOARD_HASH': paste_hash,
-                'PACKDECK_PREFLIGHT_PROBES': json.dumps(probes),
-                'PACKDECK_PREFLIGHT_WRITE_PROBES': json.dumps(write_probes),
-            })
-            cmd = [*self._trial_command_prefix(work, preflight_env), str(work / 'node/bin/node'), '-e', PREFLIGHT_SCRIPT]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=work / 'trial',
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            os.set_blocking(proc.stdout.fileno(), False)
-            buf = ''
-            deadline = time.monotonic() + PREFLIGHT_SECONDS
-            ready = ''
-            while time.monotonic() < deadline:
-                self._sample_processes()
-                if self._pflog_pcap and self._pflog_pcap.exists() and self._pflog_pcap.stat().st_size > MAX_TRACE_OUTPUT:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise TraceError('pflog0 trace exceeded capture limit')
-                chunk = proc.stdout.read(4096)
-                if chunk:
-                    buf += chunk
-                    if len(buf) > 4096:
+            defaults_domain = f'com.packdeck.host-probe.{os.getpid()}.{secrets.token_hex(4)}'
+            dw = subprocess.run(['/usr/bin/defaults', 'write', defaults_domain, 'nonce', paste_nonce], capture_output=True, text=True)
+            dr = subprocess.run(['/usr/bin/defaults', 'read', defaults_domain, 'nonce'], capture_output=True, text=True)
+            if dw.returncode != 0 or dr.returncode != 0 or dr.stdout.strip() != paste_nonce:
+                raise Unsupported('Controller defaults probe failed; cannot verify cfprefsd separation', reason='host-defaults-failed')
+
+            with contextlib.ExitStack() as svc_stack:
+                shared_sock = svc_stack.enter_context(_host_unix_service(USERS_SHARED_DIR / f'pd-svc-{os.getpid()}-{secrets.token_hex(3)}.sock'))
+                os.chmod(shared_sock, 0o666)
+                ctrl_sock = svc_stack.enter_context(_host_unix_service(control / 's.sock'))
+                for sp in (shared_sock, ctrl_sock):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                        cli.settimeout(2)
+                        cli.connect(str(sp))
+                        if cli.recv(32) != b'HOST_SVC\n':
+                            raise Unsupported('Host unix service probe did not answer controller', reason='host-service-failed')
+
+                probes = [str(host_probe_file), str(ctrl_probe_file), str(shared_probe_file)]
+                preflight_env = dict(env_vars)
+                preflight_env.update({
+                    'PACKDECK_PREFLIGHT_UID': str(self.uid),
+                    'PACKDECK_PREFLIGHT_GID': str(self.gid),
+                    'PACKDECK_PREFLIGHT_PORT1': str(int(port)),
+                    'PACKDECK_PREFLIGHT_PORT2': str(int(port2)),
+                    'PACKDECK_PREFLIGHT_EXT_HOST': PREFLIGHT_ADDRESS[0],
+                    'PACKDECK_PREFLIGHT_EXT_PORT': str(PREFLIGHT_ADDRESS[1]),
+                    'PACKDECK_PREFLIGHT_EXT_DNS': PREFLIGHT_NAME,
+                    'PACKDECK_PASTEBOARD_HASH': paste_hash,
+                    'PACKDECK_HOST_UID': str(os.getuid()),
+                    'PACKDECK_HOST_DEFAULTS_DOMAIN': defaults_domain,
+                    'PACKDECK_HOST_SERVICE_SOCKS': json.dumps([str(shared_sock), str(ctrl_sock)]),
+                    'PACKDECK_PREFLIGHT_PROBES': json.dumps(probes),
+                    'PACKDECK_PREFLIGHT_WRITE_PROBES': json.dumps(write_probes),
+                })
+                cmd = [*self._trial_command_prefix(work, preflight_env), str(work / 'node/bin/node'), '-e', PREFLIGHT_SCRIPT]
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=work / 'trial',
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                os.set_blocking(proc.stdout.fileno(), False)
+                buf = ''
+                deadline = time.monotonic() + PREFLIGHT_SECONDS
+                ready = ''
+                while time.monotonic() < deadline:
+                    self._sample_processes()
+                    if self._pflog_pcap and self._pflog_pcap.exists() and self._pflog_pcap.stat().st_size > MAX_TRACE_OUTPUT:
                         proc.kill()
                         proc.wait(timeout=5)
-                        raise TraceError('Preflight stdout exceeded bound')
-                    if '\n' in buf:
-                        ready = buf.splitlines()[0].strip()
-                        break
-                if proc.poll() is not None:
-                    tail = proc.stdout.read(4096)
-                    if tail:
-                        buf += tail
+                        raise TraceError('pflog0 trace exceeded capture limit', reason='pflog-mismatch')
+                    chunk = proc.stdout.read(4096)
+                    if chunk:
+                        buf += chunk
+                        if len(buf) > 4096:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                            raise TraceError('Preflight stdout exceeded bound', reason='preflight-failed')
                         if '\n' in buf:
                             ready = buf.splitlines()[0].strip()
-                    break
-                time.sleep(0.05)
-            match = re.fullmatch(r'READY (\d+)', ready)
-            if not match:
-                proc.kill()
-                _, err = proc.communicate(timeout=5)
-                raise Unsupported(f'Isolation preflight failed: {err[:1024].strip() or ready or proc.returncode}')
-            inner_port = int(match[1])
-            self._trial_probe_ports.add(inner_port)
-            try:
-                with socket.create_connection(('127.0.0.1', inner_port), 2) as conn:
-                    conn.close()
-                raise Unsupported('Host outside controller reached live trial loopback listener')
-            except OSError as exc:
-                if exc.errno not in (errno.ECONNREFUSED, errno.EACCES, errno.EPERM):
-                    raise Unsupported(f'Host-to-trial loopback probe inconclusive: {exc.errno}') from exc
-            proc.stdin.close()
-            _, err = proc.communicate(timeout=15)
-            if proc.returncode != 0:
-                raise Unsupported(f'Isolation preflight rejected boundary: {err[:1024].strip()}')
-            host_pb = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True)
-            if host_pb.returncode != 0 or host_pb.stdout != paste_nonce:
-                raise Unsupported('Trial modified or broke host pasteboard separation')
-            if self._tcpdump is None or self._tcpdump.poll() is not None:
-                raise TraceError('tcpdump on pflog0 exited during preflight')
-            return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
+                            break
+                    if proc.poll() is not None:
+                        tail = proc.stdout.read(4096)
+                        if tail:
+                            buf += tail
+                            if '\n' in buf:
+                                ready = buf.splitlines()[0].strip()
+                        break
+                    time.sleep(0.05)
+                match = re.fullmatch(r'READY (\d+)', ready)
+                if not match:
+                    proc.kill()
+                    _, err = proc.communicate(timeout=5)
+                    reason = _extract_preflight_reason(err, default='preflight-failed' if proc.returncode is not None else 'preflight-timeout')
+                    raise Unsupported(f'Isolation preflight failed: {err[:1024].strip() or ready or proc.returncode}', reason=reason)
+                inner_port = int(match[1])
+                self._trial_probe_ports.add(inner_port)
+                for target_host, reason_code in [('127.0.0.1', 'host-to-trial-reachable'), *[(ip, 'host-to-trial-nonloopback-reachable') for ip in self._host_ips]]:
+                    try:
+                        with socket.create_connection((target_host, inner_port), 2) as conn:
+                            conn.close()
+                        raise Unsupported(f'Host outside controller reached live trial listener on {target_host}', reason=reason_code)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ECONNREFUSED, errno.EACCES, errno.EPERM):
+                            raise Unsupported(f'Host-to-trial probe inconclusive on {target_host}: {exc.errno}', reason=reason_code) from exc
+                proc.stdin.close()
+                _, err = proc.communicate(timeout=15)
+                if proc.returncode != 0:
+                    raise Unsupported(f'Isolation preflight rejected boundary: {err[:1024].strip()}', reason=_extract_preflight_reason(err))
+                host_pb = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True)
+                if host_pb.returncode != 0 or host_pb.stdout != paste_nonce:
+                    raise Unsupported('Trial modified or broke host pasteboard separation', reason='clipboard-exposed')
+                if self._tcpdump is None or self._tcpdump.poll() is not None:
+                    raise TraceError('tcpdump on pflog0 exited during preflight', reason='tcpdump-failed')
+                return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
         finally:
             if proc is not None and proc.poll() is None:
                 _privileged(['kill', '-KILL', str(proc.pid)], check=False)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=5)
+            if defaults_domain is not None:
+                subprocess.run(['/usr/bin/defaults', 'delete', defaults_domain], capture_output=True, text=True)
             if wrote_paste:
                 subprocess.run(['/usr/bin/pbcopy'], input='', text=True, capture_output=True)
             if host_probe_dir is not None:
@@ -1038,22 +1163,25 @@ class Isolation:
 
     def run(self, work, mode, port, revision, *, extra_port=None):
         if mode != 'guards':
-            raise Unsupported('macOS supports only standalone guards isolation probes before Packdeck workloads')
+            raise Unsupported('macOS supports only standalone guards isolation probes before Packdeck workloads', reason='unsupported-mode')
         if extra_port is None:
-            raise Unsupported('Second independent outside listener is required on macOS')
+            raise Unsupported('Second independent outside listener is required on macOS', reason='unsupported-mode')
         if self._pre_pf_nat and self._pre_pf_nat.strip():
-            raise Unsupported('Host has active PF NAT/rdr rules; refusing to overwrite')
+            raise Unsupported('Host has active PF NAT/rdr rules; refusing to overwrite', reason='custom-pf-state')
         if any(line.strip() and not re.match(r'^com\.apple(?:/|$)', line.strip()) for line in (self._pre_pf_anchors or '').splitlines()):
-            raise Unsupported('Host has custom PF anchors beyond /etc/pf.conf; refusing to overwrite')
+            raise Unsupported('Host has custom PF anchors beyond /etc/pf.conf; refusing to overwrite', reason='custom-pf-state')
         if self._pre_pf_rules:
             for line in self._pre_pf_rules.splitlines():
                 stripped = line.strip()
                 if stripped and not re.match(r'^(?:scrub-anchor|anchor)\s+"com\.apple/\*"', stripped):
-                    raise Unsupported('Host has custom PF filter rules beyond /etc/pf.conf; refusing to overwrite')
+                    raise Unsupported('Host has custom PF filter rules beyond /etc/pf.conf; refusing to overwrite', reason='custom-pf-state')
 
         self._outside_port = int(port)
         self._outside_port_2 = int(extra_port)
         self._trial_probe_ports = set()
+        self._host_ips = _host_non_loopback_ips()
+        if not self._host_ips:
+            raise Unsupported('No host non-loopback IPv4 interface address for inbound probe', reason='host-service-failed')
         self.prepare_tree(work)
 
         control = work / 'control'
@@ -1075,7 +1203,7 @@ class Isolation:
             _privileged(['pfctl', '-e'])
             self._pf_enabled_by_us = True
         if 'Status: Enabled' not in _privileged(['pfctl', '-s', 'info']).stdout:
-            raise Unsupported('pf firewall did not enter enabled state')
+            raise Unsupported('pf firewall did not enter enabled state', reason='pf-enable-failed')
 
         trial = work / 'trial'
         env_vars = {
@@ -1100,7 +1228,7 @@ class Isolation:
     def contained(self, attempts=None):
         """Wait for probe workers to drain, run unified teardown, and judge pflog0 + mDNSResponder trace."""
         if self._tcpdump is None or self._tcpdump.poll() is not None:
-            raise TraceError('tcpdump on pflog0 exited before worker drain')
+            raise TraceError('tcpdump on pflog0 exited before worker drain', reason='tcpdump-failed')
 
         drain_deadline = time.monotonic() + 10
         remaining = []
@@ -1119,7 +1247,8 @@ class Isolation:
             canary_name=PREFLIGHT_NAME,
             outside_port_2=self._outside_port_2,
             trial_probe_ports=self._trial_probe_ports,
+            trial_listener_hosts=self._host_ips,
             attempts=attempts,
         )
         if remaining:
-            raise WorkerRemained('A trial process outlived the check')
+            raise WorkerRemained('A trial process outlived the check', reason='worker-remained')
