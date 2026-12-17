@@ -113,6 +113,9 @@ class TargetSelection(unittest.TestCase):
 class TreeStaging(unittest.TestCase):
     def test_preflight_status_line_is_accepted(self):
         self.assertEqual(hosted.checked('CHECK preflight'), 'CHECK preflight')
+        self.assertEqual(hosted.checked('CHECK blocked microphone-indeterminate'), 'CHECK blocked microphone-indeterminate')
+        with self.assertRaises(ValueError):
+            hosted.checked('CHECK blocked private_raw_leak')
 
     def test_hosted_darwin_runs_guards_without_prepare_and_refuses_cli_or_self_hosted(self):
         with patch.object(hosted.sys, 'platform', 'darwin'), \

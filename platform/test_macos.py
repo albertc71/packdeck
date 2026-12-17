@@ -98,13 +98,17 @@ class PfAndParsing(unittest.TestCase):
 
     def test_hosted_only_opt_in_rejects_personal_and_self_hosted_macs(self):
         with patch.object(macos.sys, 'platform', 'darwin'), \
-             patch.object(macos.platform, 'machine', return_value='arm64'):
+             patch.object(macos.platform, 'machine', return_value='arm64'), \
+             patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
+             patch('macos.subprocess.run', side_effect=AssertionError('Forbidden subprocess call')):
             with patch.dict(os.environ, {}, clear=True):
-                with self.assertRaises(macos.Unsupported):
+                with self.assertRaises(macos.Unsupported) as ctx:
                     macos.Isolation()
+                self.assertEqual(ctx.exception.reason, 'non-hosted-mac')
             with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted'}, clear=True):
-                with self.assertRaises(macos.Unsupported):
+                with self.assertRaises(macos.Unsupported) as ctx:
                     macos.Isolation()
+                self.assertEqual(ctx.exception.reason, 'non-hosted-mac')
             with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True):
                 iso = macos.Isolation()
                 self.assertIsNotNone(iso)
@@ -114,11 +118,14 @@ class PfAndParsing(unittest.TestCase):
              patch.object(macos.platform, 'machine', return_value='arm64'), \
              patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'}, clear=True):
             iso = macos.Isolation()
-            with patch('macos._privileged') as priv:
-                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed'):
-                    with self.assertRaises(macos.Unsupported):
+            with patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
+                 patch('macos.subprocess.run', side_effect=AssertionError('Forbidden subprocess call')), \
+                 patch('macos.subprocess.Popen', side_effect=AssertionError('Forbidden Popen call')), \
+                 patch.object(iso, 'prepare_tree', side_effect=AssertionError('Forbidden prepare_tree call')):
+                for mode in ('cli', 'smoke', 'full', 'broad', 'unpacked', 'installed'):
+                    with self.assertRaises(macos.Unsupported) as ctx:
                         iso.run(Path('/private/tmp/w'), mode, 50123, 'a' * 40, extra_port=50124)
-                priv.assert_not_called()
+                    self.assertEqual(ctx.exception.reason, 'unsupported-mode')
 
     def test_sample_round_passes_and_ignores_non_trial_traffic(self):
         pf_events = macos.parse_pflog(SAMPLE_PFLOG)
@@ -193,6 +200,7 @@ class NetworkRule(unittest.TestCase):
             outside_denials,
             outside2_mode,
             trial_listener_denials,
+            non_loopback_mode,
             canary_connects,
             canary_dns,
             extra,
@@ -200,6 +208,7 @@ class NetworkRule(unittest.TestCase):
             (0, 1),
             ('none', 'controller', 'wrong_uid_in'),
             (0, 1),
+            ('absent', 'blocked'),
             (0, 1, 2),
             (
                 'none',
@@ -238,6 +247,8 @@ class NetworkRule(unittest.TestCase):
             elif outside2_mode == 'wrong_uid_in':
                 pf_events.append(_pf('block', 'lo0', None, 'TCP', '127.0.0.1', OUTSIDE_PORT_2, direction='in'))
             pf_events += [_pf('block', 'lo0', TRIAL_UID, 'TCP', '127.0.0.1', TRIAL_PROBE_PORT, direction='in')] * trial_listener_denials
+            if non_loopback_mode == 'blocked':
+                pf_events.append(_pf('block', 'en0', TRIAL_UID, 'TCP', '192.168.64.5', TRIAL_PROBE_PORT, direction='in'))
             pf_events += [_pf('block', 'en0', TRIAL_UID, 'TCP', '192.0.2.1', 80)] * canary_connects
             if canary_dns in ('pflog_mdns', 'unknown_pid_mdns', 'missing_ts_mdns', 'reused_pid_both', 'duplicate_mdns', 'both'):
                 pf_events.append(_pf('block', 'en0', MDNS_UID, 'UDP', '8.8.8.8', 53, qname='blocked.invalid'))
@@ -302,6 +313,7 @@ class NetworkRule(unittest.TestCase):
                 non_trial_windows=non_trial_windows,
                 outside_port_2=OUTSIDE_PORT_2,
                 trial_probe_ports={TRIAL_PROBE_PORT},
+                trial_listener_hosts=('192.168.64.5',),
                 controller_uid=OTHER_UID,
                 mdns_uid=MDNS_UID,
             )
@@ -328,12 +340,13 @@ class NetworkRule(unittest.TestCase):
                 outside_denials == 1
                 and outside2_mode == 'controller'
                 and trial_listener_denials == 1
+                and non_loopback_mode == 'blocked'
                 and canary_connects == 1
                 and canary_dns in ('reused_pid_both', 'both')
             )
             self.assertEqual(len(unexpected), expected_unexpected)
             self.assertEqual(canary, expected_canary)
-        self.assertEqual(cases, 5184)
+        self.assertEqual(cases, 10368)
 
 
 class LifecycleAndBounds(unittest.TestCase):
@@ -403,6 +416,7 @@ class LifecycleAndBounds(unittest.TestCase):
             inventory_calls = [
                 [(9001, 550, 100.0)],  # surviving worker seen on initial kill
                 [],                    # gone after SIGKILL
+                [],                    # sampled cleanly before stop_tcpdump
             ]
 
             def fake_priv(args, **kw):
@@ -476,12 +490,20 @@ class LifecycleAndBounds(unittest.TestCase):
                         pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
                         canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
                     )
-            with patch('macos._privileged_bounded', side_effect=[valid_pf, 'Timestamp\n']):
-                with self.assertRaises(macos.MissingCanary):
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, (SAMPLE_MDNS[0] + '\n', '')]):
+                with self.assertRaises(macos.MissingCanary) as ctx:
                     iso._judge_capture(
                         pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
                         canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
                     )
+                self.assertEqual(ctx.exception.reason, 'missing-canary')
+            with patch('macos._privileged_bounded', side_effect=[valid_pf, ('', '')]):
+                with self.assertRaisesRegex(macos.TraceError, 'Missing mDNSResponder log header') as ctx:
+                    iso._judge_capture(
+                        pcap, 0, valid_summary, '2026-12-16 18:00:00', '2026-12-16 18:00:05',
+                        canary_address=macos.CANARY_ADDRESS, canary_name=macos.CANARY_NAME,
+                    )
+                self.assertEqual(ctx.exception.reason, 'mdns-log-incomplete')
             valid_mdns = '\n'.join([SAMPLE_MDNS[0], SAMPLE_MDNS[1]]) + '\n'
             with patch('macos._privileged_bounded', side_effect=[valid_pf, (valid_mdns, 'log: 2 entries dropped\n')]):
                 with self.assertRaisesRegex(macos.TraceError, 'incomplete capture'):
@@ -528,13 +550,15 @@ class LifecycleAndBounds(unittest.TestCase):
             iso._pre_pf_rules = 'anchor "com.apple/*"\n'
             iso._baseline_session = {(101, 1797443000.0, '/System/Library/xpc')}
 
-            with self.assertRaisesRegex(macos.Unsupported, 'standalone guards'):
+            with self.assertRaisesRegex(macos.Unsupported, 'standalone guards') as ctx:
                 iso.run(work, 'cli', 50123, 'a' * 40, extra_port=50124)
+            self.assertEqual(ctx.exception.reason, 'unsupported-mode')
 
             probe_pf = '\n'.join([
                 SAMPLE_PFLOG[0],  # uid 550 out lo0 port 50123 (outside1)
                 SAMPLE_PFLOG[1],  # controller out -> in lo0 port 50124 (outside2)
                 SAMPLE_PFLOG[2],  # host-to-trial in lo0 port 50125 (inner probe)
+                '1797444000.190000 rule 6/0(match) [uid 550, pid 4104]: block in on en0: 192.168.64.5.51241 > 192.168.64.5.50125: Flags [S], seq 1, win 65535, length 0',
                 '1797444000.200000 rule 7/0(match) [uid 550, pid 4101]: block out on en0: 192.168.64.5.51235 > 198.51.100.1.80: Flags [S], seq 1, win 65535, length 0',
                 '1797444000.300000 rule 8/0(match) [uid 65, pid 210]: block out on en0: 192.168.64.5.51236 > 8.8.8.8.53: 12345+ A? preflight.invalid. (35)',
             ]) + '\n'
@@ -577,7 +601,7 @@ class LifecycleAndBounds(unittest.TestCase):
 
             def fake_stop_tcpdump():
                 iso._tcpdump = None
-                return (0, '5 packets captured\n5 packets received by filter\n0 packets dropped by kernel\n')
+                return (0, '6 packets captured\n6 packets received by filter\n0 packets dropped by kernel\n')
 
             def fake_popen(cmd, **kw):
                 popen_cmds.append(cmd)
@@ -612,6 +636,8 @@ class LifecycleAndBounds(unittest.TestCase):
             fake_home = work / 'host-home'
             fake_home.mkdir()
             clipboard = {'text': ''}
+            defaults_store = {}
+            connect_targets = []
 
             def fake_subproc_run(args, **kw):
                 if args == ['/usr/bin/pbcopy']:
@@ -619,11 +645,24 @@ class LifecycleAndBounds(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, '', '')
                 if args == ['/usr/bin/pbpaste']:
                     return subprocess.CompletedProcess(args, 0, clipboard['text'], '')
+                if args[:2] == ['/usr/bin/defaults', 'write']:
+                    defaults_store[args[2]] = args[4]
+                    return subprocess.CompletedProcess(args, 0, '', '')
+                if args[:2] == ['/usr/bin/defaults', 'read']:
+                    return subprocess.CompletedProcess(args, 0, defaults_store.get(args[2], '') + '\n', '')
+                if args[:2] == ['/usr/bin/defaults', 'delete']:
+                    defaults_store.pop(args[2], None)
+                    return subprocess.CompletedProcess(args, 0, '', '')
                 return subprocess.CompletedProcess(args, 0, '', '')
+
+            def fake_create_conn(addr, timeout=2):
+                connect_targets.append(addr)
+                raise OSError(errno.ECONNREFUSED, 'refused')
 
             with patch('macos._privileged', side_effect=fake_priv), \
                  patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
                  patch('macos.Path.home', return_value=fake_home), \
+                 patch('macos._host_non_loopback_ips', return_value=['192.168.64.5']), \
                  patch.object(os, 'getuid', return_value=501), \
                  patch.object(os, 'getgid', return_value=20), \
                  patch.object(iso, '_start_capture', side_effect=fake_start_capture) as mock_start, \
@@ -632,7 +671,7 @@ class LifecycleAndBounds(unittest.TestCase):
                  patch.object(iso, '_non_baseline_trial_pids', return_value=[]), \
                  patch('macos.subprocess.run', side_effect=fake_subproc_run), \
                  patch('macos.subprocess.Popen', side_effect=fake_popen), \
-                 patch('macos.socket.create_connection', side_effect=OSError(errno.ECONNREFUSED, 'refused')), \
+                 patch('macos.socket.create_connection', side_effect=fake_create_conn), \
                  patch('macos._privileged_bounded', side_effect=[probe_pf, (probe_mdns, '')]):
                 result = iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
                 self.assertEqual(result.returncode, 0)
@@ -640,6 +679,10 @@ class LifecycleAndBounds(unittest.TestCase):
                 self.assertEqual(len(popen_cmds), 1)
                 self.assertIn(macos.PREFLIGHT_SCRIPT, popen_cmds[0])
                 self.assertFalse(any('check.mjs' in arg for arg in popen_cmds[0]))
+                self.assertTrue(any('PACKDECK_HOST_SERVICE_SOCKS=' in arg for arg in popen_cmds[0]))
+                self.assertIn(('127.0.0.1', 50125), connect_targets)
+                self.assertIn(('192.168.64.5', 50125), connect_targets)
+                self.assertEqual(defaults_store, {})
                 self.assertEqual(list(fake_home.iterdir()), [])
                 self.assertEqual(list(shared_dir.iterdir()), [])
                 mock_start.assert_called_once()
@@ -679,7 +722,7 @@ class LifecycleAndBounds(unittest.TestCase):
 
             with patch('macos._privileged', side_effect=fake_priv), \
                  patch.object(macos.Isolation, '__enter__', return_value=iso), \
-                 patch.object(iso, '_list_processes', side_effect=[[(9002, 550, 100.0)], []]), \
+                 patch.object(iso, '_list_processes', side_effect=[[(9002, 550, 100.0)], [], []]), \
                  patch('macos.fcntl.flock') as mock_flock:
                 with self.assertRaisesRegex(macos.Unsupported, 'preflight rejected'):
                     with iso:
@@ -796,18 +839,25 @@ class LifecycleAndBounds(unittest.TestCase):
             iso._pre_pf_rules = 'anchor "com.apple/*"\n'
             iso._pre_pf_nat = 'nat on en0 from 10.0.0.0/8 -> (en0)\n'
             iso._pre_pf_anchors = 'com.apple\n'
-            with self.assertRaisesRegex(macos.Unsupported, 'PF NAT/rdr'):
-                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+            with patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
+                 patch('macos.subprocess.run', side_effect=AssertionError('Forbidden subprocess call')), \
+                 patch('macos.subprocess.Popen', side_effect=AssertionError('Forbidden Popen call')), \
+                 patch.object(iso, 'prepare_tree', side_effect=AssertionError('Forbidden prepare_tree call')):
+                with self.assertRaisesRegex(macos.Unsupported, 'PF NAT/rdr') as ctx:
+                    iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                self.assertEqual(ctx.exception.reason, 'custom-pf-state')
 
-            iso._pre_pf_nat = ''
-            iso._pre_pf_anchors = 'com.apple\ncustom_anchor\n'
-            with self.assertRaisesRegex(macos.Unsupported, 'custom PF anchors'):
-                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                iso._pre_pf_nat = ''
+                iso._pre_pf_anchors = 'com.apple\ncustom_anchor\n'
+                with self.assertRaisesRegex(macos.Unsupported, 'custom PF anchors') as ctx:
+                    iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                self.assertEqual(ctx.exception.reason, 'custom-pf-state')
 
-            iso._pre_pf_anchors = 'com.apple\n'
-            iso._pre_pf_rules = 'block drop quick on en0 from any to any\n'
-            with self.assertRaisesRegex(macos.Unsupported, 'custom PF filter rules'):
-                iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                iso._pre_pf_anchors = 'com.apple\n'
+                iso._pre_pf_rules = 'block drop quick on en0 from any to any\n'
+                with self.assertRaisesRegex(macos.Unsupported, 'custom PF filter rules') as ctx:
+                    iso.run(work, 'guards', 50123, 'a' * 40, extra_port=50124)
+                self.assertEqual(ctx.exception.reason, 'custom-pf-state')
 
             # Verify contained() captures log show --end AFTER _teardown_workers_and_capture() finishes.
             events = []
@@ -851,11 +901,15 @@ class LifecycleAndBounds(unittest.TestCase):
             fake_home.mkdir()
             iso = self._make_isolation(work)
 
-            # 1) Missing /Users/Shared fails cleanly before creating probes.
+            # 1) Missing /Users/Shared fails cleanly before creating probes or invoking subprocesses.
             with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
-                 patch('macos.Path.home', return_value=fake_home):
-                with self.assertRaisesRegex(macos.Unsupported, '/Users/Shared directory missing'):
+                 patch('macos.Path.home', return_value=fake_home), \
+                 patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
+                 patch('macos.subprocess.run', side_effect=AssertionError('Forbidden subprocess call')), \
+                 patch('macos.subprocess.Popen', side_effect=AssertionError('Forbidden Popen call')):
+                with self.assertRaisesRegex(macos.Unsupported, '/Users/Shared directory missing') as ctx:
                     iso._run_preflight(work, 50123, 50124, {}, control)
+                self.assertEqual(ctx.exception.reason, 'missing-users-shared')
             self.assertEqual(list(fake_home.iterdir()), [])
             self.assertEqual(list(control.iterdir()), [])
 
@@ -863,45 +917,59 @@ class LifecycleAndBounds(unittest.TestCase):
             shared_dir.mkdir()
             with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
                  patch('macos.Path.home', return_value=fake_home), \
+                 patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
+                 patch('macos.subprocess.Popen', side_effect=AssertionError('Forbidden Popen call')), \
                  patch('macos.subprocess.run', return_value=subprocess.CompletedProcess(['pbcopy'], 1, '', 'no pasteboard')):
-                with self.assertRaisesRegex(macos.Unsupported, 'Controller pbcopy failed'):
+                with self.assertRaisesRegex(macos.Unsupported, 'Controller pbcopy failed') as ctx:
                     iso._run_preflight(work, 50123, 50124, {}, control)
+                self.assertEqual(ctx.exception.reason, 'pbcopy-failed')
             self.assertEqual(list(fake_home.iterdir()), [])
             self.assertEqual(list(shared_dir.iterdir()), [])
             self.assertEqual(list(control.iterdir()), [])
 
-            # 3) Indeterminate preflight probe exit (rc=1) cleans probes, stops tcpdump, and clears pasteboard.
+            # 3) Indeterminate preflight probe exit (rc=1) cleans probes, sockets, defaults, and clears pasteboard.
             r_fd, w_fd = os.pipe()
             os.close(w_fd)
             bad_proc = Mock()
             bad_proc.stdout = os.fdopen(r_fd, 'r')
             bad_proc.returncode = 1
             bad_proc.poll.return_value = 1
-            bad_proc.communicate.return_value = ('', 'indeterminate or allowed microphone status: 0\n')
+            bad_proc.communicate.return_value = ('', 'BLOCK_REASON:microphone-indeterminate\nstatus=0\n')
             run_calls = []
+            defaults_store = {}
 
             def fake_run(args, **kw):
                 run_calls.append((args, kw.get('input')))
+                if args[:2] == ['/usr/bin/defaults', 'write']:
+                    defaults_store[args[2]] = args[4]
+                elif args[:2] == ['/usr/bin/defaults', 'read']:
+                    return subprocess.CompletedProcess(args, 0, defaults_store.get(args[2], '') + '\n', '')
+                elif args[:2] == ['/usr/bin/defaults', 'delete']:
+                    defaults_store.pop(args[2], None)
                 return subprocess.CompletedProcess(args, 0, '', '')
 
             try:
                 with patch.object(macos, 'USERS_SHARED_DIR', shared_dir), \
                      patch('macos.Path.home', return_value=fake_home), \
+                     patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
                      patch.object(iso, '_start_capture'), \
                      patch.object(iso, '_stop_tcpdump', return_value=(0, '')) as mock_stop, \
                      patch.object(iso, '_sample_processes'), \
                      patch('macos.subprocess.run', side_effect=fake_run), \
                      patch('macos.subprocess.Popen', return_value=bad_proc):
                     iso._tcpdump = Mock()
-                    with self.assertRaisesRegex(macos.Unsupported, 'Isolation preflight failed'):
+                    with self.assertRaisesRegex(macos.Unsupported, 'Isolation preflight failed') as ctx:
                         iso._run_preflight(work, 50123, 50124, {}, control)
+                    self.assertEqual(ctx.exception.reason, 'microphone-indeterminate')
             finally:
                 bad_proc.stdout.close()
+            self.assertEqual(defaults_store, {})
             self.assertEqual(list(fake_home.iterdir()), [])
             self.assertEqual(list(shared_dir.iterdir()), [])
             self.assertEqual(list(control.iterdir()), [])
             mock_stop.assert_not_called()
             self.assertIsNotNone(iso._tcpdump)
+            self.assertTrue(any(args[:2] == ['/usr/bin/defaults', 'delete'] for args, _ in run_calls))
             self.assertEqual(run_calls[-1], (['/usr/bin/pbcopy'], ''))
 
 
