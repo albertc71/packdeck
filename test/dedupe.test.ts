@@ -43,6 +43,31 @@ function makeScratch(t: TestContext, prefix = "packdeck-dedupe-") {
   return { root, homes, engine };
 }
 
+// Clear inherited PACKDECK_*_HOME / PACKDECK_*_SKILLS overrides (such as the platform sandbox's)
+// so spawned CLI checks read this test's own defaultHomes(root) fixture rather than outer directories.
+function cliEnv(root: string, homes: ReturnType<typeof defaultHomes>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:PACKDECK_(?:HOME|REGISTER_CLI|.*_(?:HOME|SKILLS))|CLAUDE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|HOME|USERPROFILE)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  env.HOME = root;
+  env.USERPROFILE = root;
+  env.PACKDECK_HOME = homes.packdeck;
+  env.PACKDECK_ACCOUNTS_HOME = path.join(root, "accounts");
+  env.PACKDECK_CLAUDE_HOME = homes.claude;
+  env.PACKDECK_CODEX_HOME = homes.codex;
+  env.PACKDECK_GEMINI_HOME = homes.gemini;
+  env.PACKDECK_GROK_HOME = homes.grok;
+  env.PACKDECK_PI_HOME = homes.pi;
+  env.PACKDECK_REGISTER_CLI = "0";
+  for (const skillRoot of homes.skillRoots) {
+    env[`PACKDECK_${skillRoot.id.toUpperCase().replace(/-/g, "_")}_SKILLS`] = skillRoot.path;
+  }
+  return env;
+}
+
 function makePackWithParts(t: TestContext, opts: { skillName?: string; hookCmd?: string; agentName?: string; agentBody?: string }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-dedupe-pack-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -352,7 +377,7 @@ test("CLI packdeck dedupe --check and --fix surface unknowns, keep user files un
   // Simulate a Claude-enabled pd-* plugin that is NOT explicitly disabled in Grok yet.
   fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-leaked@packdeck": true } }, null, 2));
 
-  const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_PI_HOME: homes.pi };
+  const env = cliEnv(root, homes);
   const checkRes = spawnSync(process.execPath, [cliBin, "dedupe", "--check", "--json"], { env, encoding: "utf8" });
   assert.equal(checkRes.status, 1, "check exits 1 when Claude fallback leak is active");
   const checkJson = JSON.parse(checkRes.stdout);
@@ -501,7 +526,7 @@ test("dedupe --check detects stale published plugin duplicates introduced after 
   fs.mkdirSync(path.dirname(agentsTdd), { recursive: true });
   fs.cpSync(pstackTddFixture, agentsTdd, { recursive: true });
 
-  const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_PI_HOME: homes.pi };
+  const env = cliEnv(root, homes);
   const checkRes = spawnSync(process.execPath, [cliBin, "dedupe", "--check", "--json"], { env, encoding: "utf8" });
   assert.equal(checkRes.status, 1, "check must exit 1 when published plugins hold stale duplicates");
   const checkJson = JSON.parse(checkRes.stdout);
