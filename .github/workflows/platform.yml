@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  MACOS_BOOTSTRAP: ee940f37f9819f0da568d93e8ce4433c57a90c2a
+  MACOS_BOOTSTRAP: f32251eef80dfd63a8fd1ca0fec8f06cfc92bca8
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
@@ -145,11 +145,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           path: proposed
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          check-latest: true
-          package-manager-cache: false
       - name: Prove macOS isolation boundary before project workloads
         shell: bash
         env:

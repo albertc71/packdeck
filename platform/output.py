@@ -8,20 +8,11 @@ EVENTS = set(STAGES + 'unpacked-only linked enabled reopened restored preserved 
 REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', 'mac-acl', 'disconnected',
            'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
 BLOCK_REASONS = {
-    'non-hosted-mac', 'bad-arch', 'unsupported-mode', 'no-sudo', 'bad-macos-version', 'no-free-uid',
-    'admin-group', 'identity-setup-failed', 'node-stage-failed', 'launchctl-session', 'baseline-process',
-    'pf-snapshot-failed', 'custom-pf-state', 'pf-enable-failed', 'pf-rules-invalid', 'tcpdump-failed',
-    'missing-users-shared', 'host-service-failed', 'host-defaults-failed', 'host-launchd-failed',
-    'pbcopy-failed', 'sudo-allowed', 'users-dir-exposed', 'shared-file-exposed', 'shared-write-exposed',
-    'host-service-exposed', 'host-defaults-exposed', 'host-defaults-indeterminate',
-    'host-launchd-exposed', 'host-launchd-indeterminate', 'keychain-exposed',
-    'pbpaste-indeterminate', 'clipboard-exposed', 'microphone-indeterminate', 'aqua-session',
-    'outside-port-reachable', 'external-connect-allowed', 'external-dns-resolved',
-    'non-loopback-bind-allowed', 'non-loopback-bind-indeterminate', 'loopback-bind-failed',
-    'host-to-trial-reachable', 'preflight-timeout', 'preflight-failed',
-    'pflog-dropped', 'pflog-mismatch', 'trace-decode-failed', 'mdns-log-incomplete',
-    'masked-lookup', 'unexpected-attempt', 'missing-canary', 'ps-inventory-failed',
-    'worker-remained', 'pf-restore-failed', 'cleanup-failed', 'target-drift',
+    'non-hosted-mac', 'bad-arch', 'target-drift', 'unsupported-mode',
+    'setup-failed', 'custom-pf-state', 'pf-failed', 'host-control-failed',
+    'privilege-exposed', 'shared-resource-exposed', 'clipboard-blocked', 'microphone-blocked',
+    'non-loopback-bind', 'network-exposed', 'probe-failed', 'trace-failed',
+    'worker-remained', 'cleanup-failed',
 }
 
 
