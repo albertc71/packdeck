@@ -12,6 +12,7 @@ import {
   canonicalSkillIdentity,
   harnessReads,
   normalizeHookEvent,
+  readGrokCompatState,
   selectHarnessDedupe,
   verifyGrokInspect,
   type DedupeItem,
@@ -454,13 +455,21 @@ test("unreadable unrelated harness settings warn without blocking apply or dedup
   assert.ok(check.warnings.some((w) => w.code === "unreadable-path"));
   assert.equal(check.zeroActiveDuplicates, true);
 
-  // Also verify readGrokCompatState surfaces broken-symlink warnings for Grok config.toml.
+  // Also verify readGrokCompatState surfaces broken-symlink warnings for Grok config.toml without duplicating them in dedupe --check.
   const brokenHomes = defaultHomes(path.join(root, "broken-grok"));
   fs.mkdirSync(brokenHomes.grok, { recursive: true });
-  fs.symlinkSync(path.join(root, "missing-grok.toml"), path.join(brokenHomes.grok, "config.toml"), "junction");
+  const brokenConfig = path.join(brokenHomes.grok, "config.toml");
+  fs.symlinkSync(path.join(root, "missing-grok.toml"), brokenConfig, "junction");
+  const directWarnings: DedupeWarning[] = [];
+  readGrokCompatState(brokenConfig, directWarnings);
+  assert.equal(directWarnings.length, 1);
+  assert.equal(directWarnings[0]?.code, "broken-symlink");
+  assert.equal(directWarnings[0]?.path, brokenConfig);
   const brokenEngine = openEngine({ home: brokenHomes.packdeck, homes: brokenHomes, allowRoots: [root], registerWithCli: false });
   const brokenCheck = brokenEngine.dedupe();
-  assert.ok(brokenCheck.warnings.some((w) => w.code === "broken-symlink" && w.path?.endsWith("config.toml")));
+  const configWarnings = brokenCheck.warnings.filter((w) => w.path === brokenConfig);
+  assert.equal(configWarnings.length, 1, "runDedupeCheck must not duplicate broken Grok config.toml warnings");
+  assert.equal(configWarnings[0]?.code, "broken-symlink");
 });
 
 test("dedupe --check detects stale published plugin duplicates introduced after apply and --fix repairs them", (t) => {
@@ -549,6 +558,19 @@ test("interpreter-launched pack hooks deduplicate by script bytes across apply a
   assert.equal(inspected.available, true);
   assert.equal(inspected.clean, false);
   assert.equal(inspected.duplicateHooks.length, 1);
+
+  // Stale published Codex script hook using "$PLUGIN_ROOT" must be detected when an identical hook is added to ~/.codex/hooks.json.
+  const codexScript = path.join(homes.codex, "codex-guard.sh");
+  fs.writeFileSync(codexScript, scriptBody, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(homes.codex, "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `sh ${codexScript} --strict` }] }] } }),
+  );
+  const staleCodexCheck = engine.dedupe();
+  assert.equal(staleCodexCheck.zeroActiveDuplicates, false);
+  assert.ok(staleCodexCheck.activeDuplicates.some((d) => d.harness === "codex" && d.kind === "hook"));
+  const fixedCodex = engine.dedupe({ fix: true });
+  assert.equal(fixedCodex.zeroActiveDuplicates, true);
 });
 
 test("Antigravity-only agent omission updates plugin.json, broken hook/agent links warn, and restore keeps deduplicated layout", (t) => {
