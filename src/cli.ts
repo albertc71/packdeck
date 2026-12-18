@@ -302,6 +302,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const hook = flag(rest, "--hook");
     const agent = flag(rest, "--agent");
     const kindFlag = flag(rest, "--kind") as ProfileMemberKind | undefined;
+    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent") {
+      throw new PackdeckError("--kind must be skill, hook, or agent");
+    }
     const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : kindFlag;
     if (kind === "hook") {
       const hookRef = required(hook ?? flag(rest, "--member"), "profile remove --hook needs a hook id");

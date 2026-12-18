@@ -873,6 +873,14 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
   return skills;
 }
 
+export function isSkillMember(member: Profile["members"][number]): boolean {
+  return member.kind === undefined || member.kind === "skill";
+}
+
+export function isWholePackMember(member: Profile["members"][number]): boolean {
+  return isSkillMember(member) && member.skillName === undefined;
+}
+
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
 // counts as a different copy.
 export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {

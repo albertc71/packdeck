@@ -8,10 +8,10 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
-import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
-import { loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillSwitch } from "./types.ts";
 
@@ -1235,7 +1235,13 @@ function extractAntigravityHooksFromObject(
   items: DedupeItem[],
   baseDir: string,
 ): void {
-  if (obj.hooks && typeof obj.hooks === "object" && !Array.isArray(obj.hooks)) {
+  if (
+    obj.hooks &&
+    typeof obj.hooks === "object" &&
+    !Array.isArray(obj.hooks) &&
+    Object.keys(obj).length === 1 &&
+    !("enabled" in (obj.hooks as Record<string, unknown>))
+  ) {
     extractHooksFromObject(obj, rootId, filePath, items, baseDir);
     return;
   }
@@ -1395,7 +1401,8 @@ export function scanRootItems(
                 const h = list[hi];
                 if (!h || typeof h !== "object") continue;
                 const hr = h as Record<string, unknown>;
-                if (typeof hr.command !== "string" && typeof hr.url !== "string") continue;
+                const rawTarget = typeof hr.command === "string" ? hr.command : typeof hr.url === "string" ? hr.url : "";
+                if (!rawTarget) continue;
                 const grokName = `global/${stem}:${ev}[${gi}].hooks[${hi}]`;
                 if (isGrokHookDisabled(grokDisabledHooks, grokName, stem)) disabledIndices.add(cursor);
                 cursor += 1;
@@ -1463,7 +1470,7 @@ export function scanRootItems(
   }
 
   // Executable extension directories cannot be statically verified for duplicate hooks.
-  if (homes.pi) checkExecutableExtensions(path.join(homes.pi, "extensions"), "pi", warnings);
+  checkExecutableExtensions(path.join(resolvedHomes.pi, "extensions"), "pi", warnings);
   checkExecutableExtensions(path.join(resolvedHomes.opencode, "plugins"), "opencode", warnings);
 
   // 3. User-root agents across supported harnesses.
@@ -1479,7 +1486,7 @@ export function scanRootItems(
   scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi");
   scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode");
   scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode");
-  if (homes.pi) scanAgentDirectory(path.join(homes.pi, "agents"), "pi", items, warnings, "pi");
+  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi");
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
   for (let i = agentsStart; i < items.length; i += 1) {
@@ -1511,6 +1518,7 @@ export function buildProfileItems(
   inventory: Inventory,
   warnings: DedupeWarning[],
   includeInactive = false,
+  homes?: Homes,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
@@ -1558,9 +1566,7 @@ export function buildProfileItems(
     }
 
     const wholePackIds = new Set(
-      profile.members
-        .filter((m) => m.skillName === undefined && (m.kind === undefined || m.kind === "skill"))
-        .map((m) => m.packId),
+      profile.members.filter(isWholePackMember).map((m) => m.packId),
     );
     const selectedHookIds = new Set(
       profile.members.filter((m) => m.kind === "hook" && m.memberId).map((m) => m.memberId!),
@@ -1660,31 +1666,34 @@ export function buildProfileItems(
       }
     }
 
-    // Individual installed agent members added directly to a profile.
-    for (const member of selectedAgentMembers) {
-      if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      if (!fs.existsSync(member.relativePath)) continue;
-      const identity = canonicalFileIdentity(member.relativePath, warnings);
-      if (!identity) continue;
-      const fallbackName = path.basename(member.relativePath).replace(/\.(?:agent\.md|md|toml)$/i, "");
-      const agentName = member.memberName ?? readAgentName(member.relativePath, fallbackName);
-      const partName = `${skillLinkName(agentName)}.md`;
-      const claimKey = partName.toLowerCase();
-      if (seenAgents.has(claimKey)) continue;
-      seenAgents.add(claimKey);
-      items.push({
-        id: `profile:${slug}:agent:${member.memberId ?? partName}`,
-        kind: "agent",
-        name: agentName,
-        root: `profile:${slug}`,
-        sourceKind: "profile",
-        profileName: profile.name,
-        slug,
-        partId: partName,
-        path: member.relativePath,
-        identity,
-        targetHarnesses: ["claude", "antigravity", "grok"],
-      });
+    // Individual installed agent members resolve strictly inside their harness agents folder via routeLeaf.
+    if (homes) {
+      for (const member of selectedAgentMembers) {
+        if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
+        const resolved = resolveInstalledAgentFile(homes, member.packId, member.relativePath);
+        if (!resolved) continue;
+        const identity = canonicalFileIdentity(resolved.file, warnings);
+        if (!identity) continue;
+        const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
+        const agentName = member.memberName ?? readAgentName(resolved.file, fallbackName);
+        const partName = `${skillLinkName(agentName)}.md`;
+        const claimKey = partName.toLowerCase();
+        if (seenAgents.has(claimKey)) continue;
+        seenAgents.add(claimKey);
+        items.push({
+          id: `profile:${slug}:agent:${member.memberId ?? partName}`,
+          kind: "agent",
+          name: agentName,
+          root: `profile:${slug}`,
+          sourceKind: "profile",
+          profileName: profile.name,
+          slug,
+          partId: partName,
+          path: resolved.file,
+          identity,
+          targetHarnesses: ["claude", "antigravity", "grok"],
+        });
+      }
     }
   }
 
@@ -1709,7 +1718,7 @@ export function buildApplyDedupePlan(
 ): ApplyDedupePlan {
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, grokCompatOverride);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true);
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
   const omissions: DedupeOmission[] = [];
@@ -2194,7 +2203,7 @@ export function runDedupeCheck(
   const inventory: Inventory = new Map();
 
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings);
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
   const grokPluginsResolved = resolveGrokPluginsDir(homes.grok);
   const grokPluginsDir = normalizePath(grokPluginsResolved);

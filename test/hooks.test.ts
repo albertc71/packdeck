@@ -4,10 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadApprovals } from "../src/approvals.ts";
+import { scanRootItems } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { parseTomlHooks, readTomlTableBooleans } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
@@ -544,6 +547,378 @@ test("refuses stashing through a symlinked settings file and keeps stash intact 
     assert.throws(() => racingEngine.toggleHook(raceHook.id, false), /changed while Packdeck was reading/i);
     assert.equal(loadStashedHooks(homes.packdeck).length, 0);
     assert.equal(JSON.parse(fs.readFileSync(claudeFile, "utf8")).concurrentEdit, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("multi-hook standalone JSON files keep stable IDs across batch toggle and restore without collision", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    const dir = path.join(homes.copilot!, "hooks");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "multi.json");
+    const original = JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            hooks: [
+              { type: "command", command: "echo first" },
+              { type: "command", command: "echo second" },
+            ],
+          },
+        ],
+      },
+    }, null, 2) + "\n";
+    fs.writeFileSync(file, original);
+
+    const engine = openTestEngine(homes);
+    const initial = engine.hooks({ harness: "copilot" });
+    assert.equal(initial.length, 2);
+    assert.ok(initial.every((h) => h.storage === "inline-json" && h.states[0].mode === "stash"));
+
+    const batch = engine.toggleHooksMany(initial.map((h) => ({ id: h.id, enabled: false })));
+    assert.equal(batch.changed, true);
+    assert.equal(batch.hooks.length, 2);
+    assert.equal(loadStashedHooks(homes.packdeck).length, 2);
+    assert.equal(fs.existsSync(file), true);
+
+    engine.restore(true);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("TOML multi-line array comments, nested enforced propagation, and nested inline subagent tables parse accurately", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    const multiCommentToml = [
+      "[[hooks.PreToolUse]]",
+      'matcher = "Bash"',
+      "enforced = true",
+      "hooks = [",
+      "  # leading comment with [brackets] and , commas",
+      '  { type = "command", command = "echo guarded # keep hash" }, # inline comment',
+      '  { type = "command", command = "echo second" },',
+      "]",
+      "",
+      "[[hooks.PostToolUse]]",
+      'matcher = "Edit"',
+      "enforced = true",
+      "[[hooks.PostToolUse.hooks]]",
+      'type = "command"',
+      'command = "echo nested-enforced"',
+      "",
+    ].join("\n");
+    const parsed = parseTomlHooks(multiCommentToml);
+    assert.equal(parsed.length, 3);
+    assert.equal(parsed[0].command, "echo guarded # keep hash");
+    assert.equal(parsed[0].enforced, true);
+    assert.equal(parsed[1].command, "echo second");
+    assert.equal(parsed[1].enforced, true);
+    assert.equal(parsed[2].command, "echo nested-enforced");
+    assert.equal(parsed[2].matcher, "Edit");
+    assert.equal(parsed[2].enforced, true);
+
+    // Nested inline subagents = { toggle = { reviewer = false } }
+    const nestedToggle = 'subagents = { toggle = { reviewer = false, helper = true } }\n';
+    assert.deepEqual(readTomlTableBooleans(nestedToggle, ["subagents", "toggle"]), { reviewer: false, helper: true });
+
+    // Multi-line persona tools array with comments + enforced Grok nested hook in config.toml
+    fs.writeFileSync(path.join(homes.grok, "config.toml"), `${nestedToggle}\n${multiCommentToml}`);
+    fs.mkdirSync(path.join(homes.grok, "personas"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.grok, "personas", "analyst.toml"),
+      'name = "analyst"\ntools = [\n  # allowed tools\n  "Bash",\n  "Read",\n]\n',
+    );
+    fs.mkdirSync(path.join(homes.grok, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.grok, "agents", "reviewer.md"), "---\nname: reviewer\n---\nReview\n");
+
+    const engine = openTestEngine(homes);
+    const grokHooks = engine.hooks({ harness: "grok" });
+    assert.equal(grokHooks.length, 3);
+    for (const h of grokHooks) {
+      assert.equal(h.enforced, true);
+      assert.throws(() => engine.toggleHook(h.id, false), /enforced|cannot be disabled/i);
+    }
+    const analyst = engine.agents({ harness: "grok" }).find((a) => a.name === "analyst")!;
+    assert.deepEqual(analyst.tools, ["Bash", "Read"]);
+    const reviewer = engine.agents({ harness: "grok" }).find((a) => a.name === "reviewer")!;
+    assert.equal(reviewer.states[0].status, "off-external");
+  } finally {
+    cleanup();
+  }
+});
+
+test("JSONC preserves comma-brace sequences inside strings and refuses destructive comment rewriting", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    const ocFile = path.join(homes.opencode!, "opencode.jsonc");
+    const jsoncText = [
+      "{",
+      "  // User comment that must not be stripped",
+      '  "hooks": {',
+      '    "PreToolUse": [',
+      '      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo \\"a, } b, ]\\"" }] },',
+      "    ],",
+      "  },",
+      "}",
+      "",
+    ].join("\n");
+    fs.writeFileSync(ocFile, jsoncText);
+
+    const engine = openTestEngine(homes);
+    const ocHooks = engine.hooks({ harness: "opencode" });
+    assert.equal(ocHooks.length, 1);
+    assert.equal(ocHooks[0].command, 'echo "a, } b, ]"');
+    assert.equal(ocHooks[0].states[0].mode, "read-only");
+    assert.equal(ocHooks[0].states[0].canToggle, false);
+    assert.throws(() => engine.toggleHook(ocHooks[0].id, false), /cannot be toggled|JSONC|comments/i);
+    assert.equal(fs.readFileSync(ocFile, "utf8"), jsoncText);
+
+    // Adding a comment while a hook is stashed refuses unstash rather than deleting comments
+    const claudeFile = path.join(homes.claude, "settings.json");
+    fs.writeFileSync(
+      claudeFile,
+      JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo temp" }] }] } }, null, 2) + "\n",
+    );
+    const stopHook = engine.hooks({ harness: "claude" })[0];
+    engine.toggleHook(stopHook.id, false);
+    const commented = "// user added comment\n{\n}\n";
+    fs.writeFileSync(claudeFile, commented);
+    assert.throws(() => engine.toggleHook(stopHook.id, true), /JSONC comments/i);
+    assert.equal(fs.readFileSync(claudeFile, "utf8"), commented);
+  } finally {
+    cleanup();
+  }
+});
+
+test("multi-harness hooks retain all harnesses when stashed or quarantined and duplicate inline hooks stay visible", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    // Shared Claude + Grok inline hooks with two identical duplicates
+    const claudeFile = path.join(homes.claude, "settings.json");
+    const claudeOriginal = JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Bash",
+            hooks: [
+              { type: "command", command: "echo dup-json" },
+              { type: "command", command: "echo dup-json" },
+            ],
+          },
+        ],
+      },
+    }, null, 2) + "\n";
+    fs.writeFileSync(claudeFile, claudeOriginal);
+
+    // Duplicate identical inline TOML hooks in Kimi
+    const kimiFile = path.join(homes.kimi!, "config.toml");
+    const kimiOriginal = [
+      'model = "kimi-k2"',
+      "",
+      "[[hooks]]",
+      'event = "PreToolUse"',
+      'matcher = "Shell"',
+      'command = "echo dup-toml"',
+      "",
+      "[[hooks]]",
+      'event = "PreToolUse"',
+      'matcher = "Shell"',
+      'command = "echo dup-toml"',
+      "",
+    ].join("\n");
+    fs.writeFileSync(kimiFile, kimiOriginal);
+
+    // Shared ~/.agents/hooks standalone script
+    fs.mkdirSync(path.join(homes.agents!, "hooks"), { recursive: true });
+    const sharedScript = path.join(homes.agents!, "hooks", "shared-guard.sh");
+    fs.writeFileSync(sharedScript, "#!/bin/sh\necho shared\n");
+
+    const engine = openTestEngine(homes);
+    const claudeHooks = engine.hooks({ harness: "claude" }).filter((h) => h.sourceFile === claudeFile);
+    assert.equal(claudeHooks.length, 2);
+    assert.notEqual(claudeHooks[0].id, claudeHooks[1].id);
+    assert.ok(claudeHooks[0].harnesses.includes("grok"));
+
+    // Stash first Claude duplicate -> BOTH remain visible (1 active + 1 stashed) and Grok filter still sees stashed one
+    engine.toggleHook(claudeHooks[0].id, false);
+    const afterOne = engine.hooks({ harness: "grok" }).filter((h) => h.sourceFile === claudeFile);
+    assert.equal(afterOne.length, 2);
+    assert.equal(afterOne.filter((h) => h.stashed).length, 1);
+    assert.equal(afterOne.filter((h) => !h.stashed).length, 1);
+
+    // Re-enable via --harness grok succeeds
+    const reenabled = engine.toggleHook(claudeHooks[0].id, true, "grok");
+    assert.equal(reenabled.changed, true);
+
+    // Duplicate TOML hooks: stash both, inject top-level hand-edit, unstash both -> BOTH return
+    const kimiHooks = engine.hooks({ harness: "kimi" }).filter((h) => h.sourceFile === kimiFile);
+    assert.equal(kimiHooks.length, 2);
+    engine.toggleHook(kimiHooks[0].id, false);
+    const kimiAfterOne = engine.hooks({ harness: "kimi" }).filter((h) => h.sourceFile === kimiFile);
+    assert.equal(kimiAfterOne.length, 2);
+    engine.toggleHook(kimiAfterOne.find((h) => !h.stashed)!.id, false);
+    fs.writeFileSync(kimiFile, `user_note = "keep"\n${fs.readFileSync(kimiFile, "utf8")}`);
+    for (const stashed of engine.hooks({ harness: "kimi" }).filter((h) => h.stashed)) {
+      engine.toggleHook(stashed.id, true);
+    }
+    const kimiFinal = fs.readFileSync(kimiFile, "utf8");
+    assert.equal(parseTomlHooks(kimiFinal).length, 2);
+    assert.ok(kimiFinal.includes('user_note = "keep"'));
+
+    // Shared quarantined script retains multiple harnesses across filters and restore reloads
+    const sharedHook = engine.hooks().find((h) => h.sourceFile === sharedScript)!;
+    assert.ok(sharedHook.harnesses.includes("codex") && sharedHook.harnesses.includes("claude"));
+    engine.toggleHook(sharedHook.id, false);
+    const quarantinedForCodex = engine.hooks({ harness: "codex" }).find((h) => h.id === sharedHook.id);
+    assert.equal(quarantinedForCodex?.quarantined, true);
+    const notices = engine.restore(true);
+    assert.equal(fs.existsSync(sharedScript), true);
+    assert.ok(notices.some((line) => /Codex/i.test(line)));
+  } finally {
+    cleanup();
+  }
+});
+
+test("library hook disable revokes changed and refused-with-approval hooks and error cites packdeck parts allow", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    const packDir = createLibraryHookPack(root);
+    const engine = openTestEngine(homes);
+    const pack = engine.add(packDir, []);
+
+    const hook = engine.hooks({ sourceKind: "library" })[0];
+    assert.throws(() => engine.toggleHook(hook.id, true), /packdeck parts allow /);
+
+    // Approve, then mutate script so hook becomes "changed" -> toggleHook(id, false) MUST revoke it
+    engine.allowPart(hook.id, hook.approvalHash!);
+    const scriptFile = path.join(homes.packdeck, "library", pack.id, "files", "hooks", "audit.sh");
+    fs.writeFileSync(scriptFile, "#!/bin/sh\necho mutated\n");
+    const changed = engine.hooks({ sourceKind: "library" })[0];
+    assert.equal(changed.approvalStatus, "changed");
+    const revokedChanged = engine.toggleHook(changed.id, false);
+    assert.equal(revokedChanged.changed, true);
+    assert.equal(loadApprovals(homes.packdeck).length, 0);
+
+    // Re-approve current hash, then change script shebang to a refused runner (npx) keeping same hook id -> toggleHook(id, false) MUST still revoke
+    const freshHash = engine.hooks({ sourceKind: "library" })[0].approvalHash!;
+    engine.allowPart(hook.id, freshHash);
+    fs.writeFileSync(scriptFile, "#!/usr/bin/env npx\necho bad\n");
+    const refused = engine.hooks({ sourceKind: "library" })[0];
+    assert.equal(refused.id, hook.id);
+    assert.equal(refused.approvalStatus, "refused");
+    assert.throws(() => engine.toggleHook(refused.id, true), /cannot be switched on/i);
+    const revokedRefused = engine.toggleHook(refused.id, false);
+    assert.equal(revokedRefused.changed, true);
+    assert.equal(loadApprovals(homes.packdeck).length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusions, omitted Homes.pi, quarantined symlinks, and dedupe edge cases", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    // 1. Grok stem-disabled hook scans read-only; multiline TOML string does not trigger allow_managed_hooks_only
+    fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.grok, "hooks", "stem.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                { type: "command", command: "" },
+                { type: "command", command: "echo active-after-empty" },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), "global/stem\n");
+    fs.writeFileSync(
+      path.join(homes.grok, "managed_config.toml"),
+      'note = """\nallow_managed_hooks_only = true\n"""\n',
+    );
+    fs.writeFileSync(
+      path.join(homes.grok, "config.toml"),
+      '[[hooks.Stop]]\nmatcher = "*"\nhooks = [{ type = "command", command = "echo not-suppressed" }]\n',
+    );
+
+    // 2. Pi folder-level exclusion (-extensions/pkg-ext) toggles back on cleanly, even when Homes.pi is omitted
+    const pkgExtDir = path.join(homes.pi!, "extensions", "pkg-ext");
+    fs.mkdirSync(pkgExtDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgExtDir, "index.ts"), "export default function () {}\n");
+    fs.writeFileSync(path.join(homes.pi!, "settings.json"), JSON.stringify({ extensions: ["-extensions/pkg-ext"] }, null, 2));
+
+    // 3. Antigravity named group "hooks" with enabled: false plus sibling group
+    fs.writeFileSync(
+      path.join(homes.gemini, "hooks.json"),
+      JSON.stringify({
+        hooks: { enabled: false, PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo disabled-hooks-group" }] }] },
+        activeGroup: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo active-sibling" }] }] },
+      }, null, 2),
+    );
+
+    // 4. Quarantined in-root symlinked hook vs out-of-root symlinked hook
+    const inRootTarget = path.join(homes.codex, "target-script.sh");
+    fs.writeFileSync(inRootTarget, "#!/bin/sh\necho in-root-target\n");
+    const outRootTarget = path.join(root, "outside-target.sh");
+    fs.writeFileSync(outRootTarget, "#!/bin/sh\necho outside-secret\n");
+    fs.mkdirSync(path.join(homes.codex, "hooks"), { recursive: true });
+    fs.symlinkSync(inRootTarget, path.join(homes.codex, "hooks", "in-root-link.sh"));
+    fs.symlinkSync(outRootTarget, path.join(homes.codex, "hooks", "out-root-link.sh"));
+
+    // Create engine with Homes.pi intentionally omitted (relies on userHome/.pi/agent via resolveHarnessHomes)
+    const homesWithoutPi: Homes = { ...homes };
+    delete homesWithoutPi.pi;
+    const engine = openEngine({
+      home: homes.packdeck,
+      homes: homesWithoutPi,
+      allowRoots: [...new Set([...entityAllowRoots(homesWithoutPi), ...homesWithoutPi.skillRoots.map((r) => r.path)])],
+      registerWithCli: false,
+    });
+
+    const all = engine.hooks();
+    const stemHook = all.find((h) => h.grokHookName === "global/stem:PreToolUse[0].hooks[1]")!;
+    assert.ok(stemHook);
+    assert.equal(stemHook.states[0].status, "off-external");
+    assert.equal(stemHook.states[0].canToggle, false);
+    assert.equal(stemHook.states[0].mode, "read-only");
+
+    // Multiline string in managed_config.toml did NOT suppress user config.toml hook
+    const userStop = all.find((h) => h.command === "echo not-suppressed")!;
+    assert.equal(userStop.states[0].status, "on");
+    assert.equal(userStop.states[0].canToggle, true);
+
+    // Dedupe: empty command did NOT shift disabled-hooks index; Antigravity "hooks" group with enabled:false ignored while sibling kept
+    fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), "global/stem:PreToolUse[0].hooks[0]\n");
+    const rootScan = scanRootItems(homesWithoutPi, homes.packdeck, "smart-omission");
+    assert.ok(rootScan.items.some((i) => i.kind === "hook" && i.root === "grok" && i.name.includes("active-after-empty")));
+    assert.ok(rootScan.items.some((i) => i.kind === "hook" && i.root === "gemini" && i.name.includes("active-sibling")));
+    assert.ok(!rootScan.items.some((i) => i.kind === "hook" && i.root === "gemini" && i.name.includes("disabled-hooks-group")));
+
+    // Pi folder exclusion toggles back on cleanly with Homes.pi omitted
+    const piExt = all.find((h) => h.id === "pi:ext:pkg-ext/index.ts")!;
+    assert.equal(piExt.states[0].status, "off-external");
+    const piOn = engine.toggleHook(piExt.id, true);
+    assert.equal(piOn.changed, true);
+    assert.equal(piOn.hook.states[0].status, "on");
+
+    // Quarantined symlink read: succeeds inside allowRoots, refuses outside allowRoots
+    const inLink = all.find((h) => h.id === "codex:file:hooks/in-root-link.sh")!;
+    const outLink = all.find((h) => h.id === "codex:file:hooks/out-root-link.sh")!;
+    engine.toggleHook(inLink.id, false);
+    engine.toggleHook(outLink.id, false);
+    assert.match(engine.readHook(inLink.id).content, /in-root-target/);
+    assert.throws(() => engine.readHook(outLink.id), /outside allowed folders/i);
   } finally {
     cleanup();
   }

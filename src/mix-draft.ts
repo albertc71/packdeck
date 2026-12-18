@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
-import { assertUniqueNames, packStorage, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { assertUniqueNames, isSkillMember, isWholePackMember, packStorage, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
@@ -169,13 +169,13 @@ export function stageMix(home: string, roots: Roots, name: string, sources: stri
     if (!profile) throw new PackdeckError(`no profile ${source}`);
     for (const member of profile.members) {
       const candidates: ProfileMember[] = [member];
-      if (!member.skillName) {
+      if (isWholePackMember(member)) {
         const packs = loadPacks(home);
         const skills = profileSkills({ name: profile.name, members: [member], on: false }, packs, boundaryFor(home, roots, packs));
         candidates.push(...skills.map((skill) => ({ packId: member.packId, skillName: skill.name })));
       }
       for (const candidate of candidates) {
-        const key = JSON.stringify([candidate.packId, candidate.skillName ?? null]);
+        const key = JSON.stringify([candidate.packId, candidate.kind ?? "skill", candidate.skillName ?? null, candidate.memberId ?? null]);
         if (seen.has(key)) continue;
         seen.add(key);
         choices.push({ code: `S${choices.length + 1}`, member: candidate });
@@ -215,8 +215,8 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   if (typeof input.name === "string") draft.name = input.name;
   if (selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection");
   const chosen = draft.choices.filter((choice) => selection.includes(choice.code));
-  const wholePacks = new Set(chosen.filter((choice) => !choice.member.skillName).map((choice) => choice.member.packId));
-  const normalized = chosen.filter((choice) => !choice.member.skillName || !wholePacks.has(choice.member.packId));
+  const wholePacks = new Set(chosen.filter((choice) => isWholePackMember(choice.member)).map((choice) => choice.member.packId));
+  const normalized = chosen.filter((choice) => !isSkillMember(choice.member) || !choice.member.skillName || !wholePacks.has(choice.member.packId));
   const members = normalized.map((choice) => choice.member);
   const profiles = loadProfiles(home);
   if (!draft.name.trim() || draft.name.length > 100 || /[\u0000-\u001f\u007f]/.test(draft.name)) throw new PackdeckError("invalid profile name");

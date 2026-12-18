@@ -12,7 +12,7 @@ import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot, type SlotCheck } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, rootSkills, samePackSlot, scanRoot, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
@@ -479,7 +479,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       affectedProfiles.add(profile.name);
       affectedPacks.add(pack);
       if (op.op === "add-member") {
-        if (profile.members.some((member) => member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
+        if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
         const trouble = profileTrouble({ ...profile, members: [...profile.members, member] }, world.packs);
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
@@ -487,7 +487,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         if (profile.on) settings(n);
         return step(`Add ${what} to ${op.profile}`);
       }
-      const at = profile.members.findIndex((member) => member.packId === pack && member.skillName === op.skill);
+      const at = profile.members.findIndex((member) => isSkillMember(member) && member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
       const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);

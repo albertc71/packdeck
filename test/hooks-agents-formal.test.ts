@@ -11,7 +11,6 @@ import { loadStashedHooks, restoreAllStashedHooks, scanHooks, stashInlineHook, u
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Inventory } from "../src/plugin-parts.ts";
 import { loadPacks, loadProfiles, loadSwitches } from "../src/store.ts";
-import { parseTomlHooks } from "../src/toml-edit.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
 
 function makeTempHomes(): { root: string; homes: Homes; cleanup: () => void } {
@@ -223,6 +222,41 @@ test("formal rule 2: inline JSON and TOML stash/restore preserves exact bytes un
     return out.sort();
   };
 
+  // Independent TOML parser for Rule 2 (does not call src/toml-edit.ts).
+  const parseTomlIndependently = (text: string): { topLevel: Record<string, string>; hooks: string[] } => {
+    const topLevel: Record<string, string> = {};
+    const hooks: string[] = [];
+    let currentHook: Record<string, string> | null = null;
+    const flush = () => {
+      if (!currentHook) return;
+      hooks.push(`${currentHook.event ?? ""}|${currentHook.matcher ?? ""}|${currentHook.command ?? ""}`);
+      currentHook = null;
+    };
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (line === "[[hooks]]") {
+        flush();
+        currentHook = {};
+        continue;
+      }
+      if (line.startsWith("[")) {
+        flush();
+        continue;
+      }
+      const eq = line.indexOf("=");
+      if (eq < 0) continue;
+      const key = line.slice(0, eq).trim();
+      const valRaw = line.slice(eq + 1).trim();
+      const strMatch = /^"((?:[^"\\]|\\.)*)"$/.exec(valRaw);
+      const val = strMatch ? strMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\") : valRaw;
+      if (currentHook) currentHook[key] = val;
+      else topLevel[key] = val;
+    }
+    flush();
+    return { topLevel, hooks: hooks.sort() };
+  };
+
   for (let trial = 0; trial < runs; trial += 1) {
     const { homes, cleanup } = makeTempHomes();
     try {
@@ -319,14 +353,15 @@ test("formal rule 2: inline JSON and TOML stash/restore preserves exact bytes un
           stashInlineHook(homes.packdeck, fresh, allowRoots);
         }
         const mid = fs.readFileSync(file, "utf8");
-        fs.writeFileSync(file, `${mid}${nl}user_extra = "keep-${trial}"${nl}`);
+        fs.writeFileSync(file, `user_extra = "keep-${trial}"${nl}${mid}`);
         for (const h of shuffle(chosen, rng)) {
           unstashInlineHook(homes.packdeck, h.id, allowRoots);
         }
         const finalText = fs.readFileSync(file, "utf8");
-        assert.ok(finalText.includes(`user_extra = "keep-${trial}"`), `trial ${trial}: TOML hand-edit must survive`);
-        const finalHooks = parseTomlHooks(finalText).map((h) => `${h.event}|${h.matcher}|${h.command}`).sort();
-        assert.deepEqual(finalHooks, [...expectedCommands].sort(), `trial ${trial}: all TOML hooks must return`);
+        const parsedFinal = parseTomlIndependently(finalText);
+        assert.equal(parsedFinal.topLevel.user_extra, `keep-${trial}`, `trial ${trial}: top-level TOML hand-edit must survive`);
+        assert.equal(parsedFinal.topLevel.model, "kimi-k2", `trial ${trial}: existing top-level TOML key must survive`);
+        assert.deepEqual(parsedFinal.hooks, [...expectedCommands].sort(), `trial ${trial}: all TOML hooks must return`);
         assert.equal(loadStashedHooks(homes.packdeck).length, 0);
       }
     } finally {
@@ -412,8 +447,10 @@ test("formal rule 3: mixed profile clashes match active overlap exactly and sele
 
         // Verify selectHarnessDedupe omits every active root duplicate across claude/grok/codex/antigravity.
         const inventory: Inventory = new Map();
-        const rootScan = scanRootItems(homes, "smart-omission");
-        const profItems = buildProfileItems(homes.packdeck, profiles, packs, loadApprovals(homes.packdeck), [], inventory, []);
+        const rootScan = scanRootItems(homes, homes.packdeck, "smart-omission");
+        assert.ok(rootScan.items.some((item) => item.kind === "agent" && item.name === "common-agent"), "seeded root agent must be scanned");
+        assert.ok(rootScan.items.some((item) => item.kind === "hook"), "seeded root hook must be scanned");
+        const profItems = buildProfileItems(homes.packdeck, profiles, packs, loadApprovals(homes.packdeck), [], inventory, [], false, homes);
         for (const harness of ["claude", "grok", "codex", "antigravity"] as HarnessId[]) {
           const res = selectHarnessDedupe(harness, "smart-omission", rootScan.items, profItems, rootScan.grokCompat);
           const rootShas = new Set(res.activeItems.map((i) => `${i.kind}:${i.identity.sha256}`));
@@ -422,6 +459,12 @@ test("formal rule 3: mixed profile clashes match active overlap exactly and sele
               rootShas.has(`${emitted.kind}:${emitted.identity.sha256}`),
               false,
               `harness=${harness} (${m1},${m2}) must never emit a profile item duplicating an active root item`,
+            );
+          }
+          if ((harness === "claude" || harness === "grok") && (m1 === "agent" || m1 === "whole" || m2 === "agent" || m2 === "whole")) {
+            assert.ok(
+              res.omissions.some((item) => item.kind === "agent" && item.name === "common-agent"),
+              `harness=${harness} (${m1},${m2}) must actively omit duplicate root agent`,
             );
           }
         }

@@ -6,13 +6,13 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -27,9 +27,10 @@ export const GROK_EFFECT = reloadLine(HARNESSES.find((spec) => spec.profile === 
 export function settingsReloads(homes: Homes, files: string[]): string[] {
   if (!files.length) return [];
   const changed = new Set(files);
+  const resolved = resolveHarnessHomes(homes);
   return HARNESSES.filter(({ id, settings, profile }) => {
     if (!settings) return false;
-    const folder = homes[settings.home];
+    const folder = settings.home === "pi" ? resolved.pi : homes[settings.home];
     if (!folder) return false;
     const names = profile === "installed-settings"
       ? [settings.file, "config.json", "hooks.json"]
@@ -250,7 +251,7 @@ export function apply(
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
     notices = [
-      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides)),
+      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots)),
       ...dedupePlan.notices,
     ];
     released = settingsTransaction(home, options, (writeOptions) => {
@@ -286,7 +287,7 @@ export function apply(
       const savedSwitches = loadSwitches(home);
       const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
       writeMarketplace(home, saved, packs);
-      for (const profile of saved) writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(pluginSlug(profile.name)));
+      for (const profile of saved) writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(pluginSlug(profile.name)), undefined, options.homes, options.allowRoots);
     } catch (rebuildError) {
       const left = retained.length > 0 ? `. ${retained.join(". ")}` : "";
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}${left}`);
@@ -1160,7 +1161,7 @@ type GrokPluginOverrides = {
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[]): string[] {
   if (!profile.on) profile = availableMembers(profile, packs);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
@@ -1499,13 +1500,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const lstat = fs.lstatSync(member.relativePath, { throwIfNoEntry: false });
-      if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > SOURCE_LIMITS.bytes) {
+      const resolved = homes ? resolveInstalledAgentFile(homes, member.packId, member.relativePath, allowRoots) : null;
+      if (!resolved) {
+        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its path is outside allowed agent folders, linked, or not a plain markdown file`);
+        continue;
+      }
+      const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
         notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
         continue;
       }
-      const rawBytes = fs.readFileSync(member.relativePath);
-      const fallbackName = path.basename(member.relativePath).replace(/\.(?:agent\.md|md|toml)$/i, "");
+      const rawBytes = fs.readFileSync(resolved.file);
+      const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
       const agentName = member.memberName ?? frontmatter(rawBytes.toString("utf8"), "name") ?? fallbackName;
       const partName = `${skillLinkName(agentName)}.md`;
       const holder = taken.agent.get(partName.toLowerCase());
@@ -1657,7 +1663,7 @@ function folderOf(looks: (fs.BigIntStats | "absent")[]): "absent" | string | nul
 // with each name that is changing listed as either what it was or what it becomes, and again after, so a Restore stopped
 // part way leaves a plugin the next Restore can check and finish. Nothing is added: what the profile has gained since the
 // plugin was published is written by the next switch, and said. Anything that cannot be checked is left as it is.
-function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe): string[] {
+function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe, homes?: Homes): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   const look = (place?: string): RouteSeen => {
@@ -1671,7 +1677,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
-  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe);
+  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes);
   const notices: string[] = [];
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -2121,12 +2127,12 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       if (files) kept?.set(slug, files);
       try {
         if (route) {
-          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug));
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug), homes);
           if (!route.notices) return said;
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug));
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug), undefined, homes);
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
@@ -2206,7 +2212,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides);
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -2284,7 +2290,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       }
     }
     const expected = new Map<string, Buffer>();
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut);
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes);
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
@@ -2326,7 +2332,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
-      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut));
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes));
       verify(true);
     }
   }
@@ -2471,7 +2477,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const grokOverrides = new Map<string, GrokPluginOverrides>();
     const skillFolders = new Set<string>();
     try {
-      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides);
+      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, homes);
     } catch (error) {
       files.clear();
       found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
@@ -3949,9 +3955,9 @@ function writeAgentSettings(
 
 // The pack a profile holds whole when that is all it holds, however many times it is listed.
 function onlyWholePack(profile: Profile): string | null {
-  const members = new Set(profile.members.map((member) => `${member.packId}\0${member.skillName ?? ""}`));
+  const members = new Set(profile.members.map((member) => `${member.kind ?? "skill"}\0${member.packId}\0${member.skillName ?? ""}\0${member.memberId ?? ""}`));
   const [first] = profile.members;
-  return members.size === 1 && first.skillName === undefined ? first.packId : null;
+  return members.size === 1 && first !== undefined && isWholePackMember(first) ? first.packId : null;
 }
 
 function desiredPlugins(
@@ -3973,7 +3979,7 @@ function desiredPlugins(
   const switchedPackIds = new Set(
     profiles.flatMap((profile) =>
       profile.members
-        .filter((member) => singleSkillSwitch || member.skillName === undefined)
+        .filter((member) => isSkillMember(member) && (singleSkillSwitch || member.skillName === undefined))
         .map((member) => member.packId),
     ),
   );
@@ -5260,12 +5266,15 @@ function editPlainLineList(text: string, add: string[], remove: string[]): strin
   return lines.join(newline) + newline;
 }
 
-function piExtensionMatches(entry: string, targetPath: string, piHome: string): boolean {
+export function piExtensionMatches(entry: string, targetPath: string, piHome: string): boolean {
   const raw = entry.startsWith("-") ? entry.slice(1) : entry;
-  const targetNorm = normalizePath(targetPath);
-  if (normalizePath(raw) === targetNorm) return true;
-  if (!path.isAbsolute(raw) && !raw.startsWith("~")) {
-    if (normalizePath(path.resolve(piHome, raw)) === targetNorm) return true;
+  const resolvedEntry = !path.isAbsolute(raw) && !raw.startsWith("~") ? path.resolve(piHome, raw) : raw;
+  const entryNorm = normalizePath(resolvedEntry);
+  if (entryNorm === normalizePath(targetPath)) return true;
+  const extDir = path.join(piHome, "extensions");
+  const parentDir = path.dirname(targetPath);
+  if (normalizePath(parentDir) !== normalizePath(extDir) && insideRoot(parentDir, [extDir])) {
+    if (entryNorm === normalizePath(parentDir)) return true;
   }
   return false;
 }
@@ -5438,8 +5447,7 @@ export function editPiExtensionToggle(
   extensionPath: string,
   enabled: boolean,
 ): { changed: boolean; effects: string[] } {
-  if (!options.homes.pi) throw new PackdeckError("Pi home is not configured");
-  const piHome = options.homes.pi;
+  const piHome = resolveHarnessHomes(options.homes).pi;
   const file = path.join(piHome, "settings.json");
   assertGrokSettingsProtected(options, [file]);
   return settingsTransaction(home, options, (writeOptions) => {

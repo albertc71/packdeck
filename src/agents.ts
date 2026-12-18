@@ -355,7 +355,11 @@ function appendQuarantinedAgents(home: string, records: AgentRecord[]): void {
   for (const entry of loadEntityQuarantine(home)) {
     if (entry.entityKind !== "agent") continue;
     if (existingIds.has(entry.id)) continue;
-    const harnesses: HarnessId[] = entry.harness ? [entry.harness] : ["claude"];
+    const harnesses: HarnessId[] = entry.harnesses?.length
+      ? [...entry.harnesses]
+      : entry.harness
+        ? [entry.harness]
+        : ["claude"];
     const sourceFile = entry.isDirectory ? path.join(entry.originalPath, "agent.md") : entry.originalPath;
     records.push({
       id: entry.id,
@@ -540,19 +544,17 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     records,
   });
 
-  if (homes.pi) {
-    scanAgentDir(path.join(homes.pi, "agents"), {
-      rootId: "pi",
-      packId: "installed:pi",
-      agentKind: "agent",
-      relativeBase: homes.pi,
-      harnesses: ["pi"],
-      grokConfigFile,
-      grokToggles,
-      state,
-      records,
-    });
-  }
+  scanAgentDir(path.join(resolved.pi, "agents"), {
+    rootId: "pi",
+    packId: "installed:pi",
+    agentKind: "agent",
+    relativeBase: resolved.pi,
+    harnesses: ["pi"],
+    grokConfigFile,
+    grokToggles,
+    state,
+    records,
+  });
 
   scanAgentDir(path.join(resolved.copilot, "agents"), {
     rootId: "copilot",
@@ -697,6 +699,7 @@ export function toggleAgent(
           entityKind: "agent",
           id: agent.id,
           harness: agent.harnesses[0],
+          harnesses: [...agent.harnesses],
           rootId: agent.rootId,
           packId: agent.packId,
           relativePath: agent.relativePath,
@@ -758,14 +761,22 @@ export function readAgentSource(homes: Homes, home: string, id: string): AgentSo
   const allowRoots = [
     ...entityAllowRoots(homes),
     path.join(home, "disabled"),
-    path.join(home, "packs"),
+    path.join(home, "library"),
   ];
 
   let targetFile = agent.sourceFile;
   if (agent.quarantined) {
     const q = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.id === id);
     if (!q) throw new PackdeckError(`quarantined agent record missing for ${id}`);
-    targetFile = q.isDirectory ? path.join(q.quarantinePath, "agent.md") : q.quarantinePath;
+    if (q.isSymlink) {
+      if (!q.symlinkTarget) throw new PackdeckError(`quarantined symlink agent ${id} is missing its target`);
+      const targetBase = path.isAbsolute(q.symlinkTarget)
+        ? q.symlinkTarget
+        : path.resolve(path.dirname(q.originalPath), q.symlinkTarget);
+      targetFile = q.isDirectory ? path.join(targetBase, "agent.md") : targetBase;
+    } else {
+      targetFile = q.isDirectory ? path.join(q.quarantinePath, "agent.md") : q.quarantinePath;
+    }
   }
 
   const resolved = safeRealPath(targetFile);

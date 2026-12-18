@@ -173,6 +173,7 @@ export interface HookRecord {
 export interface StashedHookEntry {
   id: string;
   harness: HarnessId;
+  harnesses?: HarnessId[];
   rootId: string;
   sourceFile: string;
   format: "json" | "toml";
@@ -232,6 +233,7 @@ export interface AgentRecord {
 export interface EntityQuarantineEntry {
   entityKind: "hook" | "agent";
   harness?: HarnessId;
+  harnesses?: HarnessId[];
   id: string;
   rootId: string;
   packId: string;

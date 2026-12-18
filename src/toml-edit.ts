@@ -677,6 +677,24 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
           if (typeof v === "boolean") out[k] = v;
         }
       }
+    } else if (full.length < tablePath.length && full.every((part, i) => tablePath[i] === part)) {
+      const inline = sliceTomlBalanced(text, statement.valueStart, "{", "}");
+      if (inline) {
+        let cursor: unknown = parseTomlScalar(inline);
+        for (const seg of tablePath.slice(full.length)) {
+          if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
+            cursor = (cursor as Record<string, unknown>)[seg];
+          } else {
+            cursor = undefined;
+            break;
+          }
+        }
+        if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
+          for (const [k, v] of Object.entries(cursor as Record<string, unknown>)) {
+            if (typeof v === "boolean") out[k] = v;
+          }
+        }
+      }
     }
   }
   return out;
@@ -732,6 +750,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
   let currentEventBlock: {
     event: string;
     matcher: string;
+    enforced: boolean;
     groupIndex: number;
     hookIndex: number;
     blockStart: number;
@@ -790,9 +809,11 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const groupIndex = eventGroupCounts.get(event) ?? 0;
       eventGroupCounts.set(event, groupIndex + 1);
       const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
+      const blockEnforced = fields.enforced === true;
       currentEventBlock = {
         event,
         matcher,
+        enforced: blockEnforced,
         groupIndex,
         hookIndex: 0,
         blockStart: block.start,
@@ -809,7 +830,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
           const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
           const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
-          const enforced = typeof rec.enforced === "boolean" ? rec.enforced : typeof fields.enforced === "boolean" ? fields.enforced : undefined;
+          const enforced = rec.enforced === true || blockEnforced ? true : rec.enforced === false ? false : undefined;
           const env = isStringRecord(rec.env) ? rec.env : undefined;
           results.push({
             style: "grok-event-table",
@@ -865,9 +886,10 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     // Nested Grok style: [[hooks.<Event>.hooks]]
     if (isArray && segs.length === 3 && segs[0] === "hooks" && segs[2] === "hooks") {
       const event = segs[1];
-      const matcher = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.matcher : "";
-      const groupIndex = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
-      const hookIndex = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.hookIndex++ : 0;
+      const parentMatch = currentEventBlock && currentEventBlock.event === event ? currentEventBlock : null;
+      const matcher = typeof fields.matcher === "string" ? fields.matcher : (parentMatch?.matcher ?? "");
+      const groupIndex = parentMatch ? parentMatch.groupIndex : (eventGroupCounts.get(event) ?? 0);
+      const hookIndex = parentMatch ? parentMatch.hookIndex++ : 0;
       const command = typeof fields.command === "string" ? fields.command : undefined;
       const url = typeof fields.url === "string" ? fields.url : undefined;
       if (!command && !url) continue;
@@ -875,7 +897,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
+      const enforced = fields.enforced === true || parentMatch?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       results.push({
         style: "grok-event-table",
@@ -907,6 +929,52 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
 function isStringRecord(value: unknown): value is Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   return Object.values(value).every((v) => typeof v === "string");
+}
+
+function stripTomlCommentsMultiline(text: string): string {
+  let out = "";
+  let quote: '"""' | "'''" | '"' | "'" | null = null;
+  let inComment = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inComment) {
+      if (ch === "\n") {
+        inComment = false;
+        out += ch;
+      }
+      continue;
+    }
+    if (quote) {
+      if ((quote === '"""' || quote === "'''") && text.slice(i, i + 3) === quote) {
+        out += quote;
+        i += 2;
+        quote = null;
+        continue;
+      }
+      if ((quote === '"' || quote === '"""') && ch === "\\" && i + 1 < text.length) {
+        out += ch + text[i + 1];
+        i += 1;
+        continue;
+      }
+      out += ch;
+      if ((quote === '"' || quote === "'") && ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    const triple = text.slice(i, i + 3);
+    if (triple === '"""' || triple === "'''") {
+      quote = triple;
+      out += triple;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    out += ch;
+  }
+  return out;
 }
 
 function stripTomlComment(line: string): string {
@@ -978,18 +1046,18 @@ function splitTomlTopLevel(inner: string): string[] {
     else if (ch === "[") bracket += 1;
     else if (ch === "]") bracket -= 1;
     else if (ch === "," && brace === 0 && bracket === 0) {
-      const piece = inner.slice(start, i).trim();
+      const piece = stripTomlCommentsMultiline(inner.slice(start, i)).trim();
       if (piece) parts.push(piece);
       start = i + 1;
     }
   }
-  const tail = inner.slice(start).trim();
+  const tail = stripTomlCommentsMultiline(inner.slice(start)).trim();
   if (tail) parts.push(tail);
   return parts;
 }
 
 function parseTomlScalar(raw: string): unknown {
-  const trimmed = stripTomlComment(raw).trim();
+  const trimmed = stripTomlCommentsMultiline(raw).trim();
   if (!trimmed) return undefined;
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;

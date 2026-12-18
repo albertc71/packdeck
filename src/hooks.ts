@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { approvedNow, loadApprovals } from "./approvals.ts";
+import { loadApprovals } from "./approvals.ts";
 import {
   activeCopies,
   editAntigravityHookGroup,
   editGrokDisabledHook,
   editPiExtensionToggle,
-  GROK_EFFECT,
+  piExtensionMatches,
   settingsPlace,
   settingsReloads,
   type ApplyOptions,
@@ -24,10 +24,10 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
-import { packParts, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadState, PackdeckError } from "./store.ts";
-import { parseTomlHooks, readTomlTopLevel } from "./toml-edit.ts";
+import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   EntityStateStatus,
@@ -121,6 +121,30 @@ function stripJsonc(text: string): { json: string; hasComments: boolean } {
   let inString = false;
   let escape = false;
   let hasComments = false;
+  const nextSignificant = (from: number): string => {
+    let j = from;
+    while (j < text.length) {
+      const c = text[j];
+      const n = text[j + 1];
+      if (/\s/.test(c)) {
+        j += 1;
+        continue;
+      }
+      if (c === "/" && n === "/") {
+        j += 2;
+        while (j < text.length && text[j] !== "\n") j += 1;
+        continue;
+      }
+      if (c === "/" && n === "*") {
+        j += 2;
+        while (j < text.length - 1 && !(text[j] === "*" && text[j + 1] === "/")) j += 1;
+        j += 2;
+        continue;
+      }
+      return c;
+    }
+    return "";
+  };
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     const next = text[i + 1];
@@ -154,10 +178,13 @@ function stripJsonc(text: string): { json: string; hasComments: boolean } {
       i += 1;
       continue;
     }
+    if (ch === ",") {
+      const sig = nextSignificant(i + 1);
+      if (sig === "}" || sig === "]") continue;
+    }
     out += ch;
   }
-  const cleaned = out.replace(/,(\s*[}\]])/g, "$1");
-  return { json: cleaned, hasComments };
+  return { json: out, hasComments };
 }
 
 function parseJsonOrJsonc(text: string): { value: unknown; hasComments: boolean } | null {
@@ -209,17 +236,8 @@ function parseHost(url: string | undefined): string | null {
 }
 
 function isDedicatedHooksJson(sourceFile: string): boolean {
-  return path.basename(sourceFile).toLowerCase() === "hooks.json";
-}
-
-function piExtensionMatches(entry: string, targetPath: string, piHome: string): boolean {
-  const raw = entry.startsWith("-") ? entry.slice(1) : entry;
-  const targetNorm = normalizePath(targetPath);
-  if (normalizePath(raw) === targetNorm) return true;
-  if (!path.isAbsolute(raw) && !raw.startsWith("~")) {
-    if (normalizePath(path.resolve(piHome, raw)) === targetNorm) return true;
-  }
-  return false;
+  return path.basename(sourceFile).toLowerCase() === "hooks.json" ||
+    path.basename(path.dirname(sourceFile)).toLowerCase() === "hooks";
 }
 
 function readPiExtensionExclusions(piHome: string): string[] {
@@ -250,9 +268,14 @@ function readAllowManagedHooksOnly(homes: Homes): boolean {
   for (const file of tomlFiles) {
     const text = safeReadText(file);
     if (!text) continue;
-    const top = readTomlTopLevel(text);
-    if (top.allow_managed_hooks_only === true || top.allowManagedHooksOnly === true) return true;
-    if (/^\s*allow_managed_hooks_only\s*=\s*true\b/m.test(text)) return true;
+    for (const stmt of tomlStatements(text)) {
+      if ("header" in stmt || !stmt.keys || stmt.keys.length === 0) continue;
+      const lastKey = stmt.keys[stmt.keys.length - 1];
+      if (lastKey !== "allow_managed_hooks_only" && lastKey !== "allowManagedHooksOnly") continue;
+      const lineEnd = text.indexOf("\n", stmt.valueStart);
+      const rawLine = text.slice(stmt.valueStart, lineEnd < 0 ? text.length : lineEnd);
+      if (rawLine.replace(/#.*$/, "").trim() === "true") return true;
+    }
   }
   return false;
 }
@@ -266,7 +289,7 @@ function isSignedUserRequirements(grokHome: string, reqFile: string, text: strin
       const parsed = JSON.parse(cacheText) as Record<string, unknown>;
       if (parsed.signature || parsed.signed || parsed.requirementsSignature) return true;
     } catch {
-      // Ignore malformed cache.
+      // Malformed managed_config_cache.json provides no signature proof.
     }
   }
   const top = readTomlTopLevel(text);
@@ -280,11 +303,17 @@ function makeStableInlineId(
   rawEvent: string,
   shortHash: string,
   seen: Map<string, number>,
+  reservedIds?: ReadonlySet<string>,
 ): string {
   const base = `${rootId}:${fileName}:${rawEvent}:${shortHash}`;
-  const count = seen.get(base) ?? 0;
+  let count = seen.get(base) ?? 0;
+  let candidate = count === 0 ? base : `${base}:${count}`;
+  while (reservedIds?.has(candidate)) {
+    count += 1;
+    candidate = `${base}:${count}`;
+  }
   seen.set(base, count + 1);
-  return count === 0 ? base : `${base}:${count}`;
+  return candidate;
 }
 
 function buildHookIdentity(
@@ -399,6 +428,9 @@ function removeInlineJsonHook(
   if (!parsed || !isRecord(parsed.value)) {
     throw new PackdeckError(`${sourceFile} is not a valid JSON object; Packdeck did not edit it`);
   }
+  if (parsed.hasComments) {
+    throw new PackdeckError(`${sourceFile} contains JSONC comments that Packdeck will not overwrite; edit it manually`);
+  }
   const doc = structuredClone(parsed.value) as Record<string, unknown>;
   if (!isRecord(doc.hooks)) {
     throw new PackdeckError(`${sourceFile} has no hooks object; rescan hooks and try again`);
@@ -461,6 +493,9 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
   if (!parsed || !isRecord(parsed.value)) {
     throw new PackdeckError(`${entry.sourceFile} is not valid JSON, so Packdeck could not restore ${entry.id}`);
   }
+  if (parsed.hasComments) {
+    throw new PackdeckError(`${entry.sourceFile} contains JSONC comments that Packdeck cannot rewrite losslessly; edit the file by hand to restore ${entry.id}`);
+  }
   const doc = structuredClone(parsed.value) as Record<string, unknown>;
   if (doc.hooks === undefined) doc.hooks = {};
   if (!isRecord(doc.hooks)) {
@@ -474,11 +509,8 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
 
   const payload = structuredClone(entry.entryJson);
   if (entry.flatEntry) {
-    const already = eventList.some((item) => sameHookPayload(item, payload));
-    if (!already) {
-      const idx = Math.max(0, Math.min(entry.groupIndex ?? eventList.length, eventList.length));
-      eventList.splice(idx, 0, payload);
-    }
+    const idx = Math.max(0, Math.min(entry.groupIndex ?? eventList.length, eventList.length));
+    eventList.splice(idx, 0, payload);
   } else {
     const normalizedMatcher = entry.matcher ?? "";
     const groupIdx = entry.groupIndex ?? eventList.length;
@@ -497,10 +529,8 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
 
     if (targetGroup) {
       const hooksArr = targetGroup.hooks as unknown[];
-      if (!hooksArr.some((item) => sameHookPayload(item, payload))) {
-        const idx = Math.max(0, Math.min(entry.hookIndex ?? hooksArr.length, hooksArr.length));
-        hooksArr.splice(idx, 0, payload);
-      }
+      const idx = Math.max(0, Math.min(entry.hookIndex ?? hooksArr.length, hooksArr.length));
+      hooksArr.splice(idx, 0, payload);
     } else {
       const newGroup: Record<string, unknown> = {
         ...(normalizedMatcher ? { matcher: normalizedMatcher } : {}),
@@ -555,7 +585,6 @@ function reinsertInlineTomlHook(currentText: string, entry: StashedHookEntry): s
     throw new PackdeckError(`stashed TOML hook ${entry.id} is missing its saved TOML block`);
   }
   const block = entry.tomlBlock.trimEnd();
-  if (currentText.includes(block)) return currentText;
   const nl = detectNewline(currentText || entry.tomlBlock);
   if (!currentText.trim()) return `${block}${nl}`;
   const trimmed = currentText.replace(/(?:\r?\n)+$/, "");
@@ -588,6 +617,7 @@ export function stashInlineHook(
     stashEntry = {
       id: hook.id,
       harness: hook.harnesses[0] ?? "claude",
+      harnesses: [...hook.harnesses],
       rootId: hook.rootId,
       sourceFile: place,
       format: "json",
@@ -621,6 +651,7 @@ export function stashInlineHook(
     stashEntry = {
       id: hook.id,
       harness: hook.harnesses[0] ?? "kimi",
+      harnesses: [...hook.harnesses],
       rootId: hook.rootId,
       sourceFile: place,
       format: "toml",
@@ -732,7 +763,9 @@ export function restoreAllStashedHooks(
       unstashInlineHook(home, entry.id, allowRoots, beforeWrite);
       restored += 1;
       changedFiles.push(entry.sourceFile);
-      touchedHarnesses.add(entry.harness);
+      for (const h of entry.harnesses?.length ? entry.harnesses : [entry.harness]) {
+        touchedHarnesses.add(h);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       notices.push(`Packdeck could not restore stashed hook ${entry.hookSnapshot.name} in ${entry.sourceFile}: ${msg}`);
@@ -763,6 +796,7 @@ function scanStandardJsonHookFile(
     allowManagedOnly?: boolean;
     relativeBase: string;
     seenIds: Map<string, number>;
+    reservedIds?: ReadonlySet<string>;
     records: HookRecord[];
   },
 ): void {
@@ -777,21 +811,13 @@ function scanStandardJsonHookFile(
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
 
-  // Count total hooks in standalone JSON files to decide whether single-hook standalone files can be quarantined.
-  let totalHooks = 0;
-  for (const groups of Object.values(doc.hooks)) {
-    if (!Array.isArray(groups)) continue;
-    for (const g of groups) {
-      if (!isRecord(g)) continue;
-      if (Array.isArray(g.hooks)) totalHooks += g.hooks.filter(isRecord).length;
-      else if (typeof g.command === "string" || typeof g.url === "string" || typeof g.prompt === "string") totalHooks += 1;
-    }
-  }
-  const effectiveStorage = opts.storage === "standalone-file" && totalHooks === 1 ? "standalone-file" : "inline-json";
+  // Keep JSON hook files consistently on inline-json/stash (except Grok native disabled-hooks)
+  // so toggling one hook in a multi-hook JSON file never mutates sibling IDs or collides on restore.
+  const effectiveStorage = "inline-json" as const;
   const effectiveMode: EntityToggleMode = opts.mode === "disabled-hooks"
     ? "disabled-hooks"
-    : effectiveStorage === "standalone-file"
-      ? "quarantine"
+    : parsed.hasComments
+      ? "read-only"
       : "stash";
 
   for (const [rawEvent, groups] of Object.entries(doc.hooks)) {
@@ -816,30 +842,57 @@ function scanStandardJsonHookFile(
           : undefined;
         const id = grokHookName
           ? `grok:${grokHookName}`
-          : effectiveStorage === "standalone-file"
-            ? `${opts.rootId}:file:${relPath}`
-            : makeStableInlineId(opts.rootId, fileName, rawEvent, identity.sha256.slice(0, 8), opts.seenIds);
+          : makeStableInlineId(opts.rootId, relPath, rawEvent, identity.sha256.slice(0, 8), opts.seenIds, opts.reservedIds);
         const name = `${normEvent}:${matcher || "*"}:${(details.command ?? details.url ?? "").trim()}`;
         const states: HarnessEntityState[] = opts.harnesses.map((harness) => {
           if (harness === "grok" && grokHookName) {
-            const disabledByList = opts.grokDisabled ? isGrokHookDisabled(opts.grokDisabled, grokHookName, opts.grokStem) : false;
+            const disabledByExact = opts.grokDisabled?.has(grokHookName) ?? false;
+            const disabledByStem = Boolean(
+              opts.grokDisabled &&
+                opts.grokStem &&
+                (opts.grokDisabled.has(`global/${opts.grokStem}`) || opts.grokDisabled.has(opts.grokStem)),
+            );
             const suppressedByManaged = Boolean(opts.allowManagedOnly && opts.grokSource?.startsWith("global/"));
-            const byPackdeck = disabledByList && opts.grokDisabledFile
+            const byPackdeck = disabledByExact && opts.grokDisabledFile
               ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
               : false;
-            const status: EntityStateStatus = suppressedByManaged
-              ? "off-external"
-              : disabledByList
-                ? byPackdeck
-                  ? "off-packdeck"
-                  : "off-external"
-                : "on";
+            if (suppressedByManaged) {
+              return {
+                harness,
+                status: "off-external",
+                detail: "Suppressed by allow_managed_hooks_only",
+                canToggle: false,
+                mode: "read-only",
+              };
+            }
+            if (disabledByStem && !disabledByExact) {
+              return {
+                harness,
+                status: "off-external",
+                detail: `Disabled by file-level entry global/${opts.grokStem} in ~/.grok/disabled-hooks`,
+                canToggle: false,
+                mode: "read-only",
+              };
+            }
+            const status: EntityStateStatus = disabledByExact
+              ? byPackdeck
+                ? "off-packdeck"
+                : "off-external"
+              : "on";
             return {
               harness,
               status,
-              ...(suppressedByManaged ? { detail: "Suppressed by allow_managed_hooks_only" } : {}),
-              canToggle: !suppressedByManaged,
-              mode: suppressedByManaged ? "read-only" : "disabled-hooks",
+              canToggle: true,
+              mode: "disabled-hooks",
+            };
+          }
+          if (parsed.hasComments) {
+            return {
+              harness,
+              status: "on",
+              detail: "JSONC file contains comments that Packdeck will not overwrite; edit manually",
+              canToggle: false,
+              mode: "read-only",
             };
           }
           return {
@@ -887,6 +940,7 @@ function scanAntigravityHooksJson(
   geminiHome: string,
   state: StateFile,
   seenIds: Map<string, number>,
+  reservedIds: ReadonlySet<string>,
   records: HookRecord[],
 ): void {
   const text = safeReadText(filePath);
@@ -905,6 +959,7 @@ function scanAntigravityHooksJson(
       state,
       relativeBase: geminiHome,
       seenIds,
+      reservedIds,
       records,
     });
     return;
@@ -969,8 +1024,9 @@ function scanAntigravityHooksJson(
               {
                 harness: "antigravity",
                 status,
-                canToggle: true,
-                mode: "config",
+                ...(parsed.hasComments
+                  ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
+                  : { canToggle: true, mode: "config" as const }),
               },
             ],
             sha256: identity.sha256,
@@ -997,6 +1053,7 @@ function scanTomlHookFile(
     policyReason?: string;
     allowManagedOnly?: boolean;
     seenIds: Map<string, number>;
+    reservedIds?: ReadonlySet<string>;
     records: HookRecord[];
   },
 ): void {
@@ -1026,7 +1083,7 @@ function scanTomlHookFile(
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
     const id = grokHookName
       ? `grok:${grokHookName}`
-      : makeStableInlineId(opts.rootId, fileName, item.event, identity.sha256.slice(0, 8), opts.seenIds);
+      : makeStableInlineId(opts.rootId, relPath, item.event, identity.sha256.slice(0, 8), opts.seenIds, opts.reservedIds);
     const name = `${normEvent}:${item.matcher || "*"}:${(fullCommand ?? item.url ?? "").trim()}`;
 
     let state: HarnessEntityState;
@@ -1111,6 +1168,7 @@ function scanStandaloneHookDirectory(
     state: StateFile;
     allowManagedOnly?: boolean;
     seenIds: Map<string, number>;
+    reservedIds?: ReadonlySet<string>;
     records: HookRecord[];
   },
 ): void {
@@ -1151,6 +1209,7 @@ function scanStandaloneHookDirectory(
         state: opts.state,
         relativeBase: opts.relativeBase,
         seenIds: opts.seenIds,
+        reservedIds: opts.reservedIds,
         records: opts.records,
       });
       continue;
@@ -1212,13 +1271,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       return;
     }
     const relPath = path.relative(extDir, targetPath).split(path.sep).join("/");
-    const parentDir = path.dirname(targetPath);
-    const isSubdirEntry = parentDir !== extDir;
-    const matchedExcl = exclusions.find(
-      (entry) =>
-        piExtensionMatches(entry, targetPath, piHome) ||
-        (isSubdirEntry && piExtensionMatches(entry, parentDir, piHome)),
-    );
+    const matchedExcl = exclusions.find((entry) => piExtensionMatches(entry, targetPath, piHome));
     const disabled = matchedExcl !== undefined;
     const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`);
     const status: EntityStateStatus = disabled ? (byPackdeck ? "off-packdeck" : "off-external") : "on";
@@ -1439,7 +1492,11 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   for (const entry of loadEntityQuarantine(home)) {
     if (entry.entityKind !== "hook") continue;
     if (existingIds.has(entry.id)) continue;
-    const harnesses: HarnessId[] = entry.harness ? [entry.harness] : ["claude"];
+    const harnesses: HarnessId[] = entry.harnesses?.length
+      ? [...entry.harnesses]
+      : entry.harness
+        ? [entry.harness]
+        : ["claude"];
     records.push({
       id: entry.id,
       name: entry.name,
@@ -1473,7 +1530,6 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 
   for (const entry of loadStashedHooks(home)) {
-    if (existingIds.has(entry.id)) continue;
     const normEvent = displayHookEvent(entry.event);
     const identity = buildHookIdentity(
       entry.event,
@@ -1483,6 +1539,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       entry.hookSnapshot.url,
       path.dirname(entry.sourceFile),
     );
+    const harnesses: HarnessId[] = entry.harnesses?.length ? [...entry.harnesses] : [entry.harness];
     records.push({
       id: entry.id,
       name: entry.hookSnapshot.name,
@@ -1505,16 +1562,14 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.flatEntry ? { flatEntry: true } : {}),
       sourceFile: entry.sourceFile,
       relativePath: path.basename(entry.sourceFile),
-      harnesses: [entry.harness],
-      states: [
-        {
-          harness: entry.harness,
-          status: "stashed",
-          detail: "Disabled in Packdeck reversible stash",
-          canToggle: true,
-          mode: "stash",
-        },
-      ],
+      harnesses,
+      states: harnesses.map((harness) => ({
+        harness,
+        status: "stashed",
+        detail: "Disabled in Packdeck reversible stash",
+        canToggle: true,
+        mode: "stash",
+      })),
       stashed: true,
       sha256: identity.sha256,
       duplicateStatus: { status: "unique" },
@@ -1598,6 +1653,7 @@ function annotateHookDuplicates(records: HookRecord[]): void {
 export function scanHooks(homes: Homes, home: string): HookRecord[] {
   const records: HookRecord[] = [];
   const seenIds = new Map<string, number>();
+  const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
@@ -1619,6 +1675,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
       state,
       relativeBase: homes.claude,
       seenIds,
+      reservedIds,
       records,
     });
   }
@@ -1720,6 +1777,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     state,
     relativeBase: homes.codex,
     seenIds,
+    reservedIds,
     records,
   });
   scanStandaloneHookDirectory(path.join(homes.codex, "hooks"), {
@@ -1729,10 +1787,11 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     relativeBase: homes.codex,
     state,
     seenIds,
+    reservedIds,
     records,
   });
 
-  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, records);
+  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records);
   scanStandaloneHookDirectory(path.join(homes.gemini, "hooks"), {
     rootId: "gemini",
     packId: "installed:gemini",
@@ -1740,10 +1799,11 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     relativeBase: homes.gemini,
     state,
     seenIds,
+    reservedIds,
     records,
   });
 
-  if (homes.pi) scanPiExtensions(homes.pi, state, records);
+  scanPiExtensions(resolved.pi, state, records);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",
@@ -1754,6 +1814,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     state,
     relativeBase: resolved.copilot,
     seenIds,
+    reservedIds,
     records,
   });
   scanStandaloneHookDirectory(path.join(resolved.copilot, "hooks"), {
@@ -1763,6 +1824,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     relativeBase: resolved.copilot,
     state,
     seenIds,
+    reservedIds,
     records,
   });
 
@@ -1777,6 +1839,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
       relativeBase: dir,
       state,
       seenIds,
+      reservedIds,
       records,
     });
     scanStandaloneHookDirectory(path.join(dir, "hooks"), {
@@ -1786,6 +1849,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
       relativeBase: dir,
       state,
       seenIds,
+      reservedIds,
       records,
     });
   }
@@ -1800,6 +1864,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
       state,
       relativeBase: resolved.opencode,
       seenIds,
+      reservedIds,
       records,
     });
   }
@@ -1817,6 +1882,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     state,
     relativeBase: resolved.cursor,
     seenIds,
+    reservedIds,
     records,
   });
   scanStandaloneHookDirectory(path.join(resolved.cursor, "hooks"), {
@@ -1826,6 +1892,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     relativeBase: resolved.cursor,
     state,
     seenIds,
+    reservedIds,
     records,
   });
 
@@ -1839,6 +1906,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     state,
     relativeBase: resolved.agents,
     seenIds,
+    reservedIds,
     records,
   });
   scanStandaloneHookDirectory(path.join(resolved.agents, "hooks"), {
@@ -1848,6 +1916,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     relativeBase: resolved.agents,
     state,
     seenIds,
+    reservedIds,
     records,
   });
 
@@ -1889,16 +1958,16 @@ export function toggleHook(
 
   // Library hooks enforce PACK-37 hash-bound approvals strictly.
   if (hook.sourceKind === "library") {
-    if (hook.refused) {
-      throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`);
-    }
     if (enabled) {
+      if (hook.refused) {
+        throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`);
+      }
       if (hook.approvalStatus === "allowed") {
         return { hook, changed: false, effects: [], notices: [] };
       }
       if (!libraryOps?.approvalHash) {
         throw new PackdeckError(
-          `library hook ${hook.id} requires explicit hash-bound approval (hash ${hook.approvalHash}); approve it with packdeck allow ${hook.id} ${hook.approvalHash}`,
+          `library hook ${hook.id} requires explicit hash-bound approval (hash ${hook.approvalHash}); approve it in a terminal with packdeck parts allow ${hook.id} or via packdeck.part.allow`,
         );
       }
       if (libraryOps.approvalHash !== hook.approvalHash) {
@@ -1910,7 +1979,8 @@ export function toggleHook(
       const refreshed = scanHooks(options.homes, home).find((item) => item.id === id) ?? hook;
       return { hook: refreshed, changed: true, effects: res.effects, notices: [] };
     }
-    if (hook.approvalStatus !== "allowed") {
+    const hasStandingApproval = loadApprovals(home).some((approval) => approval.id === hook.id);
+    if (!hasStandingApproval && hook.approvalStatus !== "allowed" && hook.approvalStatus !== "changed" && hook.approvalStatus !== "still-active") {
       return { hook, changed: false, effects: [], notices: [] };
     }
     if (!libraryOps) {
@@ -1974,6 +2044,7 @@ export function toggleHook(
           entityKind: "hook",
           id: hook.id,
           harness: hook.harnesses[0],
+          harnesses: [...hook.harnesses],
           rootId: hook.rootId,
           packId: hook.packId,
           relativePath: hook.relativePath,
@@ -2070,7 +2141,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   const allowRoots = [
     ...entityAllowRoots(homes),
     path.join(home, "disabled"),
-    path.join(home, "packs"),
+    path.join(home, "library"),
     ...(homes.grokSystem ? [homes.grokSystem] : []),
   ];
 
@@ -2078,7 +2149,14 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (hook.quarantined) {
     const q = loadEntityQuarantine(home).find((item) => item.entityKind === "hook" && item.id === id);
     if (!q) throw new PackdeckError(`quarantined hook record missing for ${id}`);
-    targetFile = q.quarantinePath;
+    if (q.isSymlink) {
+      if (!q.symlinkTarget) throw new PackdeckError(`quarantined symlink hook ${id} is missing its target`);
+      targetFile = path.isAbsolute(q.symlinkTarget)
+        ? q.symlinkTarget
+        : path.resolve(path.dirname(q.originalPath), q.symlinkTarget);
+    } else {
+      targetFile = q.quarantinePath;
+    }
   }
 
   const resolved = safeRealPath(targetFile);
@@ -2133,17 +2211,3 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     ...(scriptPath !== undefined ? { scriptPath, scriptContent } : {}),
   };
 }
-
-export function findLibraryHookPart(home: string, id: string): ExecPart | null {
-  const packs = loadPacks(home);
-  const inventory: Inventory = new Map();
-  for (const pack of packs) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
-      const found = parts.hooks.find((h) => h.id === id);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-export { GROK_EFFECT };
