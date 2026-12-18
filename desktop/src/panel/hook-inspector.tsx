@@ -1,0 +1,1144 @@
+// Hook slide-over Inspector: Overview + hash-bound Approve/Deny, interactive Test Run tab, Source, and Tags.
+import * as React from "react"
+
+import { HarnessIcon } from "@/components/harness-icons"
+import {
+  BanIcon,
+  CheckCircle2Icon,
+  CheckIcon,
+  CopyIcon,
+  FolderOpenIcon,
+  GitCompareIcon,
+  GlobeIcon,
+  LockIcon,
+  PlayIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  SquareIcon,
+  TagIcon,
+  TerminalIcon,
+  TriangleAlertIcon,
+  WebhookIcon,
+  XIcon,
+} from "@/components/icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { DialogTitle } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Spinner } from "@/components/ui/spinner"
+import { Textarea } from "@/components/ui/textarea"
+
+import {
+  buildHookTestRequest,
+  canAddHookToProfile,
+  canApproveHook,
+  canDenyHook,
+  canRunHookTest,
+  DIALECT_LABELS,
+  entityStateLabel,
+  hookCanDirectToggle,
+  hookIsOn,
+  hookStatusLabel,
+  hookTagKey,
+  hookTestInputKey,
+  type HookTestInputState,
+} from "./hub-shared"
+import {
+  request,
+  tagBadgeClass,
+  type HookDialect,
+  type HookRecord,
+  type HookTestPreview,
+  type HookTestResult,
+} from "./model"
+import { usePanel, type InspectorTab } from "./panel-state"
+import { Cap, PanelSwitch } from "./parts"
+
+const HOOK_TABS: Array<[InspectorTab, string]> = [
+  ["overview", "Overview"],
+  ["test-run", "Test Run"],
+  ["source", "Source"],
+  ["tags", "Tags"],
+]
+
+function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
+  variant: "success" | "destructive" | "warning" | "brand" | "secondary"
+  label: string
+} {
+  switch (kind) {
+    case "allow": return { variant: "success", label: "Allow" }
+    case "deny": return { variant: "destructive", label: "Deny · blocks action" }
+    case "ask": return { variant: "warning", label: "Ask" }
+    case "rewrite": return { variant: "brand", label: "Rewrite" }
+    case "inject": return { variant: "brand", label: "Inject" }
+    case "dry-run": return { variant: "secondary", label: "Dry run" }
+    case "fail-open": return { variant: "warning", label: "Fail open" }
+    case "fail-closed": return { variant: "destructive", label: "Fail closed · blocks action" }
+    case "invalid-json": return { variant: "destructive", label: "Invalid JSON" }
+    case "cancelled": return { variant: "secondary", label: "Cancelled" }
+  }
+}
+
+export function HookInspector({ hookId }: { hookId: string }) {
+  const { state, set, hooks, tags, profiles, target, labels, actions } = usePanel()
+  const [tagDraft, setTagDraft] = React.useState("")
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+
+  const hook = hooks.find((item) => item.id === hookId) ?? state.hookRead?.hook ?? null
+  const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
+  const key = hookTagKey(hookId)
+  const hookTags = tags[key] ?? []
+  const allLibraryTags = React.useMemo(
+    () => (tab === "tags" ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : []),
+    [tab, tags],
+  )
+  const busy = state.busy
+
+  const copyText = async (which: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedKey(which)
+      set({ notice: "Copied" })
+      window.setTimeout(() => setCopiedKey((curr) => (curr === which ? null : curr)), 2000)
+    } catch {
+      set({ error: "Couldn’t copy to the clipboard." })
+    }
+  }
+
+  if (!hook) {
+    return (
+      <div className="flex flex-1 flex-col">
+        <div className="flex items-center justify-between border-b bg-surface px-4 py-3">
+          <DialogTitle className="text-base font-semibold">Hook not found</DialogTitle>
+          <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
+            <XIcon />
+          </Button>
+        </div>
+        <div className="p-4 text-xs text-muted-foreground">
+          {state.readerError || "This hook is no longer present in the current snapshot."}
+        </div>
+      </div>
+    )
+  }
+
+  const isOn = hookIsOn(hook)
+  const canToggle = hookCanDirectToggle(hook)
+  const holders = profiles.filter((p) =>
+    p.members.some((m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name))),
+  )
+  const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
+  const approveAllowed = canApproveHook(hook, busy)
+  const denyAllowed = canDenyHook(hook, busy)
+
+  return (
+    <>
+      <div className="flex items-start gap-2.5 border-b bg-surface px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <WebhookIcon className="size-4 shrink-0 text-foreground" />
+            <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{hook.name}</DialogTitle>
+            <Badge variant="brand" className="text-[10.5px]">{hook.event}</Badge>
+            <Badge variant="outline" className="font-mono text-[10.5px]">{hook.kind}</Badge>
+            {hook.enforced ? <Badge variant="warning" className="gap-1"><LockIcon className="size-2.5" />Enforced</Badge> : null}
+            {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
+            {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
+            {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
+            {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
+          </div>
+          <div className="sub mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={hook.sourceFile}>
+            {hook.sourceKind} · {hook.relativePath || hook.sourceFile}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className={`text-xs font-medium ${isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
+            {hookStatusLabel(hook)}
+          </span>
+          {canToggle ? (
+            <PanelSwitch
+              checked={isOn}
+              label={`Switch hook ${hook.name}`}
+              disabled={busy}
+              onChange={() => actions.toggleHook(hook.id, !isOn)}
+            />
+          ) : null}
+          <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
+            <XIcon />
+          </Button>
+        </div>
+      </div>
+
+      <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
+        {HOOK_TABS.map(([id, label]) => {
+          const active = tab === id
+          return (
+            <Button
+              key={id}
+              type="button"
+              role="tab"
+              aria-label={label}
+              aria-selected={active}
+              variant={active ? "secondary" : "ghost"}
+              size="sm"
+              data-focus-key={`inspector-tab:${id}`}
+              onClick={() => set({ inspectorTab: id })}
+              className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
+            >
+              {label}
+              {id === "tags" && hookTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{hookTags.length}</span> : null}
+            </Button>
+          )
+        })}
+      </div>
+
+      <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
+        {tab === "overview" ? (
+          <div data-testid="hook-overview" className="flex flex-col gap-4">
+            {hook.sourceKind === "library" || hook.approvalHash || hook.approvalStatus ? (
+              <section data-testid="hook-approval-panel" className="flex flex-col gap-2">
+                <Cap>Hash-bound approval</Cap>
+                <div className={`flex flex-col gap-2.5 rounded-lg border p-3 text-xs ${
+                  hook.refused || hook.approvalStatus === "refused"
+                    ? "border-destructive/30 bg-destructive/10"
+                    : hook.approvalStatus === "allowed"
+                      ? "border-success-border bg-success-soft/50"
+                      : "border-warning-border bg-warning-soft/50"
+                }`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      {hook.refused || hook.approvalStatus === "refused" ? (
+                        <><BanIcon className="size-4 text-destructive-foreground" /><span>Refused by safety policy</span></>
+                      ) : hook.approvalStatus === "allowed" ? (
+                        <><ShieldCheckIcon className="size-4 text-success-foreground" /><span>Approved for exact SHA-256</span></>
+                      ) : hook.approvalStatus === "changed" ? (
+                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Hook bytes changed since last approval</span></>
+                      ) : hook.approvalStatus === "still-active" ? (
+                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Still active in a generated copy</span></>
+                      ) : (
+                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Approval required before running in profiles</span></>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="brand"
+                        size="xs"
+                        data-focus-key="hook-approve"
+                        disabled={!approveAllowed}
+                        onClick={() => {
+                          if (approveAllowed && hook.approvalHash) {
+                            actions.approveHookPart(hook.partId ?? hook.id, hook.approvalHash, hook.name)
+                          }
+                        }}
+                      >
+                        <CheckCircle2Icon data-icon="inline-start" />Approve
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="xs"
+                        data-focus-key="hook-deny"
+                        disabled={!denyAllowed}
+                        onClick={() => actions.denyHookPart(hook.partId ?? hook.id, hook.name)}
+                      >
+                        <BanIcon data-icon="inline-start" />Deny
+                      </Button>
+                    </div>
+                  </div>
+                  {hook.refused ? (
+                    <div className="text-destructive-foreground">{hook.refused}</div>
+                  ) : null}
+                  {hook.approvalHash ? (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[11px] text-muted-foreground">Bound SHA-256 (exact config and files):</span>
+                      <div className="flex items-center gap-1.5">
+                        <code
+                          data-testid="hook-approval-hash"
+                          className="min-w-0 flex-1 rounded bg-background/80 px-2 py-1 font-mono text-[11px] break-all text-foreground"
+                        >
+                          {hook.approvalHash}
+                        </code>
+                        <Button type="button" variant="outline" size="xs" onClick={() => void copyText("hash", hook.approvalHash!)}>
+                          {copiedKey === "hash" ? <CheckIcon /> : <CopyIcon />}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {hook.files?.length ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      Covered files: <span className="font-mono text-foreground">{hook.files.join(", ")}</span>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            ) : null}
+
+            {hook.enforced ? (
+              <Alert variant="warning">
+                <LockIcon className="size-4" />
+                <AlertDescription className="text-xs">
+                  {hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."}
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            {hook.duplicateStatus.status !== "unique" ? (
+              <section className="flex flex-col gap-2">
+                <Cap>Duplicate / shadow status</Cap>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
+                  <div className="min-w-0 flex-1">
+                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
+                    {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
+                  </div>
+                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                    <GitCompareIcon data-icon="inline-start" />Deduplicate
+                  </Button>
+                </div>
+              </section>
+            ) : null}
+
+            <section className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <Cap>Hook overview</Cap>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  data-focus-key="hook-open-test-run"
+                  onClick={() => set({ inspectorTab: "test-run" })}
+                >
+                  <PlayIcon data-icon="inline-start" />Open Test Run
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 rounded-lg border bg-card p-3 text-xs max-[520px]:grid-cols-1">
+                <div>
+                  <div className="text-[11px] text-muted-foreground">Event</div>
+                  <div className="font-medium">{hook.event}{hook.rawEvent && hook.rawEvent !== hook.event ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">({hook.rawEvent})</span> : null}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">Matcher</div>
+                  <div className="font-mono">{hook.matcher || "*"}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">Kind &amp; storage</div>
+                  <div className="font-mono">{hook.kind} · {hook.storage}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">Fail policy &amp; timeout</div>
+                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${hook.timeout}s` : ""}</div>
+                </div>
+                {hook.command ? (
+                  <div className="col-span-full">
+                    <div className="text-[11px] text-muted-foreground">Command</div>
+                    <pre className="mt-0.5 rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{hook.command}</pre>
+                  </div>
+                ) : null}
+                {hook.url ? (
+                  <div className="col-span-full">
+                    <div className="text-[11px] text-muted-foreground">Endpoint URL</div>
+                    <pre className="mt-0.5 rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{hook.url}</pre>
+                  </div>
+                ) : null}
+                <div className="col-span-full">
+                  <div className="text-[11px] text-muted-foreground">Source file</div>
+                  <div className="font-mono text-[11px] break-all text-sidebar-foreground">{hook.sourceFile}</div>
+                </div>
+                <div className="col-span-full">
+                  <div className="text-[11px] text-muted-foreground">Content SHA-256</div>
+                  <div className="font-mono text-[11px] break-all text-muted-foreground">{hook.sha256}</div>
+                </div>
+              </div>
+            </section>
+
+            <section className="flex flex-col gap-2">
+              <Cap>Per-harness status</Cap>
+              <div className="flex flex-col gap-1.5">
+                {hook.states.map((st) => {
+                  const name = labels[st.harness] ?? st.harness
+                  const stateOn = st.status === "on" || st.status === "allowed" || st.status === "enforced"
+                  return (
+                    <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
+                      <HarnessIcon harness={st.harness} className="size-4 text-foreground" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold">{name}</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {entityStateLabel(st.status)} · {st.mode}{st.detail ? ` · ${st.detail}` : ""}
+                        </div>
+                      </div>
+                      {st.canToggle && hook.sourceKind !== "library" && !hook.enforced ? (
+                        <PanelSwitch
+                          checked={stateOn}
+                          label={`Toggle ${hook.name} for ${name}`}
+                          disabled={busy}
+                          onChange={() => actions.toggleHook(hook.id, !stateOn, st.harness)}
+                        />
+                      ) : (
+                        <Badge variant={hook.enforced ? "warning" : "secondary"} className="gap-1 text-[10.5px]">
+                          {hook.enforced || !st.canToggle ? <LockIcon className="size-2.5" /> : null}
+                          {entityStateLabel(st.status)}
+                        </Badge>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
+
+            <section className="flex flex-col gap-2">
+              <Cap>In profiles</Cap>
+              <div className="flex flex-wrap gap-1.5">
+                {holders.length
+                  ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
+                  : <span className="text-xs text-muted-foreground">None yet</span>}
+              </div>
+              {target && !inTarget && canAddHookToProfile(hook) ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="self-start"
+                  disabled={busy}
+                  onClick={() => actions.addEntityToProfile(target.name, hook.packId, "hook", hook.id, hook.name)}
+                >
+                  <PlusIcon data-icon="inline-start" />{`Add to ${target.name}`}
+                </Button>
+              ) : null}
+            </section>
+          </div>
+        ) : null}
+
+        {tab === "test-run" ? (
+          <HookTestRunTab key={hook.id} hook={hook} />
+        ) : null}
+
+        {tab === "source" ? (
+          <div className="flex flex-col gap-3">
+            {state.readerError ? (
+              <Alert variant="destructive"><AlertDescription>{state.readerError}</AlertDescription></Alert>
+            ) : state.hookRead === null ? (
+              <p className="text-xs text-muted-foreground">Loading hook source…</p>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <code className="truncate font-mono text-xs text-muted-foreground">{state.hookRead.hook.sourceFile}</code>
+                  <Button type="button" variant="outline" size="xs" onClick={() => void copyText("source", state.hookRead!.content)}>
+                    {copiedKey === "source" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+                    {copiedKey === "source" ? "Copied" : "Copy"}
+                  </Button>
+                </div>
+                <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.content}</pre>
+                {state.hookRead.scriptPath && state.hookRead.scriptContent !== undefined ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Cap>Referenced script: <span className="font-mono normal-case">{state.hookRead.scriptPath}</span></Cap>
+                      <Button type="button" variant="outline" size="xs" onClick={() => void copyText("script", state.hookRead!.scriptContent!)}>
+                        {copiedKey === "script" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+                        {copiedKey === "script" ? "Copied" : "Copy script"}
+                      </Button>
+                    </div>
+                    <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.scriptContent}</pre>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {tab === "tags" ? (
+          <div className="flex flex-col gap-4">
+            <section className="flex flex-col gap-2">
+              <Cap>Hook tags</Cap>
+              <div className="flex flex-wrap gap-1.5">
+                {hookTags.length ? hookTags.map((tag) => (
+                  <Badge key={tag} variant="outline" className={`gap-1 pr-1 ${tagBadgeClass(tag)}`}>
+                    <TagIcon className="size-2.5" />
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove tag ${tag}`}
+                      disabled={busy}
+                      onClick={() => actions.setSkillTags(key, hookTags.filter((t) => t !== tag))}
+                      className="ml-0.5 rounded-full p-0.5 hover:bg-background/40"
+                    >
+                      <XIcon className="size-2.5" />
+                    </button>
+                  </Badge>
+                )) : <span className="text-xs text-muted-foreground">Untagged</span>}
+              </div>
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const additions = tagDraft.split(",").map((t) => t.trim()).filter(Boolean)
+                  if (!additions.length) return
+                  actions.setSkillTags(key, [...hookTags, ...additions])
+                  setTagDraft("")
+                }}
+              >
+                <Input
+                  aria-label="Add tag"
+                  placeholder="Add tag (comma separated)..."
+                  className="h-8 flex-1 text-xs"
+                  value={tagDraft}
+                  disabled={busy}
+                  onChange={(e) => setTagDraft(e.target.value)}
+                />
+                <Button type="submit" size="sm" disabled={busy || !tagDraft.trim()}>Add tag</Button>
+              </form>
+            </section>
+            {allLibraryTags.length ? (
+              <section className="flex flex-col gap-2">
+                <Cap>Quick-pick existing tags</Cap>
+                <div className="flex flex-wrap gap-1.5">
+                  {allLibraryTags.map((tag) => {
+                    const has = hookTags.some((t) => t.toLowerCase() === tag.toLowerCase())
+                    return (
+                      <Button
+                        key={tag}
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => {
+                          const next = has
+                            ? hookTags.filter((t) => t.toLowerCase() !== tag.toLowerCase())
+                            : [...hookTags, tag]
+                          actions.setSkillTags(key, next)
+                        }}
+                        className={`h-6 rounded-full px-2.5 text-[11px] ${has ? tagBadgeClass(tag) : ""}`}
+                      >
+                        {has ? `✓ ${tag}` : `+ ${tag}`}
+                      </Button>
+                    )
+                  })}
+                </div>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </>
+  )
+}
+
+function HookTestRunTab({ hook }: { hook: HookRecord }) {
+  const { set } = usePanel()
+  const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
+  const [event, setEvent] = React.useState<string | undefined>(undefined)
+  const [stdinJson, setStdinJson] = React.useState<string>("")
+  const [stdinDirty, setStdinDirty] = React.useState(false)
+  const [envOptIn, setEnvOptIn] = React.useState<string[]>([])
+  const [cwdMode, setCwdMode] = React.useState<"scratch" | "custom">("scratch")
+  const [customCwd, setCustomCwd] = React.useState("")
+  const [timeoutSec, setTimeoutSec] = React.useState(30)
+  const [allowHttp, setAllowHttp] = React.useState(false)
+  const [showKeptEnv, setShowKeptEnv] = React.useState(false)
+
+  const [preview, setPreview] = React.useState<HookTestPreview | null>(null)
+  const [previewInputKey, setPreviewInputKey] = React.useState<string | null>(null)
+  const [previewLoading, setPreviewLoading] = React.useState(true)
+  const [previewError, setPreviewError] = React.useState("")
+
+  const [running, setRunning] = React.useState(false)
+  const [stopping, setStopping] = React.useState(false)
+  const [runError, setRunError] = React.useState("")
+  const [result, setResult] = React.useState<HookTestResult | null>(null)
+  const [copiedStream, setCopiedStream] = React.useState<"stdout" | "stderr" | null>(null)
+
+  const previewSeq = React.useRef(0)
+  const activeRunId = React.useRef<string | null>(null)
+  const runCounter = React.useRef(0)
+
+  // Cancel any still-running test if the user closes the inspector or switches hooks.
+  React.useEffect(() => () => {
+    if (activeRunId.current) {
+      const id = activeRunId.current
+      activeRunId.current = null
+      void request("packdeck.hook.cancel", { runId: id }).catch(() => undefined)
+    }
+  }, [])
+
+  const inputState: HookTestInputState = React.useMemo(() => ({
+    hookId: hook.id,
+    dialect: dialect ?? preview?.dialect,
+    event: event ?? preview?.event,
+    stdinJson: stdinDirty ? stdinJson : preview?.stdinJson ?? "",
+    envOptIn,
+    cwdMode,
+    customCwd,
+    timeoutSec,
+    allowHttp,
+  }), [hook.id, dialect, event, stdinDirty, stdinJson, preview?.dialect, preview?.event, preview?.stdinJson, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp])
+
+  React.useEffect(() => {
+    const seq = ++previewSeq.current
+    setPreviewLoading(true)
+    setPreviewError("")
+
+    const load = () => {
+      const payload: Record<string, unknown> = {
+        id: hook.id,
+        ...(dialect !== undefined ? { dialect } : {}),
+        ...(event !== undefined ? { event } : {}),
+        ...(stdinDirty ? { stdinJson } : {}),
+        envOptIn: [...envOptIn].sort(),
+        ...(cwdMode === "custom" && customCwd.trim() ? { cwd: customCwd.trim() } : {}),
+        timeoutSec,
+        allowHttp,
+      }
+      void request("packdeck.hook.preview", payload).then(
+        (next: HookTestPreview) => {
+          if (previewSeq.current !== seq) return
+          const effectiveStdin = stdinDirty ? stdinJson : next.stdinJson
+          if (!stdinDirty) setStdinJson(next.stdinJson)
+          const resolvedKey = hookTestInputKey({
+            hookId: hook.id,
+            dialect: next.dialect,
+            event: next.event,
+            stdinJson: effectiveStdin,
+            envOptIn,
+            cwdMode,
+            customCwd,
+            timeoutSec,
+            allowHttp,
+          })
+          setPreview(next)
+          setPreviewInputKey(resolvedKey)
+          setPreviewLoading(false)
+          setPreviewError("")
+        },
+        (err: unknown) => {
+          if (previewSeq.current !== seq) return
+          setPreviewLoading(false)
+          setPreviewError((err as Error)?.message || String(err))
+        },
+      )
+    }
+
+    // Debounce typing in stdin/custom folder slightly; selectors & toggles refresh at once.
+    const delayMs = stdinDirty || (cwdMode === "custom" && customCwd.length > 0) ? 120 : 0
+    const timer = delayMs ? window.setTimeout(load, delayMs) : null
+    if (!delayMs) load()
+    return () => { if (timer !== null) window.clearTimeout(timer) }
+  }, [hook.id, dialect, event, stdinDirty, stdinJson, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp])
+
+  const gate = { input: inputState, preview, previewInputKey, previewLoading, running }
+  const runAllowed = canRunHookTest(gate)
+
+  const runTest = async () => {
+    const runId = `hook-test-${Date.now()}-${++runCounter.current}`
+    const payload = buildHookTestRequest(gate, runId)
+    if (!payload) return
+    activeRunId.current = runId
+    setRunning(true)
+    setStopping(false)
+    setRunError("")
+    try {
+      const answer = await request("packdeck.hook.test", payload) as HookTestResult
+      if (activeRunId.current === runId) {
+        setResult(answer)
+      }
+    } catch (err: unknown) {
+      if (activeRunId.current === runId) {
+        setRunError((err as Error)?.message || String(err))
+      }
+    } finally {
+      if (activeRunId.current === runId) {
+        activeRunId.current = null
+        setRunning(false)
+        setStopping(false)
+      }
+    }
+  }
+
+  const stopTest = () => {
+    const id = activeRunId.current
+    if (!id || stopping) return
+    setStopping(true)
+    void request("packdeck.hook.cancel", { runId: id }).catch(() => undefined)
+  }
+
+  const toggleOptIn = (name: string) => {
+    setEnvOptIn((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]))
+  }
+
+  const copyStream = async (which: "stdout" | "stderr", text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedStream(which)
+      set({ notice: "Copied" })
+      window.setTimeout(() => setCopiedStream((c) => (c === which ? null : c)), 2000)
+    } catch {
+      set({ error: "Couldn’t copy to the clipboard." })
+    }
+  }
+
+  const activeDialect = dialect ?? preview?.dialect ?? "claude"
+  const activeEvent = event ?? preview?.event ?? hook.event
+  const presets = preview?.availablePresets ?? []
+  const currentPreset = presets.find((p) => p.event === activeEvent)
+  const scrubbedNames = [...new Set([...(preview?.env.stripped ?? []), ...envOptIn])].sort()
+
+  return (
+    <div data-testid="hook-test-run-tab" className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-surface px-3 py-2 text-xs">
+        <div className="flex items-center gap-1.5 text-muted-foreground">
+          <ShieldCheckIcon className="size-3.5 shrink-0 text-success-foreground" />
+          <span>Preview-first isolated runner. Hooks never auto-run and test runs never edit approvals.json.</span>
+        </div>
+      </div>
+
+      {previewError ? (
+        <Alert variant="destructive">
+          <TriangleAlertIcon className="size-4" />
+          <AlertDescription className="text-xs">{previewError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {preview && !preview.runnable && preview.refusedReason ? (
+        <Alert variant="destructive">
+          <BanIcon className="size-4" />
+          <AlertDescription className="text-xs">{preview.refusedReason}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      <section className="grid grid-cols-3 gap-2 max-[560px]:grid-cols-1">
+        <div className="flex flex-col gap-1">
+          <label htmlFor="hook-dialect-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+            Dialect
+          </label>
+          <NativeSelect
+            id="hook-dialect-select"
+            size="sm"
+            aria-label="Hook dialect"
+            value={activeDialect}
+            disabled={running}
+            onChange={(e) => {
+              setDialect(e.target.value as HookDialect)
+              setEvent(undefined)
+              setStdinDirty(false)
+            }}
+          >
+            {(preview?.availableDialects ?? (Object.keys(DIALECT_LABELS) as HookDialect[])).map((d) => (
+              <NativeSelectOption key={d} value={d}>{DIALECT_LABELS[d] ?? d}</NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label htmlFor="hook-preset-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+            Event preset
+          </label>
+          <NativeSelect
+            id="hook-preset-select"
+            size="sm"
+            aria-label="Event preset"
+            value={activeEvent}
+            disabled={running || presets.length === 0}
+            onChange={(e) => {
+              setEvent(e.target.value)
+              setStdinDirty(false)
+            }}
+          >
+            {presets.length > 0
+              ? presets.map((p) => (
+                <NativeSelectOption key={p.event} value={p.event}>{p.label}</NativeSelectOption>
+              ))
+              : <NativeSelectOption value={activeEvent}>{activeEvent}</NativeSelectOption>}
+          </NativeSelect>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label htmlFor="hook-timeout-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+            Timeout
+          </label>
+          <NativeSelect
+            id="hook-timeout-select"
+            size="sm"
+            aria-label="Timeout seconds"
+            value={String(timeoutSec)}
+            disabled={running}
+            onChange={(e) => setTimeoutSec(Number(e.target.value))}
+          >
+            {[5, 15, 30, 60, 120].map((sec) => (
+              <NativeSelectOption key={sec} value={String(sec)}>{sec} seconds</NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+      </section>
+
+      {currentPreset?.description ? (
+        <p className="-mt-2 text-[11px] text-muted-foreground">{currentPreset.description}</p>
+      ) : null}
+
+      <section className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <Cap>Editable stdin JSON</Cap>
+          <div className="flex items-center gap-1.5">
+            {preview ? (
+              <Badge variant={preview.stdinValidJson ? "success" : "destructive"} className="text-[10px]">
+                {preview.stdinValidJson ? "Valid JSON" : "Invalid JSON"}
+              </Badge>
+            ) : null}
+            {stdinDirty ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-focus-key="hook-test-reset-preset"
+                disabled={running}
+                onClick={() => setStdinDirty(false)}
+                className="h-6 px-1.5 text-[11px]"
+              >
+                <RotateCcwIcon data-icon="inline-start" />Reset preset
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        <Textarea
+          aria-label="Stdin JSON payload"
+          data-testid="hook-stdin-json"
+          rows={6}
+          disabled={running}
+          value={stdinJson}
+          onChange={(e) => {
+            setStdinJson(e.target.value)
+            setStdinDirty(true)
+          }}
+          className="min-h-28 font-mono text-xs"
+          spellCheck={false}
+        />
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <Cap>Working folder</Cap>
+        <div role="radiogroup" aria-label="Working folder" className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            role="radio"
+            aria-checked={cwdMode === "scratch"}
+            variant={cwdMode === "scratch" ? "default" : "outline"}
+            size="sm"
+            data-focus-key="hook-cwd-scratch"
+            disabled={running}
+            onClick={() => setCwdMode("scratch")}
+          >
+            <ShieldCheckIcon data-icon="inline-start" />Scratch folder (isolated)
+          </Button>
+          <Button
+            type="button"
+            role="radio"
+            aria-checked={cwdMode === "custom"}
+            variant={cwdMode === "custom" ? "default" : "outline"}
+            size="sm"
+            data-focus-key="hook-cwd-custom"
+            disabled={running}
+            onClick={() => setCwdMode("custom")}
+          >
+            <FolderOpenIcon data-icon="inline-start" />Custom folder
+          </Button>
+        </div>
+        {cwdMode === "scratch" ? (
+          <div className="text-[11px] text-muted-foreground">
+            Runs in a fresh disposable scratch directory (<code className="font-mono">~/.packdeck/tmp/hook-test-*</code>), captures added/modified/deleted files, then deletes the folder.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            <Input
+              aria-label="Custom working folder"
+              placeholder="/path/to/working/folder"
+              value={customCwd}
+              disabled={running}
+              onChange={(e) => setCustomCwd(e.target.value)}
+              className="h-8 font-mono text-xs"
+            />
+            <Alert variant="warning">
+              <TriangleAlertIcon className="size-4" />
+              <AlertDescription className="text-xs">
+                {preview?.cwdWarning || "Custom folder runs directly in the path above. File writes are NOT rolled back and no scratch file diff is captured."}
+              </AlertDescription>
+            </Alert>
+          </div>
+        )}
+      </section>
+
+      <section data-testid="hook-env-list" className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <Cap>Scrubbed environment</Cap>
+          <div className="flex items-center gap-1.5">
+            <Badge variant="secondary" className="font-mono text-[10px]">
+              {preview ? `${preview.env.stripped.length} scrubbed · ${preview.env.kept.length} kept` : "Loading…"}
+            </Badge>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setShowKeptEnv((v) => !v)}
+              className="h-6 px-2 text-[11px]"
+            >
+              {showKeptEnv ? "Hide kept env" : "Show kept env"}
+            </Button>
+          </div>
+        </div>
+        <div className="rounded-lg border bg-card p-2.5 text-xs">
+          {scrubbedNames.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] text-muted-foreground">
+                Sensitive host variables scrubbed by default (tick to opt in for this test run only):
+              </div>
+              <div className="flex max-h-28 flex-wrap gap-2 overflow-auto">
+                {scrubbedNames.map((name) => {
+                  const opted = envOptIn.includes(name)
+                  return (
+                    <label
+                      key={name}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
+                        opted ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-border bg-muted/40 text-muted-foreground"
+                      }`}
+                    >
+                      <Checkbox
+                        checked={opted}
+                        aria-label={`Opt in env ${name}`}
+                        disabled={running}
+                        onCheckedChange={() => toggleOptIn(name)}
+                      />
+                      <span>{name}</span>
+                    </label>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11px] text-muted-foreground">No sensitive host variables were found in the current process environment.</div>
+          )}
+
+          {showKeptEnv && preview ? (
+            <div className="mt-2.5 max-h-36 overflow-auto border-t pt-2">
+              <div className="mb-1 text-[11px] font-medium text-muted-foreground">Variables passed to the hook:</div>
+              <div className="flex flex-col gap-1 font-mono text-[11px]">
+                {preview.env.kept.map((entry) => (
+                  <div key={entry.name} className="flex items-start gap-2">
+                    <span className="shrink-0 font-semibold text-foreground">{entry.name}</span>
+                    <Badge variant="outline" className="h-4 shrink-0 px-1 py-0 text-[9.5px]">{entry.source}</Badge>
+                    <span className="min-w-0 flex-1 break-all text-muted-foreground">{entry.value}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {preview ? (
+        <section className="flex flex-col gap-2">
+          <Cap>Pre-flight preview</Cap>
+          <div className="flex flex-col gap-2 rounded-lg border bg-card p-3 text-xs">
+            {preview.httpRequest ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <GlobeIcon className="size-3.5 text-muted-foreground" />
+                  <Badge variant="outline" className="font-mono text-[10.5px]">{preview.httpRequest.method}</Badge>
+                  <code className="break-all font-mono text-[11.5px]">{preview.httpRequest.url}</code>
+                  <Badge variant={preview.httpRequest.dryRun ? "secondary" : "warning"} className="ml-auto text-[10.5px]">
+                    {preview.httpRequest.dryRun ? "Dry-run" : "Live HTTP"}
+                  </Badge>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <Checkbox
+                    checked={allowHttp}
+                    aria-label="Send live HTTP request"
+                    disabled={running}
+                    onCheckedChange={(checked) => setAllowHttp(checked === true)}
+                  />
+                  <span>Send live HTTP request (unchecked stays dry-run)</span>
+                </label>
+              </>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <TerminalIcon className="size-3.5" />
+                  <span>Resolved command ({preview.useShell ? "shell" : "direct argv"}):</span>
+                </div>
+                <pre className="rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {preview.resolvedCommand ?? preview.argv.join(" ")}
+                </pre>
+              </div>
+            )}
+
+            {preview.expansions.length > 0 ? (
+              <div className="text-[11px] text-muted-foreground">
+                Expansions:{" "}
+                {preview.expansions.map((ex) => (
+                  <code key={ex.variable} className="mr-2 font-mono text-foreground">{ex.variable}={ex.value}</code>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>Preview hash:</span>
+              <code data-testid="hook-preview-hash" className="font-mono text-foreground">{preview.previewHash}</code>
+            </div>
+
+            {preview.warnings.length > 0 ? (
+              <div className="flex flex-col gap-1 rounded border border-warning-border bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning-foreground">
+                {preview.warnings.map((w, i) => (
+                  <div key={i} className="flex items-start gap-1.5">
+                    <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+        <Button
+          type="button"
+          variant="brand"
+          size="sm"
+          data-focus-key="hook-test-run"
+          disabled={!runAllowed}
+          onClick={() => void runTest()}
+        >
+          {running ? <Spinner className="size-3.5" /> : <PlayIcon data-icon="inline-start" />}
+          {running ? "Running…" : previewLoading ? "Refreshing preview…" : "Run test"}
+        </Button>
+        {running ? (
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            data-focus-key="hook-test-stop"
+            disabled={stopping}
+            onClick={stopTest}
+          >
+            <SquareIcon data-icon="inline-start" />
+            {stopping ? "Stopping…" : "Stop"}
+          </Button>
+        ) : null}
+      </div>
+
+      {runError ? (
+        <Alert variant="destructive">
+          <TriangleAlertIcon className="size-4" />
+          <AlertDescription className="text-xs">{runError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      {result ? (
+        <section data-testid="hook-test-result" className="flex flex-col gap-3 rounded-lg border bg-card p-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Cap>Test result</Cap>
+            <Badge
+              data-testid="hook-verdict-badge"
+              variant={verdictStyle(result.verdict.kind).variant}
+              className="text-xs"
+            >
+              {verdictStyle(result.verdict.kind).label}
+            </Badge>
+            <Badge variant="outline" className="font-mono text-[10.5px]">
+              {result.exitCode !== null ? `exit ${result.exitCode}` : result.signal ? `signal ${result.signal}` : result.httpDryRun ? "dry-run" : "done"}
+            </Badge>
+            <Badge variant="secondary" className="font-mono text-[10.5px]">{result.durationMs} ms</Badge>
+            {result.httpStatus !== null ? <Badge variant="outline" className="font-mono text-[10.5px]">HTTP {result.httpStatus}</Badge> : null}
+            {result.timedOut ? <Badge variant="destructive" className="text-[10.5px]">Timed out</Badge> : null}
+            {result.cancelled ? <Badge variant="warning" className="text-[10.5px]">Cancelled</Badge> : null}
+            {result.outputLimitExceeded ? <Badge variant="warning" className="text-[10.5px]">Output capped</Badge> : null}
+          </div>
+
+          {(result.verdict.reason || result.verdict.userMessage || result.verdict.agentMessage || result.verdict.parseError) ? (
+            <div className="flex flex-col gap-1 rounded bg-surface px-2.5 py-2 text-xs">
+              {result.verdict.reason ? <div><b className="font-semibold">Reason:</b> {result.verdict.reason}</div> : null}
+              {result.verdict.userMessage ? <div><b className="font-semibold">User message:</b> {result.verdict.userMessage}</div> : null}
+              {result.verdict.agentMessage ? <div><b className="font-semibold">Agent message:</b> {result.verdict.agentMessage}</div> : null}
+              {result.verdict.parseError ? <div className="text-destructive-foreground"><b className="font-semibold">Parse error:</b> {result.verdict.parseError}</div> : null}
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-1 gap-2.5">
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span className="font-semibold uppercase">stdout ({result.stdoutTotalBytes} B{result.stdoutTruncated ? ", truncated" : ""})</span>
+                {result.stdout ? (
+                  <Button type="button" variant="ghost" size="xs" className="h-5 px-1.5 text-[11px]" onClick={() => void copyStream("stdout", result.stdout)}>
+                    {copiedStream === "stdout" ? <CheckIcon /> : <CopyIcon />}{copiedStream === "stdout" ? "Copied" : "Copy"}
+                  </Button>
+                ) : null}
+              </div>
+              <pre
+                data-testid="hook-stdout"
+                className="max-h-44 overflow-auto rounded bg-muted p-2.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
+              >
+                {result.stdout || "(empty)"}
+              </pre>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                <span className="font-semibold uppercase">stderr ({result.stderrTotalBytes} B{result.stderrTruncated ? ", truncated" : ""})</span>
+                {result.stderr ? (
+                  <Button type="button" variant="ghost" size="xs" className="h-5 px-1.5 text-[11px]" onClick={() => void copyStream("stderr", result.stderr)}>
+                    {copiedStream === "stderr" ? <CheckIcon /> : <CopyIcon />}{copiedStream === "stderr" ? "Copied" : "Copy"}
+                  </Button>
+                ) : null}
+              </div>
+              <pre
+                data-testid="hook-stderr"
+                className="max-h-36 overflow-auto rounded bg-muted p-2.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
+              >
+                {result.stderr || "(empty)"}
+              </pre>
+            </div>
+          </div>
+
+          <div data-testid="hook-scratch-diff" className="flex flex-col gap-1.5 border-t pt-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Cap>Scratch file diff</Cap>
+              <span className="text-xs text-muted-foreground">{result.scratchDiff.summary}</span>
+              {result.cwdMode === "scratch" && result.scratchCleanedUp ? (
+                <Badge variant="success" className="ml-auto text-[10px]">Scratch cleaned up</Badge>
+              ) : null}
+            </div>
+            {result.scratchDiff.available && result.scratchDiff.changes.length > 0 ? (
+              <div className="flex flex-col gap-2">
+                {result.scratchDiff.changes.map((entry) => (
+                  <div key={`${entry.status}:${entry.path}`} className="rounded border bg-surface p-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        variant={entry.status === "added" ? "success" : entry.status === "deleted" ? "destructive" : "warning"}
+                        className="text-[10px]"
+                      >
+                        {entry.status}
+                      </Badge>
+                      <code className="font-mono text-[11.5px] font-semibold">{entry.path}</code>
+                      <span className="text-[11px] text-muted-foreground">
+                        {entry.kind}{entry.size !== undefined ? ` · ${entry.size} B` : ""}{entry.binary ? " · binary" : ""}
+                      </span>
+                    </div>
+                    {entry.diff ? (
+                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                        {entry.diff}
+                      </pre>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-xs text-muted-foreground">
+                {result.scratchDiff.available
+                  ? "No files were added, modified, or deleted in the scratch folder."
+                  : "Scratch diff is only captured in Scratch folder mode."}
+              </div>
+            )}
+          </div>
+        </section>
+      ) : null}
+    </div>
+  )
+}

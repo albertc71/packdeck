@@ -1,9 +1,16 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
+import type { DedupeReport } from "../../../src/dedupe"
+import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
+import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, ProfileMemberKind } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
+
+export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, ProfileMemberKind }
+export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string }
+export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
 
 export type HarnessId = string
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
@@ -48,13 +55,16 @@ export type Pack = {
     requestSha256?: string
   }
 }
-export type Member = { packId: string; skillName?: string; relativePath?: string }
+export type Member = { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
-export type Clash = { name: string; profiles: string[] }
+export type Clash = { name: string; profiles: string[]; kind?: ProfileMemberKind }
 export type Snapshot = {
   agents?: AgentIdentity[]
   packs: Pack[]
   installed?: InstalledSkill[]
+  hooks?: HookRecord[]
+  subagents?: AgentRecord[]
+  dedupe?: DedupeReport
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
@@ -65,6 +75,7 @@ export type Snapshot = {
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
   withdrawBeforeRemoval?: "on" | "off"
+  grokDedupeMode?: GrokDedupeMode
   // Where Ask Packdeck opens: docked beside every view, the default, or as a thread in AI Studio.
   askPanel?: "dock" | "studio"
   liveReply?: "thread" | "tab"
