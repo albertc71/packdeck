@@ -3445,7 +3445,12 @@ function hasJournaledGrokCompat(state: StateFile, file: string): boolean {
 // so generated plugins match the post-apply mode on the very first switch in either direction.
 function projectedGrokCompatState(options: ApplyOptions, state: StateFile, mode: GrokDedupeMode): GrokCompatState {
   const file = grokConfigFile(options);
-  const text = fs.existsSync(file) ? readIf(file) : "";
+  let text = "";
+  try {
+    text = fs.existsSync(file) && fs.statSync(file).isFile() ? readIf(file) : "";
+  } catch {
+    return readGrokCompatStateFromText("");
+  }
   if (hasDottedGrokCompat(text)) return readGrokCompatStateFromText(text);
   if (mode === "disable-compat" && fs.existsSync(options.homes.grok)) {
     return {

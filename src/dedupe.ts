@@ -11,7 +11,7 @@ import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
-import { loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
+import { loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
 import { assignmentValue, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillSwitch } from "./types.ts";
 
@@ -446,11 +446,15 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   if (!text) return base;
   base.dottedConflict = hasDottedGrokCompat(text);
   const readFlag = (section: "compat.claude" | "compat.cursor", key: "skills" | "agents" | "hooks"): boolean => {
-    const enabled = tomlScalarParts(assignmentValue(text, `[${section}]`, "enabled")).value;
-    if (enabled === "false") return false;
-    const raw = tomlScalarParts(assignmentValue(text, `[${section}]`, key)).value;
-    if (raw === "false") return false;
-    return true;
+    try {
+      const enabled = tomlScalarParts(assignmentValue(text, `[${section}]`, "enabled")).value;
+      if (enabled === "false") return false;
+      const raw = tomlScalarParts(assignmentValue(text, `[${section}]`, key)).value;
+      if (raw === "false") return false;
+      return true;
+    } catch {
+      return true;
+    }
   };
   return {
     claude: {
@@ -663,12 +667,14 @@ export function selectHarnessDedupe(
       (item) => item.kind === kind && (!item.targetHarnesses || item.targetHarnesses.includes(harness)),
     );
     for (const item of profileCandidates) {
-      const pool = [...activeForKind, ...emittedForKind];
-      const identical = pool.find(
-        (prior) =>
-          sameRealPath(prior.identity.realPath, item.identity.realPath) ||
-          prior.identity.sha256 === item.identity.sha256,
-      );
+      const sameIdentity = (prior: DedupeItem) =>
+        sameRealPath(prior.identity.realPath, item.identity.realPath) ||
+        prior.identity.sha256 === item.identity.sha256;
+      const rootCover = activeForKind.find(sameIdentity);
+      const sameProfileCover = !rootCover
+        ? emittedForKind.find((prior) => prior.slug === item.slug && sameIdentity(prior))
+        : undefined;
+      const identical = rootCover ?? sameProfileCover;
       if (identical) {
         omissions.push({
           harness,
@@ -681,9 +687,26 @@ export function selectHarnessDedupe(
           coveredBy: identical.id,
           reason: identical.sourceKind === "root"
             ? `${harness} already loads identical ${kind} ${identical.name} from ${identical.root}`
-            : `${harness} already receives identical ${kind} ${identical.name} from profile ${identical.profileName ?? identical.root}`,
+            : `${harness} already receives identical ${kind} ${identical.name} in profile ${identical.profileName ?? identical.root}`,
         });
         continue;
+      }
+
+      // Separate enabled profiles stay faithful to their own members (Packdeck surfaces profile overlap
+      // via clashes), while dedupe --check still reports identical cross-profile emissions explicitly.
+      const otherProfileMatch = emittedForKind.find((prior) => prior.slug !== item.slug && sameIdentity(prior));
+      if (otherProfileMatch) {
+        const realMatch = sameRealPath(otherProfileMatch.identity.realPath, item.identity.realPath);
+        activeDuplicates.push({
+          classification: "active-duplicate",
+          harness,
+          kind,
+          name: item.name,
+          items: [otherProfileMatch, item],
+          sameContent: otherProfileMatch.identity.sha256 === item.identity.sha256,
+          sameRealPath: realMatch,
+          detail: `Profile ${item.profileName ?? item.slug ?? ""} emits the same ${kind} ${item.name} as profile ${otherProfileMatch.profileName ?? otherProfileMatch.slug ?? ""} for ${harness}`,
+        });
       }
 
       if (kind !== "hook") {
@@ -1020,25 +1043,53 @@ export function scanRootItems(
       harnesses: root.harnesses,
     });
   });
-  const inventory = buildInstalledInventory(homes, home, discoveredSkills);
-  for (const view of inventory) {
-    if (view.quarantined) continue;
-    const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
-    const identity = canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path);
-    if (!identity) continue;
-    const disabledIn = view.states
-      .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined")
-      .map((state) => state.harness);
-    items.push({
-      id: `root:${view.rootId}:skill:${view.relativePath}`,
-      kind: "skill",
-      name: view.name,
-      root: view.rootId,
-      sourceKind: "root",
-      path: view.directory,
-      identity,
-      ...(disabledIn.length ? { disabledIn } : {}),
-    });
+  if (discoveredSkills.length > 0) {
+    try {
+      const inventory = buildInstalledInventory(homes, home, discoveredSkills);
+      for (const view of inventory) {
+        if (view.quarantined) continue;
+        const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
+        const identity = canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path);
+        if (!identity) continue;
+        const disabledIn = view.states
+          .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined")
+          .map((state) => state.harness);
+        items.push({
+          id: `root:${view.rootId}:skill:${view.relativePath}`,
+          kind: "skill",
+          name: view.name,
+          root: view.rootId,
+          sourceKind: "root",
+          path: view.directory,
+          identity,
+          ...(disabledIn.length ? { disabledIn } : {}),
+        });
+      }
+    } catch (error) {
+      // Unreadable or unsupported harness settings must warn rather than aborting apply for unrelated harnesses.
+      warnings.push({
+        code: "unreadable-path",
+        message: `Could not read all harness skill settings (${(error as Error).message}); deduplication checked discovered skill folders directly`,
+      });
+      const quarantined = new Set(loadQuarantine(home).map((entry) => `${entry.packId}\0${entry.relativePath}`));
+      for (const skill of discoveredSkills) {
+        const rel = skill.relativePath ?? path.basename(skill.directory);
+        if (quarantined.has(`${skill.packId}\0${rel}`)) continue;
+        const rootId = skill.rootId ?? skill.packId.replace(/^installed:/, "");
+        const rootSpec = homes.skillRoots.find((r) => r.id === rootId);
+        const identity = canonicalSkillIdentity(skill.directory, warnings, rootSpec?.harnesses?.[0], rootSpec?.path);
+        if (!identity) continue;
+        items.push({
+          id: `root:${rootId}:skill:${rel}`,
+          kind: "skill",
+          name: skill.name,
+          root: rootId,
+          sourceKind: "root",
+          path: skill.directory,
+          identity,
+        });
+      }
+    }
   }
 
   const userHome = homes.userHome ?? path.dirname(homes.claude);
@@ -1294,9 +1345,21 @@ export function evaluateGrokFallbacks(
 ): GrokFallbackStatus[] {
   if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const text = fs.existsSync(grokConfig) ? fs.readFileSync(grokConfig, "utf8") : "";
-  const grokEnabled = new Set(tomlStringArrayItems(text, "plugins", "enabled").map((item) => item.value));
-  const grokDisabled = new Set(tomlStringArrayItems(text, "plugins", "disabled").map((item) => item.value));
+  let text = "";
+  try {
+    text = fs.existsSync(grokConfig) && fs.statSync(grokConfig).isFile() ? fs.readFileSync(grokConfig, "utf8") : "";
+  } catch {
+    text = "";
+  }
+  const safeArray = (table: string, key: string): Set<string> => {
+    try {
+      return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
+    } catch {
+      return new Set();
+    }
+  };
+  const grokEnabled = safeArray("plugins", "enabled");
+  const grokDisabled = safeArray("plugins", "disabled");
   const claudePd = readClaudePdPlugins(homes.claude);
 
   const sourcesBySlug = new Map<string, Set<GrokFallbackStatus["sources"][number]>>();
