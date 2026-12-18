@@ -214,7 +214,12 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
     const sddl = descriptors[index];
     if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
     const dacl = new RegExp(`^O:${sid}D:([A-Z]*)(?:\\(A;[A-Z]*;\\w+;;;${sid}\\))+$`).exec(sddl);
-    if (!dacl || (fs.lstatSync(target).isDirectory() && !dacl[1].includes("P"))) {
+    if (!dacl) {
+      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    }
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!stat) throw new PackdeckError(`${what} changed after it was checked; try again`);
+    if (stat.isDirectory() && !dacl[1].includes("P")) {
       throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
     }
   });
@@ -807,35 +812,38 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       // timestamps and link count, not its privacy. Keep full stamps for files and transcript scans.
       const accountHome = process.platform === "linux" && folder === home;
       const verifyOthers = () => {
-        assertPlainFolder();
-        sameHome(plainStat(home));
         for (const [target, label] of items) {
           if (target === home) continue;
           if (!unchanged(seen.get(target)!, plainStat(target))) throw changed(label);
         }
       };
-      const homeCurrent = () => {
-        const now = plainStat(home);
+      const homeCurrent = (now: fs.BigIntStats) => {
         if (accountHome) {
-          if ((sameHome(now).mode & 0o077n) !== 0n) throw changed(parents[0][1]);
+          if ((now.mode & 0o077n) !== 0n) throw changed(parents[0][1]);
           return true;
         }
         return unchanged(seen.get(home)!, now);
       };
       const descriptors = await assertPrivateYielding(items, hooks, signal);
       // Sibling lock claims, recovery markers and leftover cleanups in the accounts folder update its
-      // directory timestamps. When only those stamps move, re-read its live privacy and require the same
-      // descriptor on Windows before running the caller's final step in the same synchronous turn.
+      // directory timestamps. Re-read home privacy first when its stamps move, because Windows ACL changes
+      // on home also propagate timestamps onto child files; verify non-home targets before running action.
       const confirm = async <T = void>(confirmSignal?: AbortSignal, action?: () => T): Promise<T> => {
         for (let retry = 0; ; retry++) {
           throwIfCancelled(confirmSignal);
-          verifyOthers();
-          if (homeCurrent()) return (action ? action() : undefined) as T;
-          const before = sameHome(plainStat(home));
-          if (retry >= HOME_PRIVACY_RETRIES) throw changed(parents[0][1]);
+          assertPlainFolder();
+          const now = sameHome(plainStat(home));
+          if (homeCurrent(now)) {
+            verifyOthers();
+            return (action ? action() : undefined) as T;
+          }
+          if (retry >= HOME_PRIVACY_RETRIES) {
+            verifyOthers();
+            throw changed(parents[0][1]);
+          }
           const [descriptor] = await assertPrivateYielding([parents[0]], hooks, confirmSignal);
           if (process.platform === "win32" && descriptor !== descriptors[0]) throw changed(parents[0][1]);
-          seen.set(home, before);
+          seen.set(home, now);
         }
       };
       await confirm(signal);
