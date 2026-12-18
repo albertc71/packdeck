@@ -2845,13 +2845,13 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     saveApprovals(options.home, approvals);
     try {
       if (holds) return apply(options.home, options, { approvals });
-      const effects = writeProfilePlugins(options.home, approvals, inventory);
+      const effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
       return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
     } catch (error) {
       const problems: string[] = [];
       try {
         if (holds) apply(options.home, options, { approvals: previous });
-        else writeProfilePlugins(options.home, previous);
+        else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes);
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }
@@ -2874,7 +2874,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
   saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
-    effects = writeProfilePlugins(options.home, approvals, inventory);
+    effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
     if (holds) return apply(options.home, options, { approvals });
   } catch (error) {
     return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };

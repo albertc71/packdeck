@@ -96,7 +96,7 @@ test("canonicalSkillIdentity collapses symlinked folders, stays order-independen
   assert.equal(warnings.length, 0);
 
   const broken = path.join(root, "broken");
-  fs.symlinkSync(path.join(root, "missing-target"), broken);
+  fs.symlinkSync(path.join(root, "missing-target"), broken, "junction");
   const brokenWarnings: DedupeWarning[] = [];
   assert.equal(canonicalSkillIdentity(broken, brokenWarnings), null);
   assert.ok(brokenWarnings.some((w) => w.code === "broken-symlink"));
@@ -198,6 +198,41 @@ test("selectHarnessDedupe distinguishes shadowed skill overrides from active 2x 
   assert.equal(sel.activeDuplicates.length, 2);
   assert.ok(sel.activeDuplicates.some((d) => d.kind === "skill" && d.name === "review-copy"));
   assert.ok(sel.activeDuplicates.some((d) => d.kind === "hook" && d.detail.includes("2x hook execution")));
+
+  // A lower-precedence symlink whose name is already shadowed in a higher root must classify as shadowed, not active-duplicate.
+  const shadowedAliasRoots: DedupeItem[] = [
+    {
+      id: "root:grok:skill:alpha",
+      kind: "skill",
+      name: "alpha",
+      root: "grok",
+      sourceKind: "root",
+      path: "/h/.grok/skills/alpha",
+      identity: { realPath: "/real/alpha", sha256: "hash-a", isSymlink: false },
+    },
+    {
+      id: "root:grok:skill:beta",
+      kind: "skill",
+      name: "beta",
+      root: "grok",
+      sourceKind: "root",
+      path: "/h/.grok/skills/beta",
+      identity: { realPath: "/real/beta", sha256: "hash-b", isSymlink: false },
+    },
+    {
+      id: "root:agents:skill:alpha-link-to-beta",
+      kind: "skill",
+      name: "alpha",
+      root: "agents",
+      sourceKind: "root",
+      path: "/h/.agents/skills/alpha",
+      identity: { realPath: "/real/beta", sha256: "hash-b", isSymlink: true, symlinkTarget: "/real/beta" },
+    },
+  ];
+  const aliasSel = selectHarnessDedupe("grok", "smart-omission", shadowedAliasRoots, []);
+  assert.equal(aliasSel.activeDuplicates.length, 0);
+  assert.equal(aliasSel.shadowed.length, 1);
+  assert.equal(aliasSel.symlinkAliases.length, 1);
 });
 
 test("apply omits .agents-duplicated skill from Codex, Antigravity, and Grok plugins while keeping it for Claude and passing activeCopies", (t) => {
@@ -307,7 +342,7 @@ test("CLI packdeck dedupe --check and --fix surface unknowns, keep user files un
   // Add a broken symlink in ~/.agents/skills and an executable Pi extension to verify warnings keep clean: false.
   const agentsRoot = homes.skillRoots.find((r) => r.id === "agents")!.path;
   fs.mkdirSync(agentsRoot, { recursive: true });
-  fs.symlinkSync(path.join(root, "does-not-exist"), path.join(agentsRoot, "broken-skill"));
+  fs.symlinkSync(path.join(root, "does-not-exist"), path.join(agentsRoot, "broken-skill"), "junction");
   fs.mkdirSync(path.join(homes.pi!, "extensions"), { recursive: true });
   fs.writeFileSync(path.join(homes.pi!, "extensions", "custom.ts"), "export default () => {};\n");
   // Also place a manual user skill in ~/.agents/skills to confirm --fix never deletes it.
@@ -417,4 +452,154 @@ test("unreadable unrelated harness settings warn without blocking apply or dedup
   const check = engine.dedupe();
   assert.ok(check.warnings.some((w) => w.code === "unreadable-path"));
   assert.equal(check.zeroActiveDuplicates, true);
+});
+
+test("dedupe --check detects stale published plugin duplicates introduced after apply and --fix repairs them", (t) => {
+  const { root, homes, engine } = makeScratch(t);
+  const pack = engine.add(packFixture);
+  engine.createProfile("Dev");
+  engine.addToProfile("Dev", pack.id, "tdd");
+  engine.on("Dev");
+
+  // Copy an identical skill into ~/.agents/skills AFTER apply, leaving published plugins stale.
+  const agentsTdd = path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "tdd");
+  fs.mkdirSync(path.dirname(agentsTdd), { recursive: true });
+  fs.cpSync(pstackTddFixture, agentsTdd, { recursive: true });
+
+  const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_PI_HOME: homes.pi };
+  const checkRes = spawnSync(process.execPath, [cliBin, "dedupe", "--check", "--json"], { env, encoding: "utf8" });
+  assert.equal(checkRes.status, 1, "check must exit 1 when published plugins hold stale duplicates");
+  const checkJson = JSON.parse(checkRes.stdout);
+  assert.equal(checkJson.zeroActiveDuplicates, false);
+  assert.ok(checkJson.activeDuplicates.some((d: { harness: string; name: string }) => d.harness === "grok" && d.name === "tdd"));
+  assert.ok(checkJson.activeDuplicates.some((d: { harness: string; name: string }) => d.harness === "codex" && d.name === "tdd"));
+
+  const fixRes = spawnSync(process.execPath, [cliBin, "dedupe", "--fix", "--json"], { env, encoding: "utf8" });
+  assert.equal(fixRes.status, 0);
+  const fixJson = JSON.parse(fixRes.stdout);
+  assert.equal(fixJson.zeroActiveDuplicates, true);
+  assert.equal(fixJson.clean, true);
+});
+
+test("interpreter-launched pack hooks deduplicate by script bytes across apply and verifyGrokInspect", (t) => {
+  const { root, homes, engine } = makeScratch(t);
+  const scriptBody = "#!/bin/sh\necho guard-script-ok\n";
+  const packDir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-interp-pack-"));
+  t.after(() => fs.rmSync(packDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "skills", "unique-skill"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "interp-pack", version: "1.0.0", skills: "./skills/" }));
+  fs.writeFileSync(path.join(packDir, "skills", "unique-skill", "SKILL.md"), "---\nname: unique-skill\ndescription: demo\n---\nbody\n");
+  fs.writeFileSync(path.join(packDir, "hooks", "guard.sh"), scriptBody, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "sh ${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh --strict" }] }] } }),
+  );
+
+  // Place an identical script under a different path in ~/.claude/settings.json.
+  const userScript = path.join(homes.claude, "my-guard.sh");
+  fs.writeFileSync(userScript, scriptBody, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(homes.claude, "settings.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `sh ${userScript} --strict` }] }] } }),
+  );
+
+  const pack = engine.add(packDir);
+  engine.createProfile("Scripted");
+  engine.addToProfile("Scripted", pack.id);
+  const hookPart = engine.parts().find((p) => "hash" in p && p.kind === "hook");
+  assert.ok(hookPart && "hash" in hookPart);
+  engine.allowPart(hookPart.id, hookPart.hash);
+  engine.on("Scripted");
+
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-scripted");
+  const grokPlugin = path.join(homes.grok, "plugins", "pd-scripted");
+  assert.equal(fs.existsSync(path.join(pluginDir, "hooks", "hooks.json")), false, "Claude omits interpreter hook");
+  assert.equal(fs.existsSync(path.join(grokPlugin, "hooks", "hooks.json")), false, "Grok omits interpreter hook");
+  assert.ok(fs.existsSync(path.join(pluginDir, "hooks", "codex-hooks.json")), "Codex keeps interpreter hook");
+
+  // Also verify verifyGrokInspect detects duplicate script-byte hooks even from different paths.
+  const pluginHookCopy = path.join(root, "fake-plugin", "hooks", "hooks.json");
+  fs.mkdirSync(path.dirname(pluginHookCopy), { recursive: true });
+  fs.writeFileSync(path.join(root, "fake-plugin", "hooks", "guard.sh"), scriptBody, { mode: 0o755 });
+  fs.writeFileSync(pluginHookCopy, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "sh ${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh --strict" }] }] } }));
+  const fakeBin = path.join(root, process.platform === "win32" ? "fake-grok-script.cmd" : "fake-grok-script.sh");
+  const jsonPath = path.join(root, "inspect-script.json");
+  fs.writeFileSync(jsonPath, JSON.stringify({
+    grokVersion: "2.0.15",
+    hooks: [
+      { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: `sh ${userScript} --strict`, source: { type: "user", path: homes.claude } },
+      { event: "(plugin)", matcher: null, hookType: "file", target: pluginHookCopy, source: { type: "plugin", plugin_name: "pd-scripted" } },
+    ],
+    plugins: [{ name: "pd-scripted", enabled: true, path: path.join(root, "fake-plugin") }],
+  }));
+  if (process.platform === "win32") fs.writeFileSync(fakeBin, `@echo off\r\ntype "${jsonPath}"\r\n`);
+  else fs.writeFileSync(fakeBin, `#!/bin/sh\ncat "${jsonPath}"\n`, { mode: 0o755 });
+  const inspected = verifyGrokInspect(homes, { grokBin: fakeBin });
+  assert.equal(inspected.available, true);
+  assert.equal(inspected.clean, false);
+  assert.equal(inspected.duplicateHooks.length, 1);
+});
+
+test("Antigravity-only agent omission updates plugin.json, broken hook/agent links warn, and restore keeps deduplicated layout", (t) => {
+  const { root, homes, engine } = makeScratch(t);
+  const packDir = makePackWithParts(t, { skillName: "unique-skill", agentName: "helper" });
+  fs.mkdirSync(path.join(homes.gemini, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(homes.gemini, "agents", "helper.md"), "---\nname: helper\ndescription: helper agent\n---\nassist carefully\n");
+  // Place a broken symlink for ~/.codex/hooks.json and a nested agent.md broken symlink.
+  fs.symlinkSync(path.join(root, "no-such-hooks.json"), path.join(homes.codex, "hooks.json"), "junction");
+  fs.mkdirSync(path.join(homes.claude, "agents", "broken-nested"), { recursive: true });
+  fs.symlinkSync(path.join(root, "no-such-agent.md"), path.join(homes.claude, "agents", "broken-nested", "agent.md"), "junction");
+
+  const pack = engine.add(packDir);
+  engine.createProfile("AgyAgent");
+  engine.addToProfile("AgyAgent", pack.id);
+  engine.on("AgyAgent");
+
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-agyagent");
+  const agyManifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+  const claudeManifest = JSON.parse(fs.readFileSync(path.join(pluginDir, ".claude-plugin", "plugin.json"), "utf8"));
+  assert.deepEqual(agyManifest.agents, [], "Antigravity manifest omits duplicate agent");
+  assert.equal("agents" in claudeManifest, false, "Claude keeps default agents/");
+
+  const check = engine.dedupe();
+  assert.ok(check.warnings.some((w) => w.code === "broken-symlink" && w.path?.endsWith("hooks.json")));
+  assert.ok(check.warnings.some((w) => w.code === "broken-symlink" && w.path?.endsWith("agent.md")));
+
+  // Restore preserves deduplicated generated plugin cleanly without false notices.
+  const restoreEffects = engine.restore();
+  assert.equal(restoreEffects.some((line) => /did not finish rewriting/i.test(line)), false);
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+});
+
+test("allowPart and denyPart on another pack preserve deduplicated profile plugins and activeCopies parity", (t) => {
+  const { homes, engine } = makeScratch(t);
+  const agentsTdd = path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "tdd");
+  fs.mkdirSync(path.dirname(agentsTdd), { recursive: true });
+  fs.cpSync(pstackTddFixture, agentsTdd, { recursive: true });
+
+  const pstack = engine.add(packFixture);
+  engine.createProfile("Dev");
+  engine.addToProfile("Dev", pstack.id, "tdd");
+  engine.on("Dev");
+
+  // Add an inactive pack with a hook and toggle its approval so reapply() calls writeProfilePlugins directly.
+  const hookPackDir = makePackWithParts(t, { skillName: "other-skill", hookCmd: "echo other-hook" });
+  const hookPack = engine.add(hookPackDir);
+  engine.createProfile("Unused");
+  engine.addToProfile("Unused", hookPack.id);
+  const hookPart = engine.parts().find((p) => "hash" in p && p.kind === "hook" && p.packId === hookPack.id);
+  assert.ok(hookPart && "hash" in hookPart);
+  engine.allowPart(hookPart.id, hookPart.hash);
+
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-dev");
+  assert.ok(fs.existsSync(path.join(pluginDir, "claude-skills", "tdd", "SKILL.md")));
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "tdd")), false);
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+
+  engine.denyPart(hookPart.id, hookPart.hash);
+  assert.ok(fs.existsSync(path.join(pluginDir, "claude-skills", "tdd", "SKILL.md")));
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "tdd")), false);
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 });
