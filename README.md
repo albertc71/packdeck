@@ -119,9 +119,9 @@ The `packdeck` command and the desktop app share the same engine.
 
 Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. This version only records which harnesses share each folder; a profile's plugin can still carry a skill a harness already reads from a shared folder, and keeping that from loading twice is a later step. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
+`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. When applying profiles, Packdeck inspects configured user roots and omits any identical skill, hook, or agent from a harness's generated profile plugin if that harness already loads it from a root it reads, warning on broken links, unreadable paths, or executable extension folders. Run `packdeck dedupe --check` to inspect cross-harness overlaps (`--verify-grok` also runs read-only `grok inspect --json`), or `packdeck dedupe --fix` to regenerate Packdeck's profile plugins and Grok plugin toggles without modifying user-owned folders. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
 
-Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
+Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. Any `pd-*` plugin enabled in Claude Code that is not active for Grok is explicitly listed in Grok's `[plugins].disabled` so Grok never falls through to Claude Code's `enabledPlugins`. `packdeck setting grok-dedupe smart-omission` (the default) keeps Grok's Claude and Cursor compatibility on while omitting duplicates from Grok's profile plugins; `packdeck setting grok-dedupe disable-compat` additionally sets `[compat.claude]` and `[compat.cursor]` `skills`, `agents` and `hooks` to `false` in `config.toml` (leaving rules and MCP untouched, and restored byte for byte by `packdeck restore`). A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
 - Packdeck takes part in Grok only when its home folder exists.
 - A plugin folder Packdeck did not publish, one that is a link, or a `plugins` folder that links outside Packdeck's folders is left as it is and named; Packdeck does not enable it.
@@ -281,6 +281,8 @@ packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
+packdeck setting grok-dedupe smart-omission|disable-compat
+packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
