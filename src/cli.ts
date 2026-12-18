@@ -417,12 +417,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         }
         return;
       }
+      const previewHash = required(
+        parsed.previewHash,
+        "hooks test --run needs --preview-hash with the sha256 that packdeck hooks test showed",
+      );
       const controller = new AbortController();
       const onSig = () => controller.abort(new PackdeckError("Hook test cancelled"));
       process.once("SIGINT", onSig);
       process.once("SIGTERM", onSig);
       try {
-        const previewHash = parsed.previewHash ?? engine.previewHookTest(parsed.id, parsed.options).previewHash;
         const result = await engine.runHookTest(parsed.id, {
           ...parsed.options,
           confirmed: true,
@@ -1042,7 +1045,7 @@ function printHookPreview(preview: HookTestPreview): void {
   if (!preview.runnable) {
     console.error(`refused: ${visible(preview.refusedReason ?? "hook cannot be executed")}`);
   } else {
-    console.error(`Nothing was run. Pass --run (optionally --preview-hash ${preview.previewHash}) to execute this hook test.`);
+    console.error(`Nothing was run. Pass --run --preview-hash ${preview.previewHash} to execute this hook test.`);
   }
 }
 
