@@ -479,7 +479,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles });
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles }, options.homes);
       rewritten = true;
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
@@ -1201,9 +1201,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             continue;
           }
           const omittedHooks = dedupe?.omitHooks.get(part.id);
-          if (!omittedHooks?.has("claude")) forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)));
-          if (!omittedHooks?.has("grok")) forAgent("claude", (result) => addGroup(grokHooks, part.event!, group(result)));
-          if (Boolean(omittedHooks?.has("claude")) !== Boolean(omittedHooks?.has("grok"))) grokHookDiffers = true;
+          const wantClaudeHook = !omittedHooks?.has("claude");
+          const wantGrokHook = !omittedHooks?.has("grok");
+          if (wantClaudeHook || wantGrokHook) {
+            forAgent("claude", (result) => {
+              const grouped = group(result);
+              if (wantClaudeHook) addGroup(hooks, part.event!, grouped);
+              if (wantGrokHook) addGroup(grokHooks, part.event!, grouped);
+            });
+          }
+          if (wantClaudeHook !== wantGrokHook) grokHookDiffers = true;
           if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)));
           if (!omittedHooks?.has("antigravity")) forAgent("antigravity", (result) => {
             const grouped = part.event === "PreToolUse" || part.event === "PostToolUse";
@@ -1311,6 +1318,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let sharedCommandSkills = false;
     const claudeKeptAgents: string[] = [];
     let claudeOmittedAnyAgent = false;
+    const antigravityKeptAgents: string[] = [];
+    let antigravityOmittedAnyAgent = false;
     for (const { pack, roots } of whole) {
       for (const parts of roots) {
         const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
@@ -1359,6 +1368,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             write(`agents/${part.name}`, rendered);
             if (forClaude) claudeKeptAgents.push(`./agents/${part.name}`);
             else claudeOmittedAnyAgent = true;
+            if (forAntigravity) antigravityKeptAgents.push(`./agents/${part.name}`);
+            else antigravityOmittedAnyAgent = true;
             if (!forGrok) grokOmitFiles.add(`agents/${part.name}`);
           } else if (forGrok) {
             grokExtraFiles.set(`agents/${part.name}`, rendered);
@@ -1398,7 +1409,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const manifest = { name, version: "0.0.0", description: describe(profile, packs) };
     write(".claude-plugin/plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("claude"), ...(claudeOmittedAnyAgent ? { agents: claudeKeptAgents } : {}) }, null, 2) + "\n");
     // Codex and Antigravity load commands only as skills. Claude Code loads the commands themselves.
-    write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity") }, null, 2) + "\n");
+    write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity"), ...(antigravityOmittedAnyAgent ? { agents: antigravityKeptAgents } : {}) }, null, 2) + "\n");
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: skillPaths("codex"), ...(writeCodexHooks ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
@@ -1491,7 +1502,7 @@ function folderOf(looks: (fs.BigIntStats | "absent")[]): "absent" | string | nul
 // with each name that is changing listed as either what it was or what it becomes, and again after, so a Restore stopped
 // part way leaves a plugin the next Restore can check and finish. Nothing is added: what the profile has gained since the
 // plugin was published is written by the next switch, and said. Anything that cannot be checked is left as it is.
-function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck): string[] {
+function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   const look = (place?: string): RouteSeen => {
@@ -1505,7 +1516,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
-  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders);
+  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe);
   const notices: string[] = [];
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -1928,12 +1939,16 @@ class RouteChanged extends PackdeckError {
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }, homes?: Homes): string[] {
   const packs = loadPacks(home);
+  const switches = loadSwitches(home);
+  const profileList = route?.profiles ?? loadProfiles(home);
+  const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
+  const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
   // never written.
-  return (route?.profiles ?? loadProfiles(home))
+  return profileList
     .filter((profile) => {
       const slug = pluginSlug(profile.name);
       if (!route) return fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug));
@@ -1951,12 +1966,12 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       if (files) kept?.set(slug, files);
       try {
         if (route) {
-          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen));
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug));
           if (!route.notices) return said;
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files);
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug));
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
@@ -2973,9 +2988,8 @@ function releasePlugins(
 // Grok Build. Packdeck publishes each profile's plugin to $GROK_HOME/plugins/<slug>/ itself and edits
 // $GROK_HOME/config.toml; it never runs `grok plugin install`, `enable` or `disable`. A folder there is Packdeck's only
 // while a record made when Packdeck published it still matches the folder, so one a person put there, or changed after, is
-// left as it is. The profile's plugin also reaches Grok through Claude Code's enabledPlugins; Grok loads the user-local
-// folder in place of that copy of the same name, so the plugin is not loaded twice. A skill the plugin carries that a
-// root Grok reads also holds is not checked for here.
+// left as it is. Inactive Claude-enabled pd-* slugs are explicitly added to [plugins].disabled so Grok never falls
+// through to Claude Code's enabledPlugins, and buildApplyDedupePlan omits overlapping skills, hooks, and agents per harness.
 export const grokConfigFile = (options: ApplyOptions): string => path.join(options.homes.grok, "config.toml");
 
 // A journal for Grok's config.toml holding only the entries Packdeck's Grok edits make.
@@ -3052,8 +3066,8 @@ function assertGrokDest(options: ApplyOptions, dest: string, expect?: Custody): 
   if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for Grok Build`);
 }
 
-// Grok reads the Claude manifest from its own plugin folder. Only its skills roots differ:
-// sharing Claude's scoped folder would silently activate copies selected only for Claude.
+// Grok reads the Claude manifest from its own plugin folder, with its skills roots, hooks, and agents
+// projected from the per-harness deduplication plan so Claude-only copies are never activated in Grok.
 function hasManifestAgents(bytes: Buffer): boolean {
   if (!bytes.includes(Buffer.from('"agents"'))) return false;
   try {
@@ -3270,6 +3284,17 @@ function pathIsLink(target: string): boolean {
   }
 }
 
+function readCurrentGrokEnabled(options: ApplyOptions): string[] {
+  const file = grokConfigFile(options);
+  try {
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return [];
+    const text = readIf(file);
+    return tomlStringArrayItems(text, "plugins", "enabled").map((item) => item.value);
+  } catch {
+    return [];
+  }
+}
+
 // Publishes or takes away each profile's plugin for Grok Build and returns which slugs Packdeck now lists as enabled or
 // disabled, with the notices for those it left alone; a folder it left is never given a setting. A profile Packdeck no
 // longer has loses its folder too, and any Claude-enabled pd-* slug not enabled here is explicitly disabled so Grok
@@ -3283,10 +3308,13 @@ function syncGrokPlugins(
   claudePdSlugs: ReadonlySet<string> = new Set(),
   grokOverrides?: ReadonlyMap<string, GrokPluginOverrides>,
 ): { enabled: Map<string, boolean>; notices: string[] } {
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked) {
+    return { enabled: new Map(), notices: [`Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`] };
+  }
   const notices: string[] = [];
   const slugs = new Set(profiles.map((profile) => pluginSlug(profile.name)));
-  const plugins = path.join(options.homes.grok, "plugins");
-  const folder = resolvedPlace(plugins) ?? path.resolve(plugins);
+  const folder = checked.folder;
   const foreignSlugs: string[] = [];
   const recordedSlugs: string[] = [];
 
@@ -3331,6 +3359,7 @@ function syncGrokPlugins(
     recordedSlugs,
     claudeEnabledPdSlugs: [...claudePdSlugs],
     foreignGrokSlugs: foreignSlugs,
+    currentlyEnabledInGrok: readCurrentGrokEnabled(options),
   });
   return { enabled, notices };
 }
@@ -3442,7 +3471,7 @@ function hasJournaledGrokCompat(state: StateFile, file: string): boolean {
 }
 
 // Predicts Grok's effective [compat.claude]/[compat.cursor] flags AFTER this apply's config.toml edit runs,
-// so generated plugins match the post-apply mode on the very first switch in either direction.
+// including respecting any user hand-edits, so generated plugins match the post-apply mode on the first switch.
 function projectedGrokCompatState(options: ApplyOptions, state: StateFile, mode: GrokDedupeMode): GrokCompatState {
   const file = grokConfigFile(options);
   let text = "";
@@ -3452,15 +3481,17 @@ function projectedGrokCompatState(options: ApplyOptions, state: StateFile, mode:
     return readGrokCompatStateFromText("");
   }
   if (hasDottedGrokCompat(text)) return readGrokCompatStateFromText(text);
-  if (mode === "disable-compat" && fs.existsSync(options.homes.grok)) {
-    return {
-      claude: { skills: false, agents: false, hooks: false },
-      cursor: { skills: false, agents: false, hooks: false },
-      dottedConflict: false,
-    };
-  }
   const book = Object.values(state.files).find((item) => sameFile(item.path, file));
   const compatEntries = book?.entries.filter((entry) => /^toml-(?:present|key):\[compat\.(?:claude|cursor)\]/.test(entry.pointer)) ?? [];
+  if (mode === "disable-compat" && fs.existsSync(options.homes.grok)) {
+    const scratchState: StateFile = {
+      version: 1,
+      files: { [file]: { path: file, backup: "", created: false, entries: compatEntries.map((entry) => ({ ...entry })) } },
+      takeovers: [],
+    };
+    const simulated = applyGrokCompatMode(scratchState, file, text, mode);
+    return readGrokCompatStateFromText(simulated);
+  }
   let effective = text;
   for (const entry of [...compatEntries].reverse()) {
     effective = undoEntry(effective, entry.pointer, entry.before, entry.wrote);
@@ -3478,13 +3509,17 @@ function applyGrokCompatMode(state: StateFile, place: string, text: string, mode
       const existed = tableExists(next, header);
       let touchedSection = false;
       for (const key of GROK_COMPAT_KEYS) {
+        const pointer = `toml-key:${header}/${key}`;
         const current = assignmentValue(next, header, key);
+        const existing = book.entries.find((entry) => entry.pointer === pointer);
+        // Leave hand-edited keys untouched (and keep existing.wrote intact so restore skips them too).
+        if (existing && existing.wrote !== undefined && current !== existing.wrote) continue;
         const parsed = current === "absent" ? null : tomlScalarParts(current);
         if (parsed?.value === "false") continue;
         if (!existed && !touchedSection) remember(state, place, `toml-present:${header}`, "absent");
         touchedSection = true;
         const writtenValue = parsed ? `false${parsed.suffix}` : "false";
-        remember(state, place, `toml-key:${header}/${key}`, current, writtenValue);
+        remember(state, place, pointer, current, writtenValue);
         next = current === "absent"
           ? upsertTable(next, header, { [key]: "false" })
           : replaceAssignmentValue(next, section, key, writtenValue);
@@ -3599,6 +3634,7 @@ function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Pro
     recordedSlugs,
     claudeEnabledPdSlugs: [...claudePdSlugs],
     foreignGrokSlugs: foreignSlugs,
+    currentlyEnabledInGrok: readCurrentGrokEnabled(options),
   });
 }
 
@@ -3726,9 +3762,10 @@ function writeAgentSettings(
         ? routed.grok
         : { ...routed.grok, off: routed.grok.off.filter((name) => !routed.grok.library.includes(name)), on: routed.grok.on.filter((name) => !routed.grok.library.includes(name)) };
       if (grokHere || grokWanted.off.length > 0 || grokWanted.on.length > 0) {
-        const effectiveClaudePd = claudePdSlugs ?? (options.homes.inactiveAgents?.includes("claude")
-          ? new Set<string>()
-          : (() => { const read = readClaudePdPlugins(options.homes.claude); return new Set<string>([...read.enabled, ...read.installed]); })());
+        const effectiveClaudePd = claudePdSlugs ?? (() => {
+          const read = readClaudePdPlugins(options.homes.claude);
+          return new Set<string>([...read.enabled, ...read.installed]);
+        })();
         // A whole-set Check has no changes to keep: it drafts Grok's settings text from what a publish or removal would list.
         const synced = !grokHere ? { enabled: new Map<string, boolean>(), notices: [] as string[] }
           : grok ? syncGrokPlugins(home, options, state, profiles, grok, effectiveClaudePd, grokOverrides) : { enabled: draftGrokEnabled(options, state, profiles, effectiveClaudePd), notices: [] as string[] };

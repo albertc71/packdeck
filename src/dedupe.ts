@@ -37,7 +37,7 @@ export interface DedupeItem {
   kind: DedupeKind;
   name: string;
   root: string;
-  sourceKind: "root" | "profile" | "external-plugin";
+  sourceKind: "root" | "profile";
   profileName?: string;
   slug?: string;
   partId?: string;
@@ -55,6 +55,7 @@ export type DedupeWarningCode =
   | "unreadable-path"
   | "executable-extension"
   | "grok-compat-agents"
+  | "grok-compat-drift"
   | "grok-foreign-plugin"
   | "toml-dotted-compat"
   | "claude-fallback-plugin"
@@ -436,7 +437,30 @@ export function tomlScalarParts(raw: string): { value: string; suffix: string } 
   return { value: (match?.[1] ?? raw).trim(), suffix: match?.[2] ?? "" };
 }
 
-// Grok Build enables Claude and Cursor compatibility by default unless config.toml sets a flag to false.
+function readInlineTableBooleans(raw: string): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return out;
+  const end = trimmed.indexOf("}");
+  const inner = end >= 0 ? trimmed.slice(1, end) : trimmed.slice(1);
+  for (const match of inner.matchAll(/(?:^|[,{])\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(true|false)(?=\s*(?:[,}#]|$))/g)) {
+    const key = match[1] ?? match[2] ?? match[3];
+    if (key) out[key] = match[4] === "true";
+  }
+  return out;
+}
+
+function readNestedInlineCompat(raw: string): { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } {
+  const out: { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } = {};
+  for (const target of ["claude", "cursor"] as const) {
+    const match = new RegExp(`(?:^|[,{])\\s*(?:"${target}"|'${target}'|${target})\\s*=\\s*(\\{[^}]*\\})`).exec(raw);
+    if (match?.[1]) out[target] = readInlineTableBooleans(match[1]);
+  }
+  return out;
+}
+
+// Grok Build enables Claude and Cursor compatibility by default unless config.toml sets a flag to false
+// (via [compat.claude]/[compat.cursor] tables, dotted keys, or inline tables).
 export function readGrokCompatStateFromText(text: string): GrokCompatState {
   const base: GrokCompatState = {
     claude: { skills: true, agents: true, hooks: true },
@@ -445,27 +469,56 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   };
   if (!text) return base;
   base.dottedConflict = hasDottedGrokCompat(text);
-  const readFlag = (section: "compat.claude" | "compat.cursor", key: "skills" | "agents" | "hooks"): boolean => {
-    try {
-      const enabled = tomlScalarParts(assignmentValue(text, `[${section}]`, "enabled")).value;
-      if (enabled === "false") return false;
-      const raw = tomlScalarParts(assignmentValue(text, `[${section}]`, key)).value;
-      if (raw === "false") return false;
-      return true;
-    } catch {
-      return true;
+
+  const flags = {
+    claude: { enabled: true, skills: true, agents: true, hooks: true },
+    cursor: { enabled: true, skills: true, agents: true, hooks: true },
+  };
+  const applyMap = (target: "claude" | "cursor", map: Record<string, boolean>) => {
+    for (const k of ["enabled", "skills", "agents", "hooks"] as const) {
+      if (k in map) flags[target][k] = map[k];
     }
   };
+
+  let table: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      table = inner.split(".").map((part) => part.replace(/^["']|["']$/g, ""));
+      continue;
+    }
+    if (!statement.keys || statement.keys.length === 0) continue;
+    const full = [...table, ...statement.keys];
+    if (full[0] !== "compat") continue;
+    const lineEnd = text.indexOf("\n", statement.valueStart);
+    const rawLine = text.slice(statement.valueStart, lineEnd < 0 ? text.length : lineEnd);
+    const value = tomlScalarParts(rawLine).value;
+    if (full.length === 1 && value.startsWith("{")) {
+      const nested = readNestedInlineCompat(text.slice(statement.valueStart));
+      if (nested.claude) applyMap("claude", nested.claude);
+      if (nested.cursor) applyMap("cursor", nested.cursor);
+    } else if (full.length === 2 && (full[1] === "claude" || full[1] === "cursor") && value.startsWith("{")) {
+      applyMap(full[1], readInlineTableBooleans(text.slice(statement.valueStart)));
+    } else if (
+      full.length === 3 &&
+      (full[1] === "claude" || full[1] === "cursor") &&
+      (full[2] === "enabled" || full[2] === "skills" || full[2] === "agents" || full[2] === "hooks")
+    ) {
+      if (value === "false") flags[full[1]][full[2]] = false;
+      else if (value === "true") flags[full[1]][full[2]] = true;
+    }
+  }
+
   return {
     claude: {
-      skills: readFlag("compat.claude", "skills"),
-      agents: readFlag("compat.claude", "agents"),
-      hooks: readFlag("compat.claude", "hooks"),
+      skills: flags.claude.enabled && flags.claude.skills,
+      agents: flags.claude.enabled && flags.claude.agents,
+      hooks: flags.claude.enabled && flags.claude.hooks,
     },
     cursor: {
-      skills: readFlag("compat.cursor", "skills"),
-      agents: readFlag("compat.cursor", "agents"),
-      hooks: readFlag("compat.cursor", "hooks"),
+      skills: flags.cursor.enabled && flags.cursor.skills,
+      agents: flags.cursor.enabled && flags.cursor.agents,
+      hooks: flags.cursor.enabled && flags.cursor.hooks,
     },
     dottedConflict: base.dottedConflict,
   };
@@ -480,19 +533,34 @@ export function readGrokCompatState(grokConfigPath: string): GrokCompatState {
   }
 }
 
-// A dotted key like `claude.skills = false` under [compat] or `compat.claude.skills = false` at root
-// would collide with a [compat.claude] table header in TOML.
+// A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
+// array-of-tables ([[compat.claude]]), or duplicate [compat.claude]/[compat.cursor] header cannot be safely edited
+// by appending or mutating a plain [compat.claude]/[compat.cursor] table header in TOML.
 export function hasDottedGrokCompat(text: string): boolean {
   let table: string[] = [];
+  const seenCompatTables = new Set<string>();
   for (const statement of tomlStatements(text)) {
     if ("header" in statement) {
+      const isArrayTable = statement.header.startsWith("[[");
       const inner = statement.header.replace(/^\[+|\]+$/g, "");
       table = inner.split(".").map((part) => part.replace(/^["']|["']$/g, ""));
+      if (isArrayTable && table[0] === "compat" && (table.length === 1 || table[1] === "claude" || table[1] === "cursor")) {
+        return true;
+      }
+      if (!isArrayTable && table.length === 2 && table[0] === "compat" && (table[1] === "claude" || table[1] === "cursor")) {
+        const key = `${table[0]}.${table[1]}`;
+        if (seenCompatTables.has(key)) return true;
+        seenCompatTables.add(key);
+      }
       continue;
     }
-    if (!statement.keys || statement.keys.length <= 1) continue;
+    if (!statement.keys || statement.keys.length === 0) continue;
     const full = [...table, ...statement.keys];
-    if (full[0] === "compat" && (full[1] === "claude" || full[1] === "cursor")) return true;
+    if (statement.keys.length > 1 && full[0] === "compat" && (full[1] === "claude" || full[1] === "cursor")) {
+      return true;
+    }
+    if (full.length === 1 && full[0] === "compat") return true;
+    if (full.length === 2 && full[0] === "compat" && (full[1] === "claude" || full[1] === "cursor")) return true;
   }
   return false;
 }
@@ -592,30 +660,34 @@ export function selectHarnessDedupe(
         const contentPrior = activeForKind.find((prior) => prior.identity.sha256 === item.identity.sha256);
 
         if (realPrior) {
-          const sameName = realPrior.name.toLowerCase() === item.name.toLowerCase();
           symlinkAliases.push({
             classification: "symlink-alias",
             harness,
             kind,
             name: item.name,
             items: [realPrior, item],
-            sameContent: true,
+            sameContent: realPrior.identity.sha256 === item.identity.sha256,
             sameRealPath: true,
             detail: `${item.path} and ${realPrior.path} resolve to the same path`,
           });
-          if (sameName) {
-            shadowed.push({
-              classification: "shadowed",
-              harness,
-              kind,
-              name: item.name,
-              items: [realPrior, item],
-              sameContent: true,
-              sameRealPath: true,
-              detail: `${realPrior.root} shadows symlinked ${item.root} copy of ${item.name} in ${harness}`,
-            });
-            continue;
-          }
+        }
+
+        if (namePrior) {
+          const sameReal = sameRealPath(namePrior.identity.realPath, item.identity.realPath);
+          shadowed.push({
+            classification: "shadowed",
+            harness,
+            kind,
+            name: item.name,
+            items: [namePrior, item],
+            sameContent: namePrior.identity.sha256 === item.identity.sha256,
+            sameRealPath: sameReal,
+            detail: `${namePrior.root} shadows ${sameReal ? "symlinked " : ""}${item.root} for ${kind} ${item.name} in ${harness}`,
+          });
+          continue;
+        }
+
+        if (realPrior) {
           activeDuplicates.push({
             classification: "active-duplicate",
             harness,
@@ -627,20 +699,6 @@ export function selectHarnessDedupe(
             detail: `Symlinked ${kind} ${item.name} in ${item.root} aliases ${realPrior.name} in ${realPrior.root} and loads under both names in ${harness}`,
           });
           activeForKind.push(item);
-          continue;
-        }
-
-        if (namePrior) {
-          shadowed.push({
-            classification: "shadowed",
-            harness,
-            kind,
-            name: item.name,
-            items: [namePrior, item],
-            sameContent: namePrior.identity.sha256 === item.identity.sha256,
-            sameRealPath: false,
-            detail: `${namePrior.root} shadows ${item.root} for ${kind} ${item.name} in ${harness}`,
-          });
           continue;
         }
 
@@ -821,8 +879,30 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
   return { enabled, installed };
 }
 
+const HOOK_INTERPRETERS = new Set(["sh", "bash", "zsh", "node", "python", "python3", "pwsh", "powershell"]);
+
+function isInterpreterName(token: string): boolean {
+  const base = path.basename(token).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  return HOOK_INTERPRETERS.has(base);
+}
+
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId): Record<string, unknown> | null {
-  if (!fs.existsSync(filePath)) return null;
+  const lstat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!lstat) return null;
+  if (lstat.isSymbolicLink()) {
+    try {
+      fs.statSync(filePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      warnings.push({
+        code: code === "ENOENT" ? "broken-symlink" : "unreadable-path",
+        harness,
+        path: filePath,
+        message: code === "ENOENT" ? `${filePath} is a broken symbolic link` : `${filePath} could not be read (${code ?? "error"})`,
+      });
+      return null;
+    }
+  }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
@@ -838,54 +918,42 @@ function extractHooksFromObject(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  pluginRoot?: string,
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
   let index = 0;
+  const pushHook = (event: string, matcher: string, record: Record<string, unknown>): void => {
+    const hookType = typeof record.type === "string" ? record.type : typeof record.url === "string" ? "http" : "command";
+    const rawTarget = typeof record.command === "string" ? record.command : typeof record.url === "string" ? record.url : "";
+    if (!rawTarget) return;
+    const expandedTarget = pluginRoot ? rawTarget.replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot) : rawTarget;
+    const script = hookType === "command" ? resolveLocalScriptBytes(expandedTarget, baseDir) : null;
+    const identity = canonicalHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
+    items.push({
+      id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
+      kind: "hook",
+      name,
+      root: rootId,
+      sourceKind: "root",
+      path: filePath,
+      identity,
+      hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: rawTarget.trim() },
+    });
+  };
   for (const [event, value] of Object.entries(hooksVal as Record<string, unknown>)) {
     const groups = Array.isArray(value) ? value : [];
     for (const entry of groups) {
       if (!entry || typeof entry !== "object") continue;
       const rec = entry as Record<string, unknown>;
+      const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
       if (Array.isArray(rec.hooks)) {
-        const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
         for (const inner of rec.hooks) {
-          if (!inner || typeof inner !== "object") continue;
-          const h = inner as Record<string, unknown>;
-          const hookType = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
-          const target = typeof h.command === "string" ? h.command : typeof h.url === "string" ? h.url : "";
-          if (!target) continue;
-          const script = resolveLocalScriptBytes(target, baseDir);
-          const identity = canonicalHookIdentity(event, matcher, hookType, target, null, script?.bytes ?? null, script?.args ?? "");
-          const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${target.trim()}`;
-          items.push({
-            id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
-            kind: "hook",
-            name,
-            root: rootId,
-            sourceKind: "root",
-            path: filePath,
-            identity,
-            hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: target.trim() },
-          });
+          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>);
         }
       } else if (typeof rec.command === "string" || typeof rec.url === "string") {
-        const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
-        const hookType = typeof rec.type === "string" ? rec.type : typeof rec.url === "string" ? "http" : "command";
-        const target = typeof rec.command === "string" ? rec.command : typeof rec.url === "string" ? rec.url : "";
-        const script = resolveLocalScriptBytes(target, baseDir);
-        const identity = canonicalHookIdentity(event, matcher, hookType, target, null, script?.bytes ?? null, script?.args ?? "");
-        const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${target.trim()}`;
-        items.push({
-          id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
-          kind: "hook",
-          name,
-          root: rootId,
-          sourceKind: "root",
-          path: filePath,
-          identity,
-          hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: target.trim() },
-        });
+        pushHook(event, matcher, rec);
       }
     }
   }
@@ -897,8 +965,7 @@ function resolveLocalScriptBytes(command: string, baseDir: string): { bytes: Buf
   const trimmed = command.trim();
   const tokens = trimmed.match(/(?:"([^"]+)"|'([^']+)'|(\S+))/g)?.map((t) => t.replace(/^["']|["']$/g, "")) ?? [];
   if (tokens.length === 0) return null;
-  const interpreters = new Set(["sh", "bash", "zsh", "node", "python", "python3", "pwsh", "powershell"]);
-  const hasInterpreter = tokens.length >= 2 && interpreters.has(path.basename(tokens[0]).toLowerCase());
+  const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
   const candidate = tokens[scriptIndex];
   if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
@@ -919,7 +986,16 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
 ): void {
-  if (!fs.existsSync(dir)) return;
+  const dirLstat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!dirLstat) return;
+  if (dirLstat.isSymbolicLink()) {
+    try {
+      fs.statSync(dir);
+    } catch {
+      warnings.push({ code: "broken-symlink", harness, path: dir, message: `${dir} is a broken symbolic link` });
+      return;
+    }
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -927,30 +1003,26 @@ function scanAgentDirectory(
     warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     return;
   }
+  const scanNestedAgent = (parent: string, fallbackName: string): void => {
+    const nested = path.join(parent, "agent.md");
+    if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
+    const identity = canonicalFileIdentity(nested, warnings, harness);
+    if (!identity) return;
+    const name = readAgentName(nested, fallbackName);
+    items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: nested, identity });
+  };
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      const nested = path.join(full, "agent.md");
-      if (fs.existsSync(nested)) {
-        const identity = canonicalFileIdentity(nested, warnings, harness);
-        if (!identity) continue;
-        const name = readAgentName(nested, entry.name);
-        items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: nested, identity });
-      }
+      scanNestedAgent(full, entry.name);
       continue;
     }
     if (entry.isSymbolicLink()) {
       try {
         const stat = fs.statSync(full);
         if (stat.isDirectory()) {
-          const nested = path.join(full, "agent.md");
-          if (fs.existsSync(nested)) {
-            const identity = canonicalFileIdentity(nested, warnings, harness);
-            if (!identity) continue;
-            const name = readAgentName(nested, entry.name);
-            items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: nested, identity });
-          }
+          scanNestedAgent(full, entry.name);
           continue;
         }
       } catch {
@@ -978,7 +1050,16 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId): void {
-  if (!fs.existsSync(rootPath)) return;
+  const rootLstat = fs.lstatSync(rootPath, { throwIfNoEntry: false });
+  if (!rootLstat) return;
+  if (rootLstat.isSymbolicLink()) {
+    try {
+      fs.statSync(rootPath);
+    } catch {
+      warnings.push({ code: "broken-symlink", harness, path: rootPath, message: `${rootPath} is a broken symbolic link` });
+      return;
+    }
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(rootPath, { withFileTypes: true });
@@ -1173,12 +1254,13 @@ export function buildProfileItems(
   switches: readonly SkillSwitch[],
   inventory: Inventory,
   warnings: DedupeWarning[],
+  includeInactive = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
 
   for (const profile of profiles) {
-    if (!profile.on) continue;
+    if (!includeInactive && !profile.on) continue;
     const slug = pluginSlug(profile.name);
     const seenSkills = new Set<string>();
 
@@ -1208,6 +1290,7 @@ export function buildProfileItems(
     }
 
     const wholePackIds = [...new Set(profile.members.filter((m) => m.skillName === undefined).map((m) => m.packId))];
+    const seenAgents = new Set<string>();
     for (const packId of wholePackIds) {
       const pack = packsById.get(packId);
       if (!pack) continue;
@@ -1223,9 +1306,19 @@ export function buildProfileItems(
             : typeof entry?.entry.url === "string"
               ? entry.entry.url
               : hook.command;
-          const entryScriptPath = hook.entryPoints.length === 1 ? hook.entryPoints[0] : null;
-          const scriptBytes = entryScriptPath ? hook.support.get(entryScriptPath) ?? null : null;
-          const scriptArgs = scriptBytes && hook.launch ? hook.launch.slice(hook.launch.findIndex((tok) => entryScriptPath && tok.includes(path.basename(entryScriptPath))) + 1).join(" ") : "";
+          // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
+          // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
+          let scriptBytes: Buffer | null = null;
+          let scriptArgs = "";
+          if (hook.entryPoints.length === 1) {
+            scriptBytes = hook.support.get(hook.entryPoints[0]) ?? null;
+            scriptArgs = hook.launch ? hook.launch.slice(1).join(" ") : "";
+          } else if (hook.launch && hook.launch.length >= 2 && isInterpreterName(hook.launch[0]) && hook.named.length > 0) {
+            const argPath = hook.launch[1].replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "").replaceAll("\\", "/");
+            const matched = hook.named.find((rel) => rel === argPath) ?? hook.named[0];
+            scriptBytes = hook.support.get(matched) ?? null;
+            scriptArgs = hook.launch.slice(2).join(" ");
+          }
           const identity = canonicalHookIdentity(hook.event ?? "", entry?.matcher ?? "", hookType, target, null, scriptBytes, scriptArgs);
           const name = `${normalizeHookEvent(hook.event ?? "")}:${(entry?.matcher ?? "").trim() || "*"}:${target.trim()}`;
           items.push({
@@ -1244,6 +1337,10 @@ export function buildProfileItems(
           });
         }
         for (const agent of parts.agents) {
+          // Match writeProfilePlugin's first-wins claim so a shadowed second pack's agent cannot omit the first's.
+          const claimKey = agent.name.toLowerCase();
+          if (seenAgents.has(claimKey)) continue;
+          seenAgents.add(claimKey);
           const hash = createHash("sha256");
           hashText(hash, "packdeck-file-v1");
           hashField(hash, agent.bytes);
@@ -1286,7 +1383,9 @@ export function buildApplyDedupePlan(
   grokCompatOverride?: GrokCompatState,
 ): ApplyDedupePlan {
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, grokCompatOverride);
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings);
+  // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true);
+  const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
   const omissions: DedupeOmission[] = [];
   const notices: string[] = [];
@@ -1303,9 +1402,12 @@ export function buildApplyDedupePlan(
   for (const harness of COPY_HARNESSES) {
     if (homes.inactiveAgents?.includes(harness)) continue;
     const selection = selectHarnessDedupe(harness, grokMode, rootItems, profileItems, grokCompat);
-    warnings.push(...selection.warnings);
+    for (const warning of selection.warnings) {
+      if (warning.code !== "name-collision" || [...activeSlugs].some((slug) => warning.message.includes(`profile ${profiles.find((p) => pluginSlug(p.name) === slug)?.name ?? slug}`))) {
+        warnings.push(warning);
+      }
+    }
     for (const omission of selection.omissions) {
-      omissions.push(omission);
       const bucket = ensureSlug(omission.slug);
       if (omission.kind === "skill" && omission.skillKey) {
         const set = bucket.omitSkills.get(omission.skillKey) ?? new Set<CopyHarness>();
@@ -1320,13 +1422,15 @@ export function buildApplyDedupePlan(
         set.add(harness);
         bucket.omitAgents.set(omission.partId, set);
       }
-      notices.push(`${omission.profileName}: omitted ${omission.kind} ${omission.name} for ${harness} (${omission.reason})`);
+      if (activeSlugs.has(omission.slug)) {
+        omissions.push(omission);
+        notices.push(`${omission.profileName}: omitted ${omission.kind} ${omission.name} for ${harness} (${omission.reason})`);
+      }
     }
   }
 
-  const claudePd = homes.inactiveAgents?.includes("claude")
-    ? { enabled: new Set<string>(), installed: new Set<string>() }
-    : readClaudePdPlugins(homes.claude);
+  // Always inspect Claude's enabledPlugins even if Claude is paused in Packdeck, because Grok still reads it.
+  const claudePd = readClaudePdPlugins(homes.claude);
   const claudePdSlugs = new Set<string>([...claudePd.enabled, ...claudePd.installed]);
 
   for (const warning of warnings) {
@@ -1338,23 +1442,48 @@ export function buildApplyDedupePlan(
   return { bySlug, grokMode, claudePdSlugs, omissions, warnings, notices };
 }
 
+function resolveGrokPluginsDir(grokHome: string): string {
+  const raw = path.join(grokHome, "plugins");
+  try {
+    return fs.realpathSync(raw);
+  } catch {
+    return path.resolve(raw);
+  }
+}
+
 export function evaluateGrokFallbacks(
   homes: Homes,
   profiles: readonly Profile[],
   recordedSlugs: readonly string[],
+  warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
   if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
   let text = "";
-  try {
-    text = fs.existsSync(grokConfig) && fs.statSync(grokConfig).isFile() ? fs.readFileSync(grokConfig, "utf8") : "";
-  } catch {
-    text = "";
+  const lstat = fs.lstatSync(grokConfig, { throwIfNoEntry: false });
+  if (lstat) {
+    try {
+      const stat = fs.statSync(grokConfig);
+      if (!stat.isFile()) {
+        warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfig, message: `${grokConfig} is not a regular file` });
+      } else {
+        text = fs.readFileSync(grokConfig, "utf8");
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      warnings?.push({
+        code: lstat.isSymbolicLink() && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
+        harness: "grok",
+        path: grokConfig,
+        message: lstat.isSymbolicLink() && code === "ENOENT" ? `${grokConfig} is a broken symbolic link` : `${grokConfig} could not be read (${code ?? "error"})`,
+      });
+    }
   }
   const safeArray = (table: string, key: string): Set<string> => {
     try {
       return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
-    } catch {
+    } catch (error) {
+      warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfig, message: `Could not parse [${table}].${key} in ${grokConfig} (${(error as Error).message})` });
       return new Set();
     }
   };
@@ -1379,7 +1508,7 @@ export function evaluateGrokFallbacks(
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
   const recordedSet = new Set(recordedSlugs);
-  const grokPluginsDir = path.join(homes.grok, "plugins");
+  const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const out: GrokFallbackStatus[] = [];
   for (const [slug, sources] of [...sourcesBySlug].sort(([a], [b]) => a.localeCompare(b))) {
     const desired = activeProfileSlugs.has(slug) ? "enabled" : "disabled";
@@ -1411,6 +1540,19 @@ export function verifyGrokInspect(
     const userHome = homes.userHome ?? path.dirname(homes.claude);
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
+      ...(process.platform === "win32"
+        ? {
+            SystemRoot: process.env.SystemRoot,
+            WINDIR: process.env.WINDIR,
+            COMSPEC: process.env.COMSPEC,
+            PATHEXT: process.env.PATHEXT,
+            TEMP: process.env.TEMP ?? os.tmpdir(),
+            TMP: process.env.TMP ?? os.tmpdir(),
+            APPDATA: process.env.APPDATA,
+            LOCALAPPDATA: process.env.LOCALAPPDATA,
+            SYSTEMDRIVE: process.env.SYSTEMDRIVE,
+          }
+        : {}),
       HOME: userHome,
       USERPROFILE: userHome,
       GROK_HOME: homes.grok,
@@ -1418,7 +1560,12 @@ export function verifyGrokInspect(
       CODEX_HOME: homes.codex,
       XDG_CONFIG_HOME: path.join(userHome, ".config"),
     };
-    const res = spawnSync(bin, ["inspect", "--json", "--leader-socket", leaderSock], {
+    const isWindowsCmdShim = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(bin);
+    const command = isWindowsCmdShim ? (process.env.COMSPEC || "cmd.exe") : bin;
+    const args = isWindowsCmdShim
+      ? ["/d", "/c", bin, "inspect", "--json", "--leader-socket", leaderSock]
+      : ["inspect", "--json", "--leader-socket", leaderSock];
+    const res = spawnSync(command, args, {
       cwd: workDir,
       env,
       encoding: "utf8",
@@ -1475,22 +1622,29 @@ export function verifyGrokInspect(
       }
     }
 
+    const pluginPathsByName = new Map<string, string>();
+    for (const plugin of parsed.plugins ?? []) {
+      if (plugin.name && plugin.path) pluginPathsByName.set(plugin.name, plugin.path);
+    }
+
     const activeHooks = (parsed.hooks ?? []).filter((h) => !h.disabled && h.compatibilityStatus !== "disabled");
-    const expandedHooks: Array<{ event: string; matcher: string; hookType: string; target: string; source: string }> = [];
+    const expandedHooks: Array<{ event: string; matcher: string; target: string; identityHash: string; source: string }> = [];
     for (const hook of activeHooks) {
       if (hook.hookType === "file" && hook.target && fs.existsSync(hook.target)) {
         const pluginLabel = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `file:${hook.target}`;
+        const pluginRoot = (hook.source?.plugin_name && pluginPathsByName.get(hook.source.plugin_name))
+          || (path.basename(path.dirname(hook.target)) === "hooks" ? path.dirname(path.dirname(hook.target)) : path.dirname(hook.target));
         try {
           const fileObj = JSON.parse(fs.readFileSync(hook.target, "utf8")) as Record<string, unknown>;
           const tempItems: DedupeItem[] = [];
-          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target));
+          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target), pluginRoot);
           for (const item of tempItems) {
             if (item.hookMeta) {
               expandedHooks.push({
                 event: item.hookMeta.event,
                 matcher: item.hookMeta.matcher,
-                hookType: item.hookMeta.hookType,
                 target: item.hookMeta.target,
+                identityHash: item.identity.sha256,
                 source: pluginLabel,
               });
             }
@@ -1502,21 +1656,24 @@ export function verifyGrokInspect(
       }
       if (hook.target) {
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
+        const hookType = (hook.hookType ?? "command").trim().toLowerCase();
+        const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
+        const script = hookType === "command" ? resolveLocalScriptBytes(hook.target, baseDir) : null;
+        const identity = canonicalHookIdentity(hook.event ?? "", hook.matcher ?? "", hookType, hook.target, null, script?.bytes ?? null, script?.args ?? "");
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),
-          hookType: (hook.hookType ?? "command").trim().toLowerCase(),
           target: hook.target.trim().replace(/\s+/g, " "),
+          identityHash: identity.sha256,
           source: label,
         });
       }
     }
     const hooksByKey = new Map<string, { event: string; matcher: string; target: string; sources: string[] }>();
     for (const hook of expandedHooks) {
-      const key = `${hook.event}\0${hook.matcher}\0${hook.hookType}\0${normalizeHookTarget(hook.hookType, hook.target)}`;
-      const existing = hooksByKey.get(key);
+      const existing = hooksByKey.get(hook.identityHash);
       if (existing) existing.sources.push(hook.source);
-      else hooksByKey.set(key, { event: hook.event, matcher: hook.matcher, target: hook.target, sources: [hook.source] });
+      else hooksByKey.set(hook.identityHash, { event: hook.event, matcher: hook.matcher, target: hook.target, sources: [hook.source] });
     }
     const duplicateHooks = [...hooksByKey.values()].filter((entry) => entry.sources.length > 1);
 
@@ -1576,6 +1733,131 @@ export function verifyGrokInspect(
   }
 }
 
+function scanPublishedPluginForHarness(
+  pluginDir: string,
+  profile: Profile,
+  slug: string,
+  harness: CopyHarness,
+  warnings: DedupeWarning[],
+): DedupeItem[] {
+  if (!fs.existsSync(pluginDir)) return [];
+  const items: DedupeItem[] = [];
+  const manifestRel = harness === "codex"
+    ? ".codex-plugin/plugin.json"
+    : harness === "antigravity"
+      ? "plugin.json"
+      : ".claude-plugin/plugin.json";
+  const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
+
+  // 1. Published skills from the harness's manifest roots.
+  const rawSkillRoots = manifest?.skills;
+  const skillRoots = typeof rawSkillRoots === "string"
+    ? [rawSkillRoots]
+    : Array.isArray(rawSkillRoots)
+      ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
+      : ["./skills/"];
+  const seenSkillDirs = new Set<string>();
+  for (const relRoot of skillRoots) {
+    const absRoot = path.resolve(pluginDir, relRoot);
+    if (!fs.existsSync(absRoot)) continue;
+    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true)) {
+      const resolved = normalizePath(skill.directory);
+      if (seenSkillDirs.has(resolved)) continue;
+      seenSkillDirs.add(resolved);
+      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot);
+      if (!identity) continue;
+      items.push({
+        id: `published:${slug}:skill:${skill.name}`,
+        kind: "skill",
+        name: skill.name,
+        root: `published:${slug}`,
+        sourceKind: "profile",
+        profileName: profile.name,
+        slug,
+        path: skill.directory,
+        identity,
+        targetHarnesses: [harness],
+      });
+    }
+  }
+
+  // 2. Published hooks for this harness.
+  if (harness === "antigravity") {
+    const agyHooksFile = path.join(pluginDir, "hooks.json");
+    const parsed = readJsonSafe(agyHooksFile, warnings, harness);
+    if (parsed) {
+      const before = items.length;
+      for (const value of Object.values(parsed)) {
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, pluginDir);
+        }
+      }
+      for (let i = before; i < items.length; i++) {
+        items[i].sourceKind = "profile";
+        items[i].profileName = profile.name;
+        items[i].slug = slug;
+        items[i].targetHarnesses = [harness];
+      }
+    }
+  } else {
+    const hooksRel = harness === "codex" && typeof manifest?.hooks === "string"
+      ? manifest.hooks
+      : "hooks/hooks.json";
+    const hooksFile = path.resolve(pluginDir, hooksRel);
+    const parsed = readJsonSafe(hooksFile, warnings, harness);
+    if (parsed) {
+      const before = items.length;
+      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), pluginDir);
+      for (let i = before; i < items.length; i++) {
+        items[i].sourceKind = "profile";
+        items[i].profileName = profile.name;
+        items[i].slug = slug;
+        items[i].targetHarnesses = [harness];
+      }
+    }
+  }
+
+  // 3. Published agents for harnesses that read plugin agents.
+  if (harness === "claude" || harness === "antigravity" || harness === "grok") {
+    const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(manifest?.agents)
+      ? manifest.agents.filter((entry): entry is string => typeof entry === "string")
+      : null;
+    if (rawAgents !== null) {
+      for (const relAgent of rawAgents) {
+        const full = path.resolve(pluginDir, relAgent);
+        if (fs.lstatSync(full, { throwIfNoEntry: false }) === undefined) continue;
+        const identity = canonicalFileIdentity(full, warnings, harness);
+        if (!identity) continue;
+        const fallbackName = path.basename(full).replace(/\.md$/i, "");
+        const name = readAgentName(full, fallbackName);
+        items.push({
+          id: `published:${slug}:agent:${name}`,
+          kind: "agent",
+          name,
+          root: `published:${slug}`,
+          sourceKind: "profile",
+          profileName: profile.name,
+          slug,
+          path: full,
+          identity,
+          targetHarnesses: [harness],
+        });
+      }
+    } else {
+      const before = items.length;
+      scanAgentDirectory(path.join(pluginDir, "agents"), `published:${slug}`, items, warnings, harness);
+      for (let i = before; i < items.length; i++) {
+        items[i].sourceKind = "profile";
+        items[i].profileName = profile.name;
+        items[i].slug = slug;
+        items[i].targetHarnesses = [harness];
+      }
+    }
+  }
+
+  return items;
+}
+
 export function runDedupeCheck(
   home: string,
   homes: Homes,
@@ -1593,6 +1875,17 @@ export function runDedupeCheck(
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings);
 
+  const grokPluginsResolved = resolveGrokPluginsDir(homes.grok);
+  const grokPluginsDir = normalizePath(grokPluginsResolved);
+  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
+    .filter((dest) => normalizePath(path.dirname(dest)) === grokPluginsDir)
+    .map((dest) => path.basename(dest));
+  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
+
+  const grokEnabledSet = new Set(grokFallbacks.filter((item) => item.inGrokEnabled).map((item) => item.slug));
+  const grokDisabledSet = new Set(grokFallbacks.filter((item) => item.inGrokDisabled).map((item) => item.slug));
+  const generatedPluginsDir = path.join(home, "generated", "marketplace", "plugins");
+
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
   const shadowed: DedupeOverlap[] = [];
@@ -1602,6 +1895,49 @@ export function runDedupeCheck(
   for (const spec of HARNESSES) {
     if (spec.id === "custom" || homes.inactiveAgents?.includes(spec.id)) continue;
     const selection = selectHarnessDedupe(spec.id, grokMode, rootItems, profileItems, grokCompat);
+
+    // Inspect actually-published plugin folders on disk so stale pre-apply duplicates are surfaced before --fix.
+    if ((COPY_HARNESSES as readonly string[]).includes(spec.id)) {
+      const copyHarness = spec.id as CopyHarness;
+      const publishedItems: DedupeItem[] = [];
+      for (const profile of profiles) {
+        if (!profile.on) continue;
+        const slug = pluginSlug(profile.name);
+        if (copyHarness === "grok") {
+          if (!fs.existsSync(homes.grok) || grokDisabledSet.has(slug)) continue;
+          const grokDir = path.join(grokPluginsResolved, slug);
+          if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
+            publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
+          }
+        } else {
+          const marketDir = path.join(generatedPluginsDir, slug);
+          if (fs.existsSync(marketDir)) {
+            publishedItems.push(...scanPublishedPluginForHarness(marketDir, profile, slug, copyHarness, warnings));
+          }
+        }
+      }
+      for (const pub of publishedItems) {
+        const rootMatch = selection.activeItems.find(
+          (active) =>
+            active.kind === pub.kind &&
+            (sameRealPath(active.identity.realPath, pub.identity.realPath) || active.identity.sha256 === pub.identity.sha256),
+        );
+        if (rootMatch) {
+          const sameReal = sameRealPath(rootMatch.identity.realPath, pub.identity.realPath);
+          selection.activeDuplicates.push({
+            classification: "active-duplicate",
+            harness: copyHarness,
+            kind: pub.kind,
+            name: pub.name,
+            items: [rootMatch, pub],
+            sameContent: rootMatch.identity.sha256 === pub.identity.sha256,
+            sameRealPath: sameReal,
+            detail: `Published plugin ${pub.slug} still carries ${pub.kind} ${pub.name} for ${copyHarness} while ${copyHarness} also loads it from ${rootMatch.root}; run packdeck dedupe --fix to regenerate`,
+          });
+        }
+      }
+    }
+
     harnesses.push(selection);
     activeDuplicates.push(...selection.activeDuplicates);
     shadowed.push(...selection.shadowed);
@@ -1610,11 +1946,6 @@ export function runDedupeCheck(
     warnings.push(...selection.warnings);
   }
 
-  const grokPluginsDir = normalizePath(path.join(homes.grok, "plugins"));
-  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
-    .filter((dest) => normalizePath(path.dirname(dest)) === grokPluginsDir)
-    .map((dest) => path.basename(dest));
-  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs);
   for (const fallback of grokFallbacks) {
     if (fallback.foreign) {
       warnings.push({
@@ -1628,6 +1959,39 @@ export function runDedupeCheck(
         code: "claude-fallback-plugin",
         harness: "grok",
         message: `Grok Build can fall through to Claude Code plugin ${fallback.slug}; run packdeck dedupe --fix to explicitly disable it in Grok config.toml`,
+      });
+    }
+  }
+
+  // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
+  if (grokMode === "disable-compat" && fs.existsSync(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
+    const grokConfig = path.join(homes.grok, "config.toml");
+    let configText = "";
+    try {
+      configText = fs.existsSync(grokConfig) && fs.statSync(grokConfig).isFile() ? fs.readFileSync(grokConfig, "utf8") : "";
+    } catch {
+      configText = "";
+    }
+    const book = Object.values(state.files ?? {}).find((item) => normalizePath(item.path) === normalizePath(grokConfig));
+    const missingDisable: string[] = [];
+    for (const section of GROK_COMPAT_SECTIONS) {
+      const header = `[${section}]`;
+      for (const key of GROK_COMPAT_KEYS) {
+        const current = assignmentValue(configText, header, key);
+        const val = current === "absent" ? "absent" : tomlScalarParts(current).value;
+        if (val === "false") continue;
+        const pointer = `toml-key:${header}/${key}`;
+        const journaled = book?.entries.find((entry) => entry.pointer === pointer);
+        if (journaled && journaled.wrote !== undefined && current !== journaled.wrote) continue;
+        missingDisable.push(`${section}.${key}`);
+      }
+    }
+    if (missingDisable.length > 0) {
+      warnings.push({
+        code: "grok-compat-drift",
+        harness: "grok",
+        path: grokConfig,
+        message: `Grok config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
       });
     }
   }
