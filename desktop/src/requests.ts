@@ -26,8 +26,8 @@ export interface EngineProcess {
   on(event: "exit", listener: (code: number) => void): unknown;
 }
 
-// Requests that start work a quit must stop: a Send, a sign-in, the routes check and a link import.
-const AI_STARTS = new Set(["packdeck.send", "packdeck.ask.send", "packdeck.plan.send", "packdeck.organize.send", "packdeck.account.connect", "packdeck.routes", "packdeck.draft.import"]);
+// Requests that start work a quit must stop: a Send, a sign-in, the routes check, a link import, and a hook script test.
+const AI_STARTS = new Set(["packdeck.send", "packdeck.ask.send", "packdeck.plan.send", "packdeck.organize.send", "packdeck.account.connect", "packdeck.routes", "packdeck.draft.import", "packdeck.hook.test"]);
 
 type Engine = { process: EngineProcess; pathReady: boolean; used: boolean; sent: Set<number>; programs: boolean; starts: Set<number> };
 

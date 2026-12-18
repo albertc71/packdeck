@@ -21,6 +21,7 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -1988,6 +1989,18 @@ export function openEngine(options: EngineOptions) {
     },
     readHook(id: string): HookSourceRead {
       return readHookSource(options.homes, options.home, id);
+    },
+    previewHookTest(id: string, hookOptions: HookTestOptions = {}): HookTestPreview {
+      return previewHookTest(options.homes, options.home, id, {
+        ...hookOptions,
+        baseEnv: hookOptions.baseEnv ?? options.crewEnv,
+      });
+    },
+    runHookTest(id: string, hookOptions: HookRunOptions = {}): Promise<HookTestResult> {
+      return runHookTest(options.homes, options.home, id, {
+        ...hookOptions,
+        baseEnv: hookOptions.baseEnv ?? options.crewEnv,
+      });
     },
     toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): HookToggleResult {
       return toggleHook(options.home, options, id, enabled, harness, {

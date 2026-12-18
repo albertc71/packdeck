@@ -7,6 +7,7 @@ import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
+import type { HookDialect } from "./hook-runner.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
@@ -218,6 +219,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   const sends = new Map<AbortController, Promise<unknown>>();
   // A Send the panel named, so its Cancel stops that Send alone and leaves the draft for another try.
   const named = new Map<string, AbortController>();
+  // Active hook test runs, keyed by runId so packdeck.hook.cancel can stop one run cleanly.
+  const hookRuns = new Map<string, AbortController>();
   // The stage each named Send has reached, for packdeck.send.status.
   const stages = new Map<string, SendStage>();
   // What each named Send has written so far, for packdeck.send.status.
@@ -239,9 +242,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       permissions.set(send, { number: ++questions, ask, answer: close });
     });
   }
-  async function tracked<T>(name: string, input: unknown, work: (signal: AbortSignal) => Promise<T>, send?: string): Promise<T> {
+  async function tracked<T>(
+    name: string,
+    input: unknown,
+    work: (signal: AbortSignal) => Promise<T>,
+    send?: string,
+    registry: Map<string, AbortController> = named,
+  ): Promise<T> {
     const controller = new AbortController();
-    if (send !== undefined) named.set(send, controller);
+    if (send !== undefined) registry.set(send, controller);
     const finished = startsProgram(name, input) ? programs.begin() : () => undefined;
     try {
       const running = work(controller.signal);
@@ -252,7 +261,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return await running;
     } finally {
       sends.delete(controller);
-      if (send !== undefined && named.get(send) === controller) named.delete(send);
+      if (send !== undefined && registry.get(send) === controller) registry.delete(send);
       finished();
     }
   }
@@ -325,6 +334,114 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.hooks.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
       engine.toggleHooksMany(items),
     "packdeck.hooks.read": ({ id }: { id: string }) => engine.readHook(id),
+    "packdeck.hook.preview": ({
+      id,
+      dialect,
+      event,
+      preset,
+      stdinJson,
+      envOptIn,
+      extraEnv,
+      cwd,
+      timeoutSec,
+      timeoutMs,
+      allowHttp,
+    }: {
+      id: string;
+      dialect?: HookDialect;
+      event?: string;
+      preset?: string;
+      stdinJson?: string;
+      envOptIn?: string[];
+      extraEnv?: Record<string, string>;
+      cwd?: string;
+      timeoutSec?: number;
+      timeoutMs?: number;
+      allowHttp?: boolean;
+    }) => engine.previewHookTest(id, {
+      ...(dialect !== undefined ? { dialect } : {}),
+      ...(event !== undefined ? { event } : {}),
+      ...(preset !== undefined ? { preset } : {}),
+      ...(stdinJson !== undefined ? { stdinJson } : {}),
+      ...(envOptIn !== undefined ? { envOptIn } : {}),
+      ...(extraEnv !== undefined ? { extraEnv } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(allowHttp !== undefined ? { allowHttp } : {}),
+    }),
+    "packdeck.hook.test": async ({
+      id,
+      runId,
+      previewHash,
+      dialect,
+      event,
+      preset,
+      stdinJson,
+      envOptIn,
+      extraEnv,
+      cwd,
+      timeoutSec,
+      timeoutMs,
+      allowHttp,
+    }: {
+      id: string;
+      runId?: string;
+      previewHash: string;
+      dialect?: HookDialect;
+      event?: string;
+      preset?: string;
+      stdinJson?: string;
+      envOptIn?: string[];
+      extraEnv?: Record<string, string>;
+      cwd?: string;
+      timeoutSec?: number;
+      timeoutMs?: number;
+      allowHttp?: boolean;
+    }) => {
+      if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) {
+        throw new PackdeckError("packdeck.hook.test requires the exact 64-character previewHash returned by packdeck.hook.preview");
+      }
+      if (runId !== undefined && hookRuns.has(runId)) {
+        throw new PackdeckError(`a hook test with runId "${runId}" is already running`);
+      }
+      const key = runId ?? crypto.randomUUID();
+      return tracked(
+        "packdeck.hook.test",
+        { id },
+        (signal) =>
+          engine.runHookTest(id, {
+            confirmed: true,
+            previewHash,
+            signal,
+            ...(dialect !== undefined ? { dialect } : {}),
+            ...(event !== undefined ? { event } : {}),
+            ...(preset !== undefined ? { preset } : {}),
+            ...(stdinJson !== undefined ? { stdinJson } : {}),
+            ...(envOptIn !== undefined ? { envOptIn } : {}),
+            ...(extraEnv !== undefined ? { extraEnv } : {}),
+            ...(cwd !== undefined ? { cwd } : {}),
+            ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(allowHttp !== undefined ? { allowHttp } : {}),
+          }),
+        key,
+        hookRuns,
+      );
+    },
+    "packdeck.hook.cancel": ({ runId }: { runId?: string } = {}) => {
+      if (runId !== undefined) {
+        const controller = hookRuns.get(runId);
+        controller?.abort(new PackdeckError("Hook test cancelled"));
+        return { cancelled: controller !== undefined, runId };
+      }
+      let count = 0;
+      for (const controller of hookRuns.values()) {
+        controller.abort(new PackdeckError("Hook test cancelled"));
+        count += 1;
+      }
+      return { cancelled: count > 0, count };
+    },
     "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
       engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
     "packdeck.agents.toggle": ({ id, enabled, harness }: { id: string; enabled: boolean; harness?: HarnessId }) =>

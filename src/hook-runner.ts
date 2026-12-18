@@ -1,0 +1,3460 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import dns from "node:dns";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { normalizeHookEvent, splitShellWords } from "./dedupe.ts";
+import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
+import { loadStashedHooks, scanHooks } from "./hooks.ts";
+import { lineDiff } from "./line-diff.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
+import { MANIFESTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { loadEntityQuarantine, loadPacks, PackdeckError, StopNotConfirmed } from "./store.ts";
+import type { Homes, HookKind, HookRecord } from "./types.ts";
+
+export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
+export type HookDialect = (typeof HOOK_DIALECTS)[number];
+
+export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
+export const MIN_HOOK_TIMEOUT_MS = 100;
+export const MAX_HOOK_TIMEOUT_MS = 120_000;
+export const MAX_HOOK_OUTPUT_BYTES = 256 * 1024;
+const HARD_FLOOD_BYTES = 16 * 1024 * 1024;
+const MAX_STDIN_BYTES = 512 * 1024;
+const MAX_DIFF_ENTRIES = 500;
+const MAX_DIFF_FILE_BYTES = 64 * 1024;
+const STOP_GRACE_MS = 500;
+const STOP_CONFIRM_MS = 5_000;
+
+export type HookVerdictKind =
+  | "allow"
+  | "deny"
+  | "ask"
+  | "rewrite"
+  | "inject"
+  | "fail-open"
+  | "fail-closed"
+  | "invalid-json"
+  | "dry-run"
+  | "cancelled";
+
+export interface HookVerdict {
+  kind: HookVerdictKind;
+  dialect: HookDialect;
+  event: string;
+  blocksAction: boolean;
+  reason?: string;
+  userMessage?: string;
+  agentMessage?: string;
+  updatedInput?: unknown;
+  overwriteResult?: string;
+  injectedContext?: string | unknown[];
+  permissionOverrides?: string[];
+  continue?: boolean;
+  stopReason?: string;
+  parsedJson?: Record<string, unknown> | null;
+  parseError?: string;
+  failPolicy: "fail-open" | "fail-closed";
+}
+
+export interface HookEventPreset {
+  dialect: HookDialect;
+  event: string;
+  label: string;
+  description: string;
+  payload: Record<string, unknown>;
+}
+
+export interface HookEnvPreviewEntry {
+  name: string;
+  value: string;
+  source: "host" | "hook-config" | "packdeck" | "opt-in" | "override";
+  sensitive?: boolean;
+  redacted?: boolean;
+}
+
+export interface HookExpansion {
+  variable: string;
+  value: string;
+}
+
+export interface HookHttpRequestPreview {
+  method: "POST";
+  url: string;
+  host: string | null;
+  headers: Record<string, string>;
+  body: string;
+  dryRun: boolean;
+}
+
+export interface HookScratchDiffEntry {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  kind: "file" | "directory" | "symlink";
+  size?: number;
+  symlinkTarget?: string;
+  binary?: boolean;
+  truncated?: boolean;
+  diff?: string;
+}
+
+export interface HookScratchDiff {
+  available: boolean;
+  cwdMode: "scratch" | "custom";
+  changes: HookScratchDiffEntry[];
+  truncated: boolean;
+  summary: string;
+}
+
+export interface HookTestOptions {
+  dialect?: HookDialect;
+  event?: string;
+  preset?: string;
+  stdinJson?: string;
+  envOptIn?: string[];
+  extraEnv?: Record<string, string>;
+  cwd?: string;
+  timeoutSec?: number;
+  timeoutMs?: number;
+  allowHttp?: boolean;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+export interface HookRunOptions extends HookTestOptions {
+  confirmed?: boolean;
+  previewHash?: string;
+  signal?: AbortSignal;
+  // Optional overrides for unit tests exercising containment stop timers without waiting seconds.
+  stopGraceMs?: number;
+  stopConfirmMs?: number;
+}
+
+export interface HookTestPreview {
+  hook: HookRecord;
+  runnable: boolean;
+  refusedReason: string | null;
+  kind: HookKind;
+  dialect: HookDialect;
+  availableDialects: readonly HookDialect[];
+  event: string;
+  availablePresets: Array<{ event: string; label: string; description: string }>;
+  rawCommand: string | null;
+  resolvedCommand: string | null;
+  argv: string[];
+  useShell: boolean;
+  pluginRoot: string | null;
+  expansions: HookExpansion[];
+  scriptPath: string | null;
+  scriptSha256: string | null;
+  stdinJson: string;
+  stdinValidJson: boolean;
+  env: {
+    kept: HookEnvPreviewEntry[];
+    stripped: string[];
+    optedIn: string[];
+  };
+  cwdMode: "scratch" | "custom";
+  cwd: string;
+  cwdWarning: string | null;
+  timeoutMs: number;
+  timeoutClamped: boolean;
+  maxOutputBytes: number;
+  httpRequest: HookHttpRequestPreview | null;
+  warnings: string[];
+  previewHash: string;
+}
+
+export interface HookTestResult {
+  hookId: string;
+  hookName: string;
+  kind: HookKind;
+  dialect: HookDialect;
+  event: string;
+  previewHash: string;
+  command: string | null;
+  argv: string[];
+  useShell: boolean;
+  cwdMode: "scratch" | "custom";
+  cwd: string;
+  cwdWarning: string | null;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs: number;
+  timedOut: boolean;
+  cancelled: boolean;
+  outputLimitExceeded: boolean;
+  verdict: HookVerdict;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  stdoutTotalBytes: number;
+  stderrTotalBytes: number;
+  scratchDiff: HookScratchDiff;
+  scratchCleanedUp: boolean;
+  httpDryRun: boolean;
+  httpRequest: HookHttpRequestPreview | null;
+  httpStatus: number | null;
+  warnings: string[];
+}
+
+const INTERPRETER_NAMES = new Set([
+  "node",
+  "nodejs",
+  "bun",
+  "python",
+  "python3",
+  "py",
+  "ruby",
+  "perl",
+  "php",
+  "sh",
+  "bash",
+  "dash",
+  "zsh",
+  "ksh",
+  "pwsh",
+  "powershell",
+  "tsx",
+  "ts-node",
+]);
+
+// Case-insensitive rules matching secret/credential/cloud/provider/control env var names that must never
+// leak from the host environment into a hook test without explicit per-variable opt-in.
+const SENSITIVE_ENV_PATTERNS: RegExp[] = [
+  /KEY/i,
+  /TOKEN/i,
+  /SECRET/i,
+  /PASSW(?:OR)?D/i,
+  /PASSPHRASE/i,
+  /CREDENTIAL/i,
+  /PRIVATE/i,
+  /(?:^|_)AUTH(?:$|_)/i,
+  /AUTHORIZATION/i,
+  /COOKIE/i,
+  /^AWS_/i,
+  /^AZURE_/i,
+  /^GCP_/i,
+  /^GOOGLE_CLOUD_/i,
+  /^GOOGLE_APPLICATION_/i,
+  /^CLOUDSDK_/i,
+  /^GROK_AUTH/i,
+  /^XAI_/i,
+  /^OPENAI_/i,
+  /^ANTHROPIC_/i,
+  /^CLAUDE_/i,
+  /^GEMINI_/i,
+  /^GH_/i,
+  /^GITHUB_/i,
+  /^GITLAB_/i,
+  /^STRIPE_/i,
+  /^NPM_CONFIG_.*AUTH/i,
+  /^SSH_AUTH_SOCK$/i,
+  /^GPG_AGENT_INFO$/i,
+  /^INFINITARY_/i,
+  /^PACKDECK_JOB_/i,
+  /(?:^|_)(?:DATABASE|REDIS|MONGO|POSTGRES|MYSQL|AMQP)_(?:URL|URI)$/i,
+  /CONNECTION_STRING/i,
+  /(?:^|_)DSN$/i,
+];
+
+const ALWAYS_BLOCKED_ENV_PATTERNS: RegExp[] = [/^PACKDECK_JOB_/i];
+
+const SENSITIVE_HEADER_PATTERNS: RegExp[] = [
+  /^authorization$/i,
+  /^proxy-authorization$/i,
+  /^cookie$/i,
+  /^set-cookie$/i,
+  /api[-_]?key/i,
+  /token/i,
+  /secret/i,
+  /password/i,
+  /auth/i,
+];
+
+const PLUGIN_ROOT_VARS = [
+  "${CLAUDE_PLUGIN_ROOT}",
+  "$CLAUDE_PLUGIN_ROOT",
+  "${GROK_PLUGIN_ROOT}",
+  "$GROK_PLUGIN_ROOT",
+  "${CURSOR_PLUGIN_ROOT}",
+  "$CURSOR_PLUGIN_ROOT",
+  "${PLUGIN_ROOT}",
+  "$PLUGIN_ROOT",
+] as const;
+
+const SHELL_KEYWORDS = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "fi",
+  "for",
+  "while",
+  "until",
+  "do",
+  "done",
+  "case",
+  "esac",
+  "eval",
+  "export",
+  "source",
+  "cd",
+  "set",
+  "unset",
+  "exec",
+  "{",
+  "(",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function sha256Buffer(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function isSensitiveHeader(name: string): boolean {
+  return SENSITIVE_HEADER_PATTERNS.some((pattern) => pattern.test(name.trim()));
+}
+
+export function isSensitiveEnvVar(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return SENSITIVE_ENV_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function isAlwaysBlockedEnvVar(name: string): boolean {
+  return ALWAYS_BLOCKED_ENV_PATTERNS.some((pattern) => pattern.test(name.trim()));
+}
+
+export function isHookDialect(value: unknown): value is HookDialect {
+  return typeof value === "string" && (HOOK_DIALECTS as readonly string[]).includes(value);
+}
+
+export function inferHookDialect(hook: HookRecord): HookDialect {
+  const root = hook.rootId.toLowerCase();
+  if (root === "claude") return "claude";
+  if (root === "grok" || root === "grok-system") return "grok";
+  if (root === "gemini" || root === "antigravity") return "antigravity";
+  if (root === "codex") return "codex";
+  if (root === "cursor") return "cursor";
+  if (root === "copilot") return "copilot";
+  for (const harness of hook.harnesses) {
+    if (isHookDialect(harness)) return harness;
+  }
+  return "claude";
+}
+
+function inferToolFromMatcher(matcher: string, dialect: HookDialect): { toolName: string; command: string } {
+  const cleaned = matcher.trim();
+  const firstToken = cleaned
+    .split("|")
+    .map((part) => part.trim())
+    .find((part) => part && part !== "*" && /^[A-Za-z0-9_.-]+$/.test(part));
+  if (dialect === "antigravity") {
+    const map: Record<string, string> = {
+      Bash: "run_command",
+      Edit: "edit_file",
+      MultiEdit: "edit_file",
+      Write: "write_file",
+      Read: "read_file",
+      Grep: "grep_search",
+      Glob: "find_by_name",
+      WebFetch: "read_url_content",
+      Task: "invoke_subagent",
+    };
+    const toolName = firstToken ? (map[firstToken] ?? firstToken) : "run_command";
+    return { toolName, command: "echo hello" };
+  }
+  if (dialect === "copilot") {
+    const toolName = firstToken ? (firstToken.toLowerCase() === "bash" ? "shell" : firstToken) : "shell";
+    return { toolName, command: "echo hello" };
+  }
+  return { toolName: firstToken ?? "Bash", command: "echo hello" };
+}
+
+function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Record<string, unknown> {
+  const lower = toolName.toLowerCase();
+  if (dialect === "antigravity") {
+    if (lower === "run_command") return { CommandLine: "echo hello" };
+    if (lower === "write_file" || lower === "write_to_file") {
+      return { Path: path.join(cwd, "sample.txt"), Content: "hello\n" };
+    }
+    if (lower === "edit_file" || lower === "replace_file_content") {
+      return { Path: path.join(cwd, "sample.txt"), Target: "a", Replacement: "b" };
+    }
+    if (lower === "read_file" || lower === "view_file") {
+      return { Path: path.join(cwd, "sample.txt") };
+    }
+    return { CommandLine: "echo hello" };
+  }
+  if (lower === "write") return { file_path: path.join(cwd, "sample.txt"), content: "hello\n" };
+  if (lower === "edit" || lower === "multiedit") {
+    return { file_path: path.join(cwd, "sample.txt"), old_string: "a", new_string: "b" };
+  }
+  if (lower === "read") return { file_path: path.join(cwd, "sample.txt") };
+  if (lower === "apply_patch") return { command: "*** Begin Patch\n*** End Patch" };
+  return { command: "echo hello" };
+}
+
+function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undefined): string {
+  const norm = normalizeHookEvent(rawEvent ?? "");
+  if (dialect === "cursor") {
+    if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
+    if (norm === "posttooluse" || norm === "aftershellexecution") return "afterShellExecution";
+    if (norm === "beforereadfile") return "beforeReadFile";
+    if (norm === "afterfileedit") return "afterFileEdit";
+    if (norm === "beforemcpexecution") return "beforeMCPExecution";
+    if (norm === "userpromptsubmit" || norm === "beforesubmitprompt") return "beforeSubmitPrompt";
+    if (norm === "stop" || norm === "sessionend") return "stop";
+    return rawEvent?.trim() || "beforeShellExecution";
+  }
+  if (dialect === "copilot") {
+    if (!norm || norm === "pretooluse" || norm === "hookscript") return "preToolUse";
+    if (norm === "posttooluse") return "postToolUse";
+    if (norm === "userpromptsubmit" || norm === "userpromptsubmitted") return "userPromptSubmitted";
+    if (norm === "sessionstart") return "sessionStart";
+    if (norm === "sessionend" || norm === "stop") return "sessionEnd";
+    if (norm === "posttoolusefailure" || norm === "erroroccurred") return "errorOccurred";
+    return rawEvent?.trim() || "preToolUse";
+  }
+  if (dialect === "antigravity") {
+    if (!norm || norm === "pretooluse" || norm === "hookscript") return "PreToolUse";
+    if (norm === "posttooluse") return "PostToolUse";
+    if (norm === "sessionstart") return "SessionStart";
+    if (norm === "preinvocation" || norm === "userpromptsubmit") return "PreInvocation";
+    if (norm === "postinvocation") return "PostInvocation";
+    if (norm === "stop" || norm === "sessionend") return "Stop";
+    return rawEvent?.trim() || "PreToolUse";
+  }
+  const map: Record<string, string> = {
+    pretooluse: "PreToolUse",
+    posttooluse: "PostToolUse",
+    posttoolusefailure: "PostToolUseFailure",
+    userpromptsubmit: "UserPromptSubmit",
+    sessionstart: "SessionStart",
+    sessionend: "SessionEnd",
+    stop: "Stop",
+    subagentstart: "SubagentStart",
+    subagentstop: "SubagentStop",
+    permissionrequest: "PermissionRequest",
+    precompact: "PreCompact",
+    postcompact: "PostCompact",
+    notification: "Notification",
+    beforeshellexecution: "PreToolUse",
+    aftershellexecution: "PostToolUse",
+    beforesubmitprompt: "UserPromptSubmit",
+    userpromptsubmitted: "UserPromptSubmit",
+    hookscript: "PreToolUse",
+  };
+  return map[norm] ?? (rawEvent?.trim() || "PreToolUse");
+}
+
+export function buildHookStdinPreset(
+  dialect: HookDialect,
+  event: string,
+  cwd: string,
+  matcher = "",
+): HookEventPreset {
+  const canonicalEvent = canonicalEventForDialect(dialect, event);
+  const { toolName } = inferToolFromMatcher(matcher, dialect);
+  const toolInput = toolInputFor(toolName, cwd, dialect);
+
+  if (dialect === "antigravity") {
+    const common = {
+      conversationId: "packdeck-test-conversation",
+      workspacePaths: [cwd],
+      transcriptPath: path.join(cwd, ".gemini", "antigravity", "transcript.jsonl"),
+      artifactDirectoryPath: path.join(cwd, ".gemini", "antigravity", "artifacts"),
+      modelName: "auto",
+      lastUserInput: "Check the workspace files",
+      hookEventName: canonicalEvent,
+      cwd,
+    };
+    if (canonicalEvent === "PostToolUse") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Antigravity PostToolUse",
+        description: "After an Antigravity tool call completes",
+        payload: { ...common, toolCall: { id: "toolu_packdeck_01", name: toolName, args: toolInput }, stepIdx: 1 },
+      };
+    }
+    if (canonicalEvent === "SessionStart") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Antigravity SessionStart",
+        description: "When a new Antigravity conversation starts",
+        payload: common,
+      };
+    }
+    if (canonicalEvent === "PreInvocation") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Antigravity PreInvocation",
+        description: "Before an Antigravity model call",
+        payload: { ...common, invocationNum: 0, initialNumSteps: 1 },
+      };
+    }
+    if (canonicalEvent === "PostInvocation") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Antigravity PostInvocation",
+        description: "After an Antigravity model call and tool steps finish",
+        payload: { ...common, invocationNum: 0, initialNumSteps: 2 },
+      };
+    }
+    if (canonicalEvent === "Stop") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Antigravity Stop",
+        description: "When the Antigravity execution loop terminates",
+        payload: {
+          ...common,
+          executionNum: 0,
+          terminationReason: "NO_TOOL_CALL",
+          error: "",
+          fullyIdle: true,
+          continuationActive: false,
+        },
+      };
+    }
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `Antigravity ${canonicalEvent}`,
+      description: "Before an Antigravity tool call runs",
+      payload: { ...common, toolCall: { id: "toolu_packdeck_01", name: toolName, args: toolInput }, stepIdx: 1 },
+    };
+  }
+
+  if (dialect === "cursor") {
+    const common = {
+      conversation_id: "packdeck-test-conversation",
+      generation_id: "packdeck-test-generation",
+      hook_event_name: canonicalEvent,
+      workspace_roots: [cwd],
+      cwd,
+    };
+    if (canonicalEvent === "afterShellExecution") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor afterShellExecution",
+        description: "After a Cursor shell command completes",
+        payload: { ...common, command: "echo hello", output: "hello\n", duration: 12 },
+      };
+    }
+    if (canonicalEvent === "beforeReadFile") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor beforeReadFile",
+        description: "Before Cursor reads a file",
+        payload: { ...common, file_path: path.join(cwd, "sample.txt"), content: "hello\n" },
+      };
+    }
+    if (canonicalEvent === "afterFileEdit") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor afterFileEdit",
+        description: "After Cursor edits a file",
+        payload: {
+          ...common,
+          file_path: path.join(cwd, "sample.txt"),
+          edits: [{ old_string: "a", new_string: "b" }],
+        },
+      };
+    }
+    if (canonicalEvent === "beforeMCPExecution") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor beforeMCPExecution",
+        description: "Before Cursor calls an MCP tool",
+        payload: { ...common, tool_name: toolName, tool_input: toolInput },
+      };
+    }
+    if (canonicalEvent === "beforeSubmitPrompt") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor beforeSubmitPrompt",
+        description: "Before submitting a prompt in Cursor",
+        payload: { ...common, prompt: "Inspect the workspace." },
+      };
+    }
+    if (canonicalEvent === "stop") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Cursor stop",
+        description: "When a Cursor agent run stops",
+        payload: { ...common, status: "completed" },
+      };
+    }
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `Cursor ${canonicalEvent}`,
+      description: "Before Cursor runs a shell command",
+      payload: { ...common, command: "echo hello" },
+    };
+  }
+
+  if (dialect === "copilot") {
+    const common = {
+      // Deterministic constant keeps previewHash stable across repeated previews of the same hook.
+      timestamp: 1700000000000,
+      cwd,
+      hookEventName: canonicalEvent,
+    };
+    if (canonicalEvent === "postToolUse") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot postToolUse",
+        description: "After GitHub Copilot CLI finishes a tool call",
+        payload: {
+          ...common,
+          toolName,
+          toolArgs: toolInput,
+          toolResult: { resultType: "success", textResultForLlm: "hello\n" },
+        },
+      };
+    }
+    if (canonicalEvent === "userPromptSubmitted") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot userPromptSubmitted",
+        description: "When a user submits a prompt in Copilot CLI",
+        payload: { ...common, prompt: "Inspect the workspace." },
+      };
+    }
+    if (canonicalEvent === "sessionStart") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot sessionStart",
+        description: "When a Copilot CLI session starts",
+        payload: { ...common, source: "new", initialPrompt: "Inspect the workspace." },
+      };
+    }
+    if (canonicalEvent === "sessionEnd") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot sessionEnd",
+        description: "When a Copilot CLI session ends",
+        payload: { ...common, reason: "complete" },
+      };
+    }
+    if (canonicalEvent === "errorOccurred") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot errorOccurred",
+        description: "When an error occurs during a Copilot CLI session",
+        payload: { ...common, error: { name: "Error", message: "Sample tool error" } },
+      };
+    }
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `Copilot ${canonicalEvent}`,
+      description: "Before GitHub Copilot CLI executes a tool",
+      payload: { ...common, toolName, toolArgs: toolInput },
+    };
+  }
+
+  // Claude Code, Grok Build, and Codex share the snake_case Claude-style hook envelope with harness-specific fields.
+  const transcriptName = dialect === "codex"
+    ? ".codex-transcript.jsonl"
+    : dialect === "grok"
+      ? ".grok-transcript.jsonl"
+      : ".claude-transcript.jsonl";
+  const common: Record<string, unknown> = {
+    session_id: "packdeck-test-session",
+    transcript_path: path.join(cwd, transcriptName),
+    cwd,
+    ...(dialect === "claude" ? { permission_mode: "default" } : {}),
+    ...(dialect === "grok" ? { workspace_root: cwd } : {}),
+    hook_event_name: canonicalEvent,
+  };
+  const labelPrefix = dialect === "grok" ? "Grok Build" : dialect === "codex" ? "Codex" : "Claude Code";
+
+  if (canonicalEvent === "PostToolUse") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} PostToolUse`,
+      description: `After a ${labelPrefix} tool call completes`,
+      payload: {
+        ...common,
+        tool_name: toolName,
+        tool_use_id: "toolu_packdeck_01",
+        tool_input: toolInput,
+        tool_response: { stdout: "hello\n", stderr: "", exit_code: 0 },
+      },
+    };
+  }
+  if (canonicalEvent === "PostToolUseFailure") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} PostToolUseFailure`,
+      description: `After a ${labelPrefix} tool call fails`,
+      payload: {
+        ...common,
+        tool_name: toolName,
+        tool_use_id: "toolu_packdeck_01",
+        tool_input: toolInput,
+        error: "Command exited with status 1",
+        is_interrupt: false,
+      },
+    };
+  }
+  if (canonicalEvent === "UserPromptSubmit") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} UserPromptSubmit`,
+      description: `When a prompt is submitted to ${labelPrefix}`,
+      payload: { ...common, prompt: "Summarize the files in this workspace." },
+    };
+  }
+  if (canonicalEvent === "SessionStart") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} SessionStart`,
+      description: `When a ${labelPrefix} session starts`,
+      payload: { ...common, source: "startup" },
+    };
+  }
+  if (canonicalEvent === "SessionEnd") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} SessionEnd`,
+      description: `When a ${labelPrefix} session ends`,
+      payload: { ...common, reason: "other" },
+    };
+  }
+  if (canonicalEvent === "Stop") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} Stop`,
+      description: `When ${labelPrefix} finishes responding`,
+      payload: { ...common, stop_hook_active: false },
+    };
+  }
+  if (canonicalEvent === "SubagentStart") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} SubagentStart`,
+      description: `When ${labelPrefix} launches a subagent`,
+      payload: { ...common, agent_id: "agent-test-01", agent_type: "general-purpose" },
+    };
+  }
+  if (canonicalEvent === "SubagentStop") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} SubagentStop`,
+      description: `When a ${labelPrefix} subagent finishes`,
+      payload: { ...common, agent_id: "agent-test-01", stop_hook_active: false },
+    };
+  }
+  if (canonicalEvent === "PermissionRequest") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} PermissionRequest`,
+      description: `When ${labelPrefix} requests tool permission`,
+      payload: { ...common, tool_name: toolName, tool_input: toolInput },
+    };
+  }
+  if (canonicalEvent === "PreCompact" || canonicalEvent === "PostCompact") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} ${canonicalEvent}`,
+      description: `Around context compaction in ${labelPrefix}`,
+      payload: { ...common, trigger: "manual", custom_instructions: "" },
+    };
+  }
+  if (canonicalEvent === "Notification") {
+    return {
+      dialect,
+      event: canonicalEvent,
+      label: `${labelPrefix} Notification`,
+      description: `When ${labelPrefix} emits a notification`,
+      payload: { ...common, message: "Task finished", notification_type: "idle_prompt" },
+    };
+  }
+  return {
+    dialect,
+    event: canonicalEvent,
+    label: `${labelPrefix} ${canonicalEvent}`,
+    description: `Before a ${labelPrefix} tool call executes`,
+    payload: {
+      ...common,
+      tool_name: toolName,
+      tool_use_id: "toolu_packdeck_01",
+      tool_input: toolInput,
+    },
+  };
+}
+
+const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
+  claude: [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "PermissionRequest",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "Notification",
+  ],
+  grok: [
+    "PreToolUse",
+    "PostToolUse",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "SubagentStart",
+    "SubagentStop",
+    "Notification",
+  ],
+  antigravity: [
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+  ],
+  codex: [
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+    "SubagentStart",
+    "SubagentStop",
+  ],
+  cursor: [
+    "beforeShellExecution",
+    "afterShellExecution",
+    "beforeReadFile",
+    "afterFileEdit",
+    "beforeMCPExecution",
+    "beforeSubmitPrompt",
+    "stop",
+  ],
+  copilot: [
+    "preToolUse",
+    "postToolUse",
+    "userPromptSubmitted",
+    "sessionStart",
+    "sessionEnd",
+    "errorOccurred",
+  ],
+};
+
+export function listHookTestPresets(dialect?: HookDialect, cwd = "/tmp/hook-test", matcher = ""): HookEventPreset[] {
+  const dialects = dialect ? [dialect] : [...HOOK_DIALECTS];
+  const out: HookEventPreset[] = [];
+  for (const d of dialects) {
+    for (const ev of DIALECT_PRESET_EVENTS[d]) {
+      out.push(buildHookStdinPreset(d, ev, cwd, matcher));
+    }
+  }
+  return out;
+}
+
+export function scrubHookEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: {
+    envOptIn?: string[];
+    hookEnv?: Record<string, string>;
+    extraEnv?: Record<string, string>;
+    pluginRoot?: string | null;
+    cwd?: string;
+  } = {},
+): {
+  childEnv: NodeJS.ProcessEnv;
+  kept: HookEnvPreviewEntry[];
+  stripped: string[];
+  optedIn: string[];
+} {
+  const optInRequested = new Set(
+    (options.envOptIn ?? []).map((name) => name.trim()).filter(Boolean),
+  );
+  const optInUpper = new Set([...optInRequested].map((name) => name.toUpperCase()));
+  const childEnv: NodeJS.ProcessEnv = {};
+  const keptMap = new Map<string, HookEnvPreviewEntry>();
+  const stripped: string[] = [];
+  const optedIn: string[] = [];
+
+  for (const key of Object.keys(baseEnv).sort()) {
+    const val = baseEnv[key];
+    if (val === undefined) continue;
+    if (isAlwaysBlockedEnvVar(key)) {
+      stripped.push(key);
+      continue;
+    }
+    const sensitive = isSensitiveEnvVar(key);
+    if (sensitive) {
+      const matchedOptIn = process.platform === "win32"
+        ? optInUpper.has(key.toUpperCase())
+        : optInRequested.has(key);
+      if (matchedOptIn) {
+        childEnv[key] = val;
+        optedIn.push(key);
+        keptMap.set(key, {
+          name: key,
+          value: "[redacted: opted-in host env]",
+          source: "opt-in",
+          sensitive: true,
+          redacted: true,
+        });
+      } else {
+        stripped.push(key);
+      }
+      continue;
+    }
+    childEnv[key] = val;
+    keptMap.set(key, { name: key, value: val, source: "host" });
+  }
+
+  // Packdeck injects plugin root variables when the hook belongs to a plugin root, plus a test marker.
+  if (options.pluginRoot) {
+    for (const varName of ["CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "GROK_PLUGIN_ROOT", "CURSOR_PLUGIN_ROOT"]) {
+      childEnv[varName] = options.pluginRoot;
+      keptMap.set(varName, { name: varName, value: options.pluginRoot, source: "packdeck" });
+    }
+  }
+  childEnv.PACKDECK_HOOK_TEST = "1";
+  keptMap.set("PACKDECK_HOOK_TEST", { name: "PACKDECK_HOOK_TEST", value: "1", source: "packdeck" });
+
+  if (options.cwd) {
+    childEnv.PWD = options.cwd;
+    keptMap.set("PWD", { name: "PWD", value: options.cwd, source: "packdeck" });
+  }
+
+  if (options.hookEnv) {
+    for (const [key, val] of Object.entries(options.hookEnv).sort(([a], [b]) => a.localeCompare(b))) {
+      if (isAlwaysBlockedEnvVar(key)) continue;
+      const sensitive = isSensitiveEnvVar(key);
+      childEnv[key] = val;
+      keptMap.set(key, {
+        name: key,
+        value: sensitive ? "[redacted: hook-config env]" : val,
+        source: "hook-config",
+        ...(sensitive ? { sensitive: true, redacted: true } : {}),
+      });
+    }
+  }
+
+  if (options.extraEnv) {
+    for (const [key, val] of Object.entries(options.extraEnv).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!key.trim() || isAlwaysBlockedEnvVar(key)) continue;
+      const sensitive = isSensitiveEnvVar(key);
+      childEnv[key] = val;
+      keptMap.set(key, {
+        name: key,
+        value: sensitive ? "[redacted: override env]" : val,
+        source: "override",
+        ...(sensitive ? { sensitive: true, redacted: true } : {}),
+      });
+    }
+  }
+
+  const kept = [...keptMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  stripped.sort();
+  optedIn.sort();
+  return { childEnv, kept, stripped, optedIn };
+}
+
+export function expandPluginRootTokens(
+  text: string,
+  pluginRoot: string | null,
+  userHome?: string,
+): { expanded: string; expansions: HookExpansion[] } {
+  const seen = new Map<string, string>();
+  let out = text;
+  if (pluginRoot) {
+    const patterns: Array<{ variable: string; regex: RegExp }> = [
+      { variable: "${CLAUDE_PLUGIN_ROOT}", regex: /\$\{CLAUDE_PLUGIN_ROOT\}/g },
+      { variable: "$CLAUDE_PLUGIN_ROOT", regex: /\$CLAUDE_PLUGIN_ROOT(?![A-Za-z0-9_])/g },
+      { variable: "${GROK_PLUGIN_ROOT}", regex: /\$\{GROK_PLUGIN_ROOT\}/g },
+      { variable: "$GROK_PLUGIN_ROOT", regex: /\$GROK_PLUGIN_ROOT(?![A-Za-z0-9_])/g },
+      { variable: "${CURSOR_PLUGIN_ROOT}", regex: /\$\{CURSOR_PLUGIN_ROOT\}/g },
+      { variable: "$CURSOR_PLUGIN_ROOT", regex: /\$CURSOR_PLUGIN_ROOT(?![A-Za-z0-9_])/g },
+      { variable: "${PLUGIN_ROOT}", regex: /\$\{PLUGIN_ROOT\}/g },
+      { variable: "$PLUGIN_ROOT", regex: /\$PLUGIN_ROOT(?![A-Za-z0-9_])/g },
+    ];
+    for (const { variable, regex } of patterns) {
+      if (regex.test(out)) {
+        seen.set(variable, pluginRoot);
+        out = out.replace(regex, () => pluginRoot);
+      }
+    }
+  }
+  if (userHome && /^~(?:[\\/]|$)/.test(out)) {
+    seen.set("~", userHome);
+    out = userHome + out.slice(1);
+  }
+  const expansions: HookExpansion[] = [...seen.entries()].map(([variable, value]) => ({ variable, value }));
+  return { expanded: out, expansions };
+}
+
+function hasPluginRootToken(text: string): boolean {
+  return PLUGIN_ROOT_VARS.some((token) => text.includes(token));
+}
+
+function detectPluginRoot(hook: HookRecord): string | null {
+  if (hook.pluginRoot) return hook.pluginRoot;
+  if (!hook.sourceFile) return null;
+  const dir = path.dirname(hook.sourceFile);
+  const candidates = path.basename(dir).toLowerCase() === "hooks" ? [path.dirname(dir), dir] : [dir];
+  for (const candidate of candidates) {
+    for (const manifest of MANIFESTS) {
+      if (fs.existsSync(path.join(candidate, manifest))) return candidate;
+    }
+  }
+  if (hook.command && hasPluginRootToken(hook.command)) {
+    return candidates[0];
+  }
+  return null;
+}
+
+function findLibraryPart(home: string, hook: HookRecord): { part: ExecPart; root: string } | null {
+  if (hook.sourceKind !== "library") return null;
+  const pack = loadPacks(home).find((item) => item.id === hook.packId);
+  if (!pack) return null;
+  const filesRoot = packFilesRoot(home, pack.id);
+  const inventory: Inventory = new Map();
+  for (const parts of packParts(filesRoot, pack, inventory)) {
+    const found = parts.hooks.find((item) => item.id === (hook.partId ?? hook.id));
+    if (found) return { part: found, root: parts.root };
+  }
+  return null;
+}
+
+function needsShellExecution(rawCommand: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escape = false;
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "`") {
+        return true;
+      } else if (ch === "$" && rawCommand[i + 1] === "(") {
+        return true;
+      } else if (ch === "$") {
+        const rest = rawCommand.slice(i);
+        if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`" || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[") {
+      return true;
+    }
+    if (ch === "$") {
+      const rest = rawCommand.slice(i);
+      if (rest.startsWith("$(")) return true;
+      if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+        return true;
+      }
+    }
+  }
+  if (inSingle || inDouble) return true;
+  const words = splitShellWords(rawCommand);
+  if (words.length === 0) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return true;
+  if (SHELL_KEYWORDS.has(words[0])) return true;
+  return false;
+}
+
+function formatCommandDisplay(argv: string[]): string {
+  return argv
+    .map((word) => (word === "" || /[\s"'\\$`|&;<>()[\]*?]/.test(word) ? JSON.stringify(word) : word))
+    .join(" ");
+}
+
+function resolveStandaloneScriptArgv(scriptPath: string): string[] {
+  const ext = path.extname(scriptPath).toLowerCase();
+  if (process.platform === "win32") {
+    if (ext === ".ps1") return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath];
+    if (ext === ".cmd" || ext === ".bat") return [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), "/d", "/c", scriptPath];
+    if (ext === ".py") return ["python", scriptPath];
+    if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [process.execPath, scriptPath];
+    if (ext === ".sh" || ext === ".bash") return ["sh", scriptPath];
+    return [scriptPath];
+  }
+  let executable = false;
+  try {
+    executable = (fs.statSync(scriptPath).mode & 0o111) !== 0;
+  } catch {
+    executable = false;
+  }
+  if (executable) return [scriptPath];
+  if (ext === ".sh" || ext === ".bash") return ["/bin/sh", scriptPath];
+  if (ext === ".zsh") return ["zsh", scriptPath];
+  if (ext === ".py") return ["python3", scriptPath];
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [process.execPath, scriptPath];
+  if (ext === ".ps1") return ["pwsh", "-NoProfile", "-File", scriptPath];
+  return [scriptPath];
+}
+
+function resolveRelativeArgv(tokens: string[], baseDir: string, userHome?: string): { argv: string[]; scriptPath: string | null; expansions: HookExpansion[] } {
+  const expansions: HookExpansion[] = [];
+  const argv = [...tokens];
+  if (argv.length === 0) return { argv, scriptPath: null, expansions };
+
+  if (userHome && /^~(?:[\\/]|$)/.test(argv[0])) {
+    argv[0] = userHome + argv[0].slice(1);
+    expansions.push({ variable: "~", value: userHome });
+  }
+  if (!path.isAbsolute(argv[0]) && (argv[0].startsWith("./") || argv[0].startsWith("../") || argv[0].includes("/") || argv[0].includes("\\"))) {
+    argv[0] = path.resolve(baseDir, argv[0]);
+  }
+
+  let scriptPath: string | null = null;
+  const firstBase = path.basename(argv[0]).replace(/\.(?:exe|cmd|bat|com)$/i, "").toLowerCase();
+  if (INTERPRETER_NAMES.has(firstBase)) {
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i];
+      if (!arg) continue;
+      if (arg === "-c" || arg === "-e" || arg === "--eval" || arg === "-Command") break;
+      if (arg.startsWith("-")) {
+        if ((arg === "-File" || arg === "-f") && argv[i + 1]) {
+          i += 1;
+        } else if ((arg === "-m" || arg === "-r" || arg === "--require" || arg === "--import") && argv[i + 1]) {
+          i += 1;
+          continue;
+        } else {
+          continue;
+        }
+      }
+      const candidate = argv[i];
+      if (!candidate) break;
+      const expandedHome = userHome && /^~(?:[\\/]|$)/.test(candidate) ? userHome + candidate.slice(1) : candidate;
+      const resolved = path.isAbsolute(expandedHome) ? expandedHome : path.resolve(baseDir, expandedHome);
+      let isFile = false;
+      try {
+        isFile = fs.statSync(resolved).isFile();
+      } catch {
+        isFile = false;
+      }
+      if (isFile) {
+        argv[i] = resolved;
+        scriptPath = resolved;
+        if (expandedHome !== candidate && userHome) expansions.push({ variable: "~", value: userHome });
+      }
+      break;
+    }
+  } else if (path.isAbsolute(argv[0])) {
+    try {
+      if (fs.statSync(argv[0]).isFile()) scriptPath = argv[0];
+    } catch {
+      // Missing or unreadable target is handled when executing.
+    }
+  }
+
+  return { argv, scriptPath, expansions };
+}
+
+function readHttpHeadersFromSource(home: string, hook: HookRecord): Record<string, string> {
+  if (hook.kind !== "http") return {};
+  if (hook.stashed) {
+    const entry = loadStashedHooks(home).find((item) => item.id === hook.id);
+    const target = entry?.entryJson;
+    if (!isRecord(target)) return {};
+    const rawHeaders = isRecord(target.headers) ? target.headers : isRecord(target.http_headers) ? target.http_headers : null;
+    if (!rawHeaders) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  }
+  if (!hook.sourceFile || !fs.existsSync(hook.sourceFile)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(hook.sourceFile, "utf8")) as unknown;
+    if (!isRecord(raw) || !isRecord(raw.hooks)) return {};
+    const list = raw.hooks[hook.rawEvent ?? hook.event];
+    if (!Array.isArray(list)) return {};
+    const group = list[hook.groupIndex ?? 0];
+    if (!isRecord(group)) return {};
+    const target = hook.flatEntry
+      ? group
+      : Array.isArray(group.hooks)
+        ? group.hooks[hook.hookIndex ?? 0]
+        : null;
+    if (!isRecord(target)) return {};
+    const rawHeaders = isRecord(target.headers) ? target.headers : isRecord(target.http_headers) ? target.http_headers : null;
+    if (!rawHeaders) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function resolveTimeoutMs(
+  hookTimeoutSec: number | undefined,
+  options: { timeoutSec?: number; timeoutMs?: number },
+): { timeoutMs: number; clamped: boolean; warning?: string } {
+  let requested: number;
+  if (options.timeoutMs !== undefined) {
+    if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      throw new PackdeckError("timeoutMs must be a positive finite number");
+    }
+    requested = Math.round(options.timeoutMs);
+  } else if (options.timeoutSec !== undefined) {
+    if (typeof options.timeoutSec !== "number" || !Number.isFinite(options.timeoutSec) || options.timeoutSec <= 0) {
+      throw new PackdeckError("timeout must be a positive number of seconds");
+    }
+    requested = Math.round(options.timeoutSec * 1000);
+  } else if (typeof hookTimeoutSec === "number" && Number.isFinite(hookTimeoutSec) && hookTimeoutSec > 0) {
+    requested = Math.round(hookTimeoutSec * 1000);
+  } else {
+    requested = DEFAULT_HOOK_TIMEOUT_MS;
+  }
+
+  if (requested < MIN_HOOK_TIMEOUT_MS) {
+    return {
+      timeoutMs: MIN_HOOK_TIMEOUT_MS,
+      clamped: true,
+      warning: `Timeout ${requested}ms is below minimum; raised to ${MIN_HOOK_TIMEOUT_MS}ms.`,
+    };
+  }
+  if (requested > MAX_HOOK_TIMEOUT_MS) {
+    return {
+      timeoutMs: MAX_HOOK_TIMEOUT_MS,
+      clamped: true,
+      warning: `Timeout ${Math.round(requested / 1000)}s exceeds the ${MAX_HOOK_TIMEOUT_MS / 1000}s maximum; clamped to ${MAX_HOOK_TIMEOUT_MS / 1000}s.`,
+    };
+  }
+  return { timeoutMs: requested, clamped: false };
+}
+
+function expandHomeDir(value: string, userHome: string): string {
+  return /^~(?:[\\/]|$)/.test(value) ? userHome + value.slice(1) : value;
+}
+
+function resolvePreviewInternal(
+  homes: Homes,
+  home: string,
+  id: string,
+  options: HookTestOptions = {},
+): {
+  preview: HookTestPreview;
+  childEnv: NodeJS.ProcessEnv;
+  rawHttpHeaders: Record<string, string>;
+  scriptBytesSha256: string | null;
+  part: ExecPart | null;
+} {
+  if (typeof id !== "string" || !id.trim()) {
+    throw new PackdeckError("hook test requires a hook id");
+  }
+  if (options.envOptIn !== undefined && (!Array.isArray(options.envOptIn) || !options.envOptIn.every((item) => typeof item === "string"))) {
+    throw new PackdeckError("envOptIn must be an array of environment variable names");
+  }
+  if (options.extraEnv !== undefined && (!isRecord(options.extraEnv) || !Object.values(options.extraEnv).every((v) => typeof v === "string"))) {
+    throw new PackdeckError("extraEnv must be an object of string values");
+  }
+  const hook = scanHooks(homes, home).find((item) => item.id === id);
+  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+
+  const dialect: HookDialect = options.dialect !== undefined
+    ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`); })())
+    : inferHookDialect(hook);
+
+  const userHome = homes.userHome ?? os.homedir();
+  const warnings: string[] = [];
+  const baseEnv = options.baseEnv ?? process.env;
+
+  let cwdMode: "scratch" | "custom" = "scratch";
+  let previewCwd = path.join(home, "tmp", "hook-test-<uuid>");
+  let cwdWarning: string | null = null;
+  if (options.cwd !== undefined && options.cwd.trim() !== "") {
+    const resolvedCwd = path.resolve(expandHomeDir(options.cwd.trim(), userHome));
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolvedCwd);
+    } catch {
+      throw new PackdeckError(`selected working directory does not exist: ${resolvedCwd}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new PackdeckError(`selected working directory is not a folder: ${resolvedCwd}`);
+    }
+    cwdMode = "custom";
+    previewCwd = resolvedCwd;
+    cwdWarning = `Running in your selected folder (${resolvedCwd}) instead of a disposable scratch workspace. Files in that folder can be read, modified, or deleted by the hook script.`;
+    warnings.push(cwdWarning);
+  }
+
+  const libraryFound = findLibraryPart(home, hook);
+  const part = libraryFound?.part ?? null;
+  const pluginRoot = libraryFound?.root ?? detectPluginRoot(hook);
+
+  const rawEventInput = options.event ?? options.preset ?? hook.rawEvent ?? hook.event;
+  const event = canonicalEventForDialect(dialect, rawEventInput);
+  const presetObj = buildHookStdinPreset(dialect, event, previewCwd, hook.matcher);
+  const availablePresets = DIALECT_PRESET_EVENTS[dialect].map((ev) => {
+    const p = buildHookStdinPreset(dialect, ev, previewCwd, hook.matcher);
+    return { event: p.event, label: p.label, description: p.description };
+  });
+
+  const stdinJson = options.stdinJson !== undefined
+    ? options.stdinJson
+    : `${JSON.stringify(presetObj.payload, null, 2)}\n`;
+  if (Buffer.byteLength(stdinJson, "utf8") > MAX_STDIN_BYTES) {
+    throw new PackdeckError(`stdin JSON payload exceeds the ${MAX_STDIN_BYTES / 1024} KiB limit`);
+  }
+  let stdinValidJson = true;
+  try {
+    JSON.parse(stdinJson);
+  } catch {
+    stdinValidJson = false;
+    warnings.push("stdin payload is not valid JSON; the hook will receive these raw bytes as-is.");
+  }
+
+  const hookTimeout = hook.timeout ?? (typeof part?.entry.timeout === "number" ? part.entry.timeout : undefined);
+  const timeoutResolved = resolveTimeoutMs(hookTimeout, options);
+  if (timeoutResolved.warning) warnings.push(timeoutResolved.warning);
+
+  const allowHttp = options.allowHttp === true;
+  let runnable = true;
+  let refusedReason: string | null = null;
+  let rawCommand: string | null = null;
+  let resolvedCommand: string | null = null;
+  let argv: string[] = [];
+  let useShell = false;
+  let scriptPath: string | null = null;
+  let scriptSha256: string | null = null;
+  let httpRequest: HookHttpRequestPreview | null = null;
+  let rawHttpHeaders: Record<string, string> = {};
+  const expansions: HookExpansion[] = [];
+  const addExpansions = (items: HookExpansion[]) => {
+    for (const item of items) {
+      if (!expansions.some((existing) => existing.variable === item.variable && existing.value === item.value)) {
+        expansions.push(item);
+      }
+    }
+  };
+
+  if (hook.kind === "extension") {
+    runnable = false;
+    refusedReason = `${hook.rootId === "pi" ? "Pi" : "OpenCode"} extensions run inside the harness runtime and cannot be executed as standalone hook scripts.`;
+    warnings.push(refusedReason);
+  } else if (hook.kind === "prompt") {
+    runnable = false;
+    refusedReason = "Prompt hooks are evaluated by an LLM inside the harness and have no local script command to execute.";
+    warnings.push(refusedReason);
+  } else if (hook.sourceKind === "library") {
+    if (!part) {
+      runnable = false;
+      refusedReason = `library hook ${hook.id} could not be resolved from its saved pack files`;
+      warnings.push(refusedReason);
+    } else if (part.refused) {
+      runnable = false;
+      refusedReason = `Packdeck refuses to execute this library hook: ${part.refused}`;
+      warnings.push(refusedReason);
+    } else if (hook.kind === "http") {
+      runnable = false;
+      refusedReason = "Packdeck refuses to execute untrusted library HTTP hooks.";
+      warnings.push(refusedReason);
+    } else if (!part.launch || part.launch.length === 0) {
+      runnable = false;
+      refusedReason = "library hook has no resolvable command";
+      warnings.push(refusedReason);
+    } else {
+      rawCommand = part.command;
+      const baseWords = part.runWith
+        ? [...part.runWith, ...part.launch]
+        : part.launch.map((word, index) => (index === 0 && part.program ? part.program : word));
+      argv = baseWords.map((word) => {
+        const res = expandPluginRootTokens(word, pluginRoot, userHome);
+        addExpansions(res.expansions);
+        return res.expanded;
+      });
+      resolvedCommand = formatCommandDisplay(argv);
+      const firstScript = part.named[0];
+      if (firstScript && pluginRoot) {
+        const candidate = path.resolve(pluginRoot, firstScript);
+        if (fs.existsSync(candidate)) scriptPath = candidate;
+      }
+      scriptSha256 = part.hash;
+      if (hook.approvalStatus !== "allowed") {
+        warnings.push("Library hook is not permanently approved; running this test will never write approvals.json.");
+      }
+    }
+  } else if (hook.kind === "http") {
+    const url = hook.url ?? "";
+    rawCommand = url || null;
+    resolvedCommand = url || null;
+    rawHttpHeaders = readHttpHeadersFromSource(home, hook);
+    const sanitizedHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    for (const [k, v] of Object.entries(rawHttpHeaders)) {
+      sanitizedHeaders[k] = isSensitiveHeader(k) ? "[redacted]" : v;
+    }
+    if (!url) {
+      runnable = false;
+      refusedReason = "HTTP hook has no URL configured.";
+      warnings.push(refusedReason);
+    } else {
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        runnable = false;
+        refusedReason = `HTTP hook URL is invalid: ${url}`;
+        warnings.push(refusedReason);
+      }
+      if (parsedUrl && parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        runnable = false;
+        refusedReason = `HTTP hook protocol "${parsedUrl.protocol}" is refused; only http and https are allowed.`;
+        warnings.push(refusedReason);
+      } else if (parsedUrl && (parsedUrl.username || parsedUrl.password)) {
+        runnable = false;
+        refusedReason = "HTTP hook URLs with embedded credentials are refused.";
+        warnings.push(refusedReason);
+      } else if (parsedUrl && isBlockedMetadataHost(parsedUrl.hostname)) {
+        runnable = false;
+        refusedReason = "HTTP hook targeting link-local metadata address is refused.";
+        warnings.push(refusedReason);
+      } else if (parsedUrl && parsedUrl.protocol === "http:" && !isLoopbackHost(parsedUrl.hostname)) {
+        warnings.push("HTTP hook uses unencrypted http:// to a non-loopback host.");
+      }
+    }
+    if (!allowHttp) {
+      warnings.push("HTTP hook is in dry-run mode by default; no network request will be sent unless allowHttp / --allow-http is enabled.");
+    }
+    httpRequest = {
+      method: "POST",
+      url,
+      host: hook.host ?? null,
+      headers: sanitizedHeaders,
+      body: stdinJson,
+      dryRun: !allowHttp,
+    };
+  } else if (hook.storage === "standalone-file") {
+    let actualFile = hook.sourceFile;
+    if (hook.quarantined) {
+      const q = loadEntityQuarantine(home).find((item) => item.entityKind === "hook" && item.id === hook.id);
+      if (!q) {
+        runnable = false;
+        refusedReason = `quarantined hook record missing for ${hook.id}`;
+        warnings.push(refusedReason);
+      } else if (q.isSymlink) {
+        if (!q.symlinkTarget) {
+          runnable = false;
+          refusedReason = `quarantined symlink hook ${hook.id} is missing its target`;
+          warnings.push(refusedReason);
+        } else {
+          actualFile = path.isAbsolute(q.symlinkTarget)
+            ? q.symlinkTarget
+            : path.resolve(path.dirname(q.originalPath), q.symlinkTarget);
+        }
+      } else {
+        actualFile = q.quarantinePath;
+      }
+      warnings.push("Hook is currently quarantined; testing runs the quarantined copy without re-enabling it.");
+    }
+    if (runnable) {
+      const allowRoots = [...entityAllowRoots(homes), path.join(home, "disabled")];
+      let real: string | null = null;
+      try {
+        real = fs.realpathSync(actualFile);
+      } catch {
+        real = null;
+      }
+      if (!real || !insideRoot(real, allowRoots) || !fs.statSync(real).isFile()) {
+        runnable = false;
+        refusedReason = `standalone hook script is missing or outside allowed folders: ${actualFile}`;
+        warnings.push(refusedReason);
+      } else {
+        rawCommand = actualFile;
+        argv = resolveStandaloneScriptArgv(real);
+        resolvedCommand = formatCommandDisplay(argv);
+        scriptPath = real;
+        const stat = fs.statSync(real);
+        scriptSha256 = stat.size <= 10 * 1024 * 1024 ? sha256Buffer(fs.readFileSync(real)) : null;
+      }
+    }
+  } else {
+    rawCommand = hook.command ?? null;
+    if (!rawCommand || !rawCommand.trim()) {
+      runnable = false;
+      refusedReason = "Hook has no executable command.";
+      warnings.push(refusedReason);
+    } else {
+      const baseDir = pluginRoot ?? path.dirname(hook.sourceFile);
+      if (!needsShellExecution(rawCommand)) {
+        const rawTokens = hook.argv && hook.argv.length > 0 ? hook.argv : splitShellWords(rawCommand);
+        const expandedTokens = rawTokens.map((tok) => {
+          const res = expandPluginRootTokens(tok, pluginRoot, userHome);
+          addExpansions(res.expansions);
+          return res.expanded;
+        });
+        const rel = resolveRelativeArgv(expandedTokens, baseDir, userHome);
+        addExpansions(rel.expansions);
+        argv = rel.argv;
+        scriptPath = rel.scriptPath;
+        if (scriptPath) {
+          try {
+            const stat = fs.statSync(scriptPath);
+            scriptSha256 = stat.size <= 10 * 1024 * 1024 ? sha256Buffer(fs.readFileSync(scriptPath)) : null;
+          } catch {
+            scriptSha256 = null;
+          }
+        }
+        useShell = false;
+        resolvedCommand = formatCommandDisplay(argv);
+      } else {
+        const exp = expandPluginRootTokens(rawCommand, pluginRoot, userHome);
+        addExpansions(exp.expansions);
+        useShell = true;
+        resolvedCommand = exp.expanded;
+        if (process.platform === "win32") {
+          const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+          argv = [cmd, "/d", "/c", exp.expanded];
+        } else {
+          // Keep plugin root variables available in the child environment while passing the shell command.
+          const shellCmd = pluginRoot ? shellExpandPluginRoot(rawCommand, pluginRoot) : exp.expanded;
+          argv = ["/bin/sh", "-c", shellCmd];
+        }
+      }
+      if (hook.stashed) {
+        warnings.push("Hook is currently stashed (disabled); testing executes the stashed command without unstashing it.");
+      }
+    }
+  }
+
+  const hookEnv = hook.env ?? (isRecord(part?.entry.env) ? parseStringRecord(part.entry.env) : undefined);
+  const envScrubbed = scrubHookEnv(baseEnv, {
+    envOptIn: options.envOptIn,
+    hookEnv,
+    extraEnv: options.extraEnv,
+    pluginRoot,
+    cwd: previewCwd,
+  });
+
+  if (envScrubbed.optedIn.length > 0) {
+    warnings.push(`Sensitive host environment variables explicitly opted in: ${envScrubbed.optedIn.join(", ")}.`);
+  }
+
+  // Deterministic previewHash bound to the exact hook identity, resolved command/script bytes,
+  // environment opt-in policy, cwd, timeout, HTTP opt-in, dialect, event, and stdin payload.
+  const hashPayload = JSON.stringify({
+    v: 1,
+    id: hook.id,
+    kind: hook.kind,
+    sourceKind: hook.sourceKind,
+    storage: hook.storage,
+    sourceFile: hook.sourceFile,
+    hookSha256: hook.sha256,
+    approvalHash: hook.approvalHash ?? null,
+    scriptSha256,
+    runnable,
+    refusedReason,
+    argv,
+    useShell,
+    httpUrl: httpRequest?.url ?? null,
+    httpHeadersHash: sha256Text(JSON.stringify(Object.entries(rawHttpHeaders).sort(([a], [b]) => a.localeCompare(b)))),
+    allowHttp,
+    dialect,
+    event,
+    stdinJson,
+    envOptIn: [...new Set((options.envOptIn ?? []).map((x) => x.trim()).filter(Boolean))].sort(),
+    extraEnvHash: sha256Text(JSON.stringify(Object.entries(options.extraEnv ?? {}).sort(([a], [b]) => a.localeCompare(b)))),
+    cwdMode,
+    customCwd: cwdMode === "custom" ? previewCwd : null,
+    timeoutMs: timeoutResolved.timeoutMs,
+  });
+  const previewHash = sha256Text(hashPayload);
+
+  const preview: HookTestPreview = {
+    hook,
+    runnable,
+    refusedReason,
+    kind: hook.kind,
+    dialect,
+    availableDialects: HOOK_DIALECTS,
+    event,
+    availablePresets,
+    rawCommand,
+    resolvedCommand,
+    argv,
+    useShell,
+    pluginRoot,
+    expansions,
+    scriptPath,
+    scriptSha256,
+    stdinJson,
+    stdinValidJson,
+    env: {
+      kept: envScrubbed.kept,
+      stripped: envScrubbed.stripped,
+      optedIn: envScrubbed.optedIn,
+    },
+    cwdMode,
+    cwd: previewCwd,
+    cwdWarning,
+    timeoutMs: timeoutResolved.timeoutMs,
+    timeoutClamped: timeoutResolved.clamped,
+    maxOutputBytes: MAX_HOOK_OUTPUT_BYTES,
+    httpRequest,
+    warnings,
+    previewHash,
+  };
+
+  return {
+    preview,
+    childEnv: envScrubbed.childEnv,
+    rawHttpHeaders,
+    scriptBytesSha256: scriptSha256,
+    part,
+  };
+}
+
+function parseStringRecord(value: Record<string, unknown>): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+// Replaces plugin root variables in a POSIX shell command string safely: inside double quotes substitutes
+// double-quote-escaped text, outside quotes substitutes single-quoted text, and leaves single-quoted literals alone.
+function shellExpandPluginRoot(command: string, pluginRoot: string): string {
+  const dqSafe = pluginRoot.replace(/([\\"$`])/g, "\\$1");
+  const sqSafe = `'${pluginRoot.replaceAll("'", `'\\''`)}'`;
+  const varRe = /^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/;
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escape = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (escape) {
+      out += ch;
+      escape = false;
+      continue;
+    }
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escape = true;
+      continue;
+    }
+    if (ch === '"' && !inDouble) {
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"' && inDouble) {
+      inDouble = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "$") {
+      const m = varRe.exec(command.slice(i));
+      if (m) {
+        out += inDouble ? dqSafe : sqSafe;
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function previewHookTest(
+  homes: Homes,
+  home: string,
+  id: string,
+  options: HookTestOptions = {},
+): HookTestPreview {
+  return resolvePreviewInternal(homes, home, id, options).preview;
+}
+
+// Trim any trailing incomplete multi-byte UTF-8 sequence and guarantee the resulting string's UTF-8 byte
+// length never exceeds maxBytes, even if the raw buffer contained invalid octets that expand to U+FFFD.
+function decodeBoundedUtf8(raw: Buffer, maxBytes: number, truncated: boolean): string {
+  let slice = raw.length > maxBytes ? raw.subarray(0, maxBytes) : raw;
+  if (truncated && slice.length > 0) {
+    let i = slice.length - 1;
+    let cont = 0;
+    while (i >= 0 && cont < 3 && (slice[i] & 0xc0) === 0x80) {
+      i -= 1;
+      cont += 1;
+    }
+    if (i >= 0) {
+      const lead = slice[i];
+      const expected = (lead & 0x80) === 0
+        ? 1
+        : (lead & 0xe0) === 0xc0
+          ? 2
+          : (lead & 0xf0) === 0xe0
+            ? 3
+            : (lead & 0xf8) === 0xf0
+              ? 4
+              : 0;
+      const actual = slice.length - i;
+      if (expected === 0 || actual < expected) {
+        slice = slice.subarray(0, i);
+      }
+    }
+  }
+  let text = slice.toString("utf8");
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  // Invalid non-UTF8 binary octets decode to 3-byte U+FFFD; trim code points from the end until <= maxBytes.
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate = text.slice(0, mid);
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  // Avoid cutting inside a UTF-16 surrogate pair.
+  if (lo > 0) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+  }
+  return text.slice(0, lo);
+}
+
+export function createBoundedStreamCollector(
+  maxBytes = MAX_HOOK_OUTPUT_BYTES,
+  hardFloodBytes = HARD_FLOOD_BYTES,
+  onFlood?: () => void,
+) {
+  const chunks: Buffer[] = [];
+  let keptBytes = 0;
+  let totalBytes = 0;
+  let truncated = false;
+  let flooded = false;
+  return {
+    push(chunk: Buffer): void {
+      totalBytes += chunk.length;
+      if (keptBytes < maxBytes) {
+        const remaining = maxBytes - keptBytes;
+        if (chunk.length <= remaining) {
+          chunks.push(chunk);
+          keptBytes += chunk.length;
+        } else {
+          chunks.push(chunk.subarray(0, remaining));
+          keptBytes += remaining;
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+      }
+      if (!flooded && totalBytes > hardFloodBytes) {
+        flooded = true;
+        onFlood?.();
+      }
+    },
+    end(): { text: string; truncated: boolean; totalBytes: number; flooded: boolean } {
+      const raw = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, keptBytes);
+      return {
+        text: decodeBoundedUtf8(raw, maxBytes, truncated),
+        truncated,
+        totalBytes,
+        flooded,
+      };
+    },
+  };
+}
+
+interface SnapshotEntry {
+  kind: "file" | "directory" | "symlink";
+  size?: number;
+  bytes?: Buffer;
+  symlinkTarget?: string;
+  binary?: boolean;
+  truncated?: boolean;
+}
+
+function isLikelyBinary(bytes: Buffer): boolean {
+  const probe = Math.min(bytes.length, 8192);
+  for (let i = 0; i < probe; i += 1) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+export function snapshotDirectory(rootDir: string): { entries: Map<string, SnapshotEntry>; truncated: boolean } {
+  const entries = new Map<string, SnapshotEntry>();
+  let truncated = false;
+  const walk = (current: string, prefix: string): void => {
+    if (truncated) return;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (entries.size >= MAX_DIFF_ENTRIES) {
+        truncated = true;
+        return;
+      }
+      const full = path.join(current, item.name);
+      const rel = prefix ? `${prefix}/${item.name}` : item.name;
+      let lstat: fs.Stats;
+      try {
+        lstat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (lstat.isSymbolicLink()) {
+        let target = "";
+        try {
+          target = fs.readlinkSync(full);
+        } catch {
+          target = "";
+        }
+        entries.set(rel, { kind: "symlink", symlinkTarget: target });
+      } else if (lstat.isDirectory()) {
+        entries.set(rel, { kind: "directory" });
+        walk(full, rel);
+      } else if (lstat.isFile()) {
+        const size = lstat.size;
+        const fileTruncated = size > MAX_DIFF_FILE_BYTES;
+        let bytes: Buffer;
+        try {
+          if (fileTruncated) {
+            const fd = fs.openSync(full, "r");
+            try {
+              bytes = Buffer.alloc(MAX_DIFF_FILE_BYTES);
+              const read = fs.readSync(fd, bytes, 0, MAX_DIFF_FILE_BYTES, 0);
+              bytes = bytes.subarray(0, read);
+            } finally {
+              fs.closeSync(fd);
+            }
+          } else {
+            bytes = fs.readFileSync(full);
+          }
+        } catch {
+          bytes = Buffer.alloc(0);
+        }
+        const binary = isLikelyBinary(bytes);
+        entries.set(rel, {
+          kind: "file",
+          size,
+          bytes: binary ? undefined : bytes,
+          binary,
+          truncated: fileTruncated,
+        });
+      }
+    }
+  };
+  walk(rootDir, "");
+  return { entries, truncated };
+}
+
+function formatLineDiff(before: string, after: string): string {
+  const rows = lineDiff(before, after);
+  if (!rows) return "(file too large for line diff)";
+  const lines: string[] = [];
+  for (const row of rows) {
+    if (row.kind === "same") lines.push(` ${row.right?.text ?? row.left?.text ?? ""}`);
+    else if (row.kind === "removed") lines.push(`-${row.left?.text ?? ""}`);
+    else lines.push(`+${row.right?.text ?? ""}`);
+  }
+  return lines.join("\n");
+}
+
+export function diffDirectorySnapshots(
+  before: Map<string, SnapshotEntry>,
+  after: Map<string, SnapshotEntry>,
+  truncated: boolean,
+): HookScratchDiff {
+  const allPaths = [...new Set([...before.keys(), ...after.keys()])].sort();
+  const changes: HookScratchDiffEntry[] = [];
+
+  for (const rel of allPaths) {
+    const prev = before.get(rel);
+    const next = after.get(rel);
+    if (!prev && next) {
+      // Omit parent directories that already have descendant entries listed, keeping empty directories visible.
+      if (next.kind === "directory" && allPaths.some((p) => p.startsWith(`${rel}/`))) continue;
+      if (next.kind === "file") {
+        const text = next.binary ? undefined : (next.bytes?.toString("utf8") ?? "");
+        changes.push({
+          path: rel,
+          status: "added",
+          kind: "file",
+          size: next.size,
+          ...(next.binary ? { binary: true } : {}),
+          ...(next.truncated ? { truncated: true } : {}),
+          ...(text !== undefined ? { diff: formatLineDiff("", text) } : {}),
+        });
+      } else if (next.kind === "symlink") {
+        changes.push({ path: rel, status: "added", kind: "symlink", symlinkTarget: next.symlinkTarget });
+      } else {
+        changes.push({ path: rel, status: "added", kind: "directory" });
+      }
+    } else if (prev && !next) {
+      if (prev.kind === "directory" && allPaths.some((p) => p.startsWith(`${rel}/`))) continue;
+      if (prev.kind === "file") {
+        const text = prev.binary ? undefined : (prev.bytes?.toString("utf8") ?? "");
+        changes.push({
+          path: rel,
+          status: "deleted",
+          kind: "file",
+          size: prev.size,
+          ...(prev.binary ? { binary: true } : {}),
+          ...(text !== undefined ? { diff: formatLineDiff(text, "") } : {}),
+        });
+      } else if (prev.kind === "symlink") {
+        changes.push({ path: rel, status: "deleted", kind: "symlink", symlinkTarget: prev.symlinkTarget });
+      } else {
+        changes.push({ path: rel, status: "deleted", kind: "directory" });
+      }
+    } else if (prev && next) {
+      if (prev.kind !== next.kind) {
+        changes.push({
+          path: rel,
+          status: "modified",
+          kind: next.kind,
+          ...(next.size !== undefined ? { size: next.size } : {}),
+          ...(next.symlinkTarget !== undefined ? { symlinkTarget: next.symlinkTarget } : {}),
+        });
+      } else if (prev.kind === "symlink" && prev.symlinkTarget !== next.symlinkTarget) {
+        changes.push({ path: rel, status: "modified", kind: "symlink", symlinkTarget: next.symlinkTarget });
+      } else if (prev.kind === "file") {
+        const changed = prev.size !== next.size
+          || prev.binary !== next.binary
+          || (!prev.binary && !next.binary && Buffer.compare(prev.bytes ?? Buffer.alloc(0), next.bytes ?? Buffer.alloc(0)) !== 0);
+        if (changed) {
+          const prevText = prev.binary ? undefined : (prev.bytes?.toString("utf8") ?? "");
+          const nextText = next.binary ? undefined : (next.bytes?.toString("utf8") ?? "");
+          changes.push({
+            path: rel,
+            status: "modified",
+            kind: "file",
+            size: next.size,
+            ...(next.binary ? { binary: true } : {}),
+            ...(next.truncated ? { truncated: true } : {}),
+            ...(prevText !== undefined && nextText !== undefined ? { diff: formatLineDiff(prevText, nextText) } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  let summary: string;
+  if (changes.length === 0) {
+    summary = "No files changed in scratch workspace.";
+  } else {
+    const added = changes.filter((c) => c.status === "added").length;
+    const modified = changes.filter((c) => c.status === "modified").length;
+    const deleted = changes.filter((c) => c.status === "deleted").length;
+    const parts = [
+      added ? `${added} added` : null,
+      modified ? `${modified} modified` : null,
+      deleted ? `${deleted} deleted` : null,
+    ].filter(Boolean);
+    summary = `${changes.length} change${changes.length === 1 ? "" : "s"} in scratch workspace (${parts.join(", ")})${truncated ? " [truncated]" : ""}.`;
+  }
+
+  return { available: true, cwdMode: "scratch", changes, truncated, summary };
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+const ANTIGRAVITY_ALLOWED_KEYS: Record<string, Set<string>> = {
+  PreToolUse: new Set(["decision", "reason", "permissionOverrides", "overwrite", "allowTool", "denyReason"]),
+  PostToolUse: new Set(["overwriteResult"]),
+  SessionStart: new Set(["injectSteps"]),
+  PreInvocation: new Set(["injectSteps", "terminationBehavior"]),
+  PostInvocation: new Set(["injectSteps", "terminationBehavior"]),
+  Stop: new Set(["decision", "reason"]),
+};
+
+export function parseHookVerdict(params: {
+  dialect: HookDialect;
+  event: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  failClosed?: boolean;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  startError?: string | null;
+  stdoutTruncated?: boolean;
+  httpStatus?: number | null;
+}): HookVerdict {
+  const { dialect, event, exitCode, stdout, stderr } = params;
+  const failPolicy: "fail-open" | "fail-closed" = params.failClosed ? "fail-closed" : "fail-open";
+  const base = { dialect, event, failPolicy };
+  const stderrTrim = stderr.trim();
+
+  if (params.cancelled) {
+    return { ...base, kind: "cancelled", blocksAction: false, reason: "Hook test was stopped by user." };
+  }
+  if (params.timedOut) {
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: `Hook timed out (${failPolicy}).`,
+    };
+  }
+  if (params.startError) {
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: `Hook failed to start: ${params.startError} (${failPolicy}).`,
+    };
+  }
+  if (params.httpStatus !== undefined && params.httpStatus !== null && (params.httpStatus < 200 || params.httpStatus >= 300)) {
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: `HTTP hook returned status ${params.httpStatus} (${failPolicy}).`,
+    };
+  }
+
+  // Exit code semantics differ by harness dialect:
+  // - Antigravity treats every non-zero exit code as an execution error (fail-open / fail-closed).
+  // - Claude Code, Grok Build, Codex, Cursor, and Copilot treat exit code 2 as a blocking deny.
+  if (exitCode !== 0 && exitCode !== null) {
+    if (exitCode === 2 && dialect !== "antigravity") {
+      return {
+        ...base,
+        kind: "deny",
+        blocksAction: true,
+        reason: stderrTrim || stdout.trim() || "Blocked by exit code 2.",
+      };
+    }
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: stderrTrim || `Hook exited with code ${exitCode} (${failPolicy}).`,
+    };
+  }
+  if (exitCode === null) {
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: stderrTrim || `Hook terminated by signal (${failPolicy}).`,
+    };
+  }
+
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return {
+      ...base,
+      kind: "allow",
+      blocksAction: false,
+      parsedJson: null,
+      reason: "Exited 0 with empty stdout (allow).",
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    const parseError = error instanceof Error ? error.message : String(error);
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: failPolicy === "fail-closed",
+      parsedJson: null,
+      parseError,
+      reason: params.stdoutTruncated
+        ? `Invalid JSON on stdout after 256 KiB output truncation (${parseError}).`
+        : `Invalid JSON on stdout (${parseError}).`,
+    };
+  }
+  if (!isRecord(parsed)) {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: failPolicy === "fail-closed",
+      parsedJson: null,
+      parseError: "Hook stdout JSON must be an object",
+      reason: "Hook stdout JSON must be a JSON object.",
+    };
+  }
+
+  if (dialect === "antigravity") {
+    return parseAntigravityJson(parsed, base);
+  }
+  if (dialect === "cursor") {
+    return parseCursorJson(parsed, base);
+  }
+  if (dialect === "copilot") {
+    return parseCopilotJson(parsed, base);
+  }
+  return parseClaudeFamilyJson(parsed, base);
+}
+
+function parseAntigravityJson(
+  obj: Record<string, unknown>,
+  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
+): HookVerdict {
+  const allowedKeys = ANTIGRAVITY_ALLOWED_KEYS[base.event];
+  const unknownKeys = allowedKeys ? Object.keys(obj).filter((k) => !allowedKeys.has(k)) : [];
+
+  if (base.event === "PreToolUse") {
+    const rawDecision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : undefined;
+    const validDecision = rawDecision === "allow" || rawDecision === "deny" || rawDecision === "ask" || rawDecision === "force_ask";
+    if (rawDecision !== undefined && !validDecision) {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: `Unrecognized Antigravity decision "${obj.decision}"`,
+        reason: `Unrecognized Antigravity PreToolUse decision "${String(obj.decision)}".`,
+      };
+    }
+    // Antigravity ignores unknown keys on user/workspace PreToolUse only when an explicit valid decision is present.
+    if (unknownKeys.length > 0 && !validDecision) {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: `Unknown protojson keys: ${unknownKeys.join(", ")}`,
+        reason: `Antigravity strict protojson rejected unknown keys: ${unknownKeys.join(", ")}.`,
+      };
+    }
+    const reason = asNonEmptyString(obj.reason) ?? asNonEmptyString(obj.denyReason);
+    const permissionOverrides = Array.isArray(obj.permissionOverrides)
+      ? obj.permissionOverrides.filter((item): item is string => typeof item === "string")
+      : undefined;
+    const legacyDeny = obj.allowTool === false || (typeof obj.denyReason === "string" && obj.denyReason.length > 0 && obj.allowTool !== true);
+    if (rawDecision === "deny" || (!rawDecision && legacyDeny)) {
+      return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Antigravity hook.", parsedJson: obj };
+    }
+    if (rawDecision === "ask" || rawDecision === "force_ask") {
+      return {
+        ...base,
+        kind: "ask",
+        blocksAction: false,
+        reason: reason ?? `Requested confirmation (${rawDecision}).`,
+        ...(permissionOverrides ? { permissionOverrides } : {}),
+        parsedJson: obj,
+      };
+    }
+    if (isRecord(obj.overwrite) && Object.keys(obj.overwrite).length > 0) {
+      return {
+        ...base,
+        kind: "rewrite",
+        blocksAction: false,
+        updatedInput: obj.overwrite,
+        reason: reason ?? "Hook overwrote tool arguments.",
+        ...(permissionOverrides ? { permissionOverrides } : {}),
+        parsedJson: obj,
+      };
+    }
+    if (base.failPolicy === "fail-closed" && Object.keys(obj).length > 0 && !rawDecision && obj.allowTool !== true) {
+      return {
+        ...base,
+        kind: "fail-closed",
+        blocksAction: true,
+        reason: "Fail-closed Antigravity PreToolUse hook returned non-empty JSON without an explicit decision.",
+        parsedJson: obj,
+      };
+    }
+    return {
+      ...base,
+      kind: "allow",
+      blocksAction: false,
+      reason: reason ?? "Allowed by Antigravity hook.",
+      ...(permissionOverrides ? { permissionOverrides } : {}),
+      parsedJson: obj,
+    };
+  }
+
+  if (unknownKeys.length > 0) {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unknown protojson keys: ${unknownKeys.join(", ")}`,
+      reason: `Antigravity ${base.event} strict protojson rejected unknown keys: ${unknownKeys.join(", ")}.`,
+    };
+  }
+
+  if (base.event === "PostToolUse") {
+    if (typeof obj.overwriteResult === "string") {
+      return {
+        ...base,
+        kind: "rewrite",
+        blocksAction: false,
+        overwriteResult: obj.overwriteResult,
+        reason: "Hook overwrote tool result.",
+        parsedJson: obj,
+      };
+    }
+    return { ...base, kind: "allow", blocksAction: false, reason: "PostToolUse completed with no overwrite.", parsedJson: obj };
+  }
+
+  if (base.event === "Stop") {
+    const decision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : "";
+    const reason = asNonEmptyString(obj.reason);
+    if (decision === "continue") {
+      return {
+        ...base,
+        kind: "deny",
+        blocksAction: true,
+        reason: reason ?? "Stop blocked (decision: continue).",
+        parsedJson: obj,
+      };
+    }
+    return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed stop.", parsedJson: obj };
+  }
+
+  const term = typeof obj.terminationBehavior === "string" ? obj.terminationBehavior.toLowerCase() : "";
+  const injectSteps = Array.isArray(obj.injectSteps) ? obj.injectSteps : [];
+  if (term && term !== "terminate" && term !== "force_continue") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unrecognized terminationBehavior "${obj.terminationBehavior}"`,
+      reason: `Unrecognized Antigravity terminationBehavior "${String(obj.terminationBehavior)}".`,
+    };
+  }
+  if (term === "terminate") {
+    return {
+      ...base,
+      kind: "deny",
+      blocksAction: true,
+      ...(injectSteps.length > 0 ? { injectedContext: injectSteps } : {}),
+      reason: "Antigravity hook requested termination (terminationBehavior: terminate).",
+      parsedJson: obj,
+    };
+  }
+  if (injectSteps.length > 0) {
+    return {
+      ...base,
+      kind: "inject",
+      blocksAction: false,
+      injectedContext: injectSteps,
+      reason: term === "force_continue"
+        ? `Injected ${injectSteps.length} step(s) and forced continuation.`
+        : `Injected ${injectSteps.length} step(s).`,
+      parsedJson: obj,
+    };
+  }
+  return {
+    ...base,
+    kind: "allow",
+    blocksAction: false,
+    reason: term === "force_continue" ? "Forced continuation (force_continue)." : "Allowed by Antigravity hook.",
+    parsedJson: obj,
+  };
+}
+
+function parseCursorJson(
+  obj: Record<string, unknown>,
+  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
+): HookVerdict {
+  const userMessage = asNonEmptyString(obj.user_message) ?? asNonEmptyString(obj.userMessage);
+  const agentMessage = asNonEmptyString(obj.agent_message) ?? asNonEmptyString(obj.agentMessage);
+  const reason = userMessage ?? agentMessage ?? asNonEmptyString(obj.reason);
+  const messages = {
+    ...(userMessage ? { userMessage } : {}),
+    ...(agentMessage ? { agentMessage } : {}),
+  };
+
+  if (obj.continue === false) {
+    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", ...messages, parsedJson: obj };
+  }
+
+  const rawPerm = typeof obj.permission === "string"
+    ? obj.permission.toLowerCase()
+    : typeof obj.decision === "string"
+      ? obj.decision.toLowerCase()
+      : undefined;
+
+  if (rawPerm !== undefined && !["allow", "deny", "block", "ask"].includes(rawPerm)) {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unrecognized Cursor permission "${rawPerm}"`,
+      reason: `Unrecognized Cursor hook permission "${rawPerm}".`,
+    };
+  }
+  if (rawPerm === "deny" || rawPerm === "block") {
+    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Cursor hook.", ...messages, parsedJson: obj };
+  }
+  if (rawPerm === "ask") {
+    return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested user confirmation.", ...messages, parsedJson: obj };
+  }
+
+  const updatedInput = obj.updated_input !== undefined ? obj.updated_input : obj.updatedInput;
+  if (updatedInput !== undefined) {
+    return {
+      ...base,
+      kind: "rewrite",
+      blocksAction: false,
+      updatedInput,
+      reason: reason ?? "Cursor hook rewrote tool input.",
+      ...messages,
+      parsedJson: obj,
+    };
+  }
+
+  const injected = asNonEmptyString(obj.followup_message)
+    ?? asNonEmptyString(obj.additional_context)
+    ?? asNonEmptyString(obj.additionalContext);
+  if (injected) {
+    return {
+      ...base,
+      kind: "inject",
+      blocksAction: false,
+      injectedContext: injected,
+      reason: reason ?? "Cursor hook injected context.",
+      ...messages,
+      parsedJson: obj,
+    };
+  }
+
+  return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed by Cursor hook.", ...messages, parsedJson: obj };
+}
+
+function parseCopilotJson(
+  obj: Record<string, unknown>,
+  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
+): HookVerdict {
+  const reason = asNonEmptyString(obj.permissionDecisionReason) ?? asNonEmptyString(obj.reason);
+  if (obj.continue === false) {
+    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", parsedJson: obj };
+  }
+  const rawDecision = typeof obj.permissionDecision === "string"
+    ? obj.permissionDecision.toLowerCase()
+    : typeof obj.decision === "string"
+      ? obj.decision.toLowerCase()
+      : undefined;
+
+  if (rawDecision !== undefined && !["allow", "deny", "block", "ask"].includes(rawDecision)) {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unrecognized Copilot permissionDecision "${rawDecision}"`,
+      reason: `Unrecognized Copilot permissionDecision "${rawDecision}".`,
+    };
+  }
+  if (rawDecision === "deny" || rawDecision === "block") {
+    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Copilot hook.", parsedJson: obj };
+  }
+  if (rawDecision === "ask") {
+    return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Copilot hook requested user confirmation.", parsedJson: obj };
+  }
+  const updatedInput = obj.modifiedArgs !== undefined ? obj.modifiedArgs : obj.updatedInput;
+  if (updatedInput !== undefined) {
+    return { ...base, kind: "rewrite", blocksAction: false, updatedInput, reason: reason ?? "Copilot hook modified tool arguments.", parsedJson: obj };
+  }
+  const injected = asNonEmptyString(obj.additionalContext) ?? asNonEmptyString(obj.systemMessage);
+  if (injected) {
+    return { ...base, kind: "inject", blocksAction: false, injectedContext: injected, reason: reason ?? "Copilot hook injected context.", parsedJson: obj };
+  }
+  return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed by Copilot hook.", parsedJson: obj };
+}
+
+function parseClaudeFamilyJson(
+  obj: Record<string, unknown>,
+  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
+): HookVerdict {
+  const hso = isRecord(obj.hookSpecificOutput) ? obj.hookSpecificOutput : null;
+  const reason = asNonEmptyString(hso?.permissionDecisionReason)
+    ?? asNonEmptyString(obj.permissionDecisionReason)
+    ?? asNonEmptyString(obj.stopReason)
+    ?? asNonEmptyString(obj.reason);
+
+  if (obj.continue === false) {
+    return {
+      ...base,
+      kind: "deny",
+      blocksAction: true,
+      continue: false,
+      ...(asNonEmptyString(obj.stopReason) ? { stopReason: asNonEmptyString(obj.stopReason) } : {}),
+      reason: reason ?? "Blocked (continue: false).",
+      parsedJson: obj,
+    };
+  }
+
+  const rawPerm = typeof hso?.permissionDecision === "string"
+    ? hso.permissionDecision.toLowerCase()
+    : typeof obj.permissionDecision === "string"
+      ? obj.permissionDecision.toLowerCase()
+      : typeof hso?.decision === "string"
+        ? hso.decision.toLowerCase()
+        : typeof obj.decision === "string"
+          ? obj.decision.toLowerCase()
+          : undefined;
+
+  if (rawPerm !== undefined && !["allow", "approve", "deny", "block", "ask", "force_ask", "defer"].includes(rawPerm)) {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unrecognized decision "${rawPerm}"`,
+      reason: `Unrecognized hook decision "${rawPerm}".`,
+    };
+  }
+
+  if (rawPerm === "deny" || rawPerm === "block") {
+    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by hook.", parsedJson: obj };
+  }
+  if (rawPerm === "ask" || rawPerm === "force_ask" || rawPerm === "defer") {
+    return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested confirmation.", parsedJson: obj };
+  }
+
+  const updatedInput = hso?.updatedInput !== undefined
+    ? hso.updatedInput
+    : obj.updatedInput !== undefined
+      ? obj.updatedInput
+      : obj.updated_input;
+  if (updatedInput !== undefined) {
+    return {
+      ...base,
+      kind: "rewrite",
+      blocksAction: false,
+      updatedInput,
+      reason: reason ?? "Hook rewrote tool input.",
+      parsedJson: obj,
+    };
+  }
+
+  const injected = asNonEmptyString(hso?.additionalContext)
+    ?? asNonEmptyString(obj.additionalContext)
+    ?? asNonEmptyString(obj.systemMessage);
+  if (injected) {
+    return {
+      ...base,
+      kind: "inject",
+      blocksAction: false,
+      injectedContext: injected,
+      reason: reason ?? "Hook injected additional context.",
+      parsedJson: obj,
+    };
+  }
+
+  return {
+    ...base,
+    kind: "allow",
+    blocksAction: false,
+    reason: reason ?? "Allowed by hook.",
+    parsedJson: obj,
+  };
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (bare === "localhost" || bare === "::1") return true;
+  if (net.isIPv4(bare) && bare.startsWith("127.")) return true;
+  return false;
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (bare === "metadata.google.internal") return true;
+  if (net.isIPv4(bare) && bare.startsWith("169.254.")) return true;
+  if (net.isIPv6(bare) && /^fe[89ab][0-9a-f]:/i.test(bare)) return true;
+  return false;
+}
+
+export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEnv): string {
+  if (argv.length === 0) return "";
+  const [command, ...rest] = argv;
+  const isFile = (file: string) => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  let resolved: string | null = null;
+  if (path.isAbsolute(command) || /[\\/]/.test(command)) {
+    resolved = isFile(command) ? path.resolve(command) : command;
+  } else {
+    const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+    const hasExt = /\.(?:com|exe|cmd|bat)$/i.test(command);
+    const names = hasExt ? [command] : [`${command}.com`, `${command}.exe`, `${command}.cmd`, `${command}.bat`];
+    for (const dir of (pathKey ? env[pathKey] ?? "" : "").split(";").filter(Boolean)) {
+      for (const name of names) {
+        const candidate = path.join(dir, name);
+        if (isFile(candidate)) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (resolved) break;
+    }
+  }
+  const target = resolved ?? command;
+  if (/\.(?:cmd|bat)$/i.test(target)) {
+    const cmd = path.join(env.SystemRoot ?? process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+    return [cmd, "/d", "/c", target, ...rest].map(quoteWindowsArgument).join(" ");
+  }
+  return [target, ...rest].map(quoteWindowsArgument).join(" ");
+}
+
+interface RawProcessResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs: number;
+  timedOut: boolean;
+  cancelled: boolean;
+  outputLimitExceeded: boolean;
+  startError: string | null;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  stdoutTotalBytes: number;
+  stderrTotalBytes: number;
+}
+
+function executeInProcessGroup(params: {
+  argv: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdin: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  stopGraceMs?: number;
+  stopConfirmMs?: number;
+}): Promise<RawProcessResult> {
+  const { argv, cwd, env, stdin, timeoutMs, signal } = params;
+  const graceMs = params.stopGraceMs ?? STOP_GRACE_MS;
+  const confirmMs = params.stopConfirmMs ?? STOP_CONFIRM_MS;
+
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      timedOut: false,
+      cancelled: true,
+      outputLimitExceeded: false,
+      startError: null,
+      stdout: "",
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutTotalBytes: 0,
+      stderrTotalBytes: 0,
+    });
+  }
+
+  return new Promise<RawProcessResult>((resolve, reject) => {
+    let startedAt = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    let cancelled = false;
+    let outputLimitExceeded = false;
+    let ending = false;
+    let closed = false;
+    let groupGone = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let startError: string | null = null;
+
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    const giveUp = () => settle(() => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      reject(new StopNotConfirmed("Packdeck could not confirm that the hook test script and the programs it started have stopped"));
+    });
+
+    const sendGroup = (sig: NodeJS.Signals | 0): boolean => {
+      if (!child.pid || child.pid <= 1) return false;
+      try {
+        process.kill(-child.pid, sig);
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ESRCH") return false;
+        if (code === "EPERM") return true;
+        throw error;
+      }
+    };
+
+    const finish = () => {
+      if (!closed || !groupGone) return;
+      settle(() => {
+        const out = stdoutCol.end();
+        const err = stderrCol.end();
+        resolve({
+          exitCode,
+          signal: exitSignal,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          timedOut,
+          cancelled,
+          outputLimitExceeded: outputLimitExceeded || out.flooded || err.flooded,
+          startError,
+          stdout: out.text,
+          stderr: err.text,
+          stdoutTruncated: out.truncated,
+          stderrTruncated: err.truncated,
+          stdoutTotalBytes: out.totalBytes,
+          stderrTotalBytes: err.totalBytes,
+        });
+      });
+    };
+
+    const endGroup = () => {
+      if (ending) return;
+      ending = true;
+      clearTimeout(timer);
+      if (!child.pid || child.pid <= 1) {
+        groupGone = true;
+        finish();
+        return;
+      }
+      const stopStart = Date.now();
+      let killed = false;
+      const poll = () => {
+        if (settled) return;
+        try {
+          if (!killed && Date.now() - stopStart >= graceMs) {
+            killed = true;
+            sendGroup("SIGKILL");
+          }
+          if (!sendGroup(0)) {
+            groupGone = true;
+            if (!closed) {
+              setTimeout(() => {
+                if (!closed && !settled) giveUp();
+              }, confirmMs).unref();
+            }
+            finish();
+            return;
+          }
+        } catch {
+          giveUp();
+          return;
+        }
+        if (Date.now() - stopStart >= graceMs + confirmMs) {
+          giveUp();
+          return;
+        }
+        setTimeout(poll, 25);
+      };
+      try {
+        sendGroup("SIGTERM");
+      } catch {
+        giveUp();
+        return;
+      }
+      poll();
+    };
+
+    const onAbort = () => {
+      cancelled = true;
+      endGroup();
+    };
+
+    const onFlood = () => {
+      outputLimitExceeded = true;
+      endGroup();
+    };
+
+    const stdoutCol = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, onFlood);
+    const stderrCol = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, onFlood);
+    child.stdout.on("data", (chunk: Buffer) => stdoutCol.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderrCol.push(chunk));
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    // Count the timeout from the process's actual start per VISION.md.
+    child.on("spawn", () => {
+      startedAt = Date.now();
+      timer = setTimeout(() => {
+        timedOut = true;
+        endGroup();
+      }, timeoutMs);
+      if (signal?.aborted) onAbort();
+    });
+
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      startError = error.code ? `${error.code}: ${error.message}` : error.message;
+      if (!child.pid) {
+        groupGone = true;
+        closed = true;
+        finish();
+      } else {
+        endGroup();
+      }
+    });
+
+    child.on("exit", (code, sig) => {
+      exitCode = code;
+      exitSignal = sig;
+      endGroup();
+    });
+
+    child.on("close", (code, sig) => {
+      if (exitCode === null) exitCode = code;
+      if (exitSignal === null) exitSignal = sig;
+      closed = true;
+      endGroup();
+      finish();
+    });
+
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdin, "utf8");
+  });
+}
+
+function executeInWindowsJob(params: {
+  argv: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdin: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<RawProcessResult> {
+  const { argv, cwd, env, stdin, timeoutMs, signal } = params;
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      timedOut: false,
+      cancelled: true,
+      outputLimitExceeded: false,
+      startError: null,
+      stdout: "",
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      stdoutTotalBytes: 0,
+      stderrTotalBytes: 0,
+    });
+  }
+
+  const cleanEnv = launcherEnv(env);
+  const line = buildWindowsJobCommandLine(argv, cleanEnv);
+  const record = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-job-"));
+  const resultFile = path.join(record, "result");
+  const cancelFile = path.join(record, "cancel");
+  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+  return new Promise<RawProcessResult>((resolve, reject) => {
+    const startedAt = Date.now();
+    let cancelled = false;
+    let outputLimitExceeded = false;
+    let stopping = false;
+    let settled = false;
+    let backstop: NodeJS.Timeout | undefined;
+    let startError: string | null = null;
+
+    const launcher = spawn(
+      shell,
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")],
+      {
+        cwd,
+        env: {
+          ...cleanEnv,
+          PACKDECK_JOB_LINE: line,
+          PACKDECK_JOB_LIMIT: String(timeoutMs),
+          PACKDECK_JOB_NAME: `Local\\packdeck-hook-test-${randomUUID()}`,
+          PACKDECK_JOB_RESULT: resultFile,
+          PACKDECK_JOB_CANCEL: cancelFile,
+          PACKDECK_JOB_END_WITH_COMMAND: "1",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      try {
+        fs.writeFileSync(cancelFile, "");
+      } catch {
+        launcher.kill();
+      }
+      backstop = setTimeout(() => launcher.kill(), 2 * STOP_CONFIRM_MS);
+    };
+
+    const onAbort = () => {
+      cancelled = true;
+      stop();
+    };
+    const onFlood = () => {
+      outputLimitExceeded = true;
+      stop();
+    };
+
+    const stdoutCol = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, onFlood);
+    const stderrCol = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, onFlood);
+    launcher.stdout.on("data", (chunk: Buffer) => stdoutCol.push(chunk));
+    launcher.stderr.on("data", (chunk: Buffer) => stderrCol.push(chunk));
+
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(backstop);
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    launcher.on("error", (error: NodeJS.ErrnoException) => {
+      startError = error.code ? `${error.code}: ${error.message}` : error.message;
+      if (!launcher.pid) {
+        settle(() => {
+          const out = stdoutCol.end();
+          const err = stderrCol.end();
+          resolve({
+            exitCode: null,
+            signal: null,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            timedOut: false,
+            cancelled,
+            outputLimitExceeded,
+            startError,
+            stdout: out.text,
+            stderr: err.text,
+            stdoutTruncated: out.truncated,
+            stderrTruncated: err.truncated,
+            stdoutTotalBytes: out.totalBytes,
+            stderrTotalBytes: err.totalBytes,
+          });
+        });
+      }
+    });
+
+    launcher.on("close", (code) => settle(() => {
+      const out = stdoutCol.end();
+      const err = stderrCol.end();
+      let outcome = "";
+      try {
+        outcome = fs.readFileSync(resultFile, "utf8").trim();
+      } catch {
+        outcome = "";
+      }
+      if (outcome === "not-started") {
+        resolve({
+          exitCode: null,
+          signal: null,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          timedOut: false,
+          cancelled,
+          outputLimitExceeded,
+          startError: cancelled ? null : (err.text.trim() || "Hook command could not start"),
+          stdout: out.text,
+          stderr: err.text,
+          stdoutTruncated: out.truncated,
+          stderrTruncated: err.truncated,
+          stdoutTotalBytes: out.totalBytes,
+          stderrTotalBytes: err.totalBytes,
+        });
+        return;
+      }
+      if (outcome !== "exited" && outcome !== "stopped") {
+        reject(new StopNotConfirmed("Packdeck could not confirm that the hook test job object stopped"));
+        return;
+      }
+      const timedOut = outcome === "stopped" && !cancelled && !outputLimitExceeded;
+      resolve({
+        exitCode: outcome === "exited" ? code : null,
+        signal: null,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        timedOut,
+        cancelled,
+        outputLimitExceeded: outputLimitExceeded || out.flooded || err.flooded,
+        startError: null,
+        stdout: out.text,
+        stderr: err.text,
+        stdoutTruncated: out.truncated,
+        stderrTruncated: err.truncated,
+        stdoutTotalBytes: out.totalBytes,
+        stderrTotalBytes: err.totalBytes,
+      });
+    }));
+
+    launcher.stdin.on("error", () => undefined);
+    launcher.stdin.end(stdin, "utf8");
+  }).finally(() => {
+    try {
+      fs.rmSync(record, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Leave for OS temp cleanup.
+    }
+  });
+}
+
+function executeHttpHookLive(params: {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{
+  status: number | null;
+  body: string;
+  bodyTruncated: boolean;
+  bodyTotalBytes: number;
+  outputLimitExceeded: boolean;
+  stderr: string;
+  durationMs: number;
+  timedOut: boolean;
+  cancelled: boolean;
+  startError: string | null;
+}> {
+  const { url, headers, body, timeoutMs, signal } = params;
+  if (signal?.aborted) {
+    return Promise.resolve({
+      status: null,
+      body: "",
+      bodyTruncated: false,
+      bodyTotalBytes: 0,
+      outputLimitExceeded: false,
+      stderr: "",
+      durationMs: 0,
+      timedOut: false,
+      cancelled: true,
+      startError: null,
+    });
+  }
+  const parsed = new URL(url);
+  const startedAt = Date.now();
+  const payloadBytes = Buffer.from(body, "utf8");
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let cancelled = false;
+    let outputLimitExceeded = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onAbort = () => {
+      cancelled = true;
+      controller.abort();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const done = (result: {
+      status: number | null;
+      body: string;
+      bodyTruncated: boolean;
+      bodyTotalBytes: number;
+      stderr: string;
+      startError: string | null;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({
+        ...result,
+        outputLimitExceeded,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        timedOut,
+        cancelled,
+      });
+    };
+
+    const transport = parsed.protocol === "https:" ? https : http;
+    const req = transport.request(
+      parsed,
+      {
+        method: "POST",
+        signal: controller.signal,
+        agent: false,
+        lookup: (hostname, opts, cb) => {
+          const all = typeof opts === "object" && opts !== null && Boolean((opts as { all?: boolean }).all);
+          dns.lookup(hostname, { all: true, verbatim: true }, (err, addresses) => {
+            if (err) {
+              if (all) (cb as unknown as (e: NodeJS.ErrnoException | null, addrs?: dns.LookupAddress[]) => void)(err);
+              else cb(err, "", 4);
+              return;
+            }
+            const list = Array.isArray(addresses) ? addresses : [];
+            if (list.some((item) => isBlockedMetadataHost(item.address))) {
+              const blocked = new Error("HTTP hook resolved to a blocked link-local metadata address") as NodeJS.ErrnoException;
+              if (all) (cb as unknown as (e: NodeJS.ErrnoException | null, addrs?: dns.LookupAddress[]) => void)(blocked);
+              else cb(blocked, "", 4);
+              return;
+            }
+            if (all) {
+              (cb as unknown as (e: NodeJS.ErrnoException | null, addrs: dns.LookupAddress[]) => void)(null, list);
+            } else {
+              const first = list[0];
+              if (!first) cb(new Error(`Could not resolve ${hostname}`) as NodeJS.ErrnoException, "", 4);
+              else cb(null, first.address, first.family);
+            }
+          });
+        },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": "packdeck-hook-test",
+          "Content-Length": String(payloadBytes.byteLength),
+          ...headers,
+        },
+      },
+      (res) => {
+        const col = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, () => {
+          outputLimitExceeded = true;
+          res.destroy();
+        });
+        res.on("data", (chunk: Buffer) => col.push(chunk));
+        res.on("end", () => {
+          const out = col.end();
+          const status = res.statusCode ?? null;
+          done({
+            status,
+            body: out.text,
+            bodyTruncated: out.truncated,
+            bodyTotalBytes: out.totalBytes,
+            stderr: status !== null && (status < 200 || status >= 300) ? `HTTP ${status} ${res.statusMessage ?? ""}`.trim() : "",
+            startError: null,
+          });
+        });
+        res.on("error", (error) => {
+          const out = col.end();
+          done({
+            status: res.statusCode ?? null,
+            body: out.text,
+            bodyTruncated: out.truncated,
+            bodyTotalBytes: out.totalBytes,
+            stderr: outputLimitExceeded ? "HTTP response exceeded hard output limit" : error.message,
+            startError: cancelled || timedOut || outputLimitExceeded ? null : error.message,
+          });
+        });
+        res.on("close", () => {
+          if (settled) return;
+          const out = col.end();
+          const status = res.statusCode ?? null;
+          done({
+            status,
+            body: out.text,
+            bodyTruncated: out.truncated,
+            bodyTotalBytes: out.totalBytes,
+            stderr: outputLimitExceeded
+              ? "HTTP response exceeded hard output limit"
+              : status !== null && (status < 200 || status >= 300)
+                ? `HTTP ${status} ${res.statusMessage ?? ""}`.trim()
+                : "",
+            startError: null,
+          });
+        });
+      },
+    );
+
+    req.on("error", (error) => {
+      done({
+        status: null,
+        body: "",
+        bodyTruncated: false,
+        bodyTotalBytes: 0,
+        stderr: cancelled ? "" : timedOut ? `Timed out after ${timeoutMs}ms` : error.message,
+        startError: cancelled || timedOut ? null : error.message,
+      });
+    });
+
+    req.end(payloadBytes);
+  });
+}
+
+function createScratchWorkspace(home: string): string {
+  const homeResolved = path.resolve(home);
+  if (fs.existsSync(homeResolved) && fs.lstatSync(homeResolved).isSymbolicLink()) {
+    throw new PackdeckError(`refusing to create hook scratch workspace under symlinked home: ${homeResolved}`);
+  }
+  fs.mkdirSync(homeResolved, { recursive: true });
+  const tmpParent = path.join(homeResolved, "tmp");
+  if (fs.existsSync(tmpParent)) {
+    const stat = fs.lstatSync(tmpParent);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new PackdeckError(`refusing to create hook scratch workspace: ${tmpParent} is not a plain folder`);
+    }
+  } else {
+    fs.mkdirSync(tmpParent, { recursive: true, mode: 0o700 });
+  }
+  const scratchDir = path.join(tmpParent, `hook-test-${randomUUID()}`);
+  fs.mkdirSync(scratchDir, { mode: 0o700 });
+  return scratchDir;
+}
+
+function cleanupScratchWorkspace(home: string, scratchDir: string): boolean {
+  const tmpParent = path.resolve(home, "tmp");
+  const full = path.resolve(scratchDir);
+  if (!full.startsWith(tmpParent + path.sep) || reachedThroughLink(full, tmpParent)) {
+    return false;
+  }
+  try {
+    fs.rmSync(full, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return !fs.existsSync(full);
+  } catch {
+    return false;
+  }
+}
+
+export async function runHookTest(
+  homes: Homes,
+  home: string,
+  id: string,
+  options: HookRunOptions = {},
+): Promise<HookTestResult> {
+  if (options.confirmed !== true && !options.previewHash) {
+    throw new PackdeckError("Hook tests never auto-run; preview first and confirm execution explicitly.");
+  }
+  if (options.previewHash !== undefined && !/^[0-9a-f]{64}$/.test(options.previewHash)) {
+    throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.");
+  }
+
+  const resolved = resolvePreviewInternal(homes, home, id, options);
+  const { preview, rawHttpHeaders } = resolved;
+
+  if (options.previewHash && options.previewHash !== preview.previewHash) {
+    throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.");
+  }
+  if (!preview.runnable) {
+    throw new PackdeckError(preview.refusedReason ?? `hook ${id} cannot be executed by the hook script test-runner`);
+  }
+
+  const failClosed = Boolean(preview.hook.failClosed || preview.hook.enforced);
+
+  if (preview.kind === "http") {
+    const allowHttp = options.allowHttp === true;
+    const httpPreview = preview.httpRequest!;
+    if (!allowHttp) {
+      return {
+        hookId: preview.hook.id,
+        hookName: preview.hook.name,
+        kind: "http",
+        dialect: preview.dialect,
+        event: preview.event,
+        previewHash: preview.previewHash,
+        command: preview.resolvedCommand,
+        argv: [],
+        useShell: false,
+        cwdMode: preview.cwdMode,
+        cwd: preview.cwd,
+        cwdWarning: preview.cwdWarning,
+        exitCode: null,
+        signal: null,
+        durationMs: 0,
+        timedOut: false,
+        cancelled: false,
+        outputLimitExceeded: false,
+        verdict: {
+          kind: "dry-run",
+          dialect: preview.dialect,
+          event: preview.event,
+          blocksAction: false,
+          reason: "HTTP hook kept in dry-run mode (pass --allow-http or allowHttp: true to send a live request).",
+          failPolicy: failClosed ? "fail-closed" : "fail-open",
+        },
+        stdout: "",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        stdoutTotalBytes: 0,
+        stderrTotalBytes: 0,
+        scratchDiff: {
+          available: false,
+          cwdMode: preview.cwdMode,
+          changes: [],
+          truncated: false,
+          summary: "HTTP dry-run did not execute a local command or touch any files.",
+        },
+        scratchCleanedUp: true,
+        httpDryRun: true,
+        httpRequest: httpPreview,
+        httpStatus: null,
+        warnings: [...preview.warnings],
+      };
+    }
+
+    const httpRes = await executeHttpHookLive({
+      url: httpPreview.url,
+      headers: rawHttpHeaders,
+      body: preview.stdinJson,
+      timeoutMs: preview.timeoutMs,
+      signal: options.signal,
+    });
+    const verdict = parseHookVerdict({
+      dialect: preview.dialect,
+      event: preview.event,
+      exitCode: httpRes.status !== null && httpRes.status >= 200 && httpRes.status < 300 ? 0 : 1,
+      stdout: httpRes.body,
+      stderr: httpRes.stderr,
+      failClosed,
+      timedOut: httpRes.timedOut,
+      cancelled: httpRes.cancelled,
+      startError: httpRes.startError,
+      stdoutTruncated: httpRes.bodyTruncated,
+      httpStatus: httpRes.status,
+    });
+    return {
+      hookId: preview.hook.id,
+      hookName: preview.hook.name,
+      kind: "http",
+      dialect: preview.dialect,
+      event: preview.event,
+      previewHash: preview.previewHash,
+      command: preview.resolvedCommand,
+      argv: [],
+      useShell: false,
+      cwdMode: preview.cwdMode,
+      cwd: preview.cwd,
+      cwdWarning: preview.cwdWarning,
+      exitCode: null,
+      signal: null,
+      durationMs: httpRes.durationMs,
+      timedOut: httpRes.timedOut,
+      cancelled: httpRes.cancelled,
+      outputLimitExceeded: httpRes.outputLimitExceeded,
+      verdict,
+      stdout: httpRes.body,
+      stderr: httpRes.stderr,
+      stdoutTruncated: httpRes.bodyTruncated,
+      stderrTruncated: false,
+      stdoutTotalBytes: httpRes.bodyTotalBytes,
+      stderrTotalBytes: Buffer.byteLength(httpRes.stderr, "utf8"),
+      scratchDiff: {
+        available: false,
+        cwdMode: preview.cwdMode,
+        changes: [],
+        truncated: false,
+        summary: "HTTP hook ran remotely without a local scratch workspace.",
+      },
+      scratchCleanedUp: true,
+      httpDryRun: false,
+      httpRequest: httpPreview,
+      httpStatus: httpRes.status,
+      warnings: [...preview.warnings],
+    };
+  }
+
+  let scratchDir: string | null = null;
+  let actualCwd = preview.cwd;
+  let beforeSnap: { entries: Map<string, SnapshotEntry>; truncated: boolean } | null = null;
+  let scratchCleanedUp = true;
+  const resultWarnings = [...preview.warnings];
+
+  if (preview.cwdMode === "scratch") {
+    scratchDir = createScratchWorkspace(home);
+    actualCwd = scratchDir;
+    beforeSnap = snapshotDirectory(scratchDir);
+  }
+
+  // If the caller used the default preset (did not supply custom stdinJson), populate the real scratch cwd
+  // in the stdin payload so scripts reading payload.cwd see the actual disposable directory.
+  const actualStdin = options.stdinJson !== undefined
+    ? options.stdinJson
+    : `${JSON.stringify(buildHookStdinPreset(preview.dialect, preview.event, actualCwd, preview.hook.matcher).payload, null, 2)}\n`;
+
+  const childEnv: NodeJS.ProcessEnv = { ...resolved.childEnv, PWD: actualCwd };
+
+  let rawResult: RawProcessResult;
+  let scratchDiff: HookScratchDiff;
+  try {
+    rawResult = process.platform === "win32"
+      ? await executeInWindowsJob({
+          argv: preview.argv,
+          cwd: actualCwd,
+          env: childEnv,
+          stdin: actualStdin,
+          timeoutMs: preview.timeoutMs,
+          signal: options.signal,
+        })
+      : await executeInProcessGroup({
+          argv: preview.argv,
+          cwd: actualCwd,
+          env: childEnv,
+          stdin: actualStdin,
+          timeoutMs: preview.timeoutMs,
+          signal: options.signal,
+          stopGraceMs: options.stopGraceMs,
+          stopConfirmMs: options.stopConfirmMs,
+        });
+
+    if (scratchDir && beforeSnap) {
+      const afterSnap = snapshotDirectory(scratchDir);
+      scratchDiff = diffDirectorySnapshots(beforeSnap.entries, afterSnap.entries, beforeSnap.truncated || afterSnap.truncated);
+    } else {
+      scratchDiff = {
+        available: false,
+        cwdMode: "custom",
+        changes: [],
+        truncated: false,
+        summary: "File diff is only captured for disposable scratch workspaces.",
+      };
+    }
+  } finally {
+    if (scratchDir) {
+      scratchCleanedUp = cleanupScratchWorkspace(home, scratchDir);
+      if (!scratchCleanedUp) {
+        resultWarnings.push(`Scratch workspace could not be removed cleanly: ${scratchDir}`);
+      }
+    }
+  }
+
+  const verdict = parseHookVerdict({
+    dialect: preview.dialect,
+    event: preview.event,
+    exitCode: rawResult.exitCode,
+    stdout: rawResult.stdout,
+    stderr: rawResult.stderr,
+    failClosed,
+    timedOut: rawResult.timedOut,
+    cancelled: rawResult.cancelled,
+    startError: rawResult.startError,
+    stdoutTruncated: rawResult.stdoutTruncated,
+  });
+
+  return {
+    hookId: preview.hook.id,
+    hookName: preview.hook.name,
+    kind: preview.kind,
+    dialect: preview.dialect,
+    event: preview.event,
+    previewHash: preview.previewHash,
+    command: preview.resolvedCommand,
+    argv: preview.argv,
+    useShell: preview.useShell,
+    cwdMode: preview.cwdMode,
+    cwd: actualCwd,
+    cwdWarning: preview.cwdWarning,
+    exitCode: rawResult.exitCode,
+    signal: rawResult.signal,
+    durationMs: rawResult.durationMs,
+    timedOut: rawResult.timedOut,
+    cancelled: rawResult.cancelled,
+    outputLimitExceeded: rawResult.outputLimitExceeded,
+    verdict,
+    stdout: rawResult.stdout,
+    stderr: rawResult.stderr,
+    stdoutTruncated: rawResult.stdoutTruncated,
+    stderrTruncated: rawResult.stderrTruncated,
+    stdoutTotalBytes: rawResult.stdoutTotalBytes,
+    stderrTotalBytes: rawResult.stderrTotalBytes,
+    scratchDiff,
+    scratchCleanedUp,
+    httpDryRun: false,
+    httpRequest: null,
+    httpStatus: null,
+    warnings: resultWarnings,
+  };
+}

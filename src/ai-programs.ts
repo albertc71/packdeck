@@ -4,7 +4,7 @@
 // Packdeck sign-in, are calls the engine process makes itself and end with it. The desktop main process and the engine
 // process both decide by this, so a route or request that starts a program must be counted here.
 export function startsProgram(name: string, input: unknown): boolean {
-  if (name === "packdeck.routes" || name === "packdeck.draft.import") return true;
+  if (name === "packdeck.routes" || name === "packdeck.draft.import" || name === "packdeck.hook.test") return true;
   const { agent, route } = (input ?? {}) as { agent?: unknown; route?: unknown };
   // A code route may choose Claude Code, which its Send's input does not name.
   return (name === "packdeck.send" && (agent === "claude" || route !== undefined))
