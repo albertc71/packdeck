@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -269,6 +269,8 @@ function usePanelState() {
   // control that replaced it (the same data-focus-key).
   const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
   const readerTrigger = React.useRef<typeof focus.current>(null)
+  const currentReader = React.useRef<State["reader"]>(state.reader)
+  currentReader.current = state.reader
   const writeEpoch = React.useRef(0)
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
@@ -287,6 +289,41 @@ function usePanelState() {
       done.reload = result.reload
       done.data = await request("packdeck.snapshot")
       done.drafts = await request("packdeck.draft.list")
+      // Keep an open hook or agent inspector's source/frontmatter view aligned with in-drawer writes or Refresh.
+      const open = currentReader.current
+      if (open?.kind === "hook") {
+        const stillThere = (done.data?.hooks ?? []).some((h) => h.id === open.hookId)
+        if (stillThere) {
+          const hookRead = await request("packdeck.hooks.read", { id: open.hookId }).catch(() => null) as HookSourceRead | null
+          if (currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId) {
+            done.hookRead = hookRead
+            if (hookRead) {
+              done.text = hookRead.content
+              done.file = hookRead.hook.relativePath || hookRead.hook.sourceFile
+              done.readerError = ""
+            }
+          }
+        } else if (currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId) {
+          done.hookRead = null
+          done.text = ""
+        }
+      } else if (open?.kind === "agent") {
+        const stillThere = (done.data?.subagents ?? []).some((a) => a.id === open.agentId)
+        if (stillThere) {
+          const agentRead = await request("packdeck.agents.read", { id: open.agentId }).catch(() => null) as AgentSourceRead | null
+          if (currentReader.current?.kind === "agent" && currentReader.current.agentId === open.agentId) {
+            done.agentRead = agentRead
+            if (agentRead) {
+              done.text = agentRead.content
+              done.file = agentRead.agent.relativePath || agentRead.agent.sourceFile
+              done.readerError = ""
+            }
+          }
+        } else if (currentReader.current?.kind === "agent" && currentReader.current.agentId === open.agentId) {
+          done.agentRead = null
+          done.text = ""
+        }
+      }
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
     } finally {
@@ -296,13 +333,22 @@ function usePanelState() {
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => {
-        const selected = ({ id }: { id: string }) => id === s.installedHarness
-        const removed = s.data?.agents?.some(selected) && !done.data?.agents?.some(selected)
-        const resetHarness = done.data && (removed || done.data.pluginsOff?.includes(`agent:${s.installedHarness}`))
+        const shouldResetHarness = (chosen: string) => {
+          if (chosen === "all" || !done.data) return false
+          const removed = s.data?.agents?.some(({ id }) => id === chosen) && !done.data.agents?.some(({ id }) => id === chosen)
+          return Boolean(removed || done.data.pluginsOff?.includes(`agent:${chosen}`))
+        }
         // Merge against the current list so a dismissal during the request still takes effect.
         const pending = new Map(s.reload.map((step) => [step.agent, step]))
         for (const step of done.reload ?? []) pending.set(step.agent, step)
-        return { ...done, reload: [...pending.values()], ...(resetHarness ? { installedHarness: "all" } : {}), notice: joinNotices(done.notice, s.notice) }
+        return {
+          ...done,
+          reload: [...pending.values()],
+          ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
+          ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
+          ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
+          notice: joinNotices(done.notice, s.notice),
+        }
       })
     }
   }, [set, state.data])
@@ -469,19 +515,35 @@ function usePanelState() {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew)
   }, [packs, installed, enabled, tags, labels, crew])
-  const skillDuplicates = React.useMemo(() => buildSkillDuplicateMap(dedupe, getCatalog()), [dedupe, getCatalog])
+  const getSkillDuplicates = React.useMemo(() => {
+    let map: Map<string, DuplicateStatus> | undefined
+    return () => {
+      if (map) return map
+      const hasSkillOverlaps = Boolean(
+        dedupe && (
+          dedupe.activeDuplicates.some((o) => o.kind === "skill") ||
+          dedupe.shadowed.some((o) => o.kind === "skill") ||
+          dedupe.symlinkAliases.some((o) => o.kind === "skill")
+        ),
+      )
+      return (map = hasSkillOverlaps ? buildSkillDuplicateMap(dedupe, getCatalog(), profiles) : new Map<string, DuplicateStatus>())
+    }
+  }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
 
   const actions = {
-    go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => set({
-      view,
-      ...(mode ? { skillsMode: mode } : {}),
-      ...(hubTab ? { hubTab, selectedKeys: [] } : {}),
-      reader: null,
-      confirmPack: "",
-      confirmRestore: false,
-      focusConnections: false,
-    }),
+    go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
+      const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
+      set((s) => ({
+        view,
+        ...(mode ? { skillsMode: mode } : {}),
+        ...(nextHubTab ? { hubTab: nextHubTab, ...(nextHubTab !== s.hubTab ? { selectedKeys: [] } : {}) } : {}),
+        reader: null,
+        confirmPack: "",
+        confirmRestore: false,
+        focusConnections: false,
+      }))
+    },
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
     toggleProfile: (name: string, nextEnabled: boolean) => void run(
       () => request("packdeck.profile.switch", { name, enabled: nextEnabled }),
@@ -953,7 +1015,7 @@ function usePanelState() {
       document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')?.focus()
     },
     startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),
-    scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", reader: null }); return result }, "Scanning agent skill folders"),
+    scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", hubTab: "skills", selectedKeys: [], reader: null }); return result }, "Scanning agent skill folders"),
     refresh: () => void run(async () => { forgetDescriptions(); return await request("packdeck.scan") }, "Refreshing and scanning agent skill folders"),
     restore: () => void run(() => request("packdeck.restore"), "Restoring settings"),
   }
@@ -964,7 +1026,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, packs, installed, hooks, subagents, dedupe, skillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, packs, installed, hooks, subagents, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

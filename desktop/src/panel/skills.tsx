@@ -256,8 +256,9 @@ export function Skills() {
 }
 
 const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, set, getCatalog, skillDuplicates, wantMany, generation, actions, latestActions, labels } = usePanel()
+  const { state, set, getCatalog, getSkillDuplicates, wantMany, generation, actions, latestActions, labels } = usePanel()
   const catalog = getCatalog()
+  const skillDuplicates = getSkillDuplicates()
   const { filtered, active, clear, filters } = useSkillFilters(catalog, search, setSearch)
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
   return (
@@ -309,7 +310,7 @@ type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" 
 const SkillResults = React.memo(function SkillResults({
   catalog, items, filters, selected, grid, readerKey, skillDuplicates, set, latestActions, labels, wantMany, generation, children,
 }: ResultsProps) {
-  const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
+  const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey, skillDuplicates)
   React.useLayoutEffect(() => {
     const mounted = rows.flatMap((row) => items.slice(row * columns, (row + 1) * columns))
     wantMany(mounted.map((item) => ({ pack: item.packId, skill: item.name, relativePath: item.relativePath, studioKey: item.skill.studioKey })))
@@ -513,7 +514,9 @@ function BatchToolbar({
           if (busy) return
           const tags = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tags.length) return
-          actions.batchTags([...selected], { add: tags })
+          const keys = selectedItems.map((item) => item.key)
+          if (!keys.length) return
+          actions.batchTags(keys, { add: tags })
           setBatchTag("")
         }}
       >

@@ -25,6 +25,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import {
   canAddHookToProfile,
   entityStateLabel,
+  firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
   hookStatusLabel,
@@ -287,7 +288,8 @@ function HooksBatchToolbar({
   const busy = state.busy
   const activeHarness = state.hookHarness !== "all" ? (state.hookHarness as HarnessId) : undefined
   const selectedItems = hooks.filter((h) => selected.has(h.id))
-  const hidden = selected.size - filtered.filter((h) => selected.has(h.id)).length
+  if (selectedItems.length === 0) return null
+  const hidden = selectedItems.length - filtered.filter((h) => selected.has(h.id)).length
   const enableSel = selectBatchHookTargets(selectedItems, true, activeHarness)
   const disableSel = selectBatchHookTargets(selectedItems, false, activeHarness)
   const profileTargets = selectedItems
@@ -298,7 +300,7 @@ function HooksBatchToolbar({
   return (
     <div aria-label="Batch actions" className="batch-toolbar flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-brand-soft px-[18px] py-2">
       <span role="status" className="text-xs font-semibold text-brand-foreground">
-        {`${selected.size} selected`}{hidden ? ` (including ${hidden} hidden)` : ""}
+        {`${selectedItems.length} selected`}{hidden ? ` (including ${hidden} hidden)` : ""}
       </span>
       <Button type="button" variant="outline" size="xs" disabled={!filtered.length} onClick={() => set({ selectedKeys: filtered.map((h) => h.id) })}>
         Select shown
@@ -346,7 +348,9 @@ function HooksBatchToolbar({
           if (busy) return
           const tagList = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tagList.length) return
-          actions.batchTags([...selected].map(hookTagKey), { add: tagList })
+          const keys = selectedItems.map((h) => hookTagKey(h.id))
+          if (!keys.length) return
+          actions.batchTags(keys, { add: tagList })
           setBatchTag("")
         }}
       >
@@ -488,7 +492,7 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
             actions.denyHookPart(hook.id, hook.name)
             return
           }
-          actions.toggleHook(hook.id, !isOn)
+          actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))
         }}
       />
     </div>

@@ -41,11 +41,13 @@ import {
   canRunHookTest,
   DIALECT_LABELS,
   entityStateLabel,
+  firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
   hookStatusLabel,
   hookTagKey,
   hookTestInputKey,
+  isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
 import {
@@ -88,8 +90,16 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const { state, set, hooks, tags, profiles, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+  const mounted = React.useRef(true)
+  const latestCopy = React.useRef(0)
+  const copyTimer = React.useRef<number | null>(null)
+  React.useEffect(() => () => {
+    mounted.current = false
+    latestCopy.current++
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+  }, [])
 
-  const hook = hooks.find((item) => item.id === hookId) ?? state.hookRead?.hook ?? null
+  const hook = state.data ? (hooks.find((item) => item.id === hookId) ?? null) : (state.hookRead?.hook ?? null)
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
   const key = hookTagKey(hookId)
   const hookTags = tags[key] ?? []
@@ -100,12 +110,18 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const busy = state.busy
 
   const copyText = async (which: string, value: string) => {
+    const attempt = ++latestCopy.current
     try {
       await navigator.clipboard.writeText(value)
+      if (!mounted.current || attempt !== latestCopy.current) return
       setCopiedKey(which)
       set({ notice: "Copied" })
-      window.setTimeout(() => setCopiedKey((curr) => (curr === which ? null : curr)), 2000)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => {
+        if (mounted.current && attempt === latestCopy.current) setCopiedKey((curr) => (curr === which ? null : curr))
+      }, 2000)
     } catch {
+      if (!mounted.current || attempt !== latestCopy.current) return
       set({ error: "Couldn’t copy to the clipboard." })
     }
   }
@@ -163,7 +179,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
               checked={isOn}
               label={`Switch hook ${hook.name}`}
               disabled={busy}
-              onChange={() => actions.toggleHook(hook.id, !isOn)}
+              onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))}
             />
           ) : null}
           <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
@@ -529,14 +545,15 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const { set } = usePanel()
   const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
   const [event, setEvent] = React.useState<string | undefined>(undefined)
-  const [stdinJson, setStdinJson] = React.useState<string>("")
-  const [stdinDirty, setStdinDirty] = React.useState(false)
+  // null means use the active dialect/event preset returned by preview; non-null tracks user edits without feedback loops.
+  const [customStdin, setCustomStdin] = React.useState<string | null>(null)
   const [envOptIn, setEnvOptIn] = React.useState<string[]>([])
   const [cwdMode, setCwdMode] = React.useState<"scratch" | "custom">("scratch")
   const [customCwd, setCustomCwd] = React.useState("")
   const [timeoutSec, setTimeoutSec] = React.useState(30)
   const [allowHttp, setAllowHttp] = React.useState(false)
   const [showKeptEnv, setShowKeptEnv] = React.useState(false)
+  const [previewNonce, setPreviewNonce] = React.useState(0)
 
   const [preview, setPreview] = React.useState<HookTestPreview | null>(null)
   const [previewInputKey, setPreviewInputKey] = React.useState<string | null>(null)
@@ -552,9 +569,15 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const previewSeq = React.useRef(0)
   const activeRunId = React.useRef<string | null>(null)
   const runCounter = React.useRef(0)
+  const mounted = React.useRef(true)
+  const latestCopy = React.useRef(0)
+  const copyTimer = React.useRef<number | null>(null)
 
-  // Cancel any still-running test if the user closes the inspector or switches hooks.
+  // Cancel any still-running test and invalidate pending clipboard updates when the inspector closes or switches hooks.
   React.useEffect(() => () => {
+    mounted.current = false
+    latestCopy.current++
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
     if (activeRunId.current) {
       const id = activeRunId.current
       activeRunId.current = null
@@ -562,17 +585,22 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
     }
   }, [])
 
+  const stdinDirty = customStdin !== null
+  const displayedStdin = customStdin ?? preview?.stdinJson ?? ""
+
   const inputState: HookTestInputState = React.useMemo(() => ({
     hookId: hook.id,
+    hookSha256: hook.sha256,
+    approvalHash: hook.approvalHash,
     dialect: dialect ?? preview?.dialect,
     event: event ?? preview?.event,
-    stdinJson: stdinDirty ? stdinJson : preview?.stdinJson ?? "",
+    stdinJson: customStdin ?? preview?.stdinJson ?? "",
     envOptIn,
     cwdMode,
     customCwd,
     timeoutSec,
     allowHttp,
-  }), [hook.id, dialect, event, stdinDirty, stdinJson, preview?.dialect, preview?.event, preview?.stdinJson, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp])
+  }), [hook.id, hook.sha256, hook.approvalHash, dialect, event, customStdin, preview?.dialect, preview?.event, preview?.stdinJson, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp])
 
   React.useEffect(() => {
     const seq = ++previewSeq.current
@@ -580,12 +608,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
     setPreviewError("")
 
     const load = () => {
+      const sanitizedOptIn = [...new Set(envOptIn.filter((n) => !isAlwaysBlockedHookEnv(n)))].sort()
       const payload: Record<string, unknown> = {
         id: hook.id,
         ...(dialect !== undefined ? { dialect } : {}),
         ...(event !== undefined ? { event } : {}),
-        ...(stdinDirty ? { stdinJson } : {}),
-        envOptIn: [...envOptIn].sort(),
+        ...(customStdin !== null ? { stdinJson: customStdin } : {}),
+        envOptIn: sanitizedOptIn,
         ...(cwdMode === "custom" && customCwd.trim() ? { cwd: customCwd.trim() } : {}),
         timeoutSec,
         allowHttp,
@@ -593,14 +622,15 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       void request("packdeck.hook.preview", payload).then(
         (next: HookTestPreview) => {
           if (previewSeq.current !== seq) return
-          const effectiveStdin = stdinDirty ? stdinJson : next.stdinJson
-          if (!stdinDirty) setStdinJson(next.stdinJson)
+          const effectiveStdin = customStdin ?? next.stdinJson
           const resolvedKey = hookTestInputKey({
             hookId: hook.id,
+            hookSha256: hook.sha256,
+            approvalHash: hook.approvalHash,
             dialect: next.dialect,
             event: next.event,
             stdinJson: effectiveStdin,
-            envOptIn,
+            envOptIn: sanitizedOptIn,
             cwdMode,
             customCwd,
             timeoutSec,
@@ -620,11 +650,11 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
     }
 
     // Debounce typing in stdin/custom folder slightly; selectors & toggles refresh at once.
-    const delayMs = stdinDirty || (cwdMode === "custom" && customCwd.length > 0) ? 120 : 0
+    const delayMs = customStdin !== null || (cwdMode === "custom" && customCwd.length > 0) ? 120 : 0
     const timer = delayMs ? window.setTimeout(load, delayMs) : null
     if (!delayMs) load()
     return () => { if (timer !== null) window.clearTimeout(timer) }
-  }, [hook.id, dialect, event, stdinDirty, stdinJson, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp])
+  }, [hook.id, hook.sha256, hook.approvalHash, dialect, event, customStdin, envOptIn, cwdMode, customCwd, timeoutSec, allowHttp, previewNonce])
 
   const gate = { input: inputState, preview, previewInputKey, previewLoading, running }
   const runAllowed = canRunHookTest(gate)
@@ -663,16 +693,23 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   }
 
   const toggleOptIn = (name: string) => {
+    if (isAlwaysBlockedHookEnv(name)) return
     setEnvOptIn((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]))
   }
 
   const copyStream = async (which: "stdout" | "stderr", text: string) => {
+    const attempt = ++latestCopy.current
     try {
       await navigator.clipboard.writeText(text)
+      if (!mounted.current || attempt !== latestCopy.current) return
       setCopiedStream(which)
       set({ notice: "Copied" })
-      window.setTimeout(() => setCopiedStream((c) => (c === which ? null : c)), 2000)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => {
+        if (mounted.current && attempt === latestCopy.current) setCopiedStream((c) => (c === which ? null : c))
+      }, 2000)
     } catch {
+      if (!mounted.current || attempt !== latestCopy.current) return
       set({ error: "Couldn’t copy to the clipboard." })
     }
   }
@@ -681,7 +718,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const activeEvent = event ?? preview?.event ?? hook.event
   const presets = preview?.availablePresets ?? []
   const currentPreset = presets.find((p) => p.event === activeEvent)
-  const scrubbedNames = [...new Set([...(preview?.env.stripped ?? []), ...envOptIn])].sort()
+  const alwaysBlockedNames = (preview?.env.stripped ?? []).filter(isAlwaysBlockedHookEnv)
+  const serverOptedIn = new Set(preview?.env.optedIn ?? [])
+  const optInNames = [...new Set([
+    ...(preview?.env.stripped ?? []).filter((name) => !isAlwaysBlockedHookEnv(name)),
+    ...(preview?.env.optedIn ?? []),
+    ...(previewLoading ? envOptIn.filter((name) => !isAlwaysBlockedHookEnv(name)) : []),
+  ])].sort()
 
   return (
     <div data-testid="hook-test-run-tab" className="flex flex-col gap-4">
@@ -695,7 +738,20 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       {previewError ? (
         <Alert variant="destructive">
           <TriangleAlertIcon className="size-4" />
-          <AlertDescription className="text-xs">{previewError}</AlertDescription>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>{previewError}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-focus-key="hook-preview-refresh"
+              disabled={running || previewLoading}
+              onClick={() => setPreviewNonce((n) => n + 1)}
+              className="h-6 px-2 text-[11px]"
+            >
+              <RotateCcwIcon data-icon="inline-start" />Refresh preview
+            </Button>
+          </AlertDescription>
         </Alert>
       ) : null}
 
@@ -720,7 +776,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             onChange={(e) => {
               setDialect(e.target.value as HookDialect)
               setEvent(undefined)
-              setStdinDirty(false)
+              setCustomStdin(null)
             }}
           >
             {(preview?.availableDialects ?? (Object.keys(DIALECT_LABELS) as HookDialect[])).map((d) => (
@@ -741,7 +797,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             disabled={running || presets.length === 0}
             onChange={(e) => {
               setEvent(e.target.value)
-              setStdinDirty(false)
+              setCustomStdin(null)
             }}
           >
             {presets.length > 0
@@ -791,7 +847,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 size="xs"
                 data-focus-key="hook-test-reset-preset"
                 disabled={running}
-                onClick={() => setStdinDirty(false)}
+                onClick={() => setCustomStdin(null)}
                 className="h-6 px-1.5 text-[11px]"
               >
                 <RotateCcwIcon data-icon="inline-start" />Reset preset
@@ -804,11 +860,8 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           data-testid="hook-stdin-json"
           rows={6}
           disabled={running}
-          value={stdinJson}
-          onChange={(e) => {
-            setStdinJson(e.target.value)
-            setStdinDirty(true)
-          }}
+          value={displayedStdin}
+          onChange={(e) => setCustomStdin(e.target.value)}
           className="min-h-28 font-mono text-xs"
           spellCheck={false}
         />
@@ -885,32 +938,52 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           </div>
         </div>
         <div className="rounded-lg border bg-card p-2.5 text-xs">
-          {scrubbedNames.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              <div className="text-[11px] text-muted-foreground">
-                Sensitive host variables scrubbed by default (tick to opt in for this test run only):
-              </div>
-              <div className="flex max-h-28 flex-wrap gap-2 overflow-auto">
-                {scrubbedNames.map((name) => {
-                  const opted = envOptIn.includes(name)
-                  return (
-                    <label
-                      key={name}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
-                        opted ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-border bg-muted/40 text-muted-foreground"
-                      }`}
-                    >
-                      <Checkbox
-                        checked={opted}
-                        aria-label={`Opt in env ${name}`}
-                        disabled={running}
-                        onCheckedChange={() => toggleOptIn(name)}
-                      />
-                      <span>{name}</span>
-                    </label>
-                  )
-                })}
-              </div>
+          {optInNames.length > 0 || alwaysBlockedNames.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {optInNames.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] text-muted-foreground">
+                    Sensitive host variables scrubbed by default (tick to opt in for this test run only):
+                  </div>
+                  <div className="flex max-h-28 flex-wrap gap-2 overflow-auto">
+                    {optInNames.map((name) => {
+                      const opted = previewLoading ? envOptIn.includes(name) : serverOptedIn.has(name)
+                      return (
+                        <label
+                          key={name}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
+                            opted ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-border bg-muted/40 text-muted-foreground"
+                          }`}
+                        >
+                          <Checkbox
+                            checked={opted}
+                            aria-label={`Opt in env ${name}`}
+                            disabled={running}
+                            onCheckedChange={() => toggleOptIn(name)}
+                          />
+                          <span>{name}</span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : null}
+              {alwaysBlockedNames.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <div className="text-[11px] text-muted-foreground">
+                    Always blocked from hook runs (cannot be opted in):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {alwaysBlockedNames.map((name) => (
+                      <Badge key={name} variant="secondary" className="gap-1 font-mono text-[11px] text-muted-foreground">
+                        <LockIcon className="size-2.5" />
+                        <span>{name}</span>
+                        <span className="opacity-75">always blocked</span>
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="text-[11px] text-muted-foreground">No sensitive host variables were found in the current process environment.</div>
@@ -935,7 +1008,20 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
 
       {preview ? (
         <section className="flex flex-col gap-2">
-          <Cap>Pre-flight preview</Cap>
+          <div className="flex items-center justify-between gap-2">
+            <Cap>Pre-flight preview</Cap>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-focus-key="hook-preview-refresh"
+              disabled={running || previewLoading}
+              onClick={() => setPreviewNonce((n) => n + 1)}
+              className="h-6 px-2 text-[11px]"
+            >
+              <RotateCcwIcon data-icon="inline-start" />Refresh preview
+            </Button>
+          </div>
           <div className="flex flex-col gap-2 rounded-lg border bg-card p-3 text-xs">
             {preview.httpRequest ? (
               <>

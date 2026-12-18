@@ -19,6 +19,7 @@ import {
   agentTagKey,
   canAddAgentToProfile,
   entityStateLabel,
+  firstToggleableAgentHarness,
 } from "./hub-shared"
 import { count, tagBadgeClass, type AgentRecord, type HarnessId } from "./model"
 import { usePanel, type AgentSourceFilter, type AgentStatusFilter } from "./panel-state"
@@ -231,10 +232,14 @@ function AgentsBatchToolbar({
   const busy = state.busy
   const activeHarness = state.agentHarness !== "all" ? (state.agentHarness as HarnessId) : undefined
   const selectedItems = subagents.filter((a) => selected.has(a.id))
-  const hidden = selected.size - filtered.filter((a) => selected.has(a.id)).length
+  if (selectedItems.length === 0) return null
+  const hidden = selectedItems.length - filtered.filter((a) => selected.has(a.id)).length
   const toggleTargets = selectedItems
-    .filter((a) => a.sourceKind === "installed" && a.states.some((s) => s.canToggle && (!activeHarness || s.harness === activeHarness)))
-    .map((a) => ({ id: a.id, ...(activeHarness ? { harness: activeHarness } : {}) }))
+    .map((a) => {
+      const harness = firstToggleableAgentHarness(a, activeHarness)
+      return harness ? { id: a.id, harness } : null
+    })
+    .filter((item): item is { id: string; harness: HarnessId } => item !== null)
   const skippedLibrary = selectedItems.filter((a) => a.sourceKind === "library").length
   const profileTargets = selectedItems
     .filter(canAddAgentToProfile)
@@ -249,7 +254,7 @@ function AgentsBatchToolbar({
   return (
     <div aria-label="Batch actions" className="batch-toolbar flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b bg-brand-soft px-[18px] py-2">
       <span role="status" className="text-xs font-semibold text-brand-foreground">
-        {`${selected.size} selected`}{hidden ? ` (including ${hidden} hidden)` : ""}
+        {`${selectedItems.length} selected`}{hidden ? ` (including ${hidden} hidden)` : ""}
       </span>
       <Button type="button" variant="outline" size="xs" disabled={!filtered.length} onClick={() => set({ selectedKeys: filtered.map((a) => a.id) })}>
         Select shown
@@ -290,7 +295,9 @@ function AgentsBatchToolbar({
           if (busy) return
           const tagList = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tagList.length) return
-          actions.batchTags([...selected].map(agentTagKey), { add: tagList })
+          const keys = selectedItems.map((a) => agentTagKey(a.id))
+          if (!keys.length) return
+          actions.batchTags(keys, { add: tagList })
           setBatchTag("")
         }}
       >
@@ -410,7 +417,7 @@ function AgentSwitchControl({ agent }: { agent: AgentRecord }) {
         focusKey={`agent-switch:${agent.id}`}
         label={`Toggle agent ${agent.name}`}
         disabled={state.busy || !canToggle}
-        onChange={() => actions.toggleAgentEntity(agent.id, !isOn)}
+        onChange={() => actions.toggleAgentEntity(agent.id, !isOn, firstToggleableAgentHarness(agent))}
       />
     </div>
   )

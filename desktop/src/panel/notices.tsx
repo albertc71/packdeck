@@ -1,4 +1,4 @@
-// The notices above the screens: an error, skill clashes, which agents to reload, and anything else the engine said.
+// The notices above the screens: an error, profile clashes, which agents to reload, and anything else the engine said.
 import * as React from "react"
 
 import { InfoIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
@@ -24,7 +24,11 @@ export function Notices() {
     </AlertAction>
   )
   const groups = new Map<string, Clash[]>()
-  for (const clash of clashes) { const key = clash.profiles.join("\n"); groups.set(key, [...(groups.get(key) ?? []), clash]) }
+  for (const clash of clashes) {
+    const kind = clash.kind ?? "skill"
+    const key = `${kind}\n${clash.profiles.join("\n")}`
+    groups.set(key, [...(groups.get(key) ?? []), clash])
+  }
   return (
     <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-[18px] pb-2.5 empty:p-0">
       {state.busy && state.data && state.activity ? (
@@ -47,11 +51,13 @@ export function Notices() {
       ) : null}
       {[...groups].map(([key, group]) => {
         const names = group.map((c) => c.name).join(", "), where = group[0].profiles
+        const kind = group[0].kind ?? "skill"
+        const kindLabel = kind === "hook" ? "Hook" : kind === "agent" ? "Agent" : "Skill"
         return (
           <Alert key={`clash:${key}`} role={undefined} variant="warning" className={`${notice} warn has-data-[slot=alert-action]:pr-22`}>
             <TriangleAlertIcon />
             <AlertDescription className={text}>
-              <b>{`Skill ${group.length === 1 ? "clash" : "clashes"}: ${names}`}</b>
+              <b>{`${kindLabel} ${group.length === 1 ? "clash" : "clashes"}: ${names}`}</b>
               {` ${group.length === 1 ? "is" : "are"} on in ${where.slice(0, -1).join(", ")}${where.length > 1 ? " and " : ""}${where[where.length - 1]}. Agents load only one of them.`}
             </AlertDescription>
             <AlertAction className="top-1.5 right-1.5">

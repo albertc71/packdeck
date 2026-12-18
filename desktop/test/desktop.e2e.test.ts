@@ -3094,6 +3094,8 @@ test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound 
   fs.mkdirSync(grokSystem, { recursive: true });
   env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
   env.TEST_SECRET_API_KEY = "secret-e2e-must-scrub";
+  env.PACKDECK_JOB_RESULT = "internal-job-var-always-blocked";
+  env.PATH = `${env.PATH}${path.delimiter}${path.dirname(process.execPath)}`;
   // Keep Cursor absent so Settings contrasts Detected vs Not detected.
   env.PACKDECK_CURSOR_HOME = path.join(root, "cursor-absent");
   env.PACKDECK_CURSOR_SKILLS = path.join(root, "cursor-absent", "skills");
@@ -3110,31 +3112,27 @@ test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound 
   writeSkill(path.join(env.PACKDECK_KIMI_SKILLS!, "kimi-docs"), "kimi-docs", "Kimi documentation skill.");
   writeSkill(path.join(env.PACKDECK_OPENCODE_SKILLS!, "opencode-refactor"), "opencode-refactor", "OpenCode refactoring skill.");
 
-  // Populate installed hooks (Claude command hook script, Antigravity native hook, Grok hook, Grok policy hook)
-  const hookScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", windows ? "guard.cmd" : "guard.sh");
+  // Populate installed hooks (Claude cross-platform Node command hook script, Antigravity native hook, Grok policy hook)
+  const hookScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "guard.mjs");
   fs.mkdirSync(path.dirname(hookScript), { recursive: true });
-  if (windows) {
-    fs.writeFileSync(hookScript, "@echo off\r\necho audit>hook-audit.txt\r\necho guard stderr>&2\r\necho {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Blocked destructive command\"}}\r\n");
-  } else {
-    fs.writeFileSync(
-      hookScript,
-      `#!/bin/sh
-payload=$(cat)
-printf 'guard stderr\\n' >&2
-printf 'audit entry\\n' > hook-audit.txt
-if printf '%s' "$payload" | grep -q 'rm -rf'; then
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked destructive command"}}\\n'
-else
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Allowed"}}\\n'
-fi
+  fs.writeFileSync(
+    hookScript,
+    `import fs from "node:fs";
+const payload = fs.readFileSync(0, "utf8");
+process.stderr.write("guard stderr\\n");
+fs.writeFileSync("hook-audit.txt", "audit entry\\n", "utf8");
+if (payload.includes("rm -rf")) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Blocked destructive command" } }) + "\\n");
+} else {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Allowed" } }) + "\\n");
+}
 `,
-      { mode: 0o755 },
-    );
-  }
+    "utf8",
+  );
   const claudeSettingsPath = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
   const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
   claudeSettings.hooks = {
-    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: windows ? hookScript : `sh ${hookScript}`, timeout: 15 }] }],
+    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] }],
   };
   fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
   fs.writeFileSync(
@@ -3164,11 +3162,11 @@ fi
   fs.writeFileSync(path.join(guardPack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard-pack", version: "1.0.0" }));
   writeSkill(path.join(guardPack, "skills", "guard-guide"), "guard-guide", "Safety guide.");
   fs.mkdirSync(path.join(guardPack, "scripts"), { recursive: true });
-  fs.writeFileSync(path.join(guardPack, "scripts", "check.sh"), '#!/bin/sh\necho \'{"decision":"approve"}\'\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(guardPack, "scripts", "check.mjs"), 'process.stdout.write(JSON.stringify({ decision: "approve" }) + "\\n");\n', "utf8");
   fs.mkdirSync(path.join(guardPack, "hooks"), { recursive: true });
   fs.writeFileSync(
     path.join(guardPack, "hooks", "hooks.json"),
-    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/check.sh"' }] }] } }),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] }] } }),
   );
   fs.mkdirSync(path.join(guardPack, "agents"), { recursive: true });
   fs.writeFileSync(
@@ -3232,7 +3230,11 @@ fi
 
   await page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
   await page.locator('[data-testid="hook-preview-hash"]').waitFor();
-  assert.match(await page.locator('[data-testid="hook-env-list"]').innerText(), /TEST_SECRET_API_KEY/);
+  const envText = await page.locator('[data-testid="hook-env-list"]').innerText();
+  assert.match(envText, /TEST_SECRET_API_KEY/);
+  assert.match(envText, /PACKDECK_JOB_RESULT/);
+  assert.match(envText, /always blocked/);
+  assert.equal(await page.locator('[aria-label="Opt in env PACKDECK_JOB_RESULT"]').count(), 0);
   await page.locator('[data-testid="hook-stdin-json"]').fill(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "rm -rf /tmp/x" } }, null, 2));
   await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled);
   await page.locator('[data-focus-key="hook-test-run"]').click();

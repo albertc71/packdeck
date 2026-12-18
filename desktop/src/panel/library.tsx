@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { agentList, count, grokOnly, inProfile, installedPackInfo, packSearchHaystack, packSwitchState, packTitle, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
+import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, packSearchHaystack, packSwitchState, packTitle, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
@@ -114,7 +114,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
   else if (target) {
-    const whole = target.members.some((m) => m.packId === p.id && !m.skillName)
+    const whole = target.members.some((m) => isWholePackMember(m) && m.packId === p.id)
     add = (
       <Note brand>
         <span className="font-medium">Add to</span>
