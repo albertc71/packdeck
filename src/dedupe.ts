@@ -1700,6 +1700,11 @@ export function verifyGrokInspect(
       plugins?: Array<{ name: string; enabled?: boolean; path?: string }>;
     };
 
+    const disabledSkillNames = new Set(
+      (parsed.skills ?? [])
+        .filter((s) => Boolean(s.disabled || s.compatibilityStatus === "disabled"))
+        .map((s) => s.name.toLowerCase()),
+    );
     const activeSkills = (parsed.skills ?? []).filter((s) => !s.disabled && s.compatibilityStatus !== "disabled");
     const skillsByName = new Map<string, Array<{ source: string; collidesWith?: string }>>();
     for (const skill of activeSkills) {
@@ -1711,11 +1716,19 @@ export function verifyGrokInspect(
     }
     const duplicateSkills: GrokInspectVerification["duplicateSkills"] = [];
     for (const [name, list] of skillsByName) {
-      if (list.length > 1 || list.some((item) => item.collidesWith)) {
+      // Grok inspect reports collidesWith against disabled compat entries too; ignore a collision
+      // when only one active skill carries that name and the colliding entry is disabled.
+      const realCollision = list.find((item) => {
+        if (!item.collidesWith) return false;
+        const target = item.collidesWith.toLowerCase();
+        if (target === name) return list.length > 1 || !disabledSkillNames.has(name);
+        return (skillsByName.get(target)?.length ?? 0) > 0 || !disabledSkillNames.has(target);
+      });
+      if (list.length > 1 || realCollision) {
         duplicateSkills.push({
           name,
           sources: list.map((item) => item.source),
-          ...(list.find((item) => item.collidesWith)?.collidesWith ? { collidesWith: list.find((item) => item.collidesWith)!.collidesWith } : {}),
+          ...(realCollision?.collidesWith ? { collidesWith: realCollision.collidesWith } : {}),
         });
       }
     }
@@ -1844,7 +1857,9 @@ function scanPublishedPluginForHarness(
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
       ? "plugin.json"
-      : ".claude-plugin/plugin.json";
+      : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
+        ? "plugin.json"
+        : ".claude-plugin/plugin.json";
   const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
 
   // 1. Published skills from the harness's manifest roots.
