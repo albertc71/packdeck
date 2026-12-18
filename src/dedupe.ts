@@ -1259,8 +1259,19 @@ export function buildProfileItems(
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
 
-  for (const profile of profiles) {
-    if (!includeInactive && !profile.on) continue;
+  for (const rawProfile of profiles) {
+    if (!includeInactive && !rawProfile.on) continue;
+    // Filter unavailable or library-only members during deduplication scans so restore, off, and activeCopies never fail here;
+    // writeProfilePlugin enforces publication refusal on active profiles separately.
+    const profile = {
+      ...rawProfile,
+      members: rawProfile.members.filter((member) => {
+        const pack = packsById.get(member.packId);
+        if (!pack || pack.libraryOnly) return false;
+        return !member.skillName || pack.skills.some((skill) =>
+          skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath));
+      }),
+    };
     const slug = pluginSlug(profile.name);
     const seenSkills = new Set<string>();
 
