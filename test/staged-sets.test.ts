@@ -11,6 +11,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { parseChangeSet, pluginEffects, readHistory } from "../src/plugins.ts";
 import { decideStaged, listStaged, readStaged, stageSet, STAGED_LIMITS, stagedDir } from "../src/staged-sets.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 // Intent: the person's own coding agent writes a change set and runs packdeck plugins stage <file>. The staged set is
 // kept as an agent-made record and shows on the app's change card; only the person's Apply in the app applies it, and
@@ -268,7 +269,8 @@ test("a staged record is read only from a plain file whose every field is as Pac
   const outside = path.join(root, "outside.json");
   const linked = crypto.randomUUID();
   fs.writeFileSync(outside, JSON.stringify({ ...good, id: linked }));
-  fs.symlinkSync(outside, path.join(stagedDir(home), `${linked}.json`));
+  const link = canLinkFiles(t, root) ? path.join(stagedDir(home), `${linked}.json`) : undefined;
+  if (link) fs.symlinkSync(outside, link);
   const folder = path.join(stagedDir(home), `${crypto.randomUUID()}.json`);
   fs.mkdirSync(folder);
   assert.deepEqual(listStaged(home, at).map((item) => item.id), [good.id]);
@@ -276,7 +278,7 @@ test("a staged record is read only from a plain file whose every field is as Pac
 
   // Past every lifetime the unreadable records go, while the link, what it points to and the folder stay untouched.
   assert.deepEqual(listStaged(home, Date.now() + 2 * STAGED_LIMITS.lifetimeMs), []);
-  assert.deepEqual(fs.readdirSync(stagedDir(home)).sort(), [`${linked}.json`, path.basename(folder)].sort());
+  assert.deepEqual(fs.readdirSync(stagedDir(home)).sort(), [path.basename(folder), ...(link ? [path.basename(link)] : [])].sort());
   assert.equal(JSON.parse(fs.readFileSync(outside, "utf8")).id, linked);
   assert.ok(fs.statSync(folder).isDirectory());
 });
