@@ -1233,7 +1233,7 @@ test("Ask can read a private transcript while earlier holders clean up their loc
 });
 
 test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {
-  const { homes, accountsHome } = scratch(t);
+  const { root, homes, accountsHome } = scratch(t);
   const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
   const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
   await second.write(transcript.name, transcript.text);
@@ -1253,6 +1253,19 @@ test("Ask can open the same private store during another Windows first-use setup
   }
   assert.deepEqual(await opening, [transcript]);
   assert.deepEqual(fs.readdirSync(accountsHome).filter((file) => file.includes("private-locks")), ["private-locks"]);
+
+  // Opening a store whose accounts folder this process is still making private waits for it, then reads it. The
+  // checks above leave PowerShell running, so a check answers in milliseconds, well inside the icacls run that makes a
+  // new folder private.
+  for (const round of [1, 2, 3]) {
+    const fresh = path.join(root, `accounts-${round}`);
+    const writer = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+    const reader = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+    const writing = writer.locked(undefined, () => writer.write(transcript.name, transcript.text));
+    assert.ok(fs.existsSync(fresh), "the writer made the accounts folder before its first wait");
+    const [, read] = await Promise.all([writing, reader.locked(undefined, () => reader.read())]);
+    assert.deepEqual(read, read.length === 0 ? [] : [transcript], `round ${round} read the store as it was before or after the write`);
+  }
 });
 
 test("Ask history and capacity scans survive Windows first-use candidate cleanup", { skip: process.platform !== "win32" }, async (t) => {
