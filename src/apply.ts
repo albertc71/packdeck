@@ -3,19 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
-import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
-import { discoverSkills, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
+import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
-import { assignmentValue, CodexSkillConfigError, editTomlStringArray, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
@@ -27,11 +27,16 @@ export const GROK_EFFECT = reloadLine(HARNESSES.find((spec) => spec.profile === 
 export function settingsReloads(homes: Homes, files: string[]): string[] {
   if (!files.length) return [];
   const changed = new Set(files);
-  return HARNESSES.filter(({ settings, profile }) => {
+  const resolved = resolveHarnessHomes(homes);
+  return HARNESSES.filter(({ id, settings, profile }) => {
     if (!settings) return false;
-    const folder = homes[settings.home];
+    const folder = settings.home === "pi" ? resolved.pi : homes[settings.home];
     if (!folder) return false;
-    const names = profile === "installed-settings" ? [settings.file, "config.json"] : [settings.file];
+    const names = profile === "installed-settings"
+      ? [settings.file, "config.json", "hooks.json"]
+      : id === "grok"
+        ? [settings.file, "disabled-hooks"]
+        : [settings.file];
     return names.some((name) => changed.has(copyKey(path.join(folder, name))));
   }).map(reloadLine);
 }
@@ -55,6 +60,11 @@ export interface ApplyOptions {
 // once the source is repaired the saved profile must still name the same members.
 function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
   const members = profile.members.filter((member) => {
+    if (member.kind === "hook" || member.kind === "agent") {
+      if (member.packId.startsWith("installed:")) return true;
+      const pack = packs.find((item) => item.id === member.packId);
+      return !pack?.manifestHome || !pack.libraryOnly;
+    }
     const pack = packs.find((item) => item.id === member.packId);
     return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
       skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
@@ -65,18 +75,93 @@ function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
+  const approvals = loadApprovals(home);
+  const inventory: Inventory = new Map();
   const names = new Map<string, string[]>();
+  const hookHolders = new Map<string, { name: string; profiles: string[] }>();
+  const agentHolders = new Map<string, { name: string; profiles: string[] }>();
+  const recordHolder = (map: Map<string, { name: string; profiles: string[] }>, key: string, displayName: string, profileName: string) => {
+    const entry = map.get(key) ?? { name: displayName, profiles: [] };
+    if (!entry.profiles.includes(profileName)) entry.profiles.push(profileName);
+    map.set(key, entry);
+  };
   for (const profile of profiles.filter((item) => item.on)) {
-    for (const skill of profileSkills(availableMembers(profile, packs), packs)) {
+    const avail = availableMembers(profile, packs);
+    for (const skill of profileSkills(avail, packs)) {
       if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
       names.set(skill.name, holders);
     }
+
+    const wholePackIds = new Set(
+      avail.members
+        .filter((member) => member.skillName === undefined && (member.kind === undefined || member.kind === "skill"))
+        .map((member) => member.packId),
+    );
+    const hookMembers = avail.members.filter((member) => member.kind === "hook");
+    const agentMembers = avail.members.filter((member) => member.kind === "agent");
+    const candidatePackIds = [
+      ...new Set([
+        ...wholePackIds,
+        ...[...hookMembers, ...agentMembers]
+          .filter((member) => !member.packId.startsWith("installed:"))
+          .map((member) => member.packId),
+      ]),
+    ];
+
+    const matchedHookIds = new Set<string>();
+    for (const packId of candidatePackIds) {
+      const pack = packsById.get(packId);
+      if (!pack || pack.libraryOnly) continue;
+      const isWhole = wholePackIds.has(packId);
+      for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+        for (const hook of parts.hooks) {
+          if (hook.inText) continue;
+          const explicitlyPicked = hookMembers.some((member) => member.packId === packId && member.memberId === hook.id);
+          if (!isWhole && !explicitlyPicked) continue;
+          if (!explicitlyPicked && !approvedNow(approvals, hook)) continue;
+          matchedHookIds.add(hook.id);
+          const displayName = `${normalizeHookEvent(hook.event ?? "")}:${(hook.matcher ?? "").trim() || "*"}:${hook.command.trim()}`;
+          recordHolder(hookHolders, displayName.toLowerCase(), displayName, profile.name);
+        }
+        for (const agent of parts.agents) {
+          const agentName = frontmatter(agent.bytes.toString("utf8"), "name") ?? agent.name.replace(/\.md$/i, "");
+          const explicitlyPicked = agentMembers.some(
+            (member) =>
+              member.packId === packId &&
+              (member.memberId === `library:${packId}:agent:${agent.name}` ||
+                member.memberId === agent.name ||
+                member.memberName?.toLowerCase() === agentName.toLowerCase()),
+          );
+          if (!isWhole && !explicitlyPicked) continue;
+          recordHolder(agentHolders, agentName.toLowerCase(), agentName, profile.name);
+        }
+      }
+    }
+    for (const member of hookMembers) {
+      if (member.memberId && matchedHookIds.has(member.memberId)) continue;
+      const displayName = member.memberName ?? member.memberId ?? member.packId;
+      recordHolder(hookHolders, displayName.toLowerCase(), displayName, profile.name);
+    }
+    for (const member of agentMembers) {
+      if (!member.packId.startsWith("installed:")) continue;
+      const fallback = path.basename(member.relativePath ?? member.memberId ?? member.packId).replace(/\.(?:agent\.md|md|toml)$/i, "");
+      const displayName = member.memberName ?? fallback;
+      recordHolder(agentHolders, displayName.toLowerCase(), displayName, profile.name);
+    }
   }
-  return [...names.entries()]
-    .filter(([, holders]) => holders.length > 1)
-    .map(([name, profiles]) => ({ name, profiles }));
+  return [
+    ...[...names.entries()]
+      .filter(([, holders]) => holders.length > 1)
+      .map(([name, profiles]) => ({ name, profiles })),
+    ...[...hookHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "hook" as const })),
+    ...[...agentHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "agent" as const })),
+  ];
 }
 
 function codexSkillSettings(options: ApplyOptions): string {
@@ -166,7 +251,7 @@ export function apply(
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
     notices = [
-      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides)),
+      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots)),
       ...dedupePlan.notices,
     ];
     released = settingsTransaction(home, options, (writeOptions) => {
@@ -202,7 +287,7 @@ export function apply(
       const savedSwitches = loadSwitches(home);
       const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
       writeMarketplace(home, saved, packs);
-      for (const profile of saved) writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(pluginSlug(profile.name)));
+      for (const profile of saved) writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(pluginSlug(profile.name)), undefined, options.homes, options.allowRoots);
     } catch (rebuildError) {
       const left = retained.length > 0 ? `. ${retained.join(". ")}` : "";
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}${left}`);
@@ -809,7 +894,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         confirmAntigravity(path.dirname(journal.path), state, undone);
         confirmGrokRestore(options, state, grokSlugs);
       });
-      if (journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options)].some((file) => sameFile(journal.path, file)) && !next.trim()))) {
+      if (journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(journal.path, file)) && !next.trim()))) {
         // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
         // a write's is.
         samePlace(journal.path, journal.path, writeOptions);
@@ -1076,7 +1161,7 @@ type GrokPluginOverrides = {
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[]): string[] {
   if (!profile.on) profile = availableMembers(profile, packs);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
@@ -1154,13 +1239,40 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       else into.set(event, [group]);
     };
     const group = (written: { entry: Record<string, unknown>; matcher?: string }) => ({ ...(written.matcher !== undefined ? { matcher: written.matcher } : {}), hooks: [written.entry] });
-    // Parts come with a whole pack only: a profile that picks single skills from a pack picks only those skills.
-    const whole = [...new Set(profile.members.filter((member) => member.skillName === undefined).map((member) => member.packId))]
-      .map((packId) => packs.find((pack) => pack.id === packId)!)
-      .map((pack) => ({ pack, roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
-    for (const { pack, roots } of whole) {
+    // Whole packs contribute all their approved hooks, tool servers, commands and subagents. Individual
+    // kind: "hook" and kind: "agent" members contribute only the selected hook (if hash-approved) or agent.
+    const wholePackIds = new Set(
+      profile.members
+        .filter((member) => member.skillName === undefined && (member.kind === undefined || member.kind === "skill"))
+        .map((member) => member.packId),
+    );
+    const selectedHookIds = new Set(
+      profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!),
+    );
+    const selectedAgentMembers = profile.members.filter((member) => member.kind === "agent");
+    const candidatePackIds = [
+      ...new Set([
+        ...wholePackIds,
+        ...profile.members
+          .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+          .map((member) => member.packId),
+      ]),
+    ];
+    const partSources = candidatePackIds
+      .map((packId) => packs.find((pack) => pack.id === packId))
+      .filter((pack): pack is PackRecord => Boolean(pack))
+      .map((pack) => ({ pack, isWhole: wholePackIds.has(pack.id), roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
+    const whole = partSources.filter((entry) => entry.isWhole);
+    for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
+          if (!isWhole) {
+            if (part.kind !== "hook" || !selectedHookIds.has(part.id)) continue;
+            if (!approvedNow(approvals, part)) {
+              notices.push(`${profile.name}: left out the ${part.label} from ${pack.id}; approve its current hash before it can run`);
+              continue;
+            }
+          }
           if (!approvedNow(approvals, part)) continue;
           if (part.kind === "server" && !part.inText) {
             const holder = taken.server.get(part.key.toLowerCase());
@@ -1320,7 +1432,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let claudeOmittedAnyAgent = false;
     const antigravityKeptAgents: string[] = [];
     let antigravityOmittedAnyAgent = false;
-    for (const { pack, roots } of whole) {
+    for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
           const holder = taken[kind].get(key.toLowerCase());
@@ -1331,7 +1443,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
-        for (const found of parts.commands) {
+        if (isWhole) for (const found of parts.commands) {
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
           if (!bytes) continue;
           const published = claim("command", found.name, `the command ${found.name}`);
@@ -1357,6 +1469,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           write(`${root}/${offered.name}/SKILL.md`, offered.text);
         }
         for (const part of parts.agents) {
+          const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
+          const selected = isWhole || selectedAgentMembers.some(
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId === `library:${pack.id}:agent:${part.name}` ||
+                member.memberId === part.name ||
+                member.memberName?.toLowerCase() === agentName.toLowerCase()),
+          );
+          if (!selected) continue;
           const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id, false);
           if (!bytes || !claim("agent", part.name, `the subagent ${part.name}`)) continue;
           const rendered = toolsAsList(bytes);
@@ -1375,6 +1496,46 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             grokExtraFiles.set(`agents/${part.name}`, rendered);
           }
         }
+      }
+    }
+    for (const member of selectedAgentMembers) {
+      if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
+      const resolved = homes ? resolveInstalledAgentFile(homes, member.packId, member.relativePath, allowRoots) : null;
+      if (!resolved) {
+        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its path is outside allowed agent folders, linked, or not a plain markdown file`);
+        continue;
+      }
+      const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
+        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
+        continue;
+      }
+      const rawBytes = fs.readFileSync(resolved.file);
+      const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
+      const agentName = member.memberName ?? frontmatter(rawBytes.toString("utf8"), "name") ?? fallbackName;
+      const partName = `${skillLinkName(agentName)}.md`;
+      const holder = taken.agent.get(partName.toLowerCase());
+      if (holder !== undefined) {
+        notices.push(`${profile.name}: left out the subagent ${partName} from ${member.packId}; ${holder} already has that name`);
+        continue;
+      }
+      const bytes = textFor(null, null, rawBytes, `the subagent ${partName}`, member.packId, false);
+      if (!bytes) continue;
+      taken.agent.set(partName.toLowerCase(), member.packId);
+      const rendered = toolsAsList(bytes);
+      const omitted = dedupe?.omitAgents.get(partName);
+      const forClaude = !omitted?.has("claude");
+      const forAntigravity = !omitted?.has("antigravity");
+      const forGrok = !omitted?.has("grok");
+      if (forClaude || forAntigravity) {
+        write(`agents/${partName}`, rendered);
+        if (forClaude) claudeKeptAgents.push(`./agents/${partName}`);
+        else claudeOmittedAnyAgent = true;
+        if (forAntigravity) antigravityKeptAgents.push(`./agents/${partName}`);
+        else antigravityOmittedAnyAgent = true;
+        if (!forGrok) grokOmitFiles.add(`agents/${partName}`);
+      } else if (forGrok) {
+        grokExtraFiles.set(`agents/${partName}`, rendered);
       }
     }
     if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
@@ -1502,7 +1663,7 @@ function folderOf(looks: (fs.BigIntStats | "absent")[]): "absent" | string | nul
 // with each name that is changing listed as either what it was or what it becomes, and again after, so a Restore stopped
 // part way leaves a plugin the next Restore can check and finish. Nothing is added: what the profile has gained since the
 // plugin was published is written by the next switch, and said. Anything that cannot be checked is left as it is.
-function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe): string[] {
+function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe, homes?: Homes): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   const look = (place?: string): RouteSeen => {
@@ -1516,7 +1677,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
-  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe);
+  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes);
   const notices: string[] = [];
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -1966,12 +2127,12 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       if (files) kept?.set(slug, files);
       try {
         if (route) {
-          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug));
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug), homes);
           if (!route.notices) return said;
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug));
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug), undefined, homes);
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
@@ -2051,7 +2212,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides);
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -2129,7 +2290,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       }
     }
     const expected = new Map<string, Buffer>();
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut);
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes);
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
@@ -2171,7 +2332,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
-      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut));
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes));
       verify(true);
     }
   }
@@ -2316,7 +2477,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const grokOverrides = new Map<string, GrokPluginOverrides>();
     const skillFolders = new Set<string>();
     try {
-      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides);
+      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, homes);
     } catch (error) {
       files.clear();
       found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
@@ -2994,7 +3155,7 @@ export const grokConfigFile = (options: ApplyOptions): string => path.join(optio
 
 // A journal for Grok's config.toml holding only the entries Packdeck's Grok edits make.
 function grokOwnJournal(journal: FileJournal, options: ApplyOptions): boolean {
-  return sameFile(journal.path, grokConfigFile(options)) && journal.entries.every((entry) => /^(?:tarr:|tarr-key:|tarr-raw:|toml-present:\[(?:plugins|skills|compat\.claude|compat\.cursor)\]$|toml-key:\[compat\.(?:claude|cursor)\]\/(?:skills|agents|hooks)$)/.test(entry.pointer));
+  return sameFile(journal.path, grokConfigFile(options)) && journal.entries.every((entry) => /^(?:tarr:|tarr-key:|tarr-raw:|toml-present:\[(?:plugins|skills|compat\.claude|compat\.cursor|subagents\.toggle)\]$|toml-key:\[compat\.(?:claude|cursor)\]\/(?:skills|agents|hooks)$|toml-keyu?:\[subagents\.toggle\]\/.+$)/.test(entry.pointer));
 }
 
 function copyPlainTree(from: string, to: string): void {
@@ -3794,9 +3955,9 @@ function writeAgentSettings(
 
 // The pack a profile holds whole when that is all it holds, however many times it is listed.
 function onlyWholePack(profile: Profile): string | null {
-  const members = new Set(profile.members.map((member) => `${member.packId}\0${member.skillName ?? ""}`));
+  const members = new Set(profile.members.map((member) => `${member.kind ?? "skill"}\0${member.packId}\0${member.skillName ?? ""}\0${member.memberId ?? ""}`));
   const [first] = profile.members;
-  return members.size === 1 && first.skillName === undefined ? first.packId : null;
+  return members.size === 1 && first !== undefined && isWholePackMember(first) ? first.packId : null;
 }
 
 function desiredPlugins(
@@ -3818,7 +3979,7 @@ function desiredPlugins(
   const switchedPackIds = new Set(
     profiles.flatMap((profile) =>
       profile.members
-        .filter((member) => singleSkillSwitch || member.skillName === undefined)
+        .filter((member) => isSkillMember(member) && (singleSkillSwitch || member.skillName === undefined))
         .map((member) => member.packId),
     ),
   );
@@ -4078,11 +4239,12 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
     if (before === "absent" && tableIsBare(text, header)) return upsertTable(text, header, null);
     return text;
   }
-  if (pointer.startsWith("toml-key:")) {
-    const body = pointer.slice("toml-key:".length);
+  if (pointer.startsWith("toml-key:") || pointer.startsWith("toml-keyu:")) {
+    const encoded = pointer.startsWith("toml-keyu:");
+    const body = pointer.slice(pointer.indexOf(":") + 1);
     const slash = body.lastIndexOf("/");
     const header = body.slice(0, slash);
-    const key = body.slice(slash + 1);
+    const key = encoded ? decodeURIComponent(body.slice(slash + 1)) : body.slice(slash + 1);
     if (wrote !== undefined && assignmentValue(text, header, key) !== wrote) return text;
     if (before === "absent") return removeAssignment(text, header, key);
     if (header.startsWith("[") && header.endsWith("]") && assignmentValue(text, header, key) !== "absent") {
@@ -4115,11 +4277,21 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
     if (before === "absent") return editJsonStringArray(text, parts, key, [], [item]);
     return editJsonStringArray(text, parts, key, [item], []);
   }
-  if (pointer.startsWith("json:")) {
-    const parts = pointer.slice("json:".length).split("/").filter(Boolean);
+  if (pointer.startsWith("json:") || pointer.startsWith("jsonu:")) {
+    const encoded = pointer.startsWith("jsonu:");
+    const rawParts = pointer.slice(pointer.indexOf(":") + 1).split("/").filter(Boolean);
+    const parts = encoded ? rawParts.map((part) => decodeURIComponent(part)) : rawParts;
     const key = parts.pop() as string;
     if (before === "absent") return undoAbsentJson(text, parts, key, wrote);
+    if (encoded && wrote !== undefined && jsonBefore(text, parts, key) !== wrote) return text;
     return setJsonKey(text, parts, key, JSON.parse(before) as unknown);
+  }
+  if (pointer.startsWith("line:")) {
+    const item = decodeURIComponent(pointer.slice("line:".length));
+    const present = text.split(/\r?\n/).some((line) => line.trim() === item);
+    if (wrote !== undefined && (present ? "present" : "absent") !== wrote) return text;
+    if (before === "absent") return editPlainLineList(text, [], [item]);
+    return editPlainLineList(text, [item], []);
   }
   return text;
 }
@@ -5072,4 +5244,234 @@ function describe(profile: Profile, packs: PackRecord[]): string {
 
 function readIf(file: string): string {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
+function editPlainLineList(text: string, add: string[], remove: string[]): string {
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const removeSet = new Set(remove);
+  let lines = text === "" ? [] : text.split(/\r?\n/);
+  const hadTrailingNewline = text.endsWith("\n");
+  if (hadTrailingNewline && lines[lines.length - 1] === "") lines.pop();
+  if (removeSet.size > 0) {
+    lines = lines.filter((line) => !removeSet.has(line.trim()));
+  }
+  const existing = new Set(lines.map((line) => line.trim()));
+  for (const item of add) {
+    if (!existing.has(item)) {
+      lines.push(item);
+      existing.add(item);
+    }
+  }
+  if (lines.length === 0) return "";
+  return lines.join(newline) + newline;
+}
+
+export function piExtensionMatches(entry: string, targetPath: string, piHome: string): boolean {
+  const raw = entry.startsWith("-") ? entry.slice(1) : entry;
+  const resolvedEntry = !path.isAbsolute(raw) && !raw.startsWith("~") ? path.resolve(piHome, raw) : raw;
+  const entryNorm = normalizePath(resolvedEntry);
+  if (entryNorm === normalizePath(targetPath)) return true;
+  const extDir = path.join(piHome, "extensions");
+  const parentDir = path.dirname(targetPath);
+  if (normalizePath(parentDir) !== normalizePath(extDir) && insideRoot(parentDir, [extDir])) {
+    if (entryNorm === normalizePath(parentDir)) return true;
+  }
+  return false;
+}
+
+// Native Antigravity hook group toggle: edits ~/.gemini/config/hooks.json "<groupName>.enabled" through
+// Packdeck's journaled settings transaction so packdeck restore puts back the exact original state.
+export function editAntigravityHookGroup(
+  home: string,
+  options: ApplyOptions,
+  groupName: string,
+  enabled: boolean,
+): { changed: boolean; effects: string[] } {
+  const file = path.join(options.homes.gemini, "hooks.json");
+  assertGrokSettingsProtected(options, [file]);
+  return settingsTransaction(home, options, (writeOptions) => {
+    const state = loadState(home);
+    let changed = false;
+    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
+      if (text.trim() === "") throw new PackdeckError(`Antigravity hooks.json does not contain hook group ${groupName}`);
+      const parsed = JSON.parse(text) as unknown;
+      if (!isRecord(parsed) || !isRecord(parsed[groupName])) {
+        throw new PackdeckError(`Antigravity hooks.json does not contain hook group ${groupName}`);
+      }
+      const pointer = `jsonu:${encodeURIComponent(groupName)}/enabled`;
+      const current = jsonBefore(text, [groupName], "enabled");
+      const currentEnabled = current !== "false";
+      if (currentEnabled === enabled) return text;
+      changed = true;
+      const book = journal(state, resolved);
+      const existing = book.entries.find((entry) => entry.pointer === pointer);
+      if (!enabled) {
+        remember(state, resolved, pointer, current, "false");
+        return setJsonKey(text, [groupName], "enabled", false);
+      }
+      if (existing && existing.before === "absent") {
+        book.entries = book.entries.filter((entry) => entry !== existing);
+        return setJsonKey(text, [groupName], "enabled", undefined);
+      }
+      remember(state, resolved, pointer, current, "true");
+      return setJsonKey(text, [groupName], "enabled", true);
+    });
+    return { changed, effects: changed ? settingsReloads(options.homes, [place]) : [] };
+  });
+}
+
+// Native Grok Build hook disable list toggle: edits ~/.grok/disabled-hooks line-by-line, preserving
+// user lines and comments, with full state.json journaling for packdeck restore.
+export function editGrokDisabledHook(
+  home: string,
+  options: ApplyOptions,
+  grokHookName: string,
+  disable: boolean,
+): { changed: boolean; effects: string[] } {
+  if (!grokHookName || /[\r\n]/.test(grokHookName)) {
+    throw new PackdeckError(`invalid Grok hook name: ${grokHookName}`);
+  }
+  const file = path.join(options.homes.grok, "disabled-hooks");
+  assertGrokSettingsProtected(options, [file]);
+  return settingsTransaction(home, options, (writeOptions) => {
+    const state = loadState(home);
+    let changed = false;
+    let writtenText = "";
+    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
+      const present = text.split(/\r?\n/).some((line) => line.trim() === grokHookName);
+      if (present === disable) {
+        writtenText = text;
+        return text;
+      }
+      changed = true;
+      const pointer = `line:${encodeURIComponent(grokHookName)}`;
+      const before = present ? "present" : "absent";
+      const book = journal(state, resolved);
+      const existing = book.entries.find((entry) => entry.pointer === pointer);
+      if (disable) {
+        if (existing && existing.before === "present") {
+          book.entries = book.entries.filter((entry) => entry !== existing);
+        } else {
+          remember(state, resolved, pointer, before, "present");
+        }
+        writtenText = editPlainLineList(text, [grokHookName], []);
+        return writtenText;
+      }
+      if (existing && existing.before === "absent") {
+        book.entries = book.entries.filter((entry) => entry !== existing);
+      } else {
+        remember(state, resolved, pointer, before, "absent");
+      }
+      writtenText = editPlainLineList(text, [], [grokHookName]);
+      return writtenText;
+    });
+    const key = bookKey(place);
+    const book = state.files[key];
+    if (changed && !disable && book?.created && book.entries.length === 0 && !writtenText.trim()) {
+      samePlace(file, place, writeOptions);
+      const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+      if (now === writtenText) {
+        fs.rmSync(place, { force: true });
+        writeOptions[writes]?.push({ file: place, before: writtenText, after: null });
+        delete state.files[key];
+        saveState(home, state);
+      }
+    }
+    return { changed, effects: changed ? [GROK_EFFECT] : [] };
+  });
+}
+
+// Native Grok Build subagent toggle: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
+// or inline-table conflicts and journaling every edit for packdeck restore.
+export function editGrokSubagentToggle(
+  home: string,
+  options: ApplyOptions,
+  agentName: string,
+  enabled: boolean,
+): { changed: boolean; effects: string[] } {
+  if (!agentName || /[\r\n]/.test(agentName)) {
+    throw new PackdeckError(`invalid Grok subagent name: ${agentName}`);
+  }
+  const file = grokConfigFile(options);
+  return settingsTransaction(home, options, (writeOptions) => {
+    const state = loadState(home);
+    let changed = false;
+    editOwned(home, state, file, writeOptions, (text, resolved) => {
+      if (hasDottedTableConflict(text, ["subagents", "toggle"])) {
+        throw new PackdeckError("Grok Build config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually");
+      }
+      const header = "[subagents.toggle]";
+      const section = "subagents.toggle";
+      const pointer = `toml-keyu:${header}/${encodeURIComponent(agentName)}`;
+      const current = assignmentValue(text, header, agentName);
+      const parsed = current === "absent" ? null : tomlScalarParts(current);
+      const currentEnabled = parsed?.value !== "false";
+      if (currentEnabled === enabled) return text;
+      changed = true;
+      const book = journal(state, resolved);
+      const existing = book.entries.find((entry) => entry.pointer === pointer);
+      if (!enabled) {
+        if (!tableExists(text, header)) remember(state, resolved, `toml-present:${header}`, "absent");
+        const writtenValue = parsed ? `false${parsed.suffix}` : "false";
+        remember(state, resolved, pointer, current, writtenValue);
+        return current === "absent"
+          ? upsertTable(text, header, { [agentName]: "false" })
+          : replaceAssignmentValue(text, section, agentName, writtenValue);
+      }
+      if (existing && existing.before === "absent") {
+        let next = removeAssignment(text, header, agentName);
+        book.entries = book.entries.filter((entry) => entry !== existing);
+        const tableEntry = book.entries.find((entry) => entry.pointer === `toml-present:${header}`);
+        if (tableEntry?.before === "absent" && tableIsBare(next, header)) {
+          next = upsertTable(next, header, null);
+          book.entries = book.entries.filter((entry) => entry !== tableEntry);
+        }
+        return next;
+      }
+      if (!tableExists(text, header)) remember(state, resolved, `toml-present:${header}`, "absent");
+      const writtenValue = parsed ? `true${parsed.suffix}` : "true";
+      remember(state, resolved, pointer, current, writtenValue);
+      return current === "absent"
+        ? upsertTable(text, header, { [agentName]: "true" })
+        : replaceAssignmentValue(text, section, agentName, writtenValue);
+    });
+    return { changed, effects: changed ? [GROK_EFFECT] : [] };
+  });
+}
+
+// Native Pi extension toggle: adds or removes "-<path>" in ~/.pi/agent/settings.json "extensions",
+// mirroring Pi's skills exclusion format and journaling with jarrayu: for packdeck restore.
+export function editPiExtensionToggle(
+  home: string,
+  options: ApplyOptions,
+  extensionPath: string,
+  enabled: boolean,
+): { changed: boolean; effects: string[] } {
+  const piHome = resolveHarnessHomes(options.homes).pi;
+  const file = path.join(piHome, "settings.json");
+  assertGrokSettingsProtected(options, [file]);
+  return settingsTransaction(home, options, (writeOptions) => {
+    const state = loadState(home);
+    let changed = false;
+    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
+      if (text.trim() !== "") {
+        const parsed = JSON.parse(text) as unknown;
+        if (!isRecord(parsed)) throw new PackdeckError("Pi settings.json is not a JSON object");
+        if (parsed.extensions !== undefined && !Array.isArray(parsed.extensions)) {
+          throw new PackdeckError("Pi settings.json extensions field is not an array");
+        }
+      }
+      const entries = jsonArray(text, [], "extensions");
+      const spelled = entries.filter((entry) => entry.startsWith("-") && piExtensionMatches(entry, extensionPath, piHome));
+      const currentEnabled = spelled.length === 0;
+      if (currentEnabled === enabled) return text;
+      changed = true;
+      if (!enabled) {
+        return rememberJsonArray(state, resolved, text, [], "extensions", [`-${extensionPath}`], [], true);
+      }
+      const remove = [...new Set([`-${extensionPath}`, ...spelled])];
+      return rememberJsonArray(state, resolved, text, [], "extensions", [], remove, true);
+    });
+    return { changed, effects: changed ? settingsReloads(options.homes, [place]) : [] };
+  });
 }

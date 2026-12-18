@@ -166,7 +166,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
-- restores quarantined folders and links from `~/.packdeck/disabled`;
+- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks and agents) and re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`;
 - turns saved profiles off;
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
@@ -265,7 +265,9 @@ packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
+packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
+packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 ```
 
@@ -278,6 +280,12 @@ packdeck pack on <pack>
 packdeck pack off <pack>
 packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
 packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
+packdeck hooks [list] [--harness <id>] [--source installed|library|policy] [--event <event>]
+packdeck hooks on|off <hook-id> [...] [--harness <id>]
+packdeck hooks read <hook-id>
+packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
+packdeck agents on|off <agent-id> [...] [--harness <id>]
+packdeck agents read <agent-id>
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
@@ -337,6 +345,8 @@ packdeck account disconnect codex|grok
 ```
 
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
+
+`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (`packdeck parts allow`).
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 
