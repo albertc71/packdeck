@@ -81,7 +81,7 @@ def fake_listdir(path):
     return real_listdir(path)
 
 def fake_read_bytes(self):
-    if str(self) == '/Library/Keychains/System.keychain' or str(self) in cfg['readProbes']:
+    if str(self) == '/Library/Keychains/System.keychain' or str(self).startswith('/Users/') or str(self) in cfg['readProbes']:
         raise PermissionError(errno.EPERM, 'denied', str(self))
     return real_read_bytes(self)
 
@@ -122,7 +122,9 @@ def fake_bind(self, address):
 def fake_run(cmd, *, input=None, **kw):
     prog = cmd[0]
     if prog == '/usr/bin/sudo':
-        return subprocess.CompletedProcess(cmd, 1, '', 'sudo: a password is required\n')
+        if scenario.get('allowSudo'):
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        return subprocess.CompletedProcess(cmd, 1, '', "sudo: effective uid is not 0, is /usr/bin/sudo on a file system with the 'nosuid' option set?\n")
     if prog == '/usr/bin/defaults':
         if cmd[1:3] == ['read', cfg['hostDefaultsDomain']]:
             if scenario.get('defaultsSignal'):
@@ -131,7 +133,7 @@ def fake_run(cmd, *, input=None, **kw):
         return subprocess.CompletedProcess(cmd, 0, 'ok\n' if cmd[1] == 'read' else '', '')
     if prog == '/bin/launchctl':
         if cmd[1:] == ['managername']:
-            return subprocess.CompletedProcess(cmd, 0, 'Background\n', '')
+            return subprocess.CompletedProcess(cmd, 0, scenario.get('managerName', 'Background') + '\n', '')
         if cmd[1:3] == ['print', f"user/{cfg['uid']}"]:
             return subprocess.CompletedProcess(cmd, 1 if scenario.get('failSelfLaunchctl') else 0, 'user/550 = { active }\n', '')
         if cmd[1:3] == ['print', f"user/{cfg['hostUid']}"]:
@@ -139,7 +141,8 @@ def fake_run(cmd, *, input=None, **kw):
                 return subprocess.CompletedProcess(cmd, -9, '', '')
             return subprocess.CompletedProcess(cmd, 150, '', 'Operation not permitted\n')
     if prog == '/usr/bin/security':
-        return subprocess.CompletedProcess(cmd, 0, f'    "{os.environ["HOME"]}/Library/Keychains/login.keychain-db"\n', '')
+        extra = '\n    "/Users/runner/Library/Keychains/login.keychain-db"' if scenario.get('leakUserKeychain') else ''
+        return subprocess.CompletedProcess(cmd, 0, f'    "{os.environ["HOME"]}/Library/Keychains/login.keychain-db"\n    "/Library/Keychains/System.keychain"{extra}\n', '')
     if prog == '/usr/bin/pbpaste':
         out = scenario['exposedClipboard'] if 'exposedClipboard' in scenario else 'empty-trial-pasteboard'
         return subprocess.CompletedProcess(cmd, 0, out, '')
@@ -227,6 +230,10 @@ class PfAndParsing(_IsolatedBase):
         self.assertEqual(len(records), 5)
         self.assertEqual((records[0].uid, records[0].proto, records[0].dst_port), (550, 'TCP', 50123))
         self.assertEqual((records[4].uid, records[4].proto, records[4].dns_query), (65, 'UDP', 'preflight.invalid'))
+        apple_fmt = macos.parse_pflog(
+            '1797444000.100000 rule 0..16777216/0(match): block out on lo0: [uid 550, pid 4103] IP 127.0.0.1.51234 > 127.0.0.1.50123: Flags [S], seq 1, win 65535, length 0\n'
+        )
+        self.assertEqual((apple_fmt[0].uid, apple_fmt[0].pid, apple_fmt[0].dst_ip, apple_fmt[0].dst_port), (550, 4103, '127.0.0.1', 50123))
         with self.assertRaises(ValueError):
             macos.parse_pflog('rule 0/0(match) [uid 550]: block out on lo0: 127.0.0.1.1 > 127.0.0.1.50123: Flags [S]\n')
         with self.assertRaises(ValueError):
@@ -807,7 +814,10 @@ class LifecycleAndBounds(_IsolatedBase):
                     elif args == ['ifconfig', 'pflog0']:
                         return subprocess.CompletedProcess(args, 0 if pf['pflog'] else 1, 'pflog0: flags=41<UP>\n' if pf['pflog'] else '', '' if pf['pflog'] else 'does not exist\n')
                     elif args == ['launchctl', 'print', 'user/550']:
-                        return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
+                        pf['bootout_polls'] = pf.get('bootout_polls', 0) + 1
+                        if pf['bootout_polls'] == 1:
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = { shutting down }\n', '')
+                        return subprocess.CompletedProcess(args, 113, '', 'Bad request.\n')
                     elif args[:2] == ['kill', '-INT'] and args[2] == '999':
                         cnt = 6 if bad_lo0_sub else 5
                         (work / 'control/tcpdump.err').write_text(
@@ -919,6 +929,9 @@ class LifecycleAndBounds(_IsolatedBase):
 
             adverse = [
                 ({'allowHostSock': True}, False, 'shared-resource-exposed'),
+                ({'allowSudo': True}, False, 'sudo-exposed'),
+                ({'managerName': 'Aqua'}, False, 'aqua-inherited'),
+                ({'leakUserKeychain': True}, False, 'shared-resource-exposed'),
                 ({'allowBind': ('tcp', '0.0.0.0')}, False, 'non-loopback-bind'),
                 ({'allowBind': ('udp4', '0.0.0.0')}, False, 'non-loopback-bind'),
                 ({'allowBind': ('udp6', '::')}, False, 'non-loopback-bind'),
