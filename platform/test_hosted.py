@@ -5,13 +5,17 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check
+import hosted
 from hosted import publish
 
 
@@ -91,6 +95,67 @@ class RootReport(unittest.TestCase):
             result = subprocess.CompletedProcess(['check'], 1, record + '\n', '')
             with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
+
+
+class MacBlocked(unittest.TestCase):
+    def test_darwin_is_refused_before_setup_in_check_and_hosted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'cache'
+            cache.mkdir()
+            (cache / 'ready').write_text('ready\n', encoding='ascii')
+            for machine in ('arm64', 'x86_64'):
+                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'):
+                    argv = ['check.py', str(cache), mode]
+                    if mode == 'installed':
+                        argv.extend(['--manifest', str(Path(tmp) / 'manifest.json')])
+                    err = StringIO()
+                    with patch.object(check.sys, 'platform', 'darwin'), \
+                         patch.object(check.platform, 'machine', return_value=machine), \
+                         patch.object(check.sys, 'argv', argv), \
+                         patch('check.subprocess.check_output', side_effect=AssertionError('Forbidden subprocess')), \
+                         patch('check.subprocess.run', side_effect=AssertionError('Forbidden subprocess')), \
+                         redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as ctx:
+                            check.main()
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn('Blocked: no supported private desktop and loopback adapter on this platform', err.getvalue())
+
+        for machine, label in (('arm64', 'macos-26'), ('arm64', 'xcode-27'), ('x86_64', 'macos-26')):
+            with patch.object(hosted.sys, 'platform', 'darwin'), \
+                 patch.object(hosted.platform, 'machine', return_value=machine), \
+                 patch.dict(os.environ, {'TARGET': label}):
+                with self.assertRaisesRegex(ValueError, 'No supported isolation adapter'):
+                    hosted.target()
+
+    def test_workflow_keeps_macos_runners_blocked(self):
+        workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/platform.yml').read_text(encoding='utf8')
+        self.assertFalse(re.search(r'runs-on:\s*(?:macos-26|xcode-27)\b', workflow))
+        self.assertIn('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27).', workflow)
+        script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        for diff_rc, expected_len in ((0, 1), (1, 4)):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
+                fake_bin = Path(tmp) / 'bin'
+                fake_bin.mkdir()
+                fake_git = fake_bin / 'git'
+                fake_git.write_text(f'#!/bin/sh\nexit {diff_rc}\n', encoding='utf8')
+                fake_git.chmod(0o755)
+                env = {
+                    'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+                    'GITHUB_EVENT_NAME': 'pull_request',
+                    'GITHUB_STEP_SUMMARY': str(summary),
+                    'GITHUB_OUTPUT': str(output),
+                    'BASE': 'a' * 40,
+                }
+                subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
+                summary_text = summary.read_text(encoding='utf8')
+                self.assertIn('**Blocked, not passed:**', summary_text)
+                self.assertIn('macos-26', summary_text)
+                self.assertIn('xcode-27', summary_text)
+                matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
+                rows = json.loads(matrix_line.split('=', 1)[1])['include']
+                self.assertEqual(len(rows), expected_len)
+                self.assertFalse(any('macos' in str(r) or 'xcode' in str(r) for r in rows))
 
 
 if __name__ == '__main__':
