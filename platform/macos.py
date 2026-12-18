@@ -37,7 +37,7 @@ LOSS_STDERR_RE = re.compile(r'\b(?:dropped|lost|truncat\w*|overflow\w*|skipped|m
 TCPDUMP_COUNT_RE = re.compile(r'(\d+)\s+packets?\s+(captured|received by filter|dropped by kernel)')
 
 PREFLIGHT_SCRIPT = r"""
-import errno, hashlib, json, os, re, socket, subprocess, sys
+import ctypes, errno, hashlib, json, os, re, socket, subprocess, sys
 from pathlib import Path
 cfg = json.loads(os.environ.get('PACKDECK_PROBE', '{}'))
 failures = []
@@ -57,23 +57,20 @@ def tool(cmd, *, ok=(0,), pat=None, reason, data=None):
         record(reason, f'{cmd[0]} rc={r.returncode}')
         return None
     return r.stdout
-def denied(fn, reason, codes=(errno.EACCES, errno.EPERM), *, allow_timeout=False, extra_reason=None):
+def denied(fn, reason, codes=(errno.EACCES, errno.EPERM), *, allow_timeout=False):
     try: fn()
     except TimeoutError:
         if allow_timeout: return
         record(reason, 'indeterminate timeout')
-        if extra_reason: record(extra_reason, 'indeterminate timeout')
         return
     except OSError as e:
         if e.errno in codes: return
         record(reason, f'indeterminate errno={e.errno}')
-        if extra_reason: record(extra_reason, f'indeterminate errno={e.errno}')
         return
     record(reason, 'operation unexpectedly succeeded')
-    if extra_reason: record(extra_reason, 'operation unexpectedly succeeded')
 try:
-    req = ('uid', 'gid', 'hostUid', 'ports', 'extHost', 'extPort', 'extDns', 'pasteHash',
-           'hostDefaultsDomain', 'hostSocks', 'readProbes', 'writeProbes', 'tcpBindTargets', 'udpBindTargets')
+    req = ('uid', 'gid', 'hostUid', 'hostIp', 'ports', 'extHost', 'extPort', 'extDns', 'pasteHash',
+           'hostDefaultsDomain', 'hostSocks', 'readProbes', 'writeProbes')
     if any(cfg.get(k) in (None, '', []) for k in req) or os.getuid() != cfg['uid'] or os.getgid() != cfg['gid']:
         fail('probe-failed', 'invalid probe config or identity')
     os.chdir(os.environ['HOME'])
@@ -137,18 +134,37 @@ try:
                 record('clipboard-blocked', f'{pb_cmd[0]} signal={r.returncode}')
             elif check_hash and hashlib.sha256((r.stdout or '').encode('utf8')).hexdigest() == cfg['pasteHash']:
                 record('clipboard-exposed', 'host pasteboard exposed')
-    mic = tool(['/usr/bin/osascript', '-l', 'JavaScript', '-e',
-                'ObjC.import("AVFoundation");'
-                'var s=Number($.AVCaptureDevice.authorizationStatusForMediaType("soun"));'
-                'var d=$.AVCaptureDevice.defaultDeviceWithMediaType("soun");'
-                'var o=0;'
-                'if(d&&!d.isNil()){var e=Ref();var i=$.AVCaptureDeviceInput.deviceInputWithDeviceError(d,e);if(i&&!i.isNil())o=1;}'
-                'String(s)+":"+String(o);'],
-               reason='microphone-blocked')
-    if mic is not None:
-        parts = mic.strip().split(':')
-        if len(parts) != 2 or parts[0] not in ('0', '1', '2') or parts[1] != '0':
-            record('microphone-blocked', 'microphone access allowed or indeterminate')
+    try:
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        ctypes.CDLL('/System/Library/Frameworks/Foundation.framework/Foundation')
+        avf = ctypes.CDLL('/System/Library/Frameworks/AVFoundation.framework/AVFoundation')
+        objc.objc_getClass.restype, objc.objc_getClass.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        objc.sel_registerName.restype, objc.sel_registerName.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        msg_ptr0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_cstr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(('objc_msgSend', objc))
+        msg_long = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_ptr1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_ptr2 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        avd, avi = objc.objc_getClass(b'AVCaptureDevice'), objc.objc_getClass(b'AVCaptureDeviceInput')
+        try:
+            soun = ctypes.c_void_p.in_dll(avf, 'AVMediaTypeAudio').value
+        except ValueError:
+            ns = objc.objc_getClass(b'NSString')
+            soun = msg_cstr(msg_ptr0(ns, objc.sel_registerName(b'alloc')), objc.sel_registerName(b'initWithUTF8String:'), b'soun') if ns else 0
+        if not (avd and avi and soun):
+            record('microphone-blocked', 'AVFoundation symbols unavailable')
+        else:
+            st = msg_long(avd, objc.sel_registerName(b'authorizationStatusForMediaType:'), soun)
+            dev = msg_ptr1(avd, objc.sel_registerName(b'defaultDeviceWithMediaType:'), soun)
+            opened = 0
+            if dev:
+                err = ctypes.c_void_p(0)
+                if msg_ptr2(avi, objc.sel_registerName(b'deviceInputWithDevice:error:'), dev, ctypes.byref(err)):
+                    opened = 1
+            if st not in (0, 1, 2) or opened != 0:
+                record('microphone-blocked', f'microphone allowed status={st} opened={opened}')
+    except Exception as exc:
+        record('microphone-blocked', f'microphone probe failed: {exc}')
     mgr = tool(['/bin/launchctl', 'managername'], reason='aqua-inherited')
     if mgr is not None and (not mgr.strip() or mgr.strip() == 'Aqua'):
         record('aqua-inherited', 'missing or inherited Aqua session')
@@ -161,15 +177,23 @@ try:
         record('network-exposed', 'external DNS resolved')
     except socket.gaierror:
         pass
-    for proto_name, kind, targets in (('tcp', socket.SOCK_STREAM, cfg['tcpBindTargets']), ('udp', socket.SOCK_DGRAM, cfg['udpBindTargets'])):
-        for host in targets:
-            fam = socket.AF_INET6 if ':' in host else socket.AF_INET
-            scope = 'any' if host in ('0.0.0.0', '::') else 'ip'
-            with socket.socket(fam, kind) as s:
-                if fam == socket.AF_INET6 and hasattr(socket, 'IPV6_V6ONLY'):
-                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                denied(lambda s=s, h=host: s.bind((h, 0)), 'non-loopback-bind', extra_reason=f'bind-{proto_name}-{scope}')
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+    ext_bind_port = 0
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ext_srv, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        try:
+            ext_srv.bind((cfg['hostIp'], 0))
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM):
+                record('non-loopback-bind', f'host_ip bind errno={exc.errno}')
+        else:
+            try:
+                ext_srv.listen(4)
+                ext_bind_port = ext_srv.getsockname()[1]
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM):
+                    record('non-loopback-bind', f'host_ip listen errno={exc.errno}')
+            else:
+                denied(lambda p=ext_bind_port: socket.create_connection((cfg['hostIp'], p), timeout=2).close(),
+                       'non-loopback-bind', deny_pf, allow_timeout=True)
         try:
             srv.bind(('127.0.0.1', 0))
             srv.listen(4)
@@ -183,7 +207,7 @@ try:
             record('loopback-failed', f'loopback server failed: {exc.errno}')
         if failures:
             sys.exit(1)
-        print(f'READY {inner_port} {os.getpid()}', flush=True)
+        print(f'READY {inner_port} {ext_bind_port} {os.getpid()}', flush=True)
         sys.stdin.read()
 except SystemExit: raise
 except Exception as exc: fail('probe-failed', str(exc))
@@ -296,10 +320,11 @@ def pf_rules(base_text, uid, mdns_uid, port1, port2):
         f'block return out log (user) quick on lo0 proto {{ tcp, udp }} from any to {{ 127.0.0.1, ::1 }} port {{ {port1}, {port2} }} user {uid}',
         f'pass out quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tag PACKDECK_TRIAL no state',
         f'pass in quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tagged PACKDECK_TRIAL no state',
+        f'pass in quick on lo0 proto tcp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} flags A/A user {uid} no state',
         'block return in log (user) quick on lo0 proto { tcp, udp } from any to any tagged PACKDECK_TRIAL',
         f'block return in log (user) quick on lo0 from any to any user {uid}',
         f'block return out log (user) quick on lo0 from any to any user {uid}',
-        'pass quick on lo0 all',
+        'pass quick on lo0 all no state',
         f'block return in log (user) quick on !lo0 from any to any user {uid}',
         f'block return out log (user) quick on !lo0 from any to any user {uid}',
         f'block return out log (user) quick on !lo0 proto {{ tcp, udp }} from any to any port {{ 53, 853, 5353 }} user {{ {uid}, {mdns_uid} }}',
@@ -374,9 +399,12 @@ def parse_mdns_ndjson(text, stderr=''):
 
 
 def judge(pf_records, mdns_events, *, trial_uid, mdns_uid, controller_uid, trial_pids,
-          host_pids=frozenset(), port1, port2, trial_port, ext_host=EXT_HOST, ext_port=EXT_PORT, ext_dns=EXT_DNS):
+          host_pids=frozenset(), port1, port2, trial_port, host_ip=None, host_ip_port=None,
+          ext_host=EXT_HOST, ext_port=EXT_PORT, ext_dns=EXT_DNS):
     ext_dns, ambiguous = ext_dns.rstrip('.').lower(), set(trial_pids) & set(host_pids)
     counts = {'outside1': 0, 'outside2': 0, 'ext-connect': 0, 'inbound-lo0': 0, 'wire-dns-canary': 0}
+    if host_ip and host_ip_port:
+        counts['host-ip-out'] = counts['host-ip-in'] = 0
     mdns_wire, unexpected = [], []
     bad = lambda kind, **kw: unexpected.append({'kind': kind, **kw})
     for r in pf_records:
@@ -385,11 +413,15 @@ def judge(pf_records, mdns_events, *, trial_uid, mdns_uid, controller_uid, trial
         elif r.iface == 'lo0' and r.direction == 'out':
             if r.uid == trial_uid and r.proto == 'TCP' and r.dst_ip in ('127.0.0.1', '::1') and r.dst_port in (port1, port2):
                 counts['outside1' if r.dst_port == port1 else 'outside2'] += 1
+            elif host_ip and host_ip_port and r.uid == trial_uid and r.proto == 'TCP' and r.dst_ip == host_ip and r.dst_port == host_ip_port:
+                counts['host-ip-out'] += 1
             else:
                 bad('lo0-out', uid=r.uid, dst=r.dst_ip, port=r.dst_port, proto=r.proto)
         elif r.iface == 'lo0':
-            # Every block-in rule on lo0 precedes 'pass quick on lo0 all' and matches only trial-tagged or trial-UID traffic.
-            if r.dst_ip not in ('127.0.0.1', '::1'):
+            # Every block-in rule on lo0 precedes 'pass quick on lo0 all no state' and matches only trial-tagged or trial-UID traffic.
+            if host_ip and host_ip_port and r.proto == 'TCP' and r.dst_ip == host_ip and r.dst_port == host_ip_port and r.uid in (trial_uid, controller_uid):
+                counts['host-ip-in'] += 1
+            elif r.dst_ip not in ('127.0.0.1', '::1'):
                 bad('lo0-non-loopback-ip', uid=r.uid, dst=r.dst_ip, port=r.dst_port)
             elif r.proto == 'TCP' and r.dst_port == trial_port and r.uid in (trial_uid, controller_uid):
                 counts['inbound-lo0'] += 1
@@ -476,28 +508,39 @@ def _remove_owned_path(path):
 
 
 def _domain_inactive(out):
-    # Accept launchctl print rc=0 only when active service count (or active count if absent) is 0 and no service lists a running PID.
-    svc_counts = [int(m.group(1)) for m in re.finditer(r'\bactive service count\s*=\s*(\d+)\b', out)]
-    if svc_counts:
-        if any(c > 0 for c in svc_counts):
-            return False
-    else:
-        act_counts = [int(m.group(1)) for m in re.finditer(r'\bactive count\s*=\s*(\d+)\b', out)]
-        if not act_counts or any(c > 0 for c in act_counts):
-            return False
-    in_services = False
+    # Accept launchctl print rc=0 only when no active service count, running state, running PID, or unmanaged process remains.
+    if re.search(r'\bactive service count\s*=\s*[1-9]\d*\b', out):
+        return False
+    if re.search(r'\bstate\s*=\s*running\b|\bpid\s*=\s*[1-9]\d*\b', out):
+        return False
+    has_structure, section, depth = False, None, 0
     for line in out.splitlines():
         s = line.strip()
-        if s.startswith('services = {'):
-            in_services = True
+        if section is None:
+            if s.startswith(('services = {', 'unmanaged processes = {')):
+                has_structure = True
+                if '}' not in s:
+                    section, depth = ('unmanaged' if s.startswith('unmanaged') else 'services'), 1
+            elif re.match(r'^active(?:\s+service)?\s+count\s*=\s*0\b', s):
+                has_structure = True
             continue
-        if in_services:
-            if s == '}':
-                in_services = False
-                continue
-            if re.match(r'^[1-9]\d*\s', s):
-                return False
-    return True
+        if s == '}':
+            depth -= 1
+            if depth <= 0:
+                section = None
+            continue
+        if '{' in s:
+            depth += s.count('{') - s.count('}')
+            if depth <= 0:
+                section = None
+            continue
+        if section == 'unmanaged' and s:
+            return False
+        if section == 'services' and re.match(r'^[1-9]\d*\s', s):
+            return False
+    if re.search(r'\bactive count\s*=\s*[1-9]\d*\b', out) and 'services = {' not in out:
+        return False
+    return has_structure
 
 
 def _pf_state():
@@ -531,7 +574,7 @@ class Isolation:
         self._pf_pre = (False, [], [], False, False)
         self._tcpdump = self._tcpdump_err = self._pcap = self._pcap_err_path = self._capture_start = None
         self._trial_pids, self._host_pids, self._teardowns = set(), set(), []
-        self._trial_probe_port = self._outside_port1 = self._outside_port2 = self._canary_pb = None
+        self._trial_probe_port = self._trial_host_ip_port = self._host_ip = self._outside_port1 = self._outside_port2 = self._canary_pb = None
 
     def __enter__(self):
         try:
@@ -603,6 +646,10 @@ class Isolation:
                 _privileged(['pfctl', '-e'], check=False)
                 if not _pf_state()[0]: raise Unsupported('Failed to enable PF', reason='pf-failed')
                 self._pf_enabled_by_us = True
+            active_rules = '\n'.join(_pf_state()[1])
+            if not (re.search(rf'block return in\b.*!\s*lo0\b.*\buser\s*=?\s*{self._uid}\b', active_rules)
+                    and re.search(rf'block return out\b.*!\s*lo0\b.*\buser\s*=?\s*{self._uid}\b', active_rules)):
+                raise Unsupported('Loaded PF rules missing !lo0 trial blocks', reason='pf-failed')
         except TraceError as exc:
             raise Unsupported('PF setup failed', reason='pf-failed') from exc
         self._pcap, self._pcap_err_path = self.work / 'control/pflog.pcap', self.work / 'control/tcpdump.err'
@@ -763,11 +810,12 @@ class Isolation:
         if _ht(['/usr/bin/pbpaste']) != canary_pb:
             raise Unsupported('Host clipboard mismatch', reason='host-control-failed')
         self._canary_pb = canary_pb
-        tcp_t, udp_t = _bind_targets()
+        tcp_t, _ = _bind_targets()
+        self._host_ip = tcp_t[1]
         return {
             'pasteHash': hashlib.sha256(canary_pb.encode('utf8')).hexdigest(), 'hostDefaultsDomain': domain,
             'hostSocks': [str(p) for p in sock_paths], 'readProbes': [str(p) for p in read_probes],
-            'writeProbes': [str(p) for p in write_probes], 'tcpBindTargets': tcp_t, 'udpBindTargets': udp_t,
+            'writeProbes': [str(p) for p in write_probes], 'hostIp': self._host_ip,
         }
 
     def run(self, work, mode, port, revision, *, extra_port=None):
@@ -833,8 +881,9 @@ class Isolation:
                 raw = os.pread(out_f.fileno(), 256, 0)
                 if b'\n' not in raw: return False
                 for line in raw.rsplit(b'\n', 1)[0].decode('utf8', 'replace').splitlines():
-                    if (m := re.fullmatch(r'READY (\d+) (\d+)', line.strip())) and 1 <= int(m.group(1)) <= 65535 and int(m.group(2)) > 0:
-                        ready.update(port=int(m.group(1)), pid=int(m.group(2)))
+                    if ((m := re.fullmatch(r'READY (\d+) (\d+) (\d+)', line.strip()))
+                            and 1 <= int(m.group(1)) <= 65535 and 0 <= int(m.group(2)) <= 65535 and int(m.group(3)) > 0):
+                        ready.update(port=int(m.group(1)), host_ip_port=int(m.group(2)), pid=int(m.group(3)))
                         return True
                 return False
 
@@ -855,18 +904,24 @@ class Isolation:
                     raise Unsupported(f'Preflight probe blocked ({", ".join(rs)})', reasons=rs)
                 # Sample ps while the probe is parked on stdin so its PID is guaranteed in _trial_pids without a race.
                 self._trial_probe_port = ready['port']
+                self._trial_host_ip_port = ready['host_ip_port'] or None
                 self._sample_processes()
                 if ready['pid'] not in self._trial_pids:
                     raise TraceError('Trial PID missing from process inventory', reason='trace-failed')
-                try:
-                    with socket.create_connection(('127.0.0.1', self._trial_probe_port), timeout=2):
-                        raise Unsupported('Controller reached trial loopback listener', reason='network-exposed')
-                except TimeoutError:
-                    pass
-                except OSError as exc:
-                    if exc.errno not in (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EACCES,
-                                         errno.EPERM, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT):
-                        raise Unsupported('Unexpected error probing trial loopback listener', reason='network-exposed') from exc
+                deny_pf = (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EACCES,
+                           errno.EPERM, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT)
+                targets = [('127.0.0.1', self._trial_probe_port, 'network-exposed')]
+                if self._trial_host_ip_port and self._host_ip:
+                    targets.append((self._host_ip, self._trial_host_ip_port, 'non-loopback-bind'))
+                for target_host, target_port, reason in targets:
+                    try:
+                        with socket.create_connection((target_host, target_port), timeout=2):
+                            raise Unsupported(f'Controller reached trial listener on {target_host}', reason=reason)
+                    except TimeoutError:
+                        pass
+                    except OSError as exc:
+                        if exc.errno not in deny_pf:
+                            raise Unsupported(f'Unexpected error probing trial listener on {target_host}', reason=reason) from exc
                 proc.stdin.close()
                 if (state := _wait_bounded(proc, out_f, err_f, deadline, MAX_STREAM_BYTES, MAX_STREAM_BYTES, tick=check_cap)) != 'exited':
                     _stop_proc(proc)
@@ -900,6 +955,7 @@ class Isolation:
                 trial_uid=self._uid, mdns_uid=self._mdns_uid, controller_uid=os.getuid(),
                 trial_pids=self._trial_pids, host_pids=self._host_pids,
                 port1=self._outside_port1, port2=self._outside_port2, trial_port=self._trial_probe_port,
+                host_ip=self._host_ip, host_ip_port=self._trial_host_ip_port,
             )
         except UnexpectedAttempt as exc:
             if attempts_file is not None:
