@@ -1047,16 +1047,25 @@ test("Ask serializes changes across libraries, and a Send cancelled while checki
   assert.ok(seen.every((count) => count === 4 || count === 6), `every read saw a whole thread: ${seen}`);
   const third = await engine.converseRequest(ask("Third?", kept.id));
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Late." }));
-  // The Windows access-list subprocess makes this timer fire during preflight; the timing is not portable.
-  if (process.platform === "win32") {
-    const early = new AbortController();
-    setTimeout(() => early.abort(), 20);
-    await assert.rejects(engine.converseRequest(ask("Third?", kept.id), early.signal), /Send cancelled/);
-  }
-  const controller = new AbortController();
-  const send = engine.converseSend({ agent: "claude", ...ask("Third?", kept.id), sha256: third.sha256, signal: controller.signal });
-  setTimeout(() => controller.abort(), 20);
-  await assert.rejects(send, /Send cancelled/);
+  // Each cancel comes from the storage check's own first look at the accounts folder, not a timer: how long a check
+  // takes differs by platform and from run to run.
+  const cancelOnCheck = () => {
+    const controller = new AbortController();
+    const stat = fs.lstatSync;
+    const checking = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+      if (path.resolve(String(args[0])).startsWith(path.join(root, "accounts"))) controller.abort();
+      return Reflect.apply(stat, fs, args);
+    });
+    return { signal: controller.signal, restore: () => checking.mock.restore() };
+  };
+  const preview = cancelOnCheck();
+  await assert.rejects(engine.converseRequest(ask("Third?", kept.id), preview.signal), /Send cancelled/);
+  preview.restore();
+  const sending = cancelOnCheck();
+  const stages: string[] = [];
+  await assert.rejects(engine.converseSend({ agent: "claude", ...ask("Third?", kept.id), sha256: third.sha256, signal: sending.signal, onStage: (stage) => stages.push(stage) }), /Send cancelled/);
+  sending.restore();
+  assert.deepEqual(stages, [], "the Send stopped in its storage check, before it started");
   assert.equal(fs.existsSync(path.join(root, "claude-run.json")), false, "nothing was sent");
   assert.equal((await engine.conversations.get(kept.id))!.messages.length, 6);
 
