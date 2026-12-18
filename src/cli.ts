@@ -9,6 +9,7 @@ import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
+import type { HookDialect, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
@@ -405,7 +406,44 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       return;
     }
-    throw new PackdeckError("hooks needs list, on <id>, off <id>, or read <id>");
+    if (action === "test") {
+      const parsed = parseHookTestArgs(rest.slice(1));
+      if (!parsed.run) {
+        const preview = engine.previewHookTest(parsed.id, parsed.options);
+        if (asJson) {
+          emit(preview);
+        } else {
+          printHookPreview(preview);
+        }
+        return;
+      }
+      const previewHash = required(
+        parsed.previewHash,
+        "hooks test --run needs --preview-hash with the sha256 that packdeck hooks test showed",
+      );
+      const controller = new AbortController();
+      const onSig = () => controller.abort(new PackdeckError("Hook test cancelled"));
+      process.once("SIGINT", onSig);
+      process.once("SIGTERM", onSig);
+      try {
+        const result = await engine.runHookTest(parsed.id, {
+          ...parsed.options,
+          confirmed: true,
+          previewHash,
+          signal: controller.signal,
+        });
+        if (asJson) {
+          emit(result);
+        } else {
+          printHookTestResult(result);
+        }
+      } finally {
+        process.off("SIGINT", onSig);
+        process.off("SIGTERM", onSig);
+      }
+      return;
+    }
+    throw new PackdeckError("hooks needs list, on <id>, off <id>, read <id>, or test <id>");
   }
   if (command === "agents") {
     const action = rest[0];
@@ -868,6 +906,185 @@ function flags(argv: string[], name: string): string[] {
     if (argv[index] === name && argv[index + 1]) values.push(argv[index + 1]);
   }
   return values;
+}
+
+function parseHookTestArgs(argv: string[]): { id: string; run: boolean; previewHash?: string; options: HookTestOptions } {
+  const positionals: string[] = [];
+  let run = false;
+  let previewOnly = false;
+  let allowHttp = false;
+  let dialect: HookDialect | undefined;
+  let event: string | undefined;
+  let preset: string | undefined;
+  let stdinJson: string | undefined;
+  let stdinFile: string | undefined;
+  let cwd: string | undefined;
+  let timeoutSec: number | undefined;
+  let previewHash: string | undefined;
+  const envOptIn: string[] = [];
+  const extraEnv: Record<string, string> = {};
+
+  const needVal = (i: number, name: string): string => {
+    const next = argv[i + 1];
+    if (next === undefined) throw new PackdeckError(`${name} needs a value`);
+    return next;
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--run") {
+      run = true;
+    } else if (arg === "--preview" || arg === "--dry-run") {
+      previewOnly = true;
+    } else if (arg === "--allow-http") {
+      allowHttp = true;
+    } else if (arg === "--dialect") {
+      dialect = needVal(i, arg) as HookDialect;
+      i += 1;
+    } else if (arg === "--event") {
+      event = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--preset") {
+      preset = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--stdin") {
+      stdinJson = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--stdin-file") {
+      stdinFile = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--cwd") {
+      cwd = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--timeout") {
+      const raw = needVal(i, arg);
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed <= 0) throw new PackdeckError("--timeout needs a positive number of seconds");
+      timeoutSec = parsed;
+      i += 1;
+    } else if (arg === "--preview-hash") {
+      previewHash = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--env-opt-in") {
+      const raw = needVal(i, arg);
+      for (const item of raw.split(",").map((s) => s.trim()).filter(Boolean)) envOptIn.push(item);
+      i += 1;
+    } else if (arg === "--env") {
+      const raw = needVal(i, arg);
+      const eq = raw.indexOf("=");
+      if (eq <= 0) throw new PackdeckError("--env needs NAME=VALUE");
+      extraEnv[raw.slice(0, eq)] = raw.slice(eq + 1);
+      i += 1;
+    } else if (arg.startsWith("--")) {
+      throw new PackdeckError(`unknown option for hooks test: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  if (run && previewOnly) {
+    throw new PackdeckError("hooks test cannot combine --run with --preview or --dry-run");
+  }
+  if (stdinJson !== undefined && stdinFile !== undefined) {
+    throw new PackdeckError("hooks test cannot combine --stdin with --stdin-file");
+  }
+  if (stdinFile !== undefined) {
+    let size: number;
+    try {
+      size = fs.statSync(stdinFile).size;
+    } catch (error) {
+      throw new PackdeckError(`cannot read --stdin-file (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+    }
+    if (size > 512 * 1024) throw new PackdeckError("--stdin-file exceeds the 512 KiB limit");
+    stdinJson = fs.readFileSync(stdinFile, "utf8");
+  }
+
+  const id = required(positionals[0], "hooks test needs a hook id");
+  const options: HookTestOptions = {
+    ...(dialect !== undefined ? { dialect } : {}),
+    ...(event !== undefined ? { event } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    ...(stdinJson !== undefined ? { stdinJson } : {}),
+    ...(envOptIn.length > 0 ? { envOptIn } : {}),
+    ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    ...(allowHttp ? { allowHttp: true } : {}),
+  };
+  return { id, run, ...(previewHash !== undefined ? { previewHash } : {}), options };
+}
+
+function printHookPreview(preview: HookTestPreview): void {
+  console.log(`Hook test preview (nothing was run)`);
+  console.log(`  id:       ${visible(preview.hook.id)}`);
+  console.log(`  name:     ${visible(preview.hook.name)}`);
+  console.log(`  kind:     ${preview.kind}  dialect: ${preview.dialect}  event: ${visible(preview.event)}`);
+  if (preview.resolvedCommand) {
+    console.log(`  command:  ${visible(preview.resolvedCommand)}${preview.useShell ? "  (via shell)" : ""}`);
+  }
+  if (preview.argv.length > 0) {
+    console.log(`  argv:     ${visible(JSON.stringify(preview.argv))}`);
+  }
+  for (const exp of preview.expansions) {
+    console.log(`  expand:   ${visible(exp.variable)} -> ${visible(exp.value)}`);
+  }
+  if (preview.httpRequest) {
+    console.log(`  http:     ${preview.httpRequest.method} ${visible(preview.httpRequest.url)} (${preview.httpRequest.dryRun ? "dry-run" : "LIVE opt-in"})`);
+  }
+  console.log(`  cwd:      ${visible(preview.cwd)} (${preview.cwdMode})`);
+  console.log(`  timeout:  ${Math.round(preview.timeoutMs / 1000)}s (max 120s)  output cap: ${preview.maxOutputBytes / 1024} KiB/stream`);
+  console.log(`  env:      ${preview.env.kept.length} kept, ${preview.env.stripped.length} stripped${preview.env.optedIn.length > 0 ? `, opted-in: ${preview.env.optedIn.join(", ")}` : ""}`);
+  if (preview.env.stripped.length > 0) {
+    console.log(`  stripped: ${visible(preview.env.stripped.join(", "))}`);
+  }
+  console.log(`  hash:     ${preview.previewHash}`);
+  console.log(`  stdin:\n${visible(preview.stdinJson.trimEnd())}`);
+  for (const warn of preview.warnings) {
+    console.error(`warning: ${visible(warn)}`);
+  }
+  if (!preview.runnable) {
+    console.error(`refused: ${visible(preview.refusedReason ?? "hook cannot be executed")}`);
+  } else {
+    console.error(`Nothing was run. Pass --run --preview-hash ${preview.previewHash} to execute this hook test.`);
+  }
+}
+
+function printHookTestResult(result: HookTestResult): void {
+  const statusPart = result.httpDryRun
+    ? "http dry-run"
+    : result.httpStatus !== null
+      ? `HTTP ${result.httpStatus}`
+      : `exit ${result.exitCode ?? "null"}${result.signal ? ` (${result.signal})` : ""}`;
+  console.log(`Verdict:  ${result.verdict.kind}${result.verdict.blocksAction ? " (blocks action)" : ""}`);
+  console.log(`Status:   ${statusPart}  duration: ${result.durationMs}ms  dialect: ${result.dialect}  event: ${visible(result.event)}`);
+  if (result.verdict.reason) console.log(`Reason:   ${visible(result.verdict.reason)}`);
+  if (result.verdict.updatedInput !== undefined) {
+    console.log(`Rewrite:  ${visible(JSON.stringify(result.verdict.updatedInput))}`);
+  }
+  if (result.verdict.overwriteResult !== undefined) {
+    console.log(`Result:   ${visible(result.verdict.overwriteResult)}`);
+  }
+  if (result.verdict.injectedContext !== undefined) {
+    const text = typeof result.verdict.injectedContext === "string"
+      ? result.verdict.injectedContext
+      : JSON.stringify(result.verdict.injectedContext);
+    console.log(`Injected: ${visible(text)}`);
+  }
+  if (result.stdout) {
+    console.log(`--- stdout (${result.stdoutTotalBytes} bytes${result.stdoutTruncated ? ", truncated at 256 KiB" : ""}) ---`);
+    process.stdout.write(visible(result.stdout.endsWith("\n") ? result.stdout : `${result.stdout}\n`));
+  }
+  if (result.stderr) {
+    console.error(`--- stderr (${result.stderrTotalBytes} bytes${result.stderrTruncated ? ", truncated at 256 KiB" : ""}) ---`);
+    process.stderr.write(visible(result.stderr.endsWith("\n") ? result.stderr : `${result.stderr}\n`));
+  }
+  console.log(`Scratch:  ${visible(result.scratchDiff.summary)}${result.cwdMode === "scratch" ? (result.scratchCleanedUp ? " (cleaned up)" : " (cleanup failed)") : ""}`);
+  for (const change of result.scratchDiff.changes) {
+    console.log(`  [${change.status}] ${visible(change.path)} (${change.kind})`);
+  }
+  for (const warn of result.warnings) {
+    console.error(`warning: ${visible(warn)}`);
+  }
 }
 
 function emit(value: unknown): void {

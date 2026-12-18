@@ -143,6 +143,7 @@ export interface HookRecord {
   matcher: string;
   command?: string;
   argv?: string[];
+  explicitArgv?: boolean;
   url?: string;
   host?: string | null;
   timeout?: number;
@@ -196,6 +197,7 @@ export interface StashedHookEntry {
     kind: HookKind;
     command?: string;
     argv?: string[];
+    explicitArgv?: boolean;
     url?: string;
     timeout?: number;
     failClosed?: boolean;
@@ -252,6 +254,7 @@ export interface EntityQuarantineEntry {
     matcher?: string;
     command?: string;
     argv?: string[];
+    explicitArgv?: boolean;
     url?: string;
     timeout?: number;
     failClosed?: boolean;

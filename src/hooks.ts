@@ -187,7 +187,7 @@ function stripJsonc(text: string): { json: string; hasComments: boolean } {
   return { json: out, hasComments };
 }
 
-function parseJsonOrJsonc(text: string): { value: unknown; hasComments: boolean } | null {
+export function parseJsonOrJsonc(text: string): { value: unknown; hasComments: boolean } | null {
   try {
     return { value: JSON.parse(text), hasComments: false };
   } catch {
@@ -350,6 +350,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   kind: HookKind;
   command?: string;
   argv?: string[];
+  explicitArgv?: boolean;
   url?: string;
   timeout?: number;
   failClosed?: boolean;
@@ -384,7 +385,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   return {
     kind,
     ...(fullCommand !== undefined ? { command: fullCommand } : {}),
-    ...(explicitArgs && command ? { argv: [command, ...explicitArgs] } : {}),
+    ...(explicitArgs && command ? { argv: [command, ...explicitArgs], explicitArgv: true } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(failClosed !== undefined ? { failClosed } : {}),
@@ -639,6 +640,7 @@ export function stashInlineHook(
         kind: hook.kind,
         ...(hook.command !== undefined ? { command: hook.command } : {}),
         ...(hook.argv !== undefined ? { argv: hook.argv } : {}),
+        ...(hook.explicitArgv ? { explicitArgv: true } : {}),
         ...(hook.url !== undefined ? { url: hook.url } : {}),
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
@@ -669,6 +671,7 @@ export function stashInlineHook(
         kind: hook.kind,
         ...(hook.command !== undefined ? { command: hook.command } : {}),
         ...(hook.argv !== undefined ? { argv: hook.argv } : {}),
+        ...(hook.explicitArgv ? { explicitArgv: true } : {}),
         ...(hook.url !== undefined ? { url: hook.url } : {}),
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
@@ -915,6 +918,7 @@ function scanStandardJsonHookFile(
           matcher,
           ...(details.command !== undefined ? { command: details.command } : {}),
           ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
+          ...(details.explicitArgv ? { explicitArgv: true } : {}),
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
           ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
@@ -1009,6 +1013,7 @@ function scanAntigravityHooksJson(
             matcher,
             ...(details.command !== undefined ? { command: details.command } : {}),
             ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
+            ...(details.explicitArgv ? { explicitArgv: true } : {}),
             ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
             ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
             ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
@@ -1136,7 +1141,7 @@ function scanTomlHookFile(
       rawEvent: item.event,
       matcher: item.matcher,
       ...(fullCommand !== undefined ? { command: fullCommand } : {}),
-      ...(item.command && item.args ? { argv: [item.command, ...item.args] } : identity.argv ? { argv: identity.argv } : {}),
+      ...(item.command && item.args ? { argv: [item.command, ...item.args], explicitArgv: true } : identity.argv ? { argv: identity.argv } : {}),
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
@@ -1553,6 +1558,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       matcher: entry.matcher,
       ...(entry.hookSnapshot.command !== undefined ? { command: entry.hookSnapshot.command } : {}),
       ...(entry.hookSnapshot.argv !== undefined ? { argv: entry.hookSnapshot.argv } : {}),
+      ...(entry.hookSnapshot.explicitArgv ? { explicitArgv: true } : {}),
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
