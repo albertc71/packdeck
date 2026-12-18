@@ -92,10 +92,11 @@ async function organizer(t: import("node:test").TestContext) {
 }
 operations["organizer check"] = { done: ["testing"], kept: null, arrange: async (t, refused) => {
   const { dir, home, engine, request, shown } = await organizer(t);
-  // Replies are kept only in a plain folder of the library.
+  // Replies are kept only in a plain folder of the library. A standard Windows account may not make a symbolic link but
+  // may make a junction, which Packdeck refuses the same way; elsewhere Node ignores the type and makes a symbolic link.
   if (refused) {
     fs.mkdirSync(path.join(dir, "elsewhere"));
-    fs.symlinkSync(path.join(dir, "elsewhere"), path.join(home, "organizer-replies"));
+    fs.symlinkSync(path.join(dir, "elsewhere"), path.join(home, "organizer-replies"), "junction");
   }
   return {
     home, engine, refusal: /not in a plain folder/, notices: () => engine.recoveryNotices(),
