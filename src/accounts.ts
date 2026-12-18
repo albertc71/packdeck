@@ -220,8 +220,10 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
 }
 
 // A Windows folder made here has its parent's access until icacls has run on it, so a check that read it in between
-// would refuse a folder about to be private. While this process makes a folder private, its checks of that folder
-// wait until it is done, then read the folder as it stands. Another process's folder is read as it stands at once.
+// would refuse a folder about to be private. While this process makes a folder private, its asynchronous checks of
+// that folder wait until it is done, then read the folder as it stands; a cancelled check stops waiting at once and
+// leaves setup running. A synchronous check cannot wait, and neither can another process: both read the folder as
+// it stands.
 const beingPrepared = new Map<string, Promise<void>>();
 const preparedKey = (target: string) => path.resolve(target).toLowerCase();
 
@@ -235,18 +237,26 @@ function preparing(folder: string): () => void {
   };
 }
 
-async function untilPrepared(targets: string[]): Promise<void> {
+async function untilPrepared(targets: string[], signal?: AbortSignal): Promise<void> {
   for (;;) {
+    throwIfCancelled(signal);
     const pending = targets.flatMap((target) => beingPrepared.get(preparedKey(target)) ?? []);
     if (pending.length === 0) return;
-    await Promise.all(pending);
+    const cancelled = Promise.withResolvers<void>();
+    const stop = () => cancelled.resolve();
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      await Promise.race([Promise.all(pending), cancelled.promise]);
+    } finally {
+      signal?.removeEventListener("abort", stop);
+    }
   }
 }
 
 async function assertPrivateYielding(items: [target: string, what: string][], hooks?: PrivacyHooks, signal?: AbortSignal): Promise<string[]> {
   throwIfCancelled(signal);
   let descriptors: string[] = [];
-  if (process.platform === "win32") await untilPrepared(items.map(([target]) => target));
+  if (process.platform === "win32") await untilPrepared(items.map(([target]) => target), signal);
   for (const [target] of items) hooks?.checking?.(target);
   if (process.platform === "win32") {
     const sid = await windowsUserSidYielding(signal);
