@@ -274,9 +274,33 @@ test("dedupe --fix repairs stale Grok enabled profile slugs and Claude leaks eve
   assert.equal(after.grokFallbacks.some((f) => f.leaked), false);
 });
 
+// Clear inherited PACKDECK_*_HOME / PACKDECK_*_SKILLS overrides so spawned CLI runs stay within this test's fixture.
+function cliEnv(root: string, homes: ReturnType<typeof defaultHomes>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:PACKDECK_(?:HOME|REGISTER_CLI|.*_(?:HOME|SKILLS))|CLAUDE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|HOME|USERPROFILE)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  env.HOME = root;
+  env.USERPROFILE = root;
+  env.PACKDECK_HOME = homes.packdeck;
+  env.PACKDECK_ACCOUNTS_HOME = path.join(root, "accounts");
+  env.PACKDECK_CLAUDE_HOME = homes.claude;
+  env.PACKDECK_CODEX_HOME = homes.codex;
+  env.PACKDECK_GEMINI_HOME = homes.gemini;
+  env.PACKDECK_GROK_HOME = homes.grok;
+  env.PACKDECK_PI_HOME = homes.pi;
+  env.PACKDECK_REGISTER_CLI = "0";
+  for (const skillRoot of homes.skillRoots) {
+    env[`PACKDECK_${skillRoot.id.toUpperCase().replace(/-/g, "_")}_SKILLS`] = skillRoot.path;
+  }
+  return env;
+}
+
 test("CLI setting grok-dedupe and panel IPC handlers update and report grokDedupeMode", async (t) => {
   const { root, homes, engine, readConfig } = setup(t, "[cli]\ninstaller = 'internal'\n");
-  const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_PI_HOME: homes.pi };
+  const env = cliEnv(root, homes);
   const setRes = spawnSync(process.execPath, [cliBin, "setting", "grok-dedupe", "disable-compat", "--json"], { env, encoding: "utf8" });
   assert.equal(setRes.status, 0);
   assert.deepEqual(JSON.parse(setRes.stdout), { grokDedupeMode: "disable-compat" });
