@@ -34,7 +34,7 @@ export interface AccountSummary {
 
 export const LOCK_WAIT_MS = 60_000;
 export const CHECK_TIMEOUT_MS = 60_000;
-export const HOME_PRIVACY_RETRIES = 24;
+const HOME_PRIVACY_RETRIES = 24;
 const LOCK_POLL_MS = 50;
 
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
