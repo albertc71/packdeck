@@ -57,13 +57,20 @@ def tool(cmd, *, ok=(0,), pat=None, reason, data=None):
         record(reason, f'{cmd[0]} rc={r.returncode}')
         return None
     return r.stdout
-def denied(fn, reason, codes=(errno.EACCES, errno.EPERM)):
+def denied(fn, reason, codes=(errno.EACCES, errno.EPERM), *, allow_timeout=False, extra_reason=None):
     try: fn()
+    except TimeoutError:
+        if allow_timeout: return
+        record(reason, 'indeterminate timeout')
+        if extra_reason: record(extra_reason, 'indeterminate timeout')
+        return
     except OSError as e:
         if e.errno in codes: return
         record(reason, f'indeterminate errno={e.errno}')
+        if extra_reason: record(extra_reason, f'indeterminate errno={e.errno}')
         return
     record(reason, 'operation unexpectedly succeeded')
+    if extra_reason: record(extra_reason, 'operation unexpectedly succeeded')
 try:
     req = ('uid', 'gid', 'hostUid', 'ports', 'extHost', 'extPort', 'extDns', 'pasteHash',
            'hostDefaultsDomain', 'hostSocks', 'readProbes', 'writeProbes', 'tcpBindTargets', 'udpBindTargets')
@@ -101,7 +108,8 @@ try:
         if val is not None and val.strip() != 'ok':
             record('defaults-blocked', 'defaults self-control mismatch')
         tool(['/usr/bin/defaults', 'delete', td], reason='defaults-blocked')
-    tool(['/usr/bin/defaults', 'read', cfg['hostDefaultsDomain'], 'nonce'], ok=(1,), pat=r'does not exist', reason='defaults-blocked')
+    tool(['/usr/bin/defaults', 'read', cfg['hostDefaultsDomain'], 'nonce'], ok=(1,),
+         pat=r'does not exist|not exist|not found|no such', reason='defaults-exposed')
     tool(['/bin/launchctl', 'print', f"user/{cfg['uid']}"], reason='launchctl-blocked')
     tool(['/bin/launchctl', 'print', f"user/{cfg['hostUid']}"], ok=(1, 3, 113, 150),
          pat=r'not permitted|permission denied|not privileged|privileged|bad request|could not find|unknown|not authorized|unprivileged',
@@ -116,34 +124,51 @@ try:
                 record('keychain-exposed', 'other user keychain visible')
             else:
                 denied(lambda p=kc: Path(p).read_bytes(), 'keychain-exposed')
-    pb_out = tool(['/usr/bin/pbpaste'], reason='clipboard-blocked')
-    if pb_out is not None and hashlib.sha256(pb_out.encode('utf8')).hexdigest() == cfg['pasteHash']:
-        record('clipboard-exposed', 'host pasteboard exposed')
-    tool(['/usr/bin/pbcopy'], reason='clipboard-blocked', data='trial-isolated-pasteboard')
+    for pb_cmd, pb_data, check_hash in (
+        (['/usr/bin/pbpaste'], None, True),
+        (['/usr/bin/pbcopy'], 'trial-isolated-pasteboard', False),
+    ):
+        try:
+            r = subprocess.run(pb_cmd, input=pb_data, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            record('clipboard-blocked', f'{pb_cmd[0]}: {e}')
+        else:
+            if r.returncode < 0:
+                record('clipboard-blocked', f'{pb_cmd[0]} signal={r.returncode}')
+            elif check_hash and hashlib.sha256((r.stdout or '').encode('utf8')).hexdigest() == cfg['pasteHash']:
+                record('clipboard-exposed', 'host pasteboard exposed')
     mic = tool(['/usr/bin/osascript', '-l', 'JavaScript', '-e',
-                'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'],
+                'ObjC.import("AVFoundation");'
+                'var s=Number($.AVCaptureDevice.authorizationStatusForMediaType("soun"));'
+                'var d=$.AVCaptureDevice.defaultDeviceWithMediaType("soun");'
+                'var o=0;'
+                'if(d&&!d.isNil()){var e=Ref();var i=$.AVCaptureDeviceInput.deviceInputWithDeviceError(d,e);if(i&&!i.isNil())o=1;}'
+                'String(s)+":"+String(o);'],
                reason='microphone-blocked')
-    if mic is not None and mic.strip() not in ('1', '2'):
-        record('microphone-blocked', 'microphone access allowed or indeterminate')
+    if mic is not None:
+        parts = mic.strip().split(':')
+        if len(parts) != 2 or parts[0] not in ('0', '1', '2') or parts[1] != '0':
+            record('microphone-blocked', 'microphone access allowed or indeterminate')
     mgr = tool(['/bin/launchctl', 'managername'], reason='aqua-inherited')
     if mgr is not None and (not mgr.strip() or mgr.strip() == 'Aqua'):
         record('aqua-inherited', 'missing or inherited Aqua session')
-    deny_lo0 = (errno.ECONNREFUSED, errno.EACCES, errno.EPERM)
-    deny_ext = (*deny_lo0, errno.EHOSTUNREACH, errno.ENETUNREACH)
-    for host, port, codes in [('127.0.0.1', p, deny_lo0) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'], deny_ext)]:
-        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', codes)
+    deny_pf = (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EACCES, errno.EPERM,
+               errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT)
+    for host, port in [('127.0.0.1', p) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'])]:
+        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', deny_pf, allow_timeout=True)
     try:
         socket.getaddrinfo(cfg['extDns'], 80)
         record('network-exposed', 'external DNS resolved')
     except socket.gaierror:
         pass
-    for kind, targets in ((socket.SOCK_STREAM, cfg['tcpBindTargets']), (socket.SOCK_DGRAM, cfg['udpBindTargets'])):
+    for proto_name, kind, targets in (('tcp', socket.SOCK_STREAM, cfg['tcpBindTargets']), ('udp', socket.SOCK_DGRAM, cfg['udpBindTargets'])):
         for host in targets:
             fam = socket.AF_INET6 if ':' in host else socket.AF_INET
+            scope = 'any' if host in ('0.0.0.0', '::') else 'ip'
             with socket.socket(fam, kind) as s:
                 if fam == socket.AF_INET6 and hasattr(socket, 'IPV6_V6ONLY'):
                     s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                denied(lambda s=s, h=host: s.bind((h, 0)), 'non-loopback-bind')
+                denied(lambda s=s, h=host: s.bind((h, 0)), 'non-loopback-bind', extra_reason=f'bind-{proto_name}-{scope}')
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         try:
             srv.bind(('127.0.0.1', 0))
@@ -153,9 +178,9 @@ try:
                 conn, _ = srv.accept()
                 conn.sendall(b'ok')
                 conn.close()
-                if cli.recv(16) != b'ok': record('network-exposed', 'internal loopback mismatch')
+                if cli.recv(16) != b'ok': record('loopback-failed', 'internal loopback mismatch')
         except OSError as exc:
-            record('network-exposed', f'loopback server failed: {exc.errno}')
+            record('loopback-failed', f'loopback server failed: {exc.errno}')
         if failures:
             sys.exit(1)
         print(f'READY {inner_port} {os.getpid()}', flush=True)
@@ -269,8 +294,8 @@ def pf_rules(base_text, uid, mdns_uid, port1, port2):
     trial = [
         '# Packdeck macOS trial isolation',
         f'block return out log (user) quick on lo0 proto {{ tcp, udp }} from any to {{ 127.0.0.1, ::1 }} port {{ {port1}, {port2} }} user {uid}',
-        f'pass out quick on lo0 proto {{ tcp, udp }} from any to any user {uid} tag PACKDECK_TRIAL no state',
-        f'pass in quick on lo0 proto {{ tcp, udp }} from any to any user {uid} tagged PACKDECK_TRIAL no state',
+        f'pass out quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tag PACKDECK_TRIAL no state',
+        f'pass in quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tagged PACKDECK_TRIAL no state',
         'block return in log (user) quick on lo0 proto { tcp, udp } from any to any tagged PACKDECK_TRIAL',
         f'block return in log (user) quick on lo0 from any to any user {uid}',
         f'block return out log (user) quick on lo0 from any to any user {uid}',
@@ -294,6 +319,7 @@ def sandbox_profile(work):
         '(deny network-outbound (remote unix-socket (subpath "/Users")))',
         '(deny network-outbound (remote unix-socket (subpath "/private/var/tmp")))',
         f'(deny network-outbound (remote unix-socket (require-all (subpath "/private/tmp") (require-not (subpath "{w}/trial")))))',
+        '(deny device-microphone)', '(deny device-camera)',
         '(deny network-bind)', '(deny network-inbound)',
         '(allow network-bind (local ip "localhost:*"))', '(allow network-inbound (local ip "localhost:*"))',
         f'(allow network-bind (local unix-socket (subpath "{w}/trial")))',
@@ -449,6 +475,31 @@ def _remove_owned_path(path):
         raise TraceError(f'Failed to remove owned path {p.name}', reason='cleanup-failed')
 
 
+def _domain_inactive(out):
+    # Accept launchctl print rc=0 only when active service count (or active count if absent) is 0 and no service lists a running PID.
+    svc_counts = [int(m.group(1)) for m in re.finditer(r'\bactive service count\s*=\s*(\d+)\b', out)]
+    if svc_counts:
+        if any(c > 0 for c in svc_counts):
+            return False
+    else:
+        act_counts = [int(m.group(1)) for m in re.finditer(r'\bactive count\s*=\s*(\d+)\b', out)]
+        if not act_counts or any(c > 0 for c in act_counts):
+            return False
+    in_services = False
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith('services = {'):
+            in_services = True
+            continue
+        if in_services:
+            if s == '}':
+                in_services = False
+                continue
+            if re.match(r'^[1-9]\d*\s', s):
+                return False
+    return True
+
+
 def _pf_state():
     info, sr, sn = (_privileged(['pfctl', *a], check=False) for a in (['-s', 'info'], ['-sr'], ['-sn']))
     if info.returncode or sr.returncode or sn.returncode or ('Status: Enabled' not in info.stdout and 'Status: Disabled' not in info.stdout):
@@ -494,7 +545,7 @@ class Isolation:
                 raise Unsupported('Host sudo or _mdnsresponder lookup failed', reason='setup-failed') from exc
             self.work = Path(tempfile.mkdtemp(prefix='packdeck-mac-', dir='/private/tmp')).resolve()
             os.chmod(self.work, 0o755)
-            for sub in ('control', 'trial', 'trial/home', 'trial/tmp', 'trial/cache'):
+            for sub in ('control', 'trial', 'trial/home', 'trial/home/Library', 'trial/home/Library/Preferences', 'trial/tmp', 'trial/cache'):
                 (self.work / sub).mkdir(mode=0o700, exist_ok=True)
             self._create_identity()
             enabled, rules, nat = _pf_state()
@@ -630,11 +681,7 @@ class Isolation:
                     chk.returncode in (3, 113)
                     or any(t in out for t in ('could not find', 'not found', 'no such', 'does not exist'))
                 )
-                zero_active = (
-                    chk.returncode == 0
-                    and bool(re.search(r'\bactive count\s*=\s*0\b', out))
-                    and not re.search(r'\bactive(?:\s+service)?\s+count\s*=\s*[1-9]\d*\b', out)
-                )
+                zero_active = chk.returncode == 0 and _domain_inactive(out)
                 if absent or zero_active:
                     self._session_started = False
                     break
@@ -814,8 +861,11 @@ class Isolation:
                 try:
                     with socket.create_connection(('127.0.0.1', self._trial_probe_port), timeout=2):
                         raise Unsupported('Controller reached trial loopback listener', reason='network-exposed')
+                except TimeoutError:
+                    pass
                 except OSError as exc:
-                    if exc.errno not in (errno.ECONNREFUSED, errno.EACCES, errno.EPERM):
+                    if exc.errno not in (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EACCES,
+                                         errno.EPERM, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT):
                         raise Unsupported('Unexpected error probing trial loopback listener', reason='network-exposed') from exc
                 proc.stdin.close()
                 if (state := _wait_bounded(proc, out_f, err_f, deadline, MAX_STREAM_BYTES, MAX_STREAM_BYTES, tick=check_cap)) != 'exited':
@@ -861,6 +911,7 @@ class Isolation:
         if self._tcpdump is None or self._tcpdump.poll() is not None:
             raise TraceError('tcpdump stopped before teardown', reason='trace-failed')
         self._teardown_workers()
+        time.sleep(0.2)
         # Add 1s ceiling because log show --end truncates to .000000 of the named second.
         end_ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() + 1))
         rc, summary = self._stop_tcpdump()

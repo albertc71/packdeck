@@ -102,6 +102,8 @@ def fake_connect(self, addr):
 def fake_create_connection(address, timeout=None, *a, **kw):
     host, port = address
     if (host == '127.0.0.1' and port in cfg['ports']) or (host == cfg['extHost'] and port == cfg['extPort']):
+        if scenario.get('pfTimeout'):
+            raise TimeoutError('timed out')
         raise ConnectionRefusedError(errno.ECONNREFUSED, 'refused')
     return real_conn(address, timeout=timeout, *a, **kw)
 
@@ -132,6 +134,8 @@ def fake_run(cmd, *, input=None, **kw):
             if scenario.get('defaultsSignal'):
                 return subprocess.CompletedProcess(cmd, -9, '', '')
             return subprocess.CompletedProcess(cmd, 1, '', f'The domain/default pair of ({cmd[2]}, nonce) does not exist\n')
+        if cmd[1] == 'write' and scenario.get('failSelfDefaults'):
+            return subprocess.CompletedProcess(cmd, 1, '', 'could not write domain\n')
         return subprocess.CompletedProcess(cmd, 0, 'ok\n' if cmd[1] == 'read' else '', '')
     if prog == '/bin/launchctl':
         if cmd[1:] == ['managername']:
@@ -146,16 +150,20 @@ def fake_run(cmd, *, input=None, **kw):
         extra = '\n    "/Users/runner/Library/Keychains/login.keychain-db"' if scenario.get('leakUserKeychain') else ''
         return subprocess.CompletedProcess(cmd, 0, f'    "{os.environ["HOME"]}/Library/Keychains/login.keychain-db"\n    "/Library/Keychains/System.keychain"{extra}\n', '')
     if prog == '/usr/bin/pbpaste':
-        if scenario.get('failPbpaste'):
+        if scenario.get('pbpasteSignal'):
+            return subprocess.CompletedProcess(cmd, -9, '', '')
+        if scenario.get('unavailablePbpaste'):
             return subprocess.CompletedProcess(cmd, 1, '', 'Failed to set up CFPasteboardRef\n')
         out = scenario['exposedClipboard'] if 'exposedClipboard' in scenario else 'empty-trial-pasteboard'
         return subprocess.CompletedProcess(cmd, 0, out, '')
     if prog == '/usr/bin/pbcopy':
+        if scenario.get('unavailablePbpaste'):
+            return subprocess.CompletedProcess(cmd, 1, '', 'Failed to set up CFPasteboardRef\n')
         if scenario.get('overwriteClipboardPath'):
             real_write_bytes(Path(scenario['overwriteClipboardPath']), (input or '').encode('utf8'))
         return subprocess.CompletedProcess(cmd, 0, '', '')
     if prog == '/usr/bin/osascript':
-        return subprocess.CompletedProcess(cmd, 0, scenario.get('micStatus', '2') + '\n', '')
+        return subprocess.CompletedProcess(cmd, 0, f"{scenario.get('micStatus', '2')}:{1 if scenario.get('openMic') else 0}\n", '')
     raise AssertionError(f'Unexpected tool in PREFLIGHT_SCRIPT: {cmd}')
 
 os.listdir = fake_listdir
@@ -190,6 +198,8 @@ class PfAndParsing(_IsolatedBase):
         pure = macos.pf_rules('', 550, 65, 50123, 50124).splitlines()
         self.assertIn('block return in log (user) quick on !lo0 from any to any user 550', pure)
         self.assertIn('block return out log (user) quick on lo0 proto { tcp, udp } from any to { 127.0.0.1, ::1 } port { 50123, 50124 } user 550', pure)
+        self.assertIn('pass out quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tag PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass in quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tagged PACKDECK_TRIAL no state', pure)
         self.assertFalse(any('com.apple' in line for line in pure))
 
         lines = macos.pf_rules(BASE_PF_CONF, 550, 65, 50123, 50124).splitlines()
@@ -219,6 +229,8 @@ class PfAndParsing(_IsolatedBase):
             '(deny network-outbound (remote unix-socket (subpath "/Users")))',
             '(deny network-outbound (remote unix-socket (subpath "/private/var/tmp")))',
             '(deny network-outbound (remote unix-socket (require-all (subpath "/private/tmp") (require-not (subpath "/private/tmp/packdeck-test/trial")))))',
+            '(deny device-microphone)',
+            '(deny device-camera)',
             '(deny network-bind)',
             '(deny network-inbound)',
             '(allow network-bind (local ip "localhost:*"))',
@@ -633,7 +645,7 @@ class LifecycleAndBounds(_IsolatedBase):
         checked_cases = 0
         for mode_cleanup, pf_ok, print_st, boot_ok, ps_ok, kill_resists, late_worker in product(
             (False, True), (False, True),
-            ('absent', 'zero_active', 'active', 'active_service', 'nested_active', 'err'),
+            ('absent', 'zero_active', 'zero_active_service', 'active', 'active_service', 'nested_active', 'running_pid_service', 'err'),
             (True, False), (True, False), (False, True), (False, True),
         ):
             checked_cases += 1
@@ -672,12 +684,16 @@ class LifecycleAndBounds(_IsolatedBase):
                             return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
                         if print_st == 'zero_active':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\ttype = user\n\tactive count = 0\n\tactive service count = 0\n}\n', '')
+                        if print_st == 'zero_active_service':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\ttype = user\n\tactive count = 1\n\tactive service count = 0\n\tservices = {\n\t\t0 - com.apple.cfprefsd.xpc.agent\n\t}\n}\n', '')
                         if print_st == 'active':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = { active }\n', '')
                         if print_st == 'active_service':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 0\n\tactive service count = 1\n}\n', '')
                         if print_st == 'nested_active':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tservices = { foo = { active count = 0 } }\n}\n', '')
+                        if print_st == 'running_pid_service':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tactive service count = 0\n\tservices = {\n\t\t4103 - com.apple.cfprefsd.xpc.agent\n\t}\n}\n', '')
                         return subprocess.CompletedProcess(args, 1, '', 'unexpected error')
                     if args == ['pfctl', '-s', 'info']:
                         return subprocess.CompletedProcess(args, 0, 'Status: Disabled\n', '')
@@ -690,7 +706,7 @@ class LifecycleAndBounds(_IsolatedBase):
                     t[0] += 3.0
                     return t[0]
 
-                drained_ok = (print_st in ('absent', 'zero_active') and ps_ok and not kill_resists and not late_worker)
+                drained_ok = (print_st in ('absent', 'zero_active', 'zero_active_service') and ps_ok and not kill_resists and not late_worker)
                 with patch('macos._privileged', side_effect=fake_priv), \
                      patch('macos.subprocess.run', side_effect=fake_ps), \
                      patch('macos.time.monotonic', side_effect=fake_mono), \
@@ -713,11 +729,11 @@ class LifecycleAndBounds(_IsolatedBase):
                             self.assertFalse(any(e[:2] == ('kill', '-INT') for e in events))
                             if not ps_ok or kill_resists:
                                 self.assertIn('worker-remained', check._error_reasons(ctx.exception))
-                            elif print_st not in ('absent', 'zero_active'):
+                            elif print_st not in ('absent', 'zero_active', 'zero_active_service'):
                                 self.assertIn('session-remained', check._error_reasons(ctx.exception))
                             else:
                                 self.assertIn('worker-remained', check._error_reasons(ctx.exception))
-        self.assertEqual(checked_cases, 384)
+        self.assertEqual(checked_cases, 512)
 
     def test_sticky_dir_cleanup_uses_privileged_rm_and_compound_failure_preserves_primary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -940,11 +956,12 @@ class LifecycleAndBounds(_IsolatedBase):
                 self.assertEqual(list(fake_home.iterdir()), [])
                 return rc, pub_log.getvalue(), summary.getvalue()
 
-            rc, pub, summ = run_case({})
-            self.assertEqual(rc, 0, pub)
-            for marker in ('CHECK OS macos-26.1 arm64', 'CHECK preflight', 'CHECK workers-drained', 'CHECK complete'):
-                self.assertIn(marker, pub)
-                self.assertIn('    ' + marker, summ)
+            for ok_scen in ({}, {'unavailablePbpaste': True, 'micStatus': '0', 'pfTimeout': True}):
+                rc, pub, summ = run_case(ok_scen)
+                self.assertEqual(rc, 0, pub)
+                for marker in ('CHECK OS macos-26.1 arm64', 'CHECK preflight', 'CHECK workers-drained', 'CHECK complete'):
+                    self.assertIn(marker, pub)
+                    self.assertIn('    ' + marker, summ)
 
             adverse = [
                 ({'allowReadProbe': True}, False, ('file-exposed',)),
@@ -952,18 +969,22 @@ class LifecycleAndBounds(_IsolatedBase):
                 ({'allowSudo': True}, False, ('sudo-exposed',)),
                 ({'managerName': 'Aqua'}, False, ('aqua-inherited',)),
                 ({'leakUserKeychain': True}, False, ('keychain-exposed',)),
-                ({'allowBind': ('tcp', '0.0.0.0')}, False, ('non-loopback-bind',)),
-                ({'allowBind': ('udp4', '0.0.0.0')}, False, ('non-loopback-bind',)),
-                ({'allowBind': ('udp6', '::')}, False, ('non-loopback-bind',)),
-                ({'defaultsSignal': True}, False, ('defaults-blocked',)),
+                ({'allowBind': ('tcp', '0.0.0.0')}, False, ('non-loopback-bind', 'bind-tcp-any')),
+                ({'allowBind': ('tcp', '192.168.64.5')}, False, ('non-loopback-bind', 'bind-tcp-ip')),
+                ({'allowBind': ('udp4', '0.0.0.0')}, False, ('non-loopback-bind', 'bind-udp-any')),
+                ({'allowBind': ('udp6', '::')}, False, ('non-loopback-bind', 'bind-udp-any')),
+                ({'allowBind': ('udp4', '192.168.64.5')}, False, ('non-loopback-bind', 'bind-udp-ip')),
+                ({'failSelfDefaults': True}, False, ('defaults-blocked',)),
+                ({'defaultsSignal': True}, False, ('defaults-exposed',)),
                 ({'launchctlSignal': True}, False, ('launchctl-blocked',)),
                 ({'failSelfLaunchctl': True}, False, ('launchctl-blocked',)),
-                ({'micStatus': '0'}, False, ('microphone-blocked',)),
+                ({'micStatus': '3'}, False, ('microphone-blocked',)),
+                ({'micStatus': '0', 'openMic': True}, False, ('microphone-blocked',)),
                 ({'exposeClipboard': True}, False, ('clipboard-exposed',)),
-                ({'failPbpaste': True}, False, ('clipboard-blocked',)),
+                ({'pbpasteSignal': True}, False, ('clipboard-blocked',)),
                 ({'overwriteHostClipboard': True}, False, ('clipboard-exposed',)),
                 ({'failPostPbpaste': True}, False, ('clipboard-blocked',)),
-                ({'allowSudo': True, 'micStatus': '0'}, False, ('sudo-exposed', 'microphone-blocked')),
+                ({'allowSudo': True, 'micStatus': '3'}, False, ('sudo-exposed', 'microphone-blocked')),
                 ({'allowSudo': True, 'overwriteHostClipboard': True}, False, ('sudo-exposed', 'clipboard-exposed')),
                 ({}, True, ('trace-failed',)),
             ]

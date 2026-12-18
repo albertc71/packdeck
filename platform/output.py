@@ -11,9 +11,10 @@ BLOCK_REASONS = {
     'non-hosted-mac', 'bad-arch', 'target-drift', 'unsupported-mode',
     'setup-failed', 'custom-pf-state', 'pf-failed', 'host-control-failed',
     'privilege-exposed', 'sudo-exposed', 'aqua-inherited',
-    'file-exposed', 'socket-exposed', 'defaults-blocked', 'launchctl-blocked', 'keychain-exposed',
+    'file-exposed', 'socket-exposed', 'defaults-blocked', 'defaults-exposed', 'launchctl-blocked', 'keychain-exposed',
     'clipboard-exposed', 'clipboard-blocked', 'microphone-blocked',
-    'non-loopback-bind', 'network-exposed', 'probe-failed', 'trace-failed',
+    'non-loopback-bind', 'bind-tcp-any', 'bind-tcp-ip', 'bind-udp-any', 'bind-udp-ip',
+    'network-exposed', 'loopback-failed', 'probe-failed', 'trace-failed',
     'session-remained', 'worker-remained', 'cleanup-failed',
 }
 
