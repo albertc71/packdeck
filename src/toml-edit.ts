@@ -10,7 +10,7 @@ export function upsertTable(text: string, header: string, assignments: Record<st
   const block = findTable(normalized, header);
   if (assignments === null) return block ? removeBlock(normalized, block) : text;
   if (!block) {
-    return appendBlock(normalized, [header, ...Object.entries(assignments).map(([key, value]) => `${key} = ${value}`)], newline);
+    return appendBlock(normalized, [header, ...Object.entries(assignments).map(([key, value]) => `${formatTomlKey(key)} = ${value}`)], newline);
   }
   const blockNewline = lineEnding(normalized.slice(block.start, block.headerEnd));
   let body = normalized.slice(block.headerEnd, block.end);
@@ -339,9 +339,10 @@ function removeBlock(text: string, block: { start: number; end: number }): strin
 }
 
 function upsertAssignment(body: string, key: string, value: string, newline: string): string {
+  const renderedKey = formatTomlKey(key);
   const assignment = findAssignment(body, key);
-  if (!assignment) return `${key} = ${value}${newline}` + body;
-  return body.slice(0, assignment.start) + `${assignment.indent}${key} = ${value}` + body.slice(assignment.end);
+  if (!assignment) return `${renderedKey} = ${value}${newline}` + body;
+  return body.slice(0, assignment.start) + `${assignment.indent}${renderedKey} = ${value}` + body.slice(assignment.end);
 }
 
 const headerKey = /(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')/g;
@@ -609,4 +610,464 @@ export function replaceAssignmentValue(text: string, section: string, key: strin
   if (!assignment) return text;
   const valueAt = block.headerEnd + assignment.end - assignment.raw.length;
   return text.slice(0, valueAt) + raw + text.slice(valueAt + assignment.raw.length);
+}
+
+// Formats a TOML key segment safely (bare when valid, JSON-quoted otherwise).
+export function formatTomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+// True when tablePath (e.g. ["subagents", "toggle"]) is defined as an inline table, dotted key,
+// array-of-tables, or duplicate table header so editing [a.b] could produce invalid or conflicting TOML.
+export function hasDottedTableConflict(text: string, tablePath: readonly string[]): boolean {
+  if (tablePath.length === 0) return false;
+  const target = tablePath.join(".");
+  let current: string[] = [];
+  let seenExact = 0;
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const isArray = statement.header.startsWith("[[");
+      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+      if (isArray && current.length <= tablePath.length && current.every((part, i) => part === tablePath[i])) {
+        return true;
+      }
+      if (!isArray && current.length === tablePath.length && current.join(".") === target) {
+        seenExact += 1;
+        if (seenExact > 1) return true;
+      }
+      continue;
+    }
+    if (!statement.keys || statement.keys.length === 0) continue;
+    const full = [...current, ...statement.keys];
+    // Inline table or direct assignment to an ancestor or exact path (e.g. subagents = { ... } or toggle = { ... }).
+    if (full.length <= tablePath.length && full.every((part, i) => part === tablePath[i])) {
+      return true;
+    }
+    // Dotted key reaching into the target table from outside it (e.g. subagents.toggle.foo = false).
+    if (statement.keys.length > 1 && full.length > tablePath.length && tablePath.every((part, i) => full[i] === part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads boolean assignments inside a table header such as "[subagents.toggle]" (also honoring dotted or inline definitions).
+export function readTomlTableBooleans(text: string, tablePath: readonly string[]): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (!text.trim() || tablePath.length === 0) return out;
+  let current: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+      continue;
+    }
+    if (!statement.keys || statement.keys.length === 0) continue;
+    const full = [...current, ...statement.keys];
+    if (full.length === tablePath.length + 1 && tablePath.every((part, i) => full[i] === part)) {
+      const lineEnd = text.indexOf("\n", statement.valueStart);
+      const rawLine = text.slice(statement.valueStart, lineEnd < 0 ? text.length : lineEnd);
+      const val = stripTomlComment(rawLine).trim();
+      if (val === "true" || val === "false") out[full[tablePath.length]] = val === "true";
+    } else if (full.length === tablePath.length && tablePath.every((part, i) => full[i] === part)) {
+      const inline = sliceTomlBalanced(text, statement.valueStart, "{", "}");
+      if (inline) {
+        for (const [k, v] of parseTomlInlineTable(inline)) {
+          if (typeof v === "boolean") out[k] = v;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Reads top-level scalar fields (strings, numbers, booleans, string arrays) from a flat TOML file such as a Grok persona.
+export function readTomlTopLevel(text: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let inTable = false;
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      inTable = true;
+      continue;
+    }
+    if (inTable || !statement.keys || statement.keys.length !== 1) continue;
+    const key = statement.keys[0];
+    const parsed = parseTomlValueAt(text, statement.valueStart);
+    if (parsed !== undefined) out[key] = parsed;
+  }
+  return out;
+}
+
+export interface ParsedTomlHook {
+  style: "grok-event-table" | "kimi-array-table";
+  event: string;
+  matcher: string;
+  type: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  timeout?: number;
+  failClosed?: boolean;
+  enforced?: boolean;
+  env?: Record<string, string>;
+  name?: string;
+  groupIndex: number;
+  hookIndex: number;
+  // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
+  blockStart: number;
+  blockEnd: number;
+  canSpliceBlock: boolean;
+}
+
+// Parses TOML hooks in both Grok Build style ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]])
+// and Kimi Code style ([[hooks]] with event/matcher/command/url fields).
+export function parseTomlHooks(text: string): ParsedTomlHook[] {
+  const results: ParsedTomlHook[] = [];
+  if (!text.trim()) return results;
+  const blocks = [...tableBlocks(text)];
+  const eventGroupCounts = new Map<string, number>();
+  let kimiIndex = 0;
+
+  let currentEventBlock: {
+    event: string;
+    matcher: string;
+    groupIndex: number;
+    hookIndex: number;
+    blockStart: number;
+    blockEnd: number;
+  } | null = null;
+
+  for (let bi = 0; bi < blocks.length; bi += 1) {
+    const block = blocks[bi];
+    const isArray = block.header.startsWith("[[");
+    const inner = block.header.replace(/^\[+|\]+$/g, "");
+    const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+    const body = text.slice(block.headerEnd, block.end);
+    const fields = readBlockFields(body);
+
+    // Kimi Code style: [[hooks]] with event & command/url
+    if (isArray && segs.length === 1 && segs[0] === "hooks") {
+      currentEventBlock = null;
+      const event = typeof fields.event === "string" ? fields.event : "PreToolUse";
+      const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
+      const command = typeof fields.command === "string" ? fields.command : undefined;
+      const url = typeof fields.url === "string" ? fields.url : undefined;
+      if (!command && !url) continue;
+      const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
+      const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
+      const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
+      const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
+      const enforced = typeof fields.enforced === "boolean" ? fields.enforced : typeof fields.policy === "boolean" ? fields.policy : undefined;
+      const env = isStringRecord(fields.env) ? fields.env : undefined;
+      const name = typeof fields.name === "string" ? fields.name : undefined;
+      results.push({
+        style: "kimi-array-table",
+        event,
+        matcher,
+        type: hookType,
+        ...(command !== undefined ? { command } : {}),
+        ...(args ? { args } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(timeout !== undefined ? { timeout } : {}),
+        ...(failClosed !== undefined ? { failClosed } : {}),
+        ...(enforced !== undefined ? { enforced } : {}),
+        ...(env ? { env } : {}),
+        ...(name ? { name } : {}),
+        groupIndex: kimiIndex,
+        hookIndex: 0,
+        blockStart: block.start,
+        blockEnd: block.end,
+        canSpliceBlock: true,
+      });
+      kimiIndex += 1;
+      continue;
+    }
+
+    // Grok Build style: [[hooks.<Event>]]
+    if (isArray && segs.length === 2 && segs[0] === "hooks") {
+      const event = segs[1];
+      const groupIndex = eventGroupCounts.get(event) ?? 0;
+      eventGroupCounts.set(event, groupIndex + 1);
+      const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
+      currentEventBlock = {
+        event,
+        matcher,
+        groupIndex,
+        hookIndex: 0,
+        blockStart: block.start,
+        blockEnd: block.end,
+      };
+      if (Array.isArray(fields.hooks)) {
+        const handlers = fields.hooks.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)));
+        for (let hi = 0; hi < handlers.length; hi += 1) {
+          const rec = handlers[hi];
+          const command = typeof rec.command === "string" ? rec.command : undefined;
+          const url = typeof rec.url === "string" ? rec.url : undefined;
+          if (!command && !url) continue;
+          const hookType = typeof rec.type === "string" ? rec.type : url ? "http" : "command";
+          const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
+          const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
+          const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
+          const enforced = typeof rec.enforced === "boolean" ? rec.enforced : typeof fields.enforced === "boolean" ? fields.enforced : undefined;
+          const env = isStringRecord(rec.env) ? rec.env : undefined;
+          results.push({
+            style: "grok-event-table",
+            event,
+            matcher,
+            type: hookType,
+            ...(command !== undefined ? { command } : {}),
+            ...(args ? { args } : {}),
+            ...(url !== undefined ? { url } : {}),
+            ...(timeout !== undefined ? { timeout } : {}),
+            ...(failClosed !== undefined ? { failClosed } : {}),
+            ...(enforced !== undefined ? { enforced } : {}),
+            ...(env ? { env } : {}),
+            groupIndex,
+            hookIndex: currentEventBlock.hookIndex++,
+            blockStart: block.start,
+            blockEnd: block.end,
+            canSpliceBlock: handlers.length === 1,
+          });
+        }
+      } else if (typeof fields.command === "string" || typeof fields.url === "string") {
+        // Direct command/url on [[hooks.<Event>]]
+        const command = typeof fields.command === "string" ? fields.command : undefined;
+        const url = typeof fields.url === "string" ? fields.url : undefined;
+        const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
+        const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
+        const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
+        const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
+        const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
+        const env = isStringRecord(fields.env) ? fields.env : undefined;
+        results.push({
+          style: "grok-event-table",
+          event,
+          matcher,
+          type: hookType,
+          ...(command !== undefined ? { command } : {}),
+          ...(args ? { args } : {}),
+          ...(url !== undefined ? { url } : {}),
+          ...(timeout !== undefined ? { timeout } : {}),
+          ...(failClosed !== undefined ? { failClosed } : {}),
+          ...(enforced !== undefined ? { enforced } : {}),
+          ...(env ? { env } : {}),
+          groupIndex,
+          hookIndex: currentEventBlock.hookIndex++,
+          blockStart: block.start,
+          blockEnd: block.end,
+          canSpliceBlock: true,
+        });
+      }
+      continue;
+    }
+
+    // Nested Grok style: [[hooks.<Event>.hooks]]
+    if (isArray && segs.length === 3 && segs[0] === "hooks" && segs[2] === "hooks") {
+      const event = segs[1];
+      const matcher = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.matcher : "";
+      const groupIndex = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
+      const hookIndex = currentEventBlock && currentEventBlock.event === event ? currentEventBlock.hookIndex++ : 0;
+      const command = typeof fields.command === "string" ? fields.command : undefined;
+      const url = typeof fields.url === "string" ? fields.url : undefined;
+      if (!command && !url) continue;
+      const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
+      const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
+      const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
+      const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
+      const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
+      const env = isStringRecord(fields.env) ? fields.env : undefined;
+      results.push({
+        style: "grok-event-table",
+        event,
+        matcher,
+        type: hookType,
+        ...(command !== undefined ? { command } : {}),
+        ...(args ? { args } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(timeout !== undefined ? { timeout } : {}),
+        ...(failClosed !== undefined ? { failClosed } : {}),
+        ...(enforced !== undefined ? { enforced } : {}),
+        ...(env ? { env } : {}),
+        groupIndex,
+        hookIndex,
+        blockStart: block.start,
+        blockEnd: block.end,
+        canSpliceBlock: true,
+      });
+      continue;
+    }
+
+    currentEventBlock = null;
+  }
+
+  return results;
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.values(value).every((v) => typeof v === "string");
+}
+
+function stripTomlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+function sliceTomlBalanced(text: string, start: number, openCh: string, closeCh: string): string {
+  let i = start;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
+  if (text[i] !== openCh) return "";
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let inComment = false;
+  for (let j = i; j < text.length; j += 1) {
+    const ch = text[j];
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (quote) {
+      if (quote === '"' && ch === "\\") { j += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") { inComment = true; continue; }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return text.slice(i, j + 1);
+    }
+  }
+  return "";
+}
+
+function splitTomlTopLevel(inner: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let brace = 0;
+  let bracket = 0;
+  let quote: '"' | "'" | null = null;
+  let inComment = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (quote) {
+      if (quote === '"' && ch === "\\") { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") { inComment = true; continue; }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}") brace -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]") bracket -= 1;
+    else if (ch === "," && brace === 0 && bracket === 0) {
+      const piece = inner.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseTomlScalar(raw: string): unknown {
+  const trimmed = stripTomlComment(raw).trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    try { return unquote(trimmed); } catch { return undefined; }
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    return Object.fromEntries(parseTomlInlineTable(trimmed));
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return splitTomlTopLevel(trimmed.slice(1, -1)).map((item) => parseTomlScalar(item)).filter((item) => item !== undefined);
+  }
+  return undefined;
+}
+
+function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
+  const entries: Array<[string, unknown]> = [];
+  for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
+    const match = /^\s*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*([\s\S]*)$/.exec(part);
+    if (!match) continue;
+    const k = keyName(match[1]);
+    if (k === null) continue;
+    const v = parseTomlScalar(match[2]);
+    if (v !== undefined) entries.push([k, v]);
+  }
+  return entries;
+}
+
+function parseTomlValueAt(text: string, start: number): unknown {
+  let i = start;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
+  const rest = text.slice(i);
+  if (rest.startsWith('"""') || rest.startsWith("'''")) {
+    const delim = rest.slice(0, 3);
+    let bodyStart = 3;
+    if (rest.slice(3, 5) === "\r\n") bodyStart = 5;
+    else if (rest[3] === "\n") bodyStart = 4;
+    const close = rest.indexOf(delim, bodyStart);
+    if (close < 0) return undefined;
+    const raw = rest.slice(bodyStart, close);
+    if (delim === "'''") return raw;
+    try { return decodeBasicString(raw); } catch { return raw; }
+  }
+  if (rest.startsWith("[")) {
+    const balanced = sliceTomlBalanced(text, i, "[", "]");
+    return balanced ? parseTomlScalar(balanced) : undefined;
+  }
+  if (rest.startsWith("{")) {
+    const balanced = sliceTomlBalanced(text, i, "{", "}");
+    return balanced ? parseTomlScalar(balanced) : undefined;
+  }
+  const lineEnd = text.indexOf("\n", i);
+  const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
+  return parseTomlScalar(line);
+}
+
+function readBlockFields(body: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= body.length; ) {
+    const lineEnd = body.indexOf("\n", start);
+    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
+    if (!inValue(lex)) {
+      const found = assignmentStart.exec(line);
+      if (found) {
+        const key = keyName(found[2]);
+        if (key !== null) {
+          const value = parseTomlValueAt(body, start + found[0].length);
+          if (value !== undefined) out[key] = value;
+        }
+      }
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return out;
 }

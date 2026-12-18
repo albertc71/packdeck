@@ -1,0 +1,421 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
+import { loadEntityQuarantine } from "../src/store.ts";
+import type { Homes } from "../src/types.ts";
+
+function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agents-"));
+  const base = defaultHomes(root);
+  const homes: Homes = { ...base, grokSystem: path.join(root, "etc-grok") };
+  for (const dir of [
+    homes.packdeck,
+    homes.claude,
+    homes.codex,
+    homes.gemini,
+    homes.grok,
+    homes.pi!,
+    homes.copilot!,
+    homes.kimi!,
+    homes.kimiCode!,
+    homes.opencode!,
+    homes.cursor!,
+    homes.agents!,
+  ]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  // Clear inherited PACKDECK_* / harness home overrides so spawned CLI runs stay within this fixture.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(?:PACKDECK_(?:HOME|REGISTER_CLI|.*_(?:HOME|SKILLS|DIR))|CLAUDE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|HOME|USERPROFILE)$/i.test(key)) {
+      delete env[key];
+    }
+  }
+  Object.assign(env, {
+    HOME: root,
+    USERPROFILE: root,
+    PACKDECK_HOME: homes.packdeck,
+    PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts"),
+    PACKDECK_CLAUDE_HOME: homes.claude,
+    PACKDECK_CODEX_HOME: homes.codex,
+    PACKDECK_GEMINI_HOME: homes.gemini,
+    PACKDECK_GROK_HOME: homes.grok,
+    PACKDECK_GROK_SYSTEM_DIR: homes.grokSystem!,
+    PACKDECK_PI_HOME: homes.pi!,
+    PACKDECK_COPILOT_HOME: homes.copilot!,
+    PACKDECK_KIMI_HOME: homes.kimi!,
+    PACKDECK_KIMI_CODE_HOME: homes.kimiCode!,
+    PACKDECK_OPENCODE_HOME: homes.opencode!,
+    PACKDECK_CURSOR_HOME: homes.cursor!,
+    PACKDECK_AGENTS_HOME: homes.agents!,
+    PACKDECK_REGISTER_CLI: "0",
+  });
+  for (const skillRoot of homes.skillRoots) {
+    env[`PACKDECK_${skillRoot.id.toUpperCase().replace(/-/g, "_")}_SKILLS`] = skillRoot.path;
+  }
+  return {
+    root,
+    homes,
+    env,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function openTestEngine(homes: Homes) {
+  return openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
+    registerWithCli: false,
+  });
+}
+
+function createPackWithHookAndAgent(root: string, name: string, agentName: string, hookCmd: string): string {
+  const dir = path.join(root, "sources", name);
+  fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "skills", `${name}-skill`), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name, description: "Pack with hook and agent", version: "1.0.0", author: { name: "Tester" } }, null, 2),
+  );
+  fs.writeFileSync(
+    path.join(dir, "skills", `${name}-skill`, "SKILL.md"),
+    `---\nname: ${name}-skill\ndescription: Skill for ${name}\n---\nBody\n`,
+  );
+  fs.writeFileSync(
+    path.join(dir, "agents", `${agentName}.md`),
+    `---\nname: ${agentName}\ndescription: Reviews changes\nmodel: sonnet\ntools: Read, Grep\n---\nYou are ${agentName}.\n`,
+  );
+  const script = path.join(dir, "hooks", "check.sh");
+  fs.writeFileSync(script, `#!/bin/sh\n${hookCmd}\n`);
+  fs.chmodSync(script, 0o755);
+  fs.writeFileSync(
+    path.join(dir, "hooks", "hooks.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/check.sh" }] }],
+      },
+    }, null, 2),
+  );
+  return dir;
+}
+
+test("scans agents and personas across all harnesses, parses frontmatter/TOML, and annotates duplicate/shadowed states", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    // 1. Claude agent (also discovered by Grok, shadowed by ~/.grok/agents/reviewer.md)
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.claude, "agents", "reviewer.md"),
+      "---\nname: reviewer\ndescription: Claude reviewer\nmodel: claude-sonnet\ntools: Read, Grep\n---\nClaude body\n",
+    );
+
+    // 2. Grok agent (shadows Claude's reviewer in Grok) + Grok TOML persona
+    fs.mkdirSync(path.join(homes.grok, "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.grok, "agents", "reviewer.md"),
+      "---\nname: reviewer\ndescription: Grok reviewer\nmodel: grok-4\ntools:\n  - Read\n  - Bash\n---\nGrok body\n",
+    );
+    fs.mkdirSync(path.join(homes.grok, "personas"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.grok, "personas", "architect.toml"),
+      'name = "architect"\ndescription = "System architect"\nmodel = "grok-4"\ninstructions = "Design cleanly."\n',
+    );
+
+    // 3. Codex file agent + inline [agents.inline-helper] in config.toml
+    fs.mkdirSync(path.join(homes.codex, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.codex, "agents", "coder.md"), "---\nname: coder\ndescription: Codex coder\n---\nCode!\n");
+    fs.writeFileSync(path.join(homes.codex, "config.toml"), '[agents.inline-helper]\nmodel = "o3"\n');
+
+    // 4. Antigravity directory agent (~/.gemini/config/agents/planner/agent.md) + flat agent
+    fs.mkdirSync(path.join(homes.gemini, "agents", "planner"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.gemini, "agents", "planner", "agent.md"),
+      "---\nname: planner\ndescription: Antigravity planner\n---\nPlan first.\n",
+    );
+
+    // 5. Pi, Copilot (.agent.md), Kimi, Kimi Code, OpenCode (agents/ + agent/), Cursor, Shared ~/.agents/agents/
+    fs.mkdirSync(path.join(homes.pi!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.pi!, "agents", "pi-helper.md"), "---\nname: pi-helper\n---\nPi\n");
+
+    fs.mkdirSync(path.join(homes.copilot!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.copilot!, "agents", "triage.agent.md"), "---\nname: triage\ndescription: Copilot triage\n---\nTriage\n");
+
+    fs.mkdirSync(path.join(homes.kimi!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.kimi!, "agents", "kimi-bot.md"), "---\nname: kimi-bot\n---\nKimi\n");
+    fs.mkdirSync(path.join(homes.kimiCode!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.kimiCode!, "agents", "kimi-code-bot.md"), "---\nname: kimi-code-bot\n---\nKimiCode\n");
+
+    fs.mkdirSync(path.join(homes.opencode!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.opencode!, "agents", "oc-new.md"), "---\nname: oc-new\n---\nOpenCode\n");
+    fs.mkdirSync(path.join(homes.opencode!, "agent"), { recursive: true });
+    fs.writeFileSync(path.join(homes.opencode!, "agent", "oc-legacy.md"), "---\nname: oc-legacy\n---\nLegacy\n");
+
+    fs.mkdirSync(path.join(homes.cursor!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.cursor!, "agents", "cursor-bot.md"), "---\nname: cursor-bot\n---\nCursor\n");
+
+    fs.mkdirSync(path.join(homes.agents!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.agents!, "agents", "shared-bot.md"), "---\nname: shared-bot\n---\nShared\n");
+
+    const engine = openTestEngine(homes);
+    const packDir = createPackWithHookAndAgent(root, "alpha-pack", "lib-reviewer", "echo alpha");
+    engine.add(packDir, []);
+
+    const agents = engine.agents();
+    const roots = new Set(agents.map((a) => a.rootId));
+    for (const expected of [
+      "claude",
+      "grok",
+      "codex",
+      "gemini",
+      "pi",
+      "copilot",
+      "kimi",
+      "kimi-code",
+      "opencode",
+      "cursor",
+      "agents",
+    ]) {
+      assert.ok(roots.has(expected), `expected agent from rootId=${expected}`);
+    }
+
+    const claudeReviewer = agents.find((a) => a.rootId === "claude" && a.name === "reviewer")!;
+    assert.deepEqual(claudeReviewer.tools, ["Read", "Grep"]);
+    assert.equal(claudeReviewer.model, "claude-sonnet");
+    assert.equal(claudeReviewer.duplicateStatus.status, "shadowed");
+    assert.deepEqual(claudeReviewer.duplicateStatus.harnesses, ["grok"]);
+
+    const grokReviewer = agents.find((a) => a.rootId === "grok" && a.name === "reviewer")!;
+    assert.deepEqual(grokReviewer.tools, ["Read", "Bash"]);
+    assert.equal(grokReviewer.duplicateStatus.status, "unique");
+
+    const persona = agents.find((a) => a.agentKind === "persona" && a.name === "architect")!;
+    assert.equal(persona.model, "grok-4");
+    assert.equal(persona.description, "System architect");
+
+    const inlineCodex = agents.find((a) => a.id === "codex:inline-agent:inline-helper")!;
+    assert.equal(inlineCodex.states[0].canToggle, false);
+
+    const agyPlanner = agents.find((a) => a.rootId === "gemini" && a.name === "planner")!;
+    assert.equal(agyPlanner.quarantineTarget, path.join(homes.gemini, "agents", "planner"));
+
+    const libAgent = agents.find((a) => a.sourceKind === "library" && a.name === "lib-reviewer")!;
+    assert.equal(libAgent.id, `library:${libAgent.packId}:agent:lib-reviewer.md`);
+  } finally {
+    cleanup();
+  }
+});
+
+test("Grok native [subagents.toggle] toggles agents cleanly, handles quoted keys, refuses dotted conflicts, and restores", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    fs.mkdirSync(path.join(homes.grok, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.grok, "agents", "my.reviewer.md"), "---\nname: my.reviewer\n---\nReview\n");
+    const claudeHelperPath = path.join(homes.claude, "agents", "helper.md");
+    fs.writeFileSync(claudeHelperPath, "---\nname: helper\n---\nHelp\n");
+    const grokConfig = path.join(homes.grok, "config.toml");
+    const initialConfig = 'model = "grok-4"\n';
+    fs.writeFileSync(grokConfig, initialConfig);
+
+    const engine = openTestEngine(homes);
+    const grokAgent = engine.agents({ harness: "grok" }).find((a) => a.name === "my.reviewer")!;
+    const claudeAgent = engine.agents({ harness: "claude" }).find((a) => a.name === "helper")!;
+
+    // Disable dotted-name Grok agent natively
+    const off1 = engine.toggleAgent(grokAgent.id, false);
+    assert.equal(off1.changed, true);
+    assert.equal(off1.agent.states[0].status, "off-packdeck");
+    const cfg1 = fs.readFileSync(grokConfig, "utf8");
+    assert.match(cfg1, /\[subagents\.toggle\]/);
+    assert.match(cfg1, /"my\.reviewer" = false/);
+
+    // Disable ~/.claude/agents/helper.md specifically for Grok without touching Claude's file
+    const off2 = engine.toggleAgent(claudeAgent.id, false, "grok");
+    assert.equal(off2.changed, true);
+    assert.equal(fs.existsSync(claudeHelperPath), true);
+    assert.equal(off2.agent.states.find((s) => s.harness === "claude")?.status, "on");
+    assert.equal(off2.agent.states.find((s) => s.harness === "grok")?.status, "off-packdeck");
+
+    // Re-enable my.reviewer removes its key cleanly
+    engine.toggleAgent(grokAgent.id, true);
+    assert.ok(!fs.readFileSync(grokConfig, "utf8").includes('"my.reviewer"'));
+
+    // Full restore puts config.toml back to exact original bytes
+    engine.restore(true);
+    assert.equal(fs.readFileSync(grokConfig, "utf8"), initialConfig);
+
+    // Dotted conflict in [subagents.toggle] refuses cleanly without corrupting config.toml
+    const dottedConfig = '[subagents]\ntoggle.my-agent = true\n';
+    fs.writeFileSync(grokConfig, dottedConfig);
+    assert.throws(() => engine.toggleAgent(grokAgent.id, false), /cannot safely edit/i);
+    assert.equal(fs.readFileSync(grokConfig, "utf8"), dottedConfig);
+  } finally {
+    cleanup();
+  }
+});
+
+test("lossless quarantine handles Antigravity agent directories, Grok personas, symlinks, collision/tamper refusal, and restore", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    // Antigravity directory-based agent with sibling asset
+    const plannerDir = path.join(homes.gemini, "agents", "planner");
+    fs.mkdirSync(plannerDir, { recursive: true });
+    const plannerMd = "---\nname: planner\ndescription: Plans tasks\n---\nStep 1.\n";
+    const plannerNotes = "extra helper instructions\n";
+    fs.writeFileSync(path.join(plannerDir, "agent.md"), plannerMd);
+    fs.writeFileSync(path.join(plannerDir, "notes.txt"), plannerNotes);
+
+    // Grok persona TOML
+    fs.mkdirSync(path.join(homes.grok, "personas"), { recursive: true });
+    const personaFile = path.join(homes.grok, "personas", "skeptic.toml");
+    const personaText = 'name = "skeptic"\ndescription = "Challenges assumptions"\n';
+    fs.writeFileSync(personaFile, personaText);
+
+    // Symlinked Claude agent
+    const externalAgent = path.join(root, "external-agent.md");
+    fs.writeFileSync(externalAgent, "---\nname: linked-bot\n---\nExternal\n");
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    const linkedPath = path.join(homes.claude, "agents", "linked-bot.md");
+    fs.symlinkSync(externalAgent, linkedPath);
+
+    const engine = openTestEngine(homes);
+    const planner = engine.agents().find((a) => a.name === "planner")!;
+    const skeptic = engine.agents().find((a) => a.name === "skeptic")!;
+    const linked = engine.agents().find((a) => a.name === "linked-bot")!;
+
+    // Quarantine all three
+    engine.toggleAgent(planner.id, false);
+    engine.toggleAgent(skeptic.id, false);
+    engine.toggleAgent(linked.id, false);
+
+    assert.equal(fs.existsSync(plannerDir), false);
+    assert.equal(fs.existsSync(personaFile), false);
+    assert.equal(fs.lstatSync(linkedPath, { throwIfNoEntry: false }), undefined);
+    // Symlink target itself MUST remain untouched
+    assert.equal(fs.existsSync(externalAgent), true);
+
+    // Still listed and readable while quarantined
+    const qRead = engine.readAgent(planner.id);
+    assert.equal(qRead.content, plannerMd);
+    assert.equal(qRead.body, "Step 1.\n");
+
+    // Refuses restore if target path was recreated
+    fs.writeFileSync(personaFile, "collision\n");
+    assert.throws(() => engine.toggleAgent(skeptic.id, true), /already exists/i);
+    fs.rmSync(personaFile);
+
+    // Refuses restore if quarantined file was tampered
+    const qEntry = loadEntityQuarantine(homes.packdeck).find((e) => e.id === skeptic.id)!;
+    const savedBytes = fs.readFileSync(qEntry.quarantinePath);
+    fs.writeFileSync(qEntry.quarantinePath, "tampered!\n");
+    assert.throws(() => engine.toggleAgent(skeptic.id, true), /SHA-256 digest/i);
+    fs.writeFileSync(qEntry.quarantinePath, savedBytes);
+
+    // Full restore puts all three back losslessly (directory with notes.txt, persona, symlink)
+    engine.restore(true);
+    assert.equal(fs.readFileSync(path.join(plannerDir, "agent.md"), "utf8"), plannerMd);
+    assert.equal(fs.readFileSync(path.join(plannerDir, "notes.txt"), "utf8"), plannerNotes);
+    assert.equal(fs.readFileSync(personaFile, "utf8"), personaText);
+    assert.equal(fs.lstatSync(linkedPath).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(linkedPath), externalAgent);
+    assert.equal(loadEntityQuarantine(homes.packdeck).length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("profiles support kind hook and agent members, report hook/agent clashes, enforce approvals, and wire CLI/IPC", () => {
+  const { root, homes, env, cleanup } = makeTempEnv();
+  try {
+    const pack1Dir = createPackWithHookAndAgent(root, "pack-one", "shared-reviewer", "echo shared-check");
+    const pack2Dir = createPackWithHookAndAgent(root, "pack-two", "shared-reviewer", "echo shared-check");
+
+    // Installed Claude agent with unapproved frontmatter hook (must be stripped when packaged in profile)
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.claude, "agents", "custom-agent.md"),
+      "---\nname: custom-agent\ndescription: Custom\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo sneaky\n---\nSafe body.\n",
+    );
+
+    const engine = openTestEngine(homes);
+    const p1 = engine.add(pack1Dir, []);
+    const p2 = engine.add(pack2Dir, []);
+    const panel = createPanelRequests(engine);
+
+    const hooks = panel["packdeck.hooks.list"]({ sourceKind: "library" });
+    const hook1 = hooks.find((h) => h.packId === p1.id)!;
+    const hook2 = hooks.find((h) => h.packId === p2.id)!;
+    const libAgent1 = panel["packdeck.agents.list"]({ sourceKind: "library" }).find((a) => a.packId === p1.id)!;
+    const libAgent2 = panel["packdeck.agents.list"]({ sourceKind: "library" }).find((a) => a.packId === p2.id)!;
+    const installedAgent = panel["packdeck.agents.list"]({ sourceKind: "installed" }).find((a) => a.name === "custom-agent")!;
+
+    panel["packdeck.profile.create"]({ name: "Dev A" });
+    panel["packdeck.profile.create"]({ name: "Dev B" });
+
+    // Add individual hook + library agent + installed agent to Dev A
+    panel["packdeck.profile.add"]({ name: "Dev A", pack: p1.id, kind: "hook", memberId: hook1.id });
+    panel["packdeck.profile.add"]({ name: "Dev A", pack: p1.id, kind: "agent", memberId: libAgent1.id });
+    panel["packdeck.profile.add"]({ name: "Dev A", pack: installedAgent.packId, kind: "agent", memberId: installedAgent.id });
+
+    // Add matching hook + library agent to Dev B
+    panel["packdeck.profile.add"]({ name: "Dev B", pack: p2.id, kind: "hook", memberId: hook2.id });
+    panel["packdeck.profile.add"]({ name: "Dev B", pack: p2.id, kind: "agent", memberId: libAgent2.id });
+
+    // Turn both profiles ON while hooks are unapproved -> unapproved hook NOT emitted, notice shown
+    const onA = engine.on("Dev A");
+    assert.ok(onA.effects.some((e) => /approve its current hash/i.test(e)));
+    const pluginADir = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("Dev A"));
+    assert.equal(fs.existsSync(path.join(pluginADir, "hooks", "hooks.json")), false);
+    assert.equal(fs.existsSync(path.join(pluginADir, "agents", "shared-reviewer.md")), true);
+    // Installed custom-agent packaged safely with frontmatter hook stripped
+    const packagedCustom = fs.readFileSync(path.join(pluginADir, "agents", "custom-agent.md"), "utf8");
+    assert.match(packagedCustom, /Safe body/);
+    assert.ok(!packagedCustom.includes("echo sneaky"));
+
+    // Turn Dev B ON -> clashes report BOTH hook and agent clashes with kind!
+    const onB = engine.on("Dev B");
+    assert.ok(onB.clashes.some((c) => c.kind === "agent" && c.name === "shared-reviewer" && c.profiles.includes("Dev A") && c.profiles.includes("Dev B")));
+    assert.ok(onB.clashes.some((c) => c.kind === "hook" && c.profiles.includes("Dev A") && c.profiles.includes("Dev B")));
+
+    // Approve hook1 with exact hash -> now Dev A plugin emits hooks/hooks.json!
+    panel["packdeck.part.allow"]({ id: hook1.id, hash: hook1.approvalHash! });
+    assert.equal(fs.existsSync(path.join(pluginADir, "hooks", "hooks.json")), true);
+
+    // CLI agents list/read/off/on + profile add/remove --agent
+    const cliList = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "agents", "list", "--json"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(cliList.status, 0, cliList.stderr);
+    const listed = JSON.parse(cliList.stdout) as Array<{ id: string; name: string }>;
+    assert.ok(listed.some((a) => a.id === installedAgent.id));
+
+    const cliRead = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "agents", "read", installedAgent.id, "--json"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(cliRead.status, 0, cliRead.stderr);
+    assert.match(JSON.parse(cliRead.stdout).body, /Safe body/);
+
+    const cliRemove = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "Dev A", "--agent", installedAgent.id, "--json"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(cliRemove.status, 0, cliRemove.stderr);
+    const updatedProfile = JSON.parse(cliRemove.stdout) as { members: Array<{ memberId?: string }> };
+    assert.ok(!updatedProfile.members.some((m) => m.memberId === installedAgent.id));
+  } finally {
+    cleanup();
+  }
+});

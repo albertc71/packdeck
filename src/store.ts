@@ -8,7 +8,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
-import type { GrokDedupeMode, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { EntityQuarantineEntry, GrokDedupeMode, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -356,6 +356,20 @@ export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
+export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
+  return readJson<EntityQuarantineEntry[]>(path.join(home, "disabled", "entities.json")) ?? [];
+}
+
+export function saveEntityQuarantine(home: string, entries: EntityQuarantineEntry[]): void {
+  const dir = path.join(home, "disabled");
+  if (entries.length === 0) {
+    replacePluginPath(path.join(dir, "entities.json"));
+    return;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWrite(path.join(dir, "entities.json"), JSON.stringify(entries, null, 2) + "\n");
+}
+
 export function parseSource(source: string): {
   id: string;
   git: string | null;
@@ -569,6 +583,7 @@ function keepsHeldSkills(home: string, packId: string, names: string[]): void {
   for (const profile of loadProfiles(home)) {
     for (const member of profile.members) {
       if (member.packId !== packId) continue;
+      if (member.kind === "hook" || member.kind === "agent") continue;
       if (!member.skillName || !names.includes(member.skillName)) {
         throw new PackdeckError(`${profile.name} holds ${member.skillName ?? "the whole pack"}`);
       }
@@ -863,6 +878,7 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
 export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
   const chosen: SkillRecord[] = [];
   for (const member of profile.members) {
+    if (member.kind === "hook" || member.kind === "agent") continue;
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);

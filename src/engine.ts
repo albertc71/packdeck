@@ -12,14 +12,16 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
-import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
-import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
+import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
+import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -58,7 +60,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, HookRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -1274,21 +1276,41 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return profile;
     },
-    addToProfile(name: string, packId: string, skillName?: string, relativePath?: string): { profile: Profile; report: ApplyReport | null } {
+    addToProfile(
+      name: string,
+      packId: string,
+      skillName?: string,
+      relativePath?: string,
+      member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
+    ): { profile: Profile; report: ApplyReport | null } {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      appendProfileMember(profile, { packId, skillName, relativePath });
+      const resolved = resolveProfileMemberInput(options, {
+        packId,
+        skillName,
+        relativePath,
+        ...(member?.kind ? { kind: member.kind } : {}),
+        ...(member?.memberId ? { memberId: member.memberId } : {}),
+        ...(member?.memberName ? { memberName: member.memberName } : {}),
+      });
+      if (!hasProfileMember(profile, resolved)) {
+        appendProfileMember(profile, resolved);
+      }
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
       const report = profile.on ? apply(options.home, options, { profiles }) : null;
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
-    addManyToProfile(name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>): { profile: Profile; report: ApplyReport | null } {
+    addManyToProfile(
+      name: string,
+      items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>,
+    ): { profile: Profile; report: ApplyReport | null } {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      for (const item of items) {
+      for (const rawItem of items) {
+        const item = resolveProfileMemberInput(options, rawItem);
         if (!hasProfileMember(profile, item)) {
           appendProfileMember(profile, item);
         }
@@ -1298,11 +1320,25 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return { profile, report };
     },
-    removeFromProfile(name: string, packId: string, skillName?: string): { profile: Profile; report: ApplyReport | null } {
+    removeFromProfile(
+      name: string,
+      packId: string,
+      skillName?: string,
+      member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
+    ): { profile: Profile; report: ApplyReport | null } {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+      const index = profile.members.findIndex((item) => {
+        if (member?.kind === "hook" || member?.kind === "agent") {
+          if (item.kind !== member.kind) return false;
+          if (packId && item.packId !== packId) return false;
+          if (member.memberId && item.memberId === member.memberId) return true;
+          if (member.memberName && item.memberName?.toLowerCase() === member.memberName.toLowerCase()) return true;
+          return !member.memberId && !member.memberName;
+        }
+        return (item.kind === undefined || item.kind === "skill") && item.packId === packId && item.skillName === skillName;
+      });
       if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
       const previousProfiles = structuredClone(profiles);
       profile.members.splice(index, 1);
@@ -1939,6 +1975,51 @@ export function openEngine(options: EngineOptions) {
       return fingerprint(registry().homes.skillRoots);
     },
     // Every plugin part of the library's packs, or of the whole packs one profile holds, with what each needs to run.
+    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }): HookRecord[] {
+      const all = scanHooks(options.homes, options.home);
+      if (!filters) return all;
+      return all.filter((item) => {
+        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+        if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
+        return true;
+      });
+    },
+    readHook(id: string): HookSourceRead {
+      return readHookSource(options.homes, options.home, id);
+    },
+    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): HookToggleResult {
+      return toggleHook(options.home, options, id, enabled, harness, {
+        allowPart: (partId, hash) => engine.allowPart(partId, hash),
+        denyPart: (partId) => engine.denyPart(partId),
+        ...(approvalHash ? { approvalHash } : {}),
+      });
+    },
+    toggleHooksMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
+      return toggleHooksMany(options.home, options, items, {
+        allowPart: (partId, hash) => engine.allowPart(partId, hash),
+        denyPart: (partId) => engine.denyPart(partId),
+      });
+    },
+    agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }): AgentRecord[] {
+      const all = scanAgents(options.homes, options.home);
+      if (!filters) return all;
+      return all.filter((item) => {
+        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+        if (filters.agentKind && item.agentKind !== filters.agentKind) return false;
+        return true;
+      });
+    },
+    readAgent(id: string): AgentSourceRead {
+      return readAgentSource(options.homes, options.home, id);
+    },
+    toggleAgent(id: string, enabled: boolean, harness?: HarnessId): AgentToggleResult {
+      return toggleAgent(options.home, options, id, enabled, harness);
+    },
+    toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
+      return toggleAgentsMany(options.home, options, items);
+    },
     parts(profileName?: string) {
       const packs = loadPacks(options.home);
       let chosen = packs;
@@ -2112,6 +2193,22 @@ export function openEngine(options: EngineOptions) {
         saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
         const result = restoreAllQuarantined(options.home, current.allowRoots);
         failed = result.failed;
+        const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite);
+        notices.push(...stashedResult.notices);
+        if (includeReloads && stashedResult.effects.length > 0) reloads.push(...stashedResult.effects);
+        const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
+        if (includeReloads && entityResult.restored.length > 0) {
+          for (const spec of registry(current.homes).specs) {
+            if (entityResult.restored.some((item) => item.harness === spec.id || spec.reads.includes(item.rootId))) {
+              reloads.push(reloadLine(spec));
+            }
+          }
+        }
+        if (entityResult.failed.length > 0) {
+          for (const item of entityResult.failed) {
+            notices.push(`Packdeck could not restore quarantined ${item.entry.entityKind} ${item.entry.name} (${item.error})`);
+          }
+        }
         if (includeReloads && (result.restored.length || switchedAgents.size)) {
           for (const spec of registry(current.homes).specs) {
             if ((spec.manifest && switchedAgents.has(spec.display)) || result.restored.some(({ rootId }) => spec.reads.includes(rootId))) reloads.push(reloadLine(spec));
@@ -2194,6 +2291,10 @@ export function openEngine(options: EngineOptions) {
       const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
+    toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => engine.toggleHook(...args)),
+    toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => engine.toggleHooksMany(...args)),
+    toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => engine.toggleAgent(...args)),
+    toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => engine.toggleAgentsMany(...args)),
   };
 }
 
@@ -2298,7 +2399,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
 function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): EngineOptions {
-  const allowRootsOf = (homes: Homes) => [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, ...(homes.pi ? [homes.pi] : []), ...homes.skillRoots.map((root) => root.path)];
+  const allowRootsOf = (homes: Homes) => [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((root) => root.path)])];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
     home: homes.packdeck,
@@ -2887,14 +2988,82 @@ function fileHash(skill: SkillRecord): string {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
 }
 
-function hasProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): boolean {
-  if (item.skillName === undefined) {
-    return profile.members.some((m) => m.packId === item.packId && m.skillName === undefined);
+function resolveProfileMemberInput(
+  options: EngineOptions,
+  item: { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string },
+): ProfileMember {
+  if (item.kind === "hook") {
+    const query = item.memberId ?? item.memberName ?? item.packId;
+    const hooks = scanHooks(options.homes, options.home);
+    const found = hooks.find((hook) =>
+      (item.memberId && hook.id === item.memberId) ||
+      (item.packId && item.memberName && hook.packId === item.packId && hook.name.toLowerCase() === item.memberName.toLowerCase()) ||
+      (!item.memberId && !item.memberName && hook.id === item.packId),
+    );
+    if (!found) throw new PackdeckError(`no hook found: ${query}`);
+    if (found.sourceKind !== "library") {
+      throw new PackdeckError(`only library pack hooks can be added to a profile; toggle installed hook ${found.id} with packdeck hooks`);
+    }
+    return { packId: found.packId, kind: "hook", memberId: found.id, memberName: found.name };
   }
-  return profile.members.some((m) => m.packId === item.packId && (m.skillName === undefined || m.skillName === item.skillName));
+  if (item.kind === "agent") {
+    const query = item.memberId ?? item.memberName ?? item.packId;
+    const agents = scanAgents(options.homes, options.home);
+    const found = agents.find((agent) =>
+      (item.memberId && agent.id === item.memberId) ||
+      (item.packId && item.memberName && agent.packId === item.packId && agent.name.toLowerCase() === item.memberName.toLowerCase()) ||
+      (!item.memberId && item.memberName && agent.name.toLowerCase() === item.memberName.toLowerCase()) ||
+      (!item.memberId && !item.memberName && agent.id === item.packId),
+    );
+    if (!found) throw new PackdeckError(`no agent found: ${query}`);
+    return {
+      packId: found.packId,
+      kind: "agent",
+      memberId: found.id,
+      memberName: found.name,
+      ...(found.sourceKind === "installed" ? { relativePath: found.sourceFile } : {}),
+    };
+  }
+  return item.skillName === undefined
+    ? { packId: item.packId }
+    : item.relativePath === undefined
+      ? { packId: item.packId, skillName: item.skillName }
+      : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath };
 }
 
-function appendProfileMember(profile: Profile, item: { packId: string; skillName?: string; relativePath?: string }): void {
+function hasProfileMember(profile: Profile, item: ProfileMember): boolean {
+  if (item.kind === "hook" || item.kind === "agent") {
+    return profile.members.some(
+      (m) =>
+        m.kind === item.kind &&
+        ((item.memberId && m.memberId === item.memberId) ||
+          (m.packId === item.packId && item.memberName !== undefined && m.memberName === item.memberName)),
+    );
+  }
+  if (item.skillName === undefined) {
+    return profile.members.some(
+      (m) => (m.kind === undefined || m.kind === "skill") && m.packId === item.packId && m.skillName === undefined,
+    );
+  }
+  return profile.members.some(
+    (m) =>
+      (m.kind === undefined || m.kind === "skill") &&
+      m.packId === item.packId &&
+      (m.skillName === undefined || m.skillName === item.skillName),
+  );
+}
+
+function appendProfileMember(profile: Profile, item: ProfileMember): void {
+  if (item.kind === "hook" || item.kind === "agent") {
+    profile.members.push({
+      packId: item.packId,
+      kind: item.kind,
+      ...(item.memberId !== undefined ? { memberId: item.memberId } : {}),
+      ...(item.memberName !== undefined ? { memberName: item.memberName } : {}),
+      ...(item.relativePath !== undefined ? { relativePath: item.relativePath } : {}),
+    });
+    return;
+  }
   profile.members.push(
     item.skillName === undefined
       ? { packId: item.packId }

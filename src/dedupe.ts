@@ -8,11 +8,11 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
-import { isPluginSlug, packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
-import { assignmentValue, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
+import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
@@ -174,28 +174,28 @@ export const GROK_COMPAT_SECTIONS = ["compat.claude", "compat.cursor"] as const;
 export const GROK_COMPAT_KEYS = ["skills", "agents", "hooks"] as const;
 
 // Hook and agent roots per harness. Skill roots come directly from HARNESSES in harness-registry.ts.
-const HOOK_ROOTS: Record<string, string[]> = {
+export const HOOK_ROOTS: Record<string, string[]> = {
   grok: ["grok", "claude", "cursor"],
   claude: ["claude"],
   codex: ["codex"],
   antigravity: ["gemini"],
   cursor: ["cursor"],
   copilot: ["copilot"],
-  kimi: ["kimi"],
-  pi: [],
-  opencode: [],
+  kimi: ["kimi", "kimi-code"],
+  pi: ["pi"],
+  opencode: ["opencode"],
 };
 
-const AGENT_ROOTS: Record<string, string[]> = {
+export const AGENT_ROOTS: Record<string, string[]> = {
   grok: ["grok", "claude"],
   claude: ["claude"],
   codex: ["codex"],
   antigravity: ["gemini"],
   cursor: ["cursor"],
-  copilot: [],
-  kimi: [],
-  pi: [],
-  opencode: [],
+  copilot: ["copilot"],
+  kimi: ["kimi", "kimi-code"],
+  pi: ["pi"],
+  opencode: ["opencode"],
 };
 
 function hashField(hash: ReturnType<typeof createHash>, bytes: Uint8Array): void {
@@ -217,7 +217,7 @@ export function normalizeHookEvent(event: string): string {
 
 // Splits a POSIX-style command line into words while joining adjacent quoted/unquoted segments
 // (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
-function splitShellWords(command: string): string[] {
+export function splitShellWords(command: string): string[] {
   const words: string[] = [];
   const wordRe = /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
   for (const match of command.matchAll(wordRe)) {
@@ -1066,7 +1066,7 @@ function extractHooksFromObject(
 
 // When a hook command directly invokes a readable script file (e.g. "sh /path/to/hook.sh" or "/path/to/hook.sh"),
 // read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
-function resolveLocalScriptBytes(command: string, baseDir: string): { bytes: Buffer; args: string } | null {
+export function resolveLocalScriptBytes(command: string, baseDir: string): { bytes: Buffer; args: string } | null {
   const trimmed = command.trim();
   const tokens = splitShellWords(trimmed);
   if (tokens.length === 0) return null;
@@ -1200,6 +1200,90 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
+export function readGrokDisabledHookNames(grokHome: string): Set<string> {
+  const file = path.join(grokHome, "disabled-hooks");
+  const out = new Set<string>();
+  try {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) return out;
+    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      out.add(trimmed);
+    }
+  } catch {
+    // Unreadable disabled-hooks leaves no guessed names.
+  }
+  return out;
+}
+
+export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookName: string, stem?: string): boolean {
+  if (disabledSet.has(grokHookName)) return true;
+  if (stem && (disabledSet.has(`global/${stem}`) || disabledSet.has(stem))) return true;
+  return false;
+}
+
+export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[]): Record<string, boolean> {
+  const text = readGrokConfigText(grokConfigPath, warnings);
+  return text ? readTomlTableBooleans(text, ["subagents", "toggle"]) : {};
+}
+
+function extractAntigravityHooksFromObject(
+  obj: Record<string, unknown>,
+  rootId: string,
+  filePath: string,
+  items: DedupeItem[],
+  baseDir: string,
+): void {
+  if (obj.hooks && typeof obj.hooks === "object" && !Array.isArray(obj.hooks)) {
+    extractHooksFromObject(obj, rootId, filePath, items, baseDir);
+    return;
+  }
+  for (const [groupName, rawGroup] of Object.entries(obj)) {
+    if (!rawGroup || typeof rawGroup !== "object" || Array.isArray(rawGroup)) continue;
+    const group = rawGroup as Record<string, unknown>;
+    if (group.enabled === false) continue;
+    const before = items.length;
+    extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir);
+    for (let i = before; i < items.length; i++) {
+      items[i].id = `root:${rootId}:hook:${groupName}:${i - before}:${items[i].identity.sha256.slice(0, 12)}`;
+    }
+  }
+}
+
+function extractTomlHooks(
+  text: string,
+  rootId: string,
+  filePath: string,
+  items: DedupeItem[],
+  baseDir: string,
+  disabledGrokNames?: ReadonlySet<string>,
+  grokPrefix?: string,
+): void {
+  let idx = 0;
+  for (const parsed of parseTomlHooks(text)) {
+    const grokName = grokPrefix ? `${grokPrefix}:${parsed.event}[${parsed.groupIndex}].hooks[${parsed.hookIndex}]` : undefined;
+    if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
+    const rawTarget = parsed.command
+      ? (parsed.args?.length ? `${parsed.command} ${parsed.args.join(" ")}` : parsed.command)
+      : (parsed.url ?? "");
+    if (!rawTarget) continue;
+    const script = parsed.type === "command" ? resolveLocalScriptBytes(rawTarget, baseDir) : null;
+    const identity = canonicalHookIdentity(parsed.event, parsed.matcher, parsed.type, rawTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
+    items.push({
+      id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
+      kind: "hook",
+      name,
+      root: rootId,
+      sourceKind: "root",
+      path: filePath,
+      identity,
+      hookMeta: { event: normalizeHookEvent(parsed.event), matcher: parsed.matcher.trim(), hookType: parsed.type, target: rawTarget.trim() },
+    });
+  }
+}
+
 export function scanRootItems(
   homes: Homes,
   home: string,
@@ -1279,7 +1363,9 @@ export function scanRootItems(
     }
   }
 
-  const userHome = homes.userHome ?? path.dirname(homes.claude);
+  const resolvedHomes = resolveHarnessHomes(homes);
+  const grokDisabledHooks = readGrokDisabledHookNames(homes.grok);
+  const grokSubagentToggles = readGrokSubagentTogglesFromFile(grokConfig, warnings);
 
   // 2. User-root hooks across supported harnesses.
   const grokHooksDir = path.join(homes.grok, "hooks");
@@ -1289,17 +1375,51 @@ export function scanRootItems(
         if (!entry.name.endsWith(".json")) continue;
         const full = path.join(grokHooksDir, entry.name);
         const parsed = readJsonSafe(full, warnings, "grok");
-        if (parsed) extractHooksFromObject(parsed, "grok", full, items, grokHooksDir);
+        if (!parsed) continue;
+        const stem = entry.name.replace(/\.json$/i, "");
+        if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
+        const before = items.length;
+        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir);
+        // Filter out individual handlers disabled in ~/.grok/disabled-hooks.
+        if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
+          const disabledIndices = new Set<number>();
+          let cursor = 0;
+          for (const [ev, val] of Object.entries(parsed.hooks as Record<string, unknown>)) {
+            const groups = Array.isArray(val) ? val : [];
+            for (let gi = 0; gi < groups.length; gi += 1) {
+              const g = groups[gi];
+              if (!g || typeof g !== "object") continue;
+              const rec = g as Record<string, unknown>;
+              const list = Array.isArray(rec.hooks) ? rec.hooks : (typeof rec.command === "string" || typeof rec.url === "string" ? [rec] : []);
+              for (let hi = 0; hi < list.length; hi += 1) {
+                const h = list[hi];
+                if (!h || typeof h !== "object") continue;
+                const hr = h as Record<string, unknown>;
+                if (typeof hr.command !== "string" && typeof hr.url !== "string") continue;
+                const grokName = `global/${stem}:${ev}[${gi}].hooks[${hi}]`;
+                if (isGrokHookDisabled(grokDisabledHooks, grokName, stem)) disabledIndices.add(cursor);
+                cursor += 1;
+              }
+            }
+          }
+          if (disabledIndices.size > 0) {
+            const kept = items.slice(before).filter((_, idx) => !disabledIndices.has(idx));
+            items.splice(before, items.length - before, ...kept);
+          }
+        }
       }
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness: "grok", path: grokHooksDir, message: `${grokHooksDir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
   }
+  const grokConfigText = readGrokConfigText(grokConfig);
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, grokDisabledHooks, "config.toml");
+
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude");
     if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude);
   }
-  const cursorHooks = path.join(userHome, ".cursor", "hooks.json");
+  const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
   const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor");
   if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks));
 
@@ -1309,11 +1429,13 @@ export function scanRootItems(
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
   const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity");
-  if (geminiParsed) extractHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
+  if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
 
   for (const [rootId, dir, harness] of [
-    ["copilot", path.join(userHome, ".copilot", "hooks"), "copilot"],
-    ["kimi", path.join(userHome, ".kimi", "hooks"), "kimi"],
+    ["copilot", path.join(resolvedHomes.copilot, "hooks"), "copilot"],
+    ["kimi", path.join(resolvedHomes.kimi, "hooks"), "kimi"],
+    ["kimi-code", path.join(resolvedHomes.kimiCode, "hooks"), "kimi"],
+    ["opencode", path.join(resolvedHomes.opencode, "hooks"), "opencode"],
   ] as const) {
     if (!fs.existsSync(dir)) continue;
     try {
@@ -1327,18 +1449,46 @@ export function scanRootItems(
       warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
   }
+  for (const [rootId, configFile] of [
+    ["kimi", path.join(resolvedHomes.kimi, "config.toml")],
+    ["kimi-code", path.join(resolvedHomes.kimiCode, "config.toml")],
+  ] as const) {
+    if (!fs.existsSync(configFile)) continue;
+    try {
+      const stat = fs.statSync(configFile);
+      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile));
+    } catch (error) {
+      warnings.push({ code: "unreadable-path", harness: "kimi", path: configFile, message: `${configFile} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+    }
+  }
 
   // Executable extension directories cannot be statically verified for duplicate hooks.
   if (homes.pi) checkExecutableExtensions(path.join(homes.pi, "extensions"), "pi", warnings);
-  checkExecutableExtensions(path.join(userHome, ".config", "opencode", "plugins"), "opencode", warnings);
+  checkExecutableExtensions(path.join(resolvedHomes.opencode, "plugins"), "opencode", warnings);
 
   // 3. User-root agents across supported harnesses.
+  const agentsStart = items.length;
   scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok");
   scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok");
   scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude");
   scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex");
   scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity");
-  scanAgentDirectory(path.join(userHome, ".cursor", "agents"), "cursor", items, warnings, "cursor");
+  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor");
+  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot");
+  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi");
+  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi");
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode");
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode");
+  if (homes.pi) scanAgentDirectory(path.join(homes.pi, "agents"), "pi", items, warnings, "pi");
+
+  // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
+  for (let i = agentsStart; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind !== "agent") continue;
+    if ((item.root === "grok" || item.root === "claude") && grokSubagentToggles[item.name] === false) {
+      item.disabledIn = [...(item.disabledIn ?? []), "grok"];
+    }
+  }
 
   if (grokMode === "disable-compat" && items.some((item) => item.kind === "agent" && item.root === "claude")) {
     warnings.push({
@@ -1372,6 +1522,7 @@ export function buildProfileItems(
     const profile = {
       ...rawProfile,
       members: rawProfile.members.filter((member) => {
+        if (member.kind === "hook" || member.kind === "agent") return true;
         const pack = packsById.get(member.packId);
         if (!pack || pack.libraryOnly) return false;
         return !member.skillName || pack.skills.some((skill) =>
@@ -1406,15 +1557,37 @@ export function buildProfileItems(
       });
     }
 
-    const wholePackIds = [...new Set(profile.members.filter((m) => m.skillName === undefined).map((m) => m.packId))];
+    const wholePackIds = new Set(
+      profile.members
+        .filter((m) => m.skillName === undefined && (m.kind === undefined || m.kind === "skill"))
+        .map((m) => m.packId),
+    );
+    const selectedHookIds = new Set(
+      profile.members.filter((m) => m.kind === "hook" && m.memberId).map((m) => m.memberId!),
+    );
+    const selectedAgentMembers = profile.members.filter((m) => m.kind === "agent");
+    const candidatePackIds = [
+      ...new Set([
+        ...wholePackIds,
+        ...profile.members
+          .filter((m) => (m.kind === "hook" || m.kind === "agent") && !m.packId.startsWith("installed:"))
+          .map((m) => m.packId),
+      ]),
+    ];
+
     const seenAgents = new Set<string>();
-    for (const packId of wholePackIds) {
+    const seenHooks = new Set<string>();
+    for (const packId of candidatePackIds) {
       const pack = packsById.get(packId);
-      if (!pack) continue;
+      if (!pack || pack.libraryOnly) continue;
+      const isWhole = wholePackIds.has(packId);
       const roots = packParts(packFilesRoot(home, pack.id), pack, inventory);
       for (const parts of roots) {
         for (const hook of parts.hooks) {
+          if (!isWhole && !selectedHookIds.has(hook.id)) continue;
+          if (seenHooks.has(hook.id)) continue;
           if (hook.inText || !approvedNow([...approvals], hook)) continue;
+          seenHooks.add(hook.id);
           const claudeResult = targetEntry(hook, "claude");
           const entry = "reason" in claudeResult ? null : claudeResult;
           const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
@@ -1454,6 +1627,15 @@ export function buildProfileItems(
           });
         }
         for (const agent of parts.agents) {
+          const agentName = readAgentNameFromBytes(agent.bytes, agent.name.replace(/\.md$/i, ""));
+          const matchedMember = selectedAgentMembers.some(
+            (m) =>
+              m.packId === packId &&
+              (m.memberId === `library:${packId}:agent:${agent.name}` ||
+                m.memberId === agent.name ||
+                m.memberName?.toLowerCase() === agentName.toLowerCase()),
+          );
+          if (!isWhole && !matchedMember) continue;
           // Match writeProfilePlugin's first-wins claim so a shadowed second pack's agent cannot omit the first's.
           const claimKey = agent.name.toLowerCase();
           if (seenAgents.has(claimKey)) continue;
@@ -1461,7 +1643,6 @@ export function buildProfileItems(
           const hash = createHash("sha256");
           hashText(hash, "packdeck-file-v1");
           hashField(hash, agent.bytes);
-          const agentName = readAgentNameFromBytes(agent.bytes, agent.name.replace(/\.md$/i, ""));
           items.push({
             id: `profile:${slug}:agent:${agent.name}`,
             kind: "agent",
@@ -1477,6 +1658,33 @@ export function buildProfileItems(
           });
         }
       }
+    }
+
+    // Individual installed agent members added directly to a profile.
+    for (const member of selectedAgentMembers) {
+      if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
+      if (!fs.existsSync(member.relativePath)) continue;
+      const identity = canonicalFileIdentity(member.relativePath, warnings);
+      if (!identity) continue;
+      const fallbackName = path.basename(member.relativePath).replace(/\.(?:agent\.md|md|toml)$/i, "");
+      const agentName = member.memberName ?? readAgentName(member.relativePath, fallbackName);
+      const partName = `${skillLinkName(agentName)}.md`;
+      const claimKey = partName.toLowerCase();
+      if (seenAgents.has(claimKey)) continue;
+      seenAgents.add(claimKey);
+      items.push({
+        id: `profile:${slug}:agent:${member.memberId ?? partName}`,
+        kind: "agent",
+        name: agentName,
+        root: `profile:${slug}`,
+        sourceKind: "profile",
+        profileName: profile.name,
+        slug,
+        partId: partName,
+        path: member.relativePath,
+        identity,
+        targetHarnesses: ["claude", "antigravity", "grok"],
+      });
     }
   }
 
