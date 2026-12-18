@@ -1047,12 +1047,16 @@ test("Ask serializes changes across libraries, and a Send cancelled while checki
   assert.ok(seen.every((count) => count === 4 || count === 6), `every read saw a whole thread: ${seen}`);
   const third = await engine.converseRequest(ask("Third?", kept.id));
   fs.writeFileSync(replyFile, JSON.stringify({ answer: "Late." }));
-  // The Windows access-list subprocess makes this timer fire during preflight; the timing is not portable.
-  if (process.platform === "win32") {
-    const early = new AbortController();
-    setTimeout(() => early.abort(), 20);
-    await assert.rejects(engine.converseRequest(ask("Third?", kept.id), early.signal), /Send cancelled/);
-  }
+  // The cancel comes from the check's own first look at the accounts folder, not a timer: how long a check takes
+  // differs by platform and from run to run.
+  const early = new AbortController();
+  const stat = fs.lstatSync;
+  const checking = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+    if (path.resolve(String(args[0])).startsWith(path.join(root, "accounts"))) early.abort();
+    return Reflect.apply(stat, fs, args);
+  });
+  await assert.rejects(engine.converseRequest(ask("Third?", kept.id), early.signal), /Send cancelled/);
+  checking.mock.restore();
   const controller = new AbortController();
   const send = engine.converseSend({ agent: "claude", ...ask("Third?", kept.id), sha256: third.sha256, signal: controller.signal });
   setTimeout(() => controller.abort(), 20);
