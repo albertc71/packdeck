@@ -14,6 +14,8 @@ BLOCK_REASONS = {
     'file-exposed', 'socket-exposed', 'defaults-blocked', 'defaults-exposed', 'launchctl-blocked', 'keychain-exposed',
     'clipboard-exposed', 'clipboard-blocked', 'microphone-blocked',
     'non-loopback-bind', 'network-exposed', 'loopback-failed', 'probe-failed', 'trace-failed',
+    'loopback-bind', 'loopback-listen', 'loopback-eperm', 'loopback-refused', 'loopback-timeout', 'loopback-accept',
+    'pflog-lo0-in-uid', 'pflog-lo0-in-nouid', 'pflog-lo0-out-uid', 'pflog-lo0-none',
     'session-remained', 'worker-remained', 'cleanup-failed',
 }
 

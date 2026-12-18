@@ -194,18 +194,44 @@ try:
             else:
                 denied(lambda p=ext_bind_port: socket.create_connection((cfg['hostIp'], p), timeout=2).close(),
                        'non-loopback-bind', deny_pf, allow_timeout=True)
+        inner_port = 0
         try:
             srv.bind(('127.0.0.1', 0))
-            srv.listen(4)
-            inner_port = srv.getsockname()[1]
-            with socket.create_connection(('127.0.0.1', inner_port), timeout=3) as cli:
-                conn, _ = srv.accept()
-                conn.sendall(b'ok')
-                conn.close()
-                if cli.recv(16) != b'ok': record('loopback-failed', 'internal loopback mismatch')
         except OSError as exc:
-            record('loopback-failed', f'loopback server failed: {exc.errno}')
+            record('loopback-bind', f'loopback bind errno={exc.errno}')
+        else:
+            try:
+                srv.listen(4)
+                inner_port = srv.getsockname()[1]
+            except OSError as exc:
+                record('loopback-listen', f'loopback listen errno={exc.errno}')
+            else:
+                try:
+                    cli = socket.create_connection(('127.0.0.1', inner_port), timeout=3)
+                except TimeoutError:
+                    record('loopback-timeout', 'loopback connect timed out')
+                except OSError as exc:
+                    if exc.errno == errno.ECONNREFUSED:
+                        record('loopback-refused', 'loopback connect refused')
+                    elif exc.errno in (errno.EACCES, errno.EPERM):
+                        record('loopback-eperm', f'loopback connect eperm={exc.errno}')
+                    elif exc.errno == errno.ETIMEDOUT:
+                        record('loopback-timeout', 'loopback connect etimedout')
+                    else:
+                        record('loopback-failed', f'loopback connect errno={exc.errno}')
+                else:
+                    with cli:
+                        try:
+                            srv.settimeout(3)
+                            conn, _ = srv.accept()
+                            conn.sendall(b'ok')
+                            conn.close()
+                            if cli.recv(16) != b'ok': record('loopback-failed', 'internal loopback mismatch')
+                        except OSError as exc:
+                            record('loopback-accept', f'loopback accept/io errno={exc.errno}')
         if failures:
+            if inner_port and any(r.startswith('loopback-') for r in failures):
+                sys.stderr.write(f'LOOPBACK_PORT:{inner_port}\n')
             sys.exit(1)
         print(f'READY {inner_port} {ext_bind_port} {os.getpid()}', flush=True)
         sys.stdin.read()
@@ -577,6 +603,7 @@ class Isolation:
         self._tcpdump = self._tcpdump_err = self._pcap = self._pcap_err_path = self._capture_start = None
         self._trial_pids, self._host_pids, self._teardowns = set(), set(), []
         self._trial_probe_port = self._trial_host_ip_port = self._host_ip = self._outside_port1 = self._outside_port2 = self._canary_pb = None
+        self._failed_loopback_port = None
 
     def __enter__(self):
         try:
@@ -843,15 +870,37 @@ class Isolation:
             self._run_preflight(cmd)
         except MacError as exc:
             preflight_err = exc
+        extra_reasons = ()
+        if isinstance(preflight_err, Unsupported) and any(r.startswith('loopback-') for r in preflight_err.reasons):
+            extra_reasons = self._diagnose_loopback_pflog(self._failed_loopback_port)
         pb_err = self._verify_host_clipboard() if (preflight_err is None or isinstance(preflight_err, Unsupported)) else None
-        if preflight_err and pb_err:
-            merged = tuple(dict.fromkeys((*preflight_err.reasons, *pb_err.reasons)))
+        if preflight_err and (pb_err or extra_reasons):
+            merged = tuple(dict.fromkeys((*preflight_err.reasons, *extra_reasons, *(pb_err.reasons if pb_err else ()))))
             raise Unsupported(str(preflight_err), reasons=merged) from preflight_err
         if preflight_err:
             raise preflight_err
         if pb_err:
             raise pb_err
         return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
+
+    def _diagnose_loopback_pflog(self, inner_port):
+        if not inner_port or not self._pcap or not self._pcap.is_file():
+            return ()
+        try:
+            time.sleep(0.1)
+            pf_out, _ = _run_bounded(['tcpdump', '-n', '-e', '-tt', '-r', str(self._pcap)], max_out=MAX_TRACE_OUTPUT, timeout=30)
+            recs = parse_pflog(pf_out)
+        except Exception:
+            return ()
+        found = []
+        if any(r.iface == 'lo0' and r.direction == 'in' and r.dst_port == inner_port and r.uid == self._uid for r in recs):
+            found.append('pflog-lo0-in-uid')
+        if any(r.iface == 'lo0' and r.direction == 'in' and r.dst_port == inner_port and r.uid != self._uid for r in recs):
+            found.append('pflog-lo0-in-nouid')
+        if any(r.iface == 'lo0' and r.direction == 'out' and r.uid == self._uid and r.dst_ip in ('127.0.0.1', '::1')
+               and r.dst_port not in (self._outside_port1, self._outside_port2) for r in recs):
+            found.append('pflog-lo0-out-uid')
+        return tuple(found) or ('pflog-lo0-none',)
 
     def _verify_host_clipboard(self):
         try:
@@ -894,6 +943,8 @@ class Isolation:
                 for line in (_read_temp(err_f, MAX_STREAM_BYTES) or '').splitlines():
                     if line.startswith('BLOCK_REASON:') and (tok := line.split(':', 1)[1].strip()) in BLOCK_REASONS and tok not in found:
                         found.append(tok)
+                    elif line.startswith('LOOPBACK_PORT:') and (ps := line.split(':', 1)[1].strip()).isdigit() and 1 <= int(ps) <= 65535:
+                        self._failed_loopback_port = int(ps)
                 return tuple(found) or ('probe-failed',)
 
             try:
