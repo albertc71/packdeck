@@ -13,13 +13,31 @@ from prepare import prepare
 from output import checked
 
 
+class BlockedError(ValueError):
+    def __init__(self, message, *, reason):
+        super().__init__(message)
+        self.reason = reason
+
+    @property
+    def reasons(self):
+        return (self.reason,)
+
+
+def _emit_blocked(reason, out):
+    record = checked(f'CHECK blocked {reason}')
+    print(record, flush=True)
+    print('    ' + record, file=out)
+
+
 def target():
     machine = platform.machine().lower()
-    if sys.platform == 'darwin' and machine == 'arm64':
+    if sys.platform == 'darwin':
+        if machine != 'arm64':
+            raise BlockedError('Expected macOS arm64', reason='bad-arch')
         version = platform.mac_ver()[0]
         expected_major = {'macos-26': '26', 'xcode-27': '27'}.get(os.environ['TARGET'])
         if not expected_major or not re.fullmatch(r'\d+(?:\.\d+)+', version) or version.split('.')[0] != expected_major:
-            raise ValueError('Target drift')
+            raise BlockedError('Target drift', reason='target-drift')
         return f'{os.environ["TARGET"]} {version} {machine}'
     if sys.platform != 'linux' or machine != 'x86_64':
         raise ValueError('No supported isolation adapter')
@@ -122,7 +140,11 @@ def main(out):
         cache = Path(tmp) / 'seed'
         if sys.platform == 'darwin':
             if mode != 'guards':
-                raise ValueError('Blocked: macOS runs only standalone isolation guards before permitting Packdeck workloads')
+                _emit_blocked('unsupported-mode', out)
+                raise BlockedError(
+                    'Blocked: macOS runs only standalone isolation guards before permitting Packdeck workloads',
+                    reason='unsupported-mode',
+                )
             cache.mkdir()
             (cache / 'ready').write_text('probe\n', encoding='ascii')
         else:
@@ -147,11 +169,18 @@ def main(out):
             publish(result, out, failures, tree)
 
 
+def cli(summary):
+    try:
+        main(summary)
+        return 0
+    except Exception as error:
+        if isinstance(error, BlockedError) and error.reason != 'unsupported-mode':
+            _emit_blocked(error.reason, summary)
+        print('Failed or blocked:', type(error).__name__)
+        print('Failed or blocked:', type(error).__name__, file=summary)
+        return 1
+
+
 if __name__ == '__main__':
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf8') as summary:
-        try:
-            main(summary)
-        except Exception as error:
-            print('Failed or blocked:', type(error).__name__)
-            print('Failed or blocked:', type(error).__name__, file=summary)
-            sys.exit(1)
+        sys.exit(cli(summary))

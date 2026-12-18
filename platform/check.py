@@ -33,7 +33,31 @@ def listen(taken):
     raise RuntimeError('No controller port free in the guest')
 
 
-def main():
+class BlockedError(RuntimeError):
+    def __init__(self, message, *, reason):
+        super().__init__(message)
+        self.reason = reason
+
+    @property
+    def reasons(self):
+        return (self.reason,)
+
+
+def _error_reasons(error):
+    reasons = []
+    if isinstance(error, ExceptionGroup):
+        for sub in error.exceptions:
+            for item in _error_reasons(sub):
+                if item not in reasons:
+                    reasons.append(item)
+        return reasons
+    for item in getattr(error, 'reasons', (getattr(error, 'reason', None),)):
+        if item and item not in reasons:
+            reasons.append(item)
+    return reasons
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
     parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'])
@@ -43,14 +67,19 @@ def main():
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
     parser.add_argument('--attempts-fd', type=int,
                         help="write a Windows or macOS round's unexpected network attempts, one JSON line each, to this inherited file")
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     machine = platform.machine().lower()
     if sys.platform == 'linux':
         if machine != 'x86_64':
             parser.error('Expected Linux x64')
     elif sys.platform == 'darwin':
-        if machine != 'arm64' or options.mode != 'guards':
-            parser.error('Blocked: macOS arm64 runs only standalone isolation guards before permitting Packdeck workloads')
+        if machine != 'arm64':
+            raise BlockedError('Expected macOS arm64', reason='bad-arch')
+        if options.mode != 'guards':
+            raise BlockedError(
+                'Blocked: macOS arm64 runs only standalone isolation guards before permitting Packdeck workloads',
+                reason='unsupported-mode',
+            )
     else:
         parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
     if (options.mode == 'installed') != bool(options.manifest):
@@ -143,6 +172,8 @@ def main():
                 print(checked(line.decode('ascii').rstrip('\r')))
         expected_child_marker = b'CHECK preflight' if sandbox else b'CHECK complete'
         if result.returncode or expected_child_marker not in [line.rstrip() for line in result.stdout.splitlines()]:
+            if sandbox:
+                raise BlockedError('Missing completion evidence or failed check', reason='preflight-failed')
             raise RuntimeError('Missing completion evidence or failed check')
         if controller:
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
@@ -154,15 +185,21 @@ def main():
             print('CHECK complete')
 
 
-if __name__ == '__main__':
+def cli(argv=None):
     try:
-        main()
+        main(argv)
+        return 0
     except Exception as error:
-        reason = getattr(error, 'reason', None)
-        if reason:
+        emitted = []
+        for reason in _error_reasons(error):
             try:
                 print(checked(f'CHECK blocked {reason}'), flush=True)
+                emitted.append(reason)
             except ValueError:
-                reason = None
-        print('BLOCKED or FAILED:', type(error).__name__, reason or '')
-        sys.exit(1)
+                pass
+        print('BLOCKED or FAILED:', type(error).__name__, ' '.join(emitted), flush=True)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(cli())

@@ -9,16 +9,19 @@ REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', '
            'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
 BLOCK_REASONS = {
     'non-hosted-mac', 'bad-arch', 'unsupported-mode', 'no-sudo', 'bad-macos-version', 'no-free-uid',
-    'admin-group', 'launchctl-session', 'baseline-process', 'custom-pf-state', 'pf-enable-failed',
-    'pf-rules-invalid', 'tcpdump-failed', 'missing-users-shared', 'host-service-failed',
-    'host-defaults-failed', 'pbcopy-failed', 'sudo-allowed', 'users-dir-exposed',
-    'shared-file-exposed', 'shared-write-exposed', 'host-service-exposed', 'host-defaults-exposed',
-    'host-launchd-exposed', 'keychain-exposed', 'pbpaste-indeterminate', 'clipboard-exposed',
-    'microphone-indeterminate', 'aqua-session', 'outside-port-reachable', 'external-connect-allowed',
-    'external-dns-resolved', 'host-to-trial-reachable', 'host-to-trial-nonloopback-reachable',
-    'preflight-timeout', 'preflight-failed', 'pflog-dropped', 'pflog-mismatch',
-    'mdns-log-incomplete', 'masked-lookup', 'unexpected-attempt', 'missing-canary',
-    'worker-remained', 'pf-restore-failed', 'cleanup-failed',
+    'admin-group', 'identity-setup-failed', 'node-stage-failed', 'launchctl-session', 'baseline-process',
+    'pf-snapshot-failed', 'custom-pf-state', 'pf-enable-failed', 'pf-rules-invalid', 'tcpdump-failed',
+    'missing-users-shared', 'host-service-failed', 'host-defaults-failed', 'host-launchd-failed',
+    'pbcopy-failed', 'sudo-allowed', 'users-dir-exposed', 'shared-file-exposed', 'shared-write-exposed',
+    'host-service-exposed', 'host-defaults-exposed', 'host-defaults-indeterminate',
+    'host-launchd-exposed', 'host-launchd-indeterminate', 'keychain-exposed',
+    'pbpaste-indeterminate', 'clipboard-exposed', 'microphone-indeterminate', 'aqua-session',
+    'outside-port-reachable', 'external-connect-allowed', 'external-dns-resolved',
+    'non-loopback-bind-allowed', 'non-loopback-bind-indeterminate', 'loopback-bind-failed',
+    'host-to-trial-reachable', 'preflight-timeout', 'preflight-failed',
+    'pflog-dropped', 'pflog-mismatch', 'trace-decode-failed', 'mdns-log-incomplete',
+    'masked-lookup', 'unexpected-attempt', 'missing-canary', 'ps-inventory-failed',
+    'worker-remained', 'pf-restore-failed', 'cleanup-failed', 'target-drift',
 }
 
 
@@ -33,7 +36,7 @@ def checked(line):
         return line
     if re.fullmatch(r'(content|cargo-lock|worker-binary|worker-client|deb-built-only|candidate (AppImage|deb|exe|dmg)|unpacked) [0-9a-f]{64}', event):
         return line
-    if re.fullmatch(r'(npm|git|rustc|cargo|contained (linux x64|win32 x64|darwin arm64) v) ?\d{1,3}\.\d{1,3}\.\d{1,3}|Electron \d{1,3}\.\d{1,3}\.\d{1,3} display=(Xvfb|Windows)|fuses 6', event):
+    if re.fullmatch(r'(npm|git|rustc|cargo|contained (linux|win32) x64 v) ?\d{1,3}\.\d{1,3}\.\d{1,3}|Electron \d{1,3}\.\d{1,3}\.\d{1,3} display=(Xvfb|Windows)|fuses 6', event):
         return line
     if re.fullmatch(r'OS (((ubuntu|debian|fedora|arch|omarchy)-(rolling|[0-9.]{1,16})|windows-[0-9.]{1,16}) x64|macos-[0-9.]{1,16} arm64)', event):
         return line
