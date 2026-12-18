@@ -524,11 +524,24 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   };
 }
 
-export function readGrokCompatState(grokConfigPath: string): GrokCompatState {
-  if (!fs.existsSync(grokConfigPath)) return readGrokCompatStateFromText("");
+export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[]): GrokCompatState {
+  const lstat = fs.lstatSync(grokConfigPath, { throwIfNoEntry: false });
+  if (!lstat) return readGrokCompatStateFromText("");
   try {
+    const stat = fs.statSync(grokConfigPath);
+    if (!stat.isFile()) {
+      warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
+      return readGrokCompatStateFromText("");
+    }
     return readGrokCompatStateFromText(fs.readFileSync(grokConfigPath, "utf8"));
-  } catch {
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    warnings?.push({
+      code: lstat.isSymbolicLink() && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
+      harness: "grok",
+      path: grokConfigPath,
+      message: lstat.isSymbolicLink() && code === "ENOENT" ? `${grokConfigPath} is a broken symbolic link` : `${grokConfigPath} could not be read (${code ?? "error"})`,
+    });
     return readGrokCompatStateFromText("");
   }
 }
@@ -1104,7 +1117,8 @@ export function scanRootItems(
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const grokCompat = grokCompatOverride ?? readGrokCompatState(grokConfig);
+  const diskCompat = readGrokCompatState(grokConfig, warnings);
+  const grokCompat = grokCompatOverride ?? diskCompat;
   if (grokCompat.dottedConflict) {
     warnings.push({
       code: "toml-dotted-compat",
@@ -1445,7 +1459,7 @@ export function buildApplyDedupePlan(
   const claudePdSlugs = new Set<string>([...claudePd.enabled, ...claudePd.installed]);
 
   for (const warning of warnings) {
-    if (warning.code === "broken-symlink" || warning.code === "symlink-cycle" || warning.code === "toml-dotted-compat" || warning.code === "name-collision") {
+    if (warning.code === "broken-symlink" || warning.code === "symlink-cycle" || warning.code === "unreadable-path" || warning.code === "toml-dotted-compat" || warning.code === "name-collision") {
       notices.push(`Dedupe warning: ${warning.message}`);
     }
   }
