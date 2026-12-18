@@ -152,6 +152,13 @@ def fake_create_connection(address, timeout=None, *a, **kw):
         if scenario.get('pfTimeout'):
             raise TimeoutError('timed out')
         raise ConnectionRefusedError(errno.ECONNREFUSED, 'pf blocked host_ip')
+    if host == '127.0.0.1' and port not in cfg['ports']:
+        if scenario.get('loopbackRefused'):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, 'pf blocked loopback')
+        if scenario.get('loopbackTimeout'):
+            raise TimeoutError('pf dropped loopback')
+        if scenario.get('loopbackEperm'):
+            raise PermissionError(errno.EPERM, 'seatbelt blocked loopback')
     return real_conn(address, timeout=timeout, *a, **kw)
 
 def fake_getaddrinfo(host, port, *a, **kw):
@@ -1003,6 +1010,12 @@ class LifecycleAndBounds(_IsolatedBase):
                             lines.append(f'1797444000.185000 rule 5/0(match) [uid 501, pid 1001]: block in on lo0: 192.168.64.5.51239 > 192.168.64.5.{iso._trial_host_ip_port}: Flags [S], seq 1, win 65535, length 0')
                         if bad_lo0_sub:
                             lines.append(f'1797444000.190000 rule 4/0(match) [uid 501, pid 1001]: block in on lo0: 192.168.64.5.51241 > 192.168.64.5.{iso._trial_probe_port}: Flags [S], seq 1, win 65535, length 0')
+                        if iso._failed_loopback_port and scenario.get('loopbackPflogMode') == 'in_uid':
+                            lines.append(f'1797444000.160000 rule 7/0(match) [uid 550, pid {pid}]: block in on lo0: 127.0.0.1.51290 > 127.0.0.1.{iso._failed_loopback_port}: Flags [S], seq 1, win 65535, length 0')
+                        elif iso._failed_loopback_port and scenario.get('loopbackPflogMode') == 'in_nouid':
+                            lines.append(f'1797444000.160000 rule 6/0(match): block in on lo0: 127.0.0.1.51290 > 127.0.0.1.{iso._failed_loopback_port}: Flags [S], seq 1, win 65535, length 0')
+                        elif iso._failed_loopback_port and scenario.get('loopbackPflogMode') == 'out_uid':
+                            lines.append(f'1797444000.160000 rule 8/0(match) [uid 550, pid {pid}]: block out on lo0: 127.0.0.1.51290 > 127.0.0.1.{iso._failed_loopback_port}: Flags [S], seq 1, win 65535, length 0')
                         return '\n'.join(lines) + '\n', ''
                     return _ndjson(
                         {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.290000+0000',
@@ -1082,6 +1095,10 @@ class LifecycleAndBounds(_IsolatedBase):
                 ({'failPostPbpaste': True}, False, ('clipboard-blocked',)),
                 ({'allowSudo': True, 'micStatus': '3'}, False, ('sudo-exposed', 'microphone-blocked')),
                 ({'allowSudo': True, 'overwriteHostClipboard': True}, False, ('sudo-exposed', 'clipboard-exposed')),
+                ({'loopbackRefused': True, 'loopbackPflogMode': 'in_uid'}, False, ('loopback-refused', 'pflog-lo0-in-uid')),
+                ({'loopbackRefused': True, 'loopbackPflogMode': 'in_nouid'}, False, ('loopback-refused', 'pflog-lo0-in-nouid')),
+                ({'loopbackTimeout': True, 'loopbackPflogMode': 'out_uid'}, False, ('loopback-timeout', 'pflog-lo0-out-uid')),
+                ({'loopbackEperm': True}, False, ('loopback-eperm', 'pflog-lo0-none')),
                 ({}, True, ('trace-failed',)),
             ]
             for scen, bad_lo0, expected_reasons in adverse:
