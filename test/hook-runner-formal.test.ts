@@ -164,9 +164,8 @@ test("formal rule 1: environment scrubbing and explicit opt-in property check (2
     }
 
     for (const [name, val] of safeValues.entries()) {
-      if (!isSensitiveEnvVar(name)) {
-        assert.equal(res.childEnv[name], val, `case ${i}: safe var ${name} must stay in childEnv`);
-      }
+      assert.equal(isSensitiveEnvVar(name), false, `case ${i}: safe var ${name} must not classify as sensitive`);
+      assert.equal(res.childEnv[name], val, `case ${i}: safe var ${name} must stay in childEnv`);
     }
   }
 });
@@ -243,18 +242,55 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
       allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
       registerWithCli: false,
     });
-    engine.add(makePack("lib-ok", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-bad", `env ${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-needs-yes", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-allowed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-changed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-refused", `env ${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
 
-    // Also create stashed & quarantined states
+    // Approve lib-allowed and lib-changed so approvals.json exists with real bytes, then mutate lib-changed's script
+    // so it enters approvalStatus === "changed".
+    const initialLibHooks = engine.hooks({ sourceKind: "library" });
+    const libAllowed = initialLibHooks.find((h) => h.packId.includes("lib-allowed"))!;
+    const libChanged = initialLibHooks.find((h) => h.packId.includes("lib-changed"))!;
+    assert.ok(libAllowed?.partId && libAllowed.approvalHash);
+    assert.ok(libChanged?.partId && libChanged.approvalHash);
+    engine.allowPart(libAllowed.partId, libAllowed.approvalHash);
+    engine.allowPart(libChanged.partId, libChanged.approvalHash);
+    fs.appendFileSync(path.join(libChanged.pluginRoot!, "hooks", "run.mjs"), "// modified after approval\n");
+
+    // Create both a quarantined standalone hook and a stashed inline hook.
     const copilotHook = engine.hooks({ harness: "copilot" })[0];
+    const claudeCmdHook = engine.hooks({ harness: "claude" }).find((h) => h.kind === "command")!;
     engine.toggleHook(copilotHook.id, false);
+    engine.toggleHook(claudeCmdHook.id, false);
+
+    // Also add a second active installed command hook so installed/on command hooks are covered alongside stashed.
+    const activeScript = path.join(homes.codex, "hooks", "active.mjs");
+    fs.mkdirSync(path.dirname(activeScript), { recursive: true });
+    fs.writeFileSync(activeScript, `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "codex");\nconsole.log("{}");\n`);
+    if (process.platform !== "win32") fs.chmodSync(activeScript, 0o755);
+    fs.writeFileSync(
+      path.join(homes.codex, "hooks.json"),
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${activeScript}` }] }] } }),
+    );
+
     const panel = createPanelRequests(engine);
     const allHooks = engine.hooks();
-    assert.ok(allHooks.length >= 7);
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "command" && !h.stashed && !h.quarantined), "missing installed command hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "http"), "missing installed http hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "prompt"), "missing installed prompt hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "extension"), "missing extension hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "policy"), "missing policy hook");
+    assert.ok(allHooks.some((h) => h.stashed === true), "missing stashed hook");
+    assert.ok(allHooks.some((h) => h.quarantined === true), "missing quarantined hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "library" && h.approvalStatus === "needs-yes"), "missing library needs-yes hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "library" && h.approvalStatus === "allowed"), "missing library allowed hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "library" && h.approvalStatus === "changed"), "missing library changed hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "library" && Boolean(h.refused)), "missing library refused hook");
 
     const approvalsFile = path.join(homes.packdeck, "approvals.json");
-    const approvalsBefore = fs.existsSync(approvalsFile) ? fs.readFileSync(approvalsFile, "utf8") : null;
+    assert.equal(fs.existsSync(approvalsFile), true, "approvals.json must exist before testing so immutability of existing bytes is verified");
+    const approvalsBefore = fs.readFileSync(approvalsFile, "utf8");
 
     for (const hook of allHooks) {
       // 1. Preview never executes or hits HTTP
@@ -332,6 +368,37 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
       }),
       expectedByDialect: () => "rewrite",
     },
+    {
+      name: "null-rewrite-is-allow",
+      stdout: JSON.stringify({
+        decision: "allow",
+        permission: "allow",
+        permissionDecision: "allow",
+        updatedInput: null,
+        updated_input: null,
+        overwrite: null,
+        modifiedArgs: null,
+      }),
+      expectedByDialect: () => "allow",
+    },
+    {
+      name: "non-string-decision",
+      stdout: JSON.stringify({
+        decision: 123,
+        permission: 123,
+        permissionDecision: 123,
+      }),
+      expectedByDialect: () => "invalid-json",
+    },
+    {
+      name: "inject",
+      stdout: JSON.stringify({
+        additionalContext: "extra context",
+        additional_context: "extra context",
+        injectSteps: [{ systemMessage: { systemMessage: "extra context" } }],
+      }),
+      expectedByDialect: () => "inject",
+    },
   ];
 
   let verdictCases = 0;
@@ -340,7 +407,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     for (const failClosed of [false, true]) {
       const expectedFail = failClosed ? "fail-closed" : "fail-open";
 
-      // Timeout, cancel, exit 1, exit 2
+      // Timeout, cancel, output flood, exit 1, exit 2
       const vCancel = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, cancelled: true });
       assert.equal(vCancel.kind, "cancelled");
       assert.equal(vCancel.blocksAction, false);
@@ -349,6 +416,11 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
       const vTimeout = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, timedOut: true });
       assert.equal(vTimeout.kind, expectedFail);
       assert.equal(vTimeout.blocksAction, failClosed);
+      verdictCases += 1;
+
+      const vFlood = parseHookVerdict({ dialect, event, exitCode: 0, stdout: "{}", stderr: "", failClosed, outputLimitExceeded: true });
+      assert.equal(vFlood.kind, expectedFail);
+      assert.equal(vFlood.blocksAction, failClosed);
       verdictCases += 1;
 
       const vExit1 = parseHookVerdict({ dialect, event, exitCode: 1, stdout: "", stderr: "err", failClosed });
@@ -368,19 +440,33 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
       // Exit 0 payloads
       for (const p of payloads) {
-        // Antigravity PreToolUse requires pure keys when no valid decision is present
+        const caseEvent = dialect === "antigravity" && p.name === "inject" ? "PreInvocation" : event;
         const stdout = dialect === "antigravity" && p.name === "rewrite"
           ? JSON.stringify({ decision: "allow", overwrite: { CommandLine: "ls" } })
-          : dialect === "antigravity" && (p.name === "deny" || p.name === "ask")
-            ? JSON.stringify({ decision: p.name, reason: "test" })
-            : p.stdout;
-        const v = parseHookVerdict({ dialect, event, exitCode: 0, stdout, stderr: "", failClosed });
+          : dialect === "antigravity" && p.name === "null-rewrite-is-allow"
+            ? JSON.stringify({ decision: "allow", overwrite: null })
+            : dialect === "antigravity" && p.name === "non-string-decision"
+              ? JSON.stringify({ decision: 123 })
+              : dialect === "antigravity" && p.name === "inject"
+                ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "extra context" } }] })
+                : dialect === "antigravity" && (p.name === "deny" || p.name === "ask")
+                  ? JSON.stringify({ decision: p.name, reason: "test" })
+                  : p.stdout;
+        const v = parseHookVerdict({ dialect, event: caseEvent, exitCode: 0, stdout, stderr: "", failClosed });
         assert.equal(v.kind, p.expectedByDialect(dialect), `dialect=${dialect} failClosed=${failClosed} payload=${p.name}`);
         verdictCases += 1;
       }
     }
   }
-  assert.ok(verdictCases >= 132);
+  // Antigravity Stop rejects unrecognized or non-string decisions and blocks on "continue".
+  for (const failClosed of [false, true]) {
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "continue" }), stderr: "", failClosed }).kind, "deny");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "allow" }), stderr: "", failClosed }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "bogus" }), stderr: "", failClosed }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: 42 }), stderr: "", failClosed }).kind, "invalid-json");
+    verdictCases += 4;
+  }
+  assert.ok(verdictCases >= 184);
 
   // Part B: Property test for bounded UTF-8 stream collector and timeout clamping
   const rng = mulberry32(0x484f4f4b);

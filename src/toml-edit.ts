@@ -729,6 +729,7 @@ export interface ParsedTomlHook {
   failClosed?: boolean;
   enforced?: boolean;
   env?: Record<string, string>;
+  headers?: Record<string, string>;
   name?: string;
   groupIndex: number;
   hookIndex: number;
@@ -779,6 +780,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
       const enforced = typeof fields.enforced === "boolean" ? fields.enforced : typeof fields.policy === "boolean" ? fields.policy : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
+      const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
       const name = typeof fields.name === "string" ? fields.name : undefined;
       results.push({
         style: "kimi-array-table",
@@ -792,6 +794,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(failClosed !== undefined ? { failClosed } : {}),
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
+        ...(headers ? { headers } : {}),
         ...(name ? { name } : {}),
         groupIndex: kimiIndex,
         hookIndex: 0,
@@ -832,6 +835,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
           const enforced = rec.enforced === true || blockEnforced ? true : rec.enforced === false ? false : undefined;
           const env = isStringRecord(rec.env) ? rec.env : undefined;
+          const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
           results.push({
             style: "grok-event-table",
             event,
@@ -844,6 +848,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
             ...(failClosed !== undefined ? { failClosed } : {}),
             ...(enforced !== undefined ? { enforced } : {}),
             ...(env ? { env } : {}),
+            ...(headers ? { headers } : {}),
             groupIndex,
             hookIndex: currentEventBlock.hookIndex++,
             blockStart: block.start,
@@ -861,6 +866,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
         const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
         const env = isStringRecord(fields.env) ? fields.env : undefined;
+        const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
         results.push({
           style: "grok-event-table",
           event,
@@ -873,6 +879,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           ...(failClosed !== undefined ? { failClosed } : {}),
           ...(enforced !== undefined ? { enforced } : {}),
           ...(env ? { env } : {}),
+          ...(headers ? { headers } : {}),
           groupIndex,
           hookIndex: currentEventBlock.hookIndex++,
           blockStart: block.start,
@@ -899,6 +906,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
       const enforced = fields.enforced === true || parentMatch?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
+      const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
       results.push({
         style: "grok-event-table",
         event,
@@ -911,6 +919,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(failClosed !== undefined ? { failClosed } : {}),
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
+        ...(headers ? { headers } : {}),
         groupIndex,
         hookIndex,
         blockStart: block.start,
@@ -918,6 +927,26 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         canSpliceBlock: true,
       });
       continue;
+    }
+
+    // Subtable headers/http_headers immediately following a TOML hook block:
+    // [hooks.headers], [hooks.<Event>.headers], or [hooks.<Event>.hooks.headers].
+    if (!isArray && segs[0] === "hooks" && (segs[segs.length - 1] === "headers" || segs[segs.length - 1] === "http_headers")) {
+      const last = results[results.length - 1];
+      const matchesLast = Boolean(
+        last && (
+          (segs.length === 2 && last.style === "kimi-array-table")
+          || ((segs.length === 3 || (segs.length === 4 && segs[2] === "hooks")) && last.style === "grok-event-table" && last.event === segs[1])
+        ),
+      );
+      if (matchesLast && last) {
+        const merged: Record<string, string> = { ...(last.headers ?? {}) };
+        for (const [k, v] of Object.entries(fields)) {
+          if (typeof v === "string") merged[k] = v;
+        }
+        if (Object.keys(merged).length > 0) last.headers = merged;
+        continue;
+      }
     }
 
     currentEventBlock = null;

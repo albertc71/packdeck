@@ -9,11 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
-import { loadStashedHooks, scanHooks } from "./hooks.ts";
-import { lineDiff } from "./line-diff.ts";
+import { loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
+import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { MANIFESTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, PackdeckError, StopNotConfirmed } from "./store.ts";
+import { parseTomlHooks } from "./toml-edit.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
 
 export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
@@ -25,10 +28,23 @@ export const MAX_HOOK_TIMEOUT_MS = 120_000;
 export const MAX_HOOK_OUTPUT_BYTES = 256 * 1024;
 const HARD_FLOOD_BYTES = 16 * 1024 * 1024;
 const MAX_STDIN_BYTES = 512 * 1024;
+const MAX_HOOK_CONFIG_BYTES = 1024 * 1024;
 const MAX_DIFF_ENTRIES = 500;
 const MAX_DIFF_FILE_BYTES = 64 * 1024;
 const STOP_GRACE_MS = 500;
 const STOP_CONFIRM_MS = 5_000;
+
+const FORBIDDEN_HTTP_HEADERS = new Set([
+  "content-length",
+  "host",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "upgrade",
+  "te",
+  "trailer",
+]);
 
 export type HookVerdictKind =
   | "allow"
@@ -891,17 +907,6 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
   ],
 };
 
-export function listHookTestPresets(dialect?: HookDialect, cwd = "/tmp/hook-test", matcher = ""): HookEventPreset[] {
-  const dialects = dialect ? [dialect] : [...HOOK_DIALECTS];
-  const out: HookEventPreset[] = [];
-  for (const d of dialects) {
-    for (const ev of DIALECT_PRESET_EVENTS[d]) {
-      out.push(buildHookStdinPreset(d, ev, cwd, matcher));
-    }
-  }
-  return out;
-}
-
 export function scrubHookEnv(
   baseEnv: NodeJS.ProcessEnv,
   options: {
@@ -1072,28 +1077,24 @@ function findLibraryPart(home: string, hook: HookRecord): { part: ExecPart; root
   return null;
 }
 
-function needsShellExecution(rawCommand: string): boolean {
+export function needsShellExecution(rawCommand: string, platform: NodeJS.Platform = process.platform): boolean {
   let inSingle = false;
   let inDouble = false;
-  let escape = false;
   for (let i = 0; i < rawCommand.length; i += 1) {
     const ch = rawCommand[i];
-    if (escape) {
-      escape = false;
-      continue;
-    }
     if (inSingle) {
       if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escape = true;
       continue;
     }
     if (inDouble) {
       if (ch === '"') {
         inDouble = false;
-      } else if (ch === "`") {
+      } else if (ch === "\\") {
+        // splitShellWords does not unescape backslashes inside double quotes.
+        if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      } else if (ch === "`" || ch === "\n" || ch === "\r") {
+        return true;
+      } else if (platform === "win32" && ch === "%") {
         return true;
       } else if (ch === "$" && rawCommand[i + 1] === "(") {
         return true;
@@ -1105,6 +1106,11 @@ function needsShellExecution(rawCommand: string): boolean {
       }
       continue;
     }
+    if (ch === "\\") {
+      // POSIX backslashes escape the following character (spaces, quotes, metacharacters), which splitShellWords cannot parse.
+      if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      continue;
+    }
     if (ch === "'") {
       inSingle = true;
       continue;
@@ -1113,7 +1119,17 @@ function needsShellExecution(rawCommand: string): boolean {
       inDouble = true;
       continue;
     }
-    if (ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`" || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[") {
+    if (
+      ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`"
+      || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[" || ch === "]"
+      || ch === "(" || ch === ")" || ch === "{" || ch === "}"
+    ) {
+      return true;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(rawCommand[i - 1]))) {
+      return true;
+    }
+    if (platform === "win32" && (ch === "%" || ch === "^" || ch === "!")) {
       return true;
     }
     if (ch === "$") {
@@ -1142,7 +1158,8 @@ function resolveStandaloneScriptArgv(scriptPath: string): string[] {
   const ext = path.extname(scriptPath).toLowerCase();
   if (process.platform === "win32") {
     if (ext === ".ps1") return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath];
-    if (ext === ".cmd" || ext === ".bat") return [path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), "/d", "/c", scriptPath];
+    // .cmd/.bat scripts are wrapped with cmd.exe /d /s /c by buildWindowsJobCommandLine so quoting happens in one place.
+    if (ext === ".cmd" || ext === ".bat") return [scriptPath];
     if (ext === ".py") return ["python", scriptPath];
     if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [process.execPath, scriptPath];
     if (ext === ".sh" || ext === ".bash") return ["sh", scriptPath];
@@ -1221,44 +1238,127 @@ function resolveRelativeArgv(tokens: string[], baseDir: string, userHome?: strin
   return { argv, scriptPath, expansions };
 }
 
-function readHttpHeadersFromSource(home: string, hook: HookRecord): Record<string, string> {
+function expandAllowRoots(roots: string[]): string[] {
+  const out = new Set<string>();
+  for (const root of roots) {
+    const resolved = path.resolve(root);
+    out.add(resolved);
+    try {
+      out.add(fs.realpathSync(resolved));
+    } catch {
+      // Root may not exist yet; keep the resolved path.
+    }
+  }
+  return [...out];
+}
+
+function extractStringHeaders(target: Record<string, unknown>): Record<string, string> {
+  const rawHeaders = isRecord(target.headers) ? target.headers : isRecord(target.http_headers) ? target.http_headers : null;
+  if (!rawHeaders) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function filterHookHttpHeaders(rawHeaders: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seenLower = new Map<string, string>();
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = k.toLowerCase();
+    if (!k.trim() || FORBIDDEN_HTTP_HEADERS.has(lower) || /[\r\n\0]/.test(k) || /[\r\n\0]/.test(v)) continue;
+    const prevKey = seenLower.get(lower);
+    if (prevKey) delete out[prevKey];
+    seenLower.set(lower, k);
+    out[k] = v;
+  }
+  return out;
+}
+
+function buildLiveHttpHeaders(
+  hookHeaders: Record<string, string>,
+  defaults: Record<string, string>,
+  forced: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seenLower = new Map<string, string>();
+  const setCaseInsensitive = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    const prevKey = seenLower.get(lower);
+    if (prevKey) delete out[prevKey];
+    seenLower.set(lower, key);
+    out[key] = value;
+  };
+  for (const [k, v] of Object.entries(defaults)) setCaseInsensitive(k, v);
+  for (const [k, v] of Object.entries(filterHookHttpHeaders(hookHeaders))) setCaseInsensitive(k, v);
+  for (const [k, v] of Object.entries(forced)) setCaseInsensitive(k, v);
+  return out;
+}
+
+function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord): Record<string, string> {
   if (hook.kind !== "http") return {};
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === hook.id);
-    const target = entry?.entryJson;
-    if (!isRecord(target)) return {};
-    const rawHeaders = isRecord(target.headers) ? target.headers : isRecord(target.http_headers) ? target.http_headers : null;
-    if (!rawHeaders) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(rawHeaders)) {
-      if (typeof v === "string") out[k] = v;
+    if (isRecord(entry?.entryJson)) return extractStringHeaders(entry.entryJson);
+    if (typeof entry?.tomlBlock === "string") {
+      const parsedToml = parseTomlHooks(entry.tomlBlock);
+      const match = parsedToml.find((item) => item.url === hook.url) ?? parsedToml[0];
+      return match?.headers ? { ...match.headers } : {};
     }
-    return out;
+    return {};
   }
-  if (!hook.sourceFile || !fs.existsSync(hook.sourceFile)) return {};
+  if (!hook.sourceFile) return {};
+  const allowRoots = expandAllowRoots([
+    ...entityAllowRoots(homes),
+    path.join(home, "disabled"),
+    ...(homes.grokSystem ? [homes.grokSystem] : []),
+  ]);
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(hook.sourceFile, "utf8")) as unknown;
-    if (!isRecord(raw) || !isRecord(raw.hooks)) return {};
-    const list = raw.hooks[hook.rawEvent ?? hook.event];
-    if (!Array.isArray(list)) return {};
-    const group = list[hook.groupIndex ?? 0];
-    if (!isRecord(group)) return {};
-    const target = hook.flatEntry
-      ? group
-      : Array.isArray(group.hooks)
-        ? group.hooks[hook.hookIndex ?? 0]
-        : null;
-    if (!isRecord(target)) return {};
-    const rawHeaders = isRecord(target.headers) ? target.headers : isRecord(target.http_headers) ? target.http_headers : null;
-    if (!rawHeaders) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(rawHeaders)) {
-      if (typeof v === "string") out[k] = v;
-    }
-    return out;
+    const real = fs.realpathSync(hook.sourceFile);
+    if (!insideRoot(real, allowRoots)) return {};
+    const stat = fs.statSync(real);
+    if (!stat.isFile() || stat.size > MAX_HOOK_CONFIG_BYTES) return {};
+    text = fs.readFileSync(real, "utf8");
   } catch {
     return {};
   }
+
+  const isToml = hook.storage === "inline-toml"
+    || hook.storage === "policy"
+    || hook.sourceFile.toLowerCase().endsWith(".toml");
+  if (isToml) {
+    const parsedToml = parseTomlHooks(text);
+    const rawEvent = hook.rawEvent ?? hook.event;
+    const match = parsedToml.find(
+      (item) => item.event === rawEvent
+        && item.groupIndex === (hook.groupIndex ?? 0)
+        && item.hookIndex === (hook.hookIndex ?? 0),
+    ) ?? parsedToml.find((item) => item.event === rawEvent && item.url === hook.url);
+    return match?.headers ? { ...match.headers } : {};
+  }
+
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) return {};
+  const doc = parsed.value;
+  const container = hook.groupName && isRecord(doc[hook.groupName])
+    ? doc[hook.groupName]
+    : isRecord(doc.hooks)
+      ? doc.hooks
+      : null;
+  if (!container) return {};
+  const list = container[hook.rawEvent ?? hook.event];
+  if (!Array.isArray(list)) return {};
+  const group = list[hook.groupIndex ?? 0];
+  if (!isRecord(group)) return {};
+  const target = hook.flatEntry
+    ? group
+    : Array.isArray(group.hooks)
+      ? group.hooks[hook.hookIndex ?? 0]
+      : null;
+  if (!isRecord(target)) return {};
+  return extractStringHeaders(target);
 }
 
 export function resolveTimeoutMs(
@@ -1455,14 +1555,17 @@ function resolvePreviewInternal(
     const url = hook.url ?? "";
     rawCommand = url || null;
     resolvedCommand = url || null;
-    rawHttpHeaders = readHttpHeadersFromSource(home, hook);
-    const sanitizedHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
-    for (const [k, v] of Object.entries(rawHttpHeaders)) {
-      sanitizedHeaders[k] = isSensitiveHeader(k) ? "[redacted]" : v;
-    }
+    rawHttpHeaders = filterHookHttpHeaders(readHttpHeadersFromSource(homes, home, hook));
+    const sanitizedHeaders = buildLiveHttpHeaders(
+      Object.fromEntries(
+        Object.entries(rawHttpHeaders).map(([k, v]) => [k, isSensitiveHeader(k) ? "[redacted]" : v]),
+      ),
+      {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      {},
+    );
     if (!url) {
       runnable = false;
       refusedReason = "HTTP hook has no URL configured.";
@@ -1527,7 +1630,7 @@ function resolvePreviewInternal(
       warnings.push("Hook is currently quarantined; testing runs the quarantined copy without re-enabling it.");
     }
     if (runnable) {
-      const allowRoots = [...entityAllowRoots(homes), path.join(home, "disabled")];
+      const allowRoots = expandAllowRoots([...entityAllowRoots(homes), path.join(home, "disabled")]);
       let real: string | null = null;
       try {
         real = fs.realpathSync(actualFile);
@@ -1548,15 +1651,16 @@ function resolvePreviewInternal(
       }
     }
   } else {
-    rawCommand = hook.command ?? null;
-    if (!rawCommand || !rawCommand.trim()) {
+    const hasExplicitArgv = Boolean(hook.explicitArgv && hook.argv && hook.argv.length > 0);
+    rawCommand = hook.command ?? (hasExplicitArgv ? formatCommandDisplay(hook.argv!) : null);
+    if (!hasExplicitArgv && (!rawCommand || !rawCommand.trim())) {
       runnable = false;
       refusedReason = "Hook has no executable command.";
       warnings.push(refusedReason);
     } else {
       const baseDir = pluginRoot ?? path.dirname(hook.sourceFile);
-      if (!needsShellExecution(rawCommand)) {
-        const rawTokens = hook.argv && hook.argv.length > 0 ? hook.argv : splitShellWords(rawCommand);
+      if (hasExplicitArgv || !needsShellExecution(rawCommand!)) {
+        const rawTokens = hasExplicitArgv ? hook.argv! : splitShellWords(rawCommand!);
         const expandedTokens = rawTokens.map((tok) => {
           const res = expandPluginRootTokens(tok, pluginRoot, userHome);
           addExpansions(res.expansions);
@@ -1577,16 +1681,17 @@ function resolvePreviewInternal(
         useShell = false;
         resolvedCommand = formatCommandDisplay(argv);
       } else {
-        const exp = expandPluginRootTokens(rawCommand, pluginRoot, userHome);
+        const exp = expandPluginRootTokens(rawCommand!, pluginRoot, userHome);
         addExpansions(exp.expansions);
         useShell = true;
         resolvedCommand = exp.expanded;
         if (process.platform === "win32") {
-          const cmd = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-          argv = [cmd, "/d", "/c", exp.expanded];
+          const cmd = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+          argv = [cmd, "/d", "/s", "/c", exp.expanded];
         } else {
-          // Keep plugin root variables available in the child environment while passing the shell command.
-          const shellCmd = pluginRoot ? shellExpandPluginRoot(rawCommand, pluginRoot) : exp.expanded;
+          // Shell-quote and expand plugin root tokens directly in the POSIX command string so spaces or
+          // metacharacters in the plugin root path cannot split arguments inside /bin/sh -c.
+          const shellCmd = pluginRoot ? shellExpandPluginRoot(rawCommand!, pluginRoot) : exp.expanded;
           argv = ["/bin/sh", "-c", shellCmd];
         }
       }
@@ -1597,6 +1702,7 @@ function resolvePreviewInternal(
   }
 
   const hookEnv = hook.env ?? (isRecord(part?.entry.env) ? parseStringRecord(part.entry.env) : undefined);
+  const failClosed = Boolean(hook.failClosed || hook.enforced);
   const envScrubbed = scrubHookEnv(baseEnv, {
     envOptIn: options.envOptIn,
     hookEnv,
@@ -1610,7 +1716,7 @@ function resolvePreviewInternal(
   }
 
   // Deterministic previewHash bound to the exact hook identity, resolved command/script bytes,
-  // environment opt-in policy, cwd, timeout, HTTP opt-in, dialect, event, and stdin payload.
+  // hook env, fail-closed policy, environment opt-in policy, cwd, timeout, HTTP opt-in, dialect, event, and stdin payload.
   const hashPayload = JSON.stringify({
     v: 1,
     id: hook.id,
@@ -1621,6 +1727,8 @@ function resolvePreviewInternal(
     hookSha256: hook.sha256,
     approvalHash: hook.approvalHash ?? null,
     scriptSha256,
+    failClosed,
+    hookEnvHash: sha256Text(JSON.stringify(Object.entries(hookEnv ?? {}).sort(([a], [b]) => a.localeCompare(b)))),
     runnable,
     refusedReason,
     argv,
@@ -1845,15 +1953,6 @@ export function createBoundedStreamCollector(
   };
 }
 
-interface SnapshotEntry {
-  kind: "file" | "directory" | "symlink";
-  size?: number;
-  bytes?: Buffer;
-  symlinkTarget?: string;
-  binary?: boolean;
-  truncated?: boolean;
-}
-
 function isLikelyBinary(bytes: Buffer): boolean {
   const probe = Math.min(bytes.length, 8192);
   for (let i = 0; i < probe; i += 1) {
@@ -1862,21 +1961,30 @@ function isLikelyBinary(bytes: Buffer): boolean {
   return false;
 }
 
-export function snapshotDirectory(rootDir: string): { entries: Map<string, SnapshotEntry>; truncated: boolean } {
-  const entries = new Map<string, SnapshotEntry>();
+function formatAddedFileDiff(text: string): string {
+  const rows = splitLines(text);
+  if (rows.length > DIFF_MAX_LINES) return "(file too large for line diff)";
+  return rows.map((line) => `+${line.replace(/[\r\n]+$/, "")}`).join("\n");
+}
+
+// Fresh scratch workspaces always begin empty, so walking once after execution records every created entry.
+function collectScratchDiff(rootDir: string): HookScratchDiff {
+  const changes: HookScratchDiffEntry[] = [];
+  let seenEntries = 0;
   let truncated = false;
-  const walk = (current: string, prefix: string): void => {
-    if (truncated) return;
+
+  const walk = (current: string, prefix: string): boolean => {
     let items: fs.Dirent[];
     try {
       items = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     } catch {
-      return;
+      return false;
     }
+    let hasDescendant = false;
     for (const item of items) {
-      if (entries.size >= MAX_DIFF_ENTRIES) {
+      if (seenEntries >= MAX_DIFF_ENTRIES) {
         truncated = true;
-        return;
+        return hasDescendant;
       }
       const full = path.join(current, item.name);
       const rel = prefix ? `${prefix}/${item.name}` : item.name;
@@ -1886,6 +1994,8 @@ export function snapshotDirectory(rootDir: string): { entries: Map<string, Snaps
       } catch {
         continue;
       }
+      seenEntries += 1;
+      hasDescendant = true;
       if (lstat.isSymbolicLink()) {
         let target = "";
         try {
@@ -1893,10 +2003,13 @@ export function snapshotDirectory(rootDir: string): { entries: Map<string, Snaps
         } catch {
           target = "";
         }
-        entries.set(rel, { kind: "symlink", symlinkTarget: target });
+        changes.push({ path: rel, status: "added", kind: "symlink", symlinkTarget: target });
       } else if (lstat.isDirectory()) {
-        entries.set(rel, { kind: "directory" });
-        walk(full, rel);
+        // Record an empty directory directly; omit non-empty parents because their descendants are listed.
+        const childHasEntries = walk(full, rel);
+        if (!childHasEntries) {
+          changes.push({ path: rel, status: "added", kind: "directory" });
+        }
       } else if (lstat.isFile()) {
         const size = lstat.size;
         const fileTruncated = size > MAX_DIFF_FILE_BYTES;
@@ -1918,126 +2031,24 @@ export function snapshotDirectory(rootDir: string): { entries: Map<string, Snaps
           bytes = Buffer.alloc(0);
         }
         const binary = isLikelyBinary(bytes);
-        entries.set(rel, {
-          kind: "file",
-          size,
-          bytes: binary ? undefined : bytes,
-          binary,
-          truncated: fileTruncated,
-        });
-      }
-    }
-  };
-  walk(rootDir, "");
-  return { entries, truncated };
-}
-
-function formatLineDiff(before: string, after: string): string {
-  const rows = lineDiff(before, after);
-  if (!rows) return "(file too large for line diff)";
-  const lines: string[] = [];
-  for (const row of rows) {
-    if (row.kind === "same") lines.push(` ${row.right?.text ?? row.left?.text ?? ""}`);
-    else if (row.kind === "removed") lines.push(`-${row.left?.text ?? ""}`);
-    else lines.push(`+${row.right?.text ?? ""}`);
-  }
-  return lines.join("\n");
-}
-
-export function diffDirectorySnapshots(
-  before: Map<string, SnapshotEntry>,
-  after: Map<string, SnapshotEntry>,
-  truncated: boolean,
-): HookScratchDiff {
-  const allPaths = [...new Set([...before.keys(), ...after.keys()])].sort();
-  const changes: HookScratchDiffEntry[] = [];
-
-  for (const rel of allPaths) {
-    const prev = before.get(rel);
-    const next = after.get(rel);
-    if (!prev && next) {
-      // Omit parent directories that already have descendant entries listed, keeping empty directories visible.
-      if (next.kind === "directory" && allPaths.some((p) => p.startsWith(`${rel}/`))) continue;
-      if (next.kind === "file") {
-        const text = next.binary ? undefined : (next.bytes?.toString("utf8") ?? "");
         changes.push({
           path: rel,
           status: "added",
           kind: "file",
-          size: next.size,
-          ...(next.binary ? { binary: true } : {}),
-          ...(next.truncated ? { truncated: true } : {}),
-          ...(text !== undefined ? { diff: formatLineDiff("", text) } : {}),
+          size,
+          ...(binary ? { binary: true } : {}),
+          ...(fileTruncated ? { truncated: true } : {}),
+          ...(!binary ? { diff: formatAddedFileDiff(bytes.toString("utf8")) } : {}),
         });
-      } else if (next.kind === "symlink") {
-        changes.push({ path: rel, status: "added", kind: "symlink", symlinkTarget: next.symlinkTarget });
-      } else {
-        changes.push({ path: rel, status: "added", kind: "directory" });
-      }
-    } else if (prev && !next) {
-      if (prev.kind === "directory" && allPaths.some((p) => p.startsWith(`${rel}/`))) continue;
-      if (prev.kind === "file") {
-        const text = prev.binary ? undefined : (prev.bytes?.toString("utf8") ?? "");
-        changes.push({
-          path: rel,
-          status: "deleted",
-          kind: "file",
-          size: prev.size,
-          ...(prev.binary ? { binary: true } : {}),
-          ...(text !== undefined ? { diff: formatLineDiff(text, "") } : {}),
-        });
-      } else if (prev.kind === "symlink") {
-        changes.push({ path: rel, status: "deleted", kind: "symlink", symlinkTarget: prev.symlinkTarget });
-      } else {
-        changes.push({ path: rel, status: "deleted", kind: "directory" });
-      }
-    } else if (prev && next) {
-      if (prev.kind !== next.kind) {
-        changes.push({
-          path: rel,
-          status: "modified",
-          kind: next.kind,
-          ...(next.size !== undefined ? { size: next.size } : {}),
-          ...(next.symlinkTarget !== undefined ? { symlinkTarget: next.symlinkTarget } : {}),
-        });
-      } else if (prev.kind === "symlink" && prev.symlinkTarget !== next.symlinkTarget) {
-        changes.push({ path: rel, status: "modified", kind: "symlink", symlinkTarget: next.symlinkTarget });
-      } else if (prev.kind === "file") {
-        const changed = prev.size !== next.size
-          || prev.binary !== next.binary
-          || (!prev.binary && !next.binary && Buffer.compare(prev.bytes ?? Buffer.alloc(0), next.bytes ?? Buffer.alloc(0)) !== 0);
-        if (changed) {
-          const prevText = prev.binary ? undefined : (prev.bytes?.toString("utf8") ?? "");
-          const nextText = next.binary ? undefined : (next.bytes?.toString("utf8") ?? "");
-          changes.push({
-            path: rel,
-            status: "modified",
-            kind: "file",
-            size: next.size,
-            ...(next.binary ? { binary: true } : {}),
-            ...(next.truncated ? { truncated: true } : {}),
-            ...(prevText !== undefined && nextText !== undefined ? { diff: formatLineDiff(prevText, nextText) } : {}),
-          });
-        }
       }
     }
-  }
+    return hasDescendant;
+  };
 
-  let summary: string;
-  if (changes.length === 0) {
-    summary = "No files changed in scratch workspace.";
-  } else {
-    const added = changes.filter((c) => c.status === "added").length;
-    const modified = changes.filter((c) => c.status === "modified").length;
-    const deleted = changes.filter((c) => c.status === "deleted").length;
-    const parts = [
-      added ? `${added} added` : null,
-      modified ? `${modified} modified` : null,
-      deleted ? `${deleted} deleted` : null,
-    ].filter(Boolean);
-    summary = `${changes.length} change${changes.length === 1 ? "" : "s"} in scratch workspace (${parts.join(", ")})${truncated ? " [truncated]" : ""}.`;
-  }
-
+  walk(rootDir, "");
+  const summary = changes.length === 0
+    ? "No files changed in scratch workspace."
+    : `${changes.length} change${changes.length === 1 ? "" : "s"} in scratch workspace (${changes.length} added)${truncated ? " [truncated]" : ""}.`;
   return { available: true, cwdMode: "scratch", changes, truncated, summary };
 }
 
@@ -2063,6 +2074,7 @@ export function parseHookVerdict(params: {
   failClosed?: boolean;
   timedOut?: boolean;
   cancelled?: boolean;
+  outputLimitExceeded?: boolean;
   startError?: string | null;
   stdoutTruncated?: boolean;
   httpStatus?: number | null;
@@ -2083,12 +2095,20 @@ export function parseHookVerdict(params: {
       reason: `Hook timed out (${failPolicy}).`,
     };
   }
+  if (params.outputLimitExceeded) {
+    return {
+      ...base,
+      kind: failPolicy,
+      blocksAction: failPolicy === "fail-closed",
+      reason: `Hook output exceeded the ${HARD_FLOOD_BYTES / (1024 * 1024)} MiB hard flood limit (${failPolicy}).`,
+    };
+  }
   if (params.startError) {
     return {
       ...base,
       kind: failPolicy,
       blocksAction: failPolicy === "fail-closed",
-      reason: `Hook failed to start: ${params.startError} (${failPolicy}).`,
+      reason: `Hook execution failed: ${params.startError} (${failPolicy}).`,
     };
   }
   if (params.httpStatus !== undefined && params.httpStatus !== null && (params.httpStatus < 200 || params.httpStatus >= 300)) {
@@ -2186,6 +2206,16 @@ function parseAntigravityJson(
   const unknownKeys = allowedKeys ? Object.keys(obj).filter((k) => !allowedKeys.has(k)) : [];
 
   if (base.event === "PreToolUse") {
+    if (obj.decision !== undefined && typeof obj.decision !== "string") {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: "Antigravity PreToolUse decision must be a string",
+        reason: "Antigravity PreToolUse decision must be a string.",
+      };
+    }
     const rawDecision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : undefined;
     const validDecision = rawDecision === "allow" || rawDecision === "deny" || rawDecision === "ask" || rawDecision === "force_ask";
     if (rawDecision !== undefined && !validDecision) {
@@ -2283,7 +2313,27 @@ function parseAntigravityJson(
   }
 
   if (base.event === "Stop") {
-    const decision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : "";
+    if (obj.decision !== undefined && typeof obj.decision !== "string") {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: "Antigravity Stop decision must be a string",
+        reason: "Antigravity Stop decision must be a string.",
+      };
+    }
+    const decision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : undefined;
+    if (decision !== undefined && !["", "continue", "allow", "stop"].includes(decision)) {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: `Unrecognized Antigravity Stop decision "${obj.decision}"`,
+        reason: `Unrecognized Antigravity Stop decision "${String(obj.decision)}".`,
+      };
+    }
     const reason = asNonEmptyString(obj.reason);
     if (decision === "continue") {
       return {
@@ -2297,6 +2347,16 @@ function parseAntigravityJson(
     return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed stop.", parsedJson: obj };
   }
 
+  if (obj.terminationBehavior !== undefined && typeof obj.terminationBehavior !== "string") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: "Antigravity terminationBehavior must be a string",
+      reason: "Antigravity terminationBehavior must be a string.",
+    };
+  }
   const term = typeof obj.terminationBehavior === "string" ? obj.terminationBehavior.toLowerCase() : "";
   const injectSteps = Array.isArray(obj.injectSteps) ? obj.injectSteps : [];
   if (term && term !== "terminate" && term !== "force_continue") {
@@ -2356,11 +2416,19 @@ function parseCursorJson(
     return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", ...messages, parsedJson: obj };
   }
 
-  const rawPerm = typeof obj.permission === "string"
-    ? obj.permission.toLowerCase()
-    : typeof obj.decision === "string"
-      ? obj.decision.toLowerCase()
-      : undefined;
+  const rawPermVal = obj.permission !== undefined ? obj.permission : obj.decision;
+  if (rawPermVal !== undefined && typeof rawPermVal !== "string") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: "Cursor hook permission/decision must be a string",
+      reason: "Cursor hook permission/decision must be a string.",
+      ...messages,
+    };
+  }
+  const rawPerm = typeof rawPermVal === "string" ? rawPermVal.toLowerCase() : undefined;
 
   if (rawPerm !== undefined && !["allow", "deny", "block", "ask"].includes(rawPerm)) {
     return {
@@ -2379,7 +2447,11 @@ function parseCursorJson(
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested user confirmation.", ...messages, parsedJson: obj };
   }
 
-  const updatedInput = obj.updated_input !== undefined ? obj.updated_input : obj.updatedInput;
+  const updatedInput = obj.updated_input !== undefined && obj.updated_input !== null
+    ? obj.updated_input
+    : obj.updatedInput !== undefined && obj.updatedInput !== null
+      ? obj.updatedInput
+      : undefined;
   if (updatedInput !== undefined) {
     return {
       ...base,
@@ -2418,11 +2490,18 @@ function parseCopilotJson(
   if (obj.continue === false) {
     return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", parsedJson: obj };
   }
-  const rawDecision = typeof obj.permissionDecision === "string"
-    ? obj.permissionDecision.toLowerCase()
-    : typeof obj.decision === "string"
-      ? obj.decision.toLowerCase()
-      : undefined;
+  const rawDecisionVal = obj.permissionDecision !== undefined ? obj.permissionDecision : obj.decision;
+  if (rawDecisionVal !== undefined && typeof rawDecisionVal !== "string") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: "Copilot hook permissionDecision/decision must be a string",
+      reason: "Copilot hook permissionDecision/decision must be a string.",
+    };
+  }
+  const rawDecision = typeof rawDecisionVal === "string" ? rawDecisionVal.toLowerCase() : undefined;
 
   if (rawDecision !== undefined && !["allow", "deny", "block", "ask"].includes(rawDecision)) {
     return {
@@ -2440,7 +2519,11 @@ function parseCopilotJson(
   if (rawDecision === "ask") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Copilot hook requested user confirmation.", parsedJson: obj };
   }
-  const updatedInput = obj.modifiedArgs !== undefined ? obj.modifiedArgs : obj.updatedInput;
+  const updatedInput = obj.modifiedArgs !== undefined && obj.modifiedArgs !== null
+    ? obj.modifiedArgs
+    : obj.updatedInput !== undefined && obj.updatedInput !== null
+      ? obj.updatedInput
+      : undefined;
   if (updatedInput !== undefined) {
     return { ...base, kind: "rewrite", blocksAction: false, updatedInput, reason: reason ?? "Copilot hook modified tool arguments.", parsedJson: obj };
   }
@@ -2473,15 +2556,24 @@ function parseClaudeFamilyJson(
     };
   }
 
-  const rawPerm = typeof hso?.permissionDecision === "string"
-    ? hso.permissionDecision.toLowerCase()
-    : typeof obj.permissionDecision === "string"
-      ? obj.permissionDecision.toLowerCase()
-      : typeof hso?.decision === "string"
-        ? hso.decision.toLowerCase()
-        : typeof obj.decision === "string"
-          ? obj.decision.toLowerCase()
-          : undefined;
+  const rawPermVal = hso?.permissionDecision !== undefined
+    ? hso.permissionDecision
+    : obj.permissionDecision !== undefined
+      ? obj.permissionDecision
+      : hso?.decision !== undefined
+        ? hso.decision
+        : obj.decision;
+  if (rawPermVal !== undefined && typeof rawPermVal !== "string") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: "Hook permissionDecision/decision must be a string",
+      reason: "Hook permissionDecision/decision must be a string.",
+    };
+  }
+  const rawPerm = typeof rawPermVal === "string" ? rawPermVal.toLowerCase() : undefined;
 
   if (rawPerm !== undefined && !["allow", "approve", "deny", "block", "ask", "force_ask", "defer"].includes(rawPerm)) {
     return {
@@ -2501,11 +2593,13 @@ function parseClaudeFamilyJson(
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested confirmation.", parsedJson: obj };
   }
 
-  const updatedInput = hso?.updatedInput !== undefined
+  const updatedInput = hso?.updatedInput !== undefined && hso.updatedInput !== null
     ? hso.updatedInput
-    : obj.updatedInput !== undefined
+    : obj.updatedInput !== undefined && obj.updatedInput !== null
       ? obj.updatedInput
-      : obj.updated_input;
+      : obj.updated_input !== undefined && obj.updated_input !== null
+        ? obj.updated_input
+        : undefined;
   if (updatedInput !== undefined) {
     return {
       ...base,
@@ -2540,22 +2634,92 @@ function parseClaudeFamilyJson(
   };
 }
 
+function normalizeHostForCheck(hostname: string): string {
+  return hostname
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+    .replace(/(?:%25|%).*$/, "")
+    .replace(/\.+$/, "");
+}
+
 function isLoopbackHost(hostname: string): boolean {
-  const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const bare = normalizeHostForCheck(hostname);
   if (bare === "localhost" || bare === "::1") return true;
   if (net.isIPv4(bare) && bare.startsWith("127.")) return true;
+  const groups = expandV6(bare);
+  if (!groups) return false;
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true;
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff && (groups[6] >>> 8) === 127) return true;
   return false;
 }
 
-function isBlockedMetadataHost(hostname: string): boolean {
-  const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (bare === "metadata.google.internal") return true;
-  if (net.isIPv4(bare) && bare.startsWith("169.254.")) return true;
-  if (net.isIPv6(bare) && /^fe[89ab][0-9a-f]:/i.test(bare)) return true;
+export function isBlockedMetadataHost(hostname: string): boolean {
+  const bare = normalizeHostForCheck(hostname);
+  if (!bare) return false;
+  if (bare === "metadata.google.internal" || bare.endsWith(".metadata.google.internal")) return true;
+  if (bare === "metadata.goog" || bare.endsWith(".metadata.goog")) return true;
+  if (net.isIPv4(bare)) return bare.startsWith("169.254.");
+  const groups = expandV6(bare);
+  if (!groups) return false;
+  if ((groups[0] & 0xffc0) === 0xfe80) return true;
+  const isLinkLocalV4 = (high: number): boolean => (high >>> 8) === 169 && (high & 255) === 254;
+  // IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96)
+  if (groups.slice(0, 5).every((g) => g === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
+    return isLinkLocalV4(groups[6]);
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0xffff && groups[5] === 0) {
+    return isLinkLocalV4(groups[6]);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
+    return isLinkLocalV4(groups[6]);
+  }
+  // 6to4 (2002::/16)
+  if (groups[0] === 0x2002) {
+    return isLinkLocalV4(groups[1]);
+  }
   return false;
 }
 
-export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEnv): string {
+function quoteCmdBatchArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new PackdeckError("Windows batch hook arguments cannot contain newlines or NUL bytes.");
+  }
+  if (arg === "") return '""';
+  if (!/[\s"&|<>()^%!;,]/.test(arg)) return arg;
+  // Keep spaces and cmd metacharacters inside double quotes; escape % and ! outside quotes so cmd.exe
+  // does not expand variables, and double embedded quotes so quote state remains balanced.
+  let out = "";
+  let inSegment = false;
+  for (let i = 0; i < arg.length; i += 1) {
+    const ch = arg[i];
+    if (ch === "%" || ch === "!") {
+      if (inSegment) {
+        out += '"';
+        inSegment = false;
+      }
+      out += `^${ch}`;
+    } else if (ch === '"') {
+      if (!inSegment) {
+        out += '"';
+        inSegment = true;
+      }
+      out += '""';
+    } else {
+      if (!inSegment) {
+        out += '"';
+        inSegment = true;
+      }
+      out += ch;
+    }
+  }
+  if (inSegment) out += '"';
+  return out;
+}
+
+export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEnv, useShell = false): string {
   if (argv.length === 0) return "";
   const [command, ...rest] = argv;
   const isFile = (file: string) => {
@@ -2584,9 +2748,22 @@ export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEn
     }
   }
   const target = resolved ?? command;
+  // cmd.exe /d /s /c strips only the outermost pair of double quotes and does not parse MSVC \" escapes.
+  if (useShell && rest.length >= 2 && /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(target) && rest[0].toLowerCase() === "/d") {
+    const shellCmd = rest[rest.length - 1];
+    if (/[\r\n\0]/.test(shellCmd)) {
+      throw new PackdeckError("Windows shell hook commands cannot contain newlines or NUL bytes.");
+    }
+    return `${quoteWindowsArgument(target)} /d /s /c "${shellCmd}"`;
+  }
   if (/\.(?:cmd|bat)$/i.test(target)) {
-    const cmd = path.join(env.SystemRoot ?? process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-    return [cmd, "/d", "/c", target, ...rest].map(quoteWindowsArgument).join(" ");
+    const cmd = path.win32.join(env.SystemRoot ?? process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
+    if (/["\r\n\0%!]/.test(target)) {
+      throw new PackdeckError("Windows batch hook path contains characters unsupported by cmd.exe.");
+    }
+    const quotedTarget = /[\s&|<>()^;,]/.test(target) ? `"${target}"` : target;
+    const inner = [quotedTarget, ...rest.map(quoteCmdBatchArg)].join(" ");
+    return `${quoteWindowsArgument(cmd)} /d /s /c "${inner}"`;
   }
   return [target, ...rest].map(quoteWindowsArgument).join(" ");
 }
@@ -2713,14 +2890,11 @@ function executeInProcessGroup(params: {
     };
 
     const endGroup = () => {
-      if (ending) return;
+      // Wait for child.pid before setting ending/groupGone so an abort arriving before spawn
+      // cannot suppress the spawn-time kill and leave the hook process group unkilled.
+      if (ending || !child.pid || child.pid <= 1) return;
       ending = true;
       clearTimeout(timer);
-      if (!child.pid || child.pid <= 1) {
-        groupGone = true;
-        finish();
-        return;
-      }
       const stopStart = Date.now();
       let killed = false;
       const poll = () => {
@@ -2779,16 +2953,19 @@ function executeInProcessGroup(params: {
     // Count the timeout from the process's actual start per VISION.md.
     child.on("spawn", () => {
       startedAt = Date.now();
+      if (cancelled || signal?.aborted) {
+        onAbort();
+        return;
+      }
       timer = setTimeout(() => {
         timedOut = true;
         endGroup();
       }, timeoutMs);
-      if (signal?.aborted) onAbort();
     });
 
     child.on("error", (error: NodeJS.ErrnoException) => {
       startError = error.code ? `${error.code}: ${error.message}` : error.message;
-      if (!child.pid) {
+      if (!child.pid || child.pid <= 1) {
         groupGone = true;
         closed = true;
         finish();
@@ -2807,7 +2984,11 @@ function executeInProcessGroup(params: {
       if (exitCode === null) exitCode = code;
       if (exitSignal === null) exitSignal = sig;
       closed = true;
-      endGroup();
+      if (!child.pid || child.pid <= 1) {
+        groupGone = true;
+      } else {
+        endGroup();
+      }
       finish();
     });
 
@@ -2818,13 +2999,14 @@ function executeInProcessGroup(params: {
 
 function executeInWindowsJob(params: {
   argv: string[];
+  useShell: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
   stdin: string;
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<RawProcessResult> {
-  const { argv, cwd, env, stdin, timeoutMs, signal } = params;
+  const { argv, useShell, cwd, env, stdin, timeoutMs, signal } = params;
   if (signal?.aborted) {
     return Promise.resolve({
       exitCode: null,
@@ -2844,11 +3026,11 @@ function executeInWindowsJob(params: {
   }
 
   const cleanEnv = launcherEnv(env);
-  const line = buildWindowsJobCommandLine(argv, cleanEnv);
+  const line = buildWindowsJobCommandLine(argv, cleanEnv, useShell);
   const record = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-job-"));
   const resultFile = path.join(record, "result");
   const cancelFile = path.join(record, "cancel");
-  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const shell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
   return new Promise<RawProcessResult>((resolve, reject) => {
     const startedAt = Date.now();
@@ -2991,7 +3173,7 @@ function executeInWindowsJob(params: {
     launcher.stdin.end(stdin, "utf8");
   }).finally(() => {
     try {
-      fs.rmSync(record, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      removeTree(record, true);
     } catch {
       // Leave for OS temp cleanup.
     }
@@ -3103,13 +3285,17 @@ function executeHttpHookLive(params: {
             }
           });
         },
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "User-Agent": "packdeck-hook-test",
-          "Content-Length": String(payloadBytes.byteLength),
-          ...headers,
-        },
+        headers: buildLiveHttpHeaders(
+          headers,
+          {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "User-Agent": "packdeck-hook-test",
+          },
+          {
+            "Content-Length": String(payloadBytes.byteLength),
+          },
+        ),
       },
       (res) => {
         const col = createBoundedStreamCollector(MAX_HOOK_OUTPUT_BYTES, HARD_FLOOD_BYTES, () => {
@@ -3144,6 +3330,7 @@ function executeHttpHookLive(params: {
           if (settled) return;
           const out = col.end();
           const status = res.statusCode ?? null;
+          const premature = !res.complete && !outputLimitExceeded && !cancelled && !timedOut;
           done({
             status,
             body: out.text,
@@ -3151,10 +3338,12 @@ function executeHttpHookLive(params: {
             bodyTotalBytes: out.totalBytes,
             stderr: outputLimitExceeded
               ? "HTTP response exceeded hard output limit"
-              : status !== null && (status < 200 || status >= 300)
-                ? `HTTP ${status} ${res.statusMessage ?? ""}`.trim()
-                : "",
-            startError: null,
+              : premature
+                ? "HTTP response stream closed prematurely before completion"
+                : status !== null && (status < 200 || status >= 300)
+                  ? `HTTP ${status} ${res.statusMessage ?? ""}`.trim()
+                  : "",
+            startError: premature ? "HTTP response stream closed prematurely before completion" : null,
           });
         });
       },
@@ -3202,11 +3391,25 @@ function cleanupScratchWorkspace(home: string, scratchDir: string): boolean {
     return false;
   }
   try {
-    fs.rmSync(full, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    removeTree(full, true);
     return !fs.existsSync(full);
   } catch {
     return false;
   }
+}
+
+function substituteScratchCwdInStdin(stdinText: string, placeholderCwd: string, actualCwd: string): string {
+  if (placeholderCwd === actualCwd) return stdinText;
+  let out = stdinText;
+  const jsonPlaceholder = JSON.stringify(placeholderCwd).slice(1, -1);
+  const jsonActual = JSON.stringify(actualCwd).slice(1, -1);
+  if (jsonPlaceholder !== placeholderCwd && out.includes(jsonPlaceholder)) {
+    out = out.split(jsonPlaceholder).join(jsonActual);
+  }
+  if (out.includes(placeholderCwd)) {
+    out = out.split(placeholderCwd).join(actualCwd);
+  }
+  return out;
 }
 
 export async function runHookTest(
@@ -3302,6 +3505,7 @@ export async function runHookTest(
       failClosed,
       timedOut: httpRes.timedOut,
       cancelled: httpRes.cancelled,
+      outputLimitExceeded: httpRes.outputLimitExceeded,
       startError: httpRes.startError,
       stdoutTruncated: httpRes.bodyTruncated,
       httpStatus: httpRes.status,
@@ -3349,20 +3553,18 @@ export async function runHookTest(
 
   let scratchDir: string | null = null;
   let actualCwd = preview.cwd;
-  let beforeSnap: { entries: Map<string, SnapshotEntry>; truncated: boolean } | null = null;
   let scratchCleanedUp = true;
   const resultWarnings = [...preview.warnings];
 
   if (preview.cwdMode === "scratch") {
     scratchDir = createScratchWorkspace(home);
     actualCwd = scratchDir;
-    beforeSnap = snapshotDirectory(scratchDir);
   }
 
-  // If the caller used the default preset (did not supply custom stdinJson), populate the real scratch cwd
-  // in the stdin payload so scripts reading payload.cwd see the actual disposable directory.
+  // Populate the real disposable scratch directory in stdin whether the caller used the default preset
+  // or passed back preview.stdinJson (or an edited copy) carrying the scratch cwd placeholder.
   const actualStdin = options.stdinJson !== undefined
-    ? options.stdinJson
+    ? (preview.cwdMode === "scratch" ? substituteScratchCwdInStdin(options.stdinJson, preview.cwd, actualCwd) : options.stdinJson)
     : `${JSON.stringify(buildHookStdinPreset(preview.dialect, preview.event, actualCwd, preview.hook.matcher).payload, null, 2)}\n`;
 
   const childEnv: NodeJS.ProcessEnv = { ...resolved.childEnv, PWD: actualCwd };
@@ -3373,6 +3575,7 @@ export async function runHookTest(
     rawResult = process.platform === "win32"
       ? await executeInWindowsJob({
           argv: preview.argv,
+          useShell: preview.useShell,
           cwd: actualCwd,
           env: childEnv,
           stdin: actualStdin,
@@ -3390,9 +3593,8 @@ export async function runHookTest(
           stopConfirmMs: options.stopConfirmMs,
         });
 
-    if (scratchDir && beforeSnap) {
-      const afterSnap = snapshotDirectory(scratchDir);
-      scratchDiff = diffDirectorySnapshots(beforeSnap.entries, afterSnap.entries, beforeSnap.truncated || afterSnap.truncated);
+    if (scratchDir) {
+      scratchDiff = collectScratchDiff(scratchDir);
     } else {
       scratchDiff = {
         available: false,
@@ -3420,6 +3622,7 @@ export async function runHookTest(
     failClosed,
     timedOut: rawResult.timedOut,
     cancelled: rawResult.cancelled,
+    outputLimitExceeded: rawResult.outputLimitExceeded,
     startError: rawResult.startError,
     stdoutTruncated: rawResult.stdoutTruncated,
   });
