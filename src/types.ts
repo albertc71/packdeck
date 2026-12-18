@@ -59,10 +59,15 @@ export interface PackRecord {
   provenance?: string;
 }
 
+export type ProfileMemberKind = "skill" | "hook" | "agent";
+
 export interface ProfileMember {
   packId: string;
   skillName?: string;
   relativePath?: string;
+  kind?: ProfileMemberKind;
+  memberId?: string;
+  memberName?: string;
 }
 
 export interface Profile {
@@ -87,6 +92,173 @@ export interface HarnessSkillState {
   detail?: string;
   canToggle: boolean;
   mode?: "config" | "quarantine";
+}
+
+export type EntityToggleMode = "config" | "disabled-hooks" | "quarantine" | "stash" | "approval" | "read-only";
+
+export type EntityStateStatus =
+  | "on"
+  | "off-packdeck"
+  | "off-external"
+  | "quarantined"
+  | "stashed"
+  | "enforced"
+  | "needs-yes"
+  | "allowed"
+  | "changed"
+  | "refused"
+  | "still-active"
+  | "read-only";
+
+export interface HarnessEntityState {
+  harness: HarnessId;
+  status: EntityStateStatus;
+  detail?: string;
+  canToggle: boolean;
+  mode: EntityToggleMode;
+}
+
+export type DuplicateStatusKind = "unique" | "active-duplicate" | "shadowed" | "symlink-alias";
+
+export interface DuplicateStatus {
+  status: DuplicateStatusKind;
+  harnesses?: HarnessId[];
+  detail?: string;
+}
+
+export type HookKind = "command" | "http" | "extension" | "prompt";
+export type HookStorageKind = "inline-json" | "inline-toml" | "standalone-file" | "extension" | "library-part" | "policy";
+
+export interface HookRecord {
+  id: string;
+  name: string;
+  kind: HookKind;
+  storage: HookStorageKind;
+  sourceKind: "installed" | "library" | "policy";
+  rootId: string;
+  packId: string;
+  partId?: string;
+  event: string;
+  rawEvent?: string;
+  matcher: string;
+  command?: string;
+  argv?: string[];
+  url?: string;
+  host?: string | null;
+  timeout?: number;
+  failClosed?: boolean;
+  env?: Record<string, string>;
+  groupName?: string;
+  grokHookName?: string;
+  groupIndex?: number;
+  hookIndex?: number;
+  flatEntry?: boolean;
+  sourceFile: string;
+  relativePath: string;
+  pluginRoot?: string;
+  harnesses: HarnessId[];
+  states: HarnessEntityState[];
+  enforced?: boolean;
+  policyReason?: string;
+  approvalHash?: string;
+  approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  refused?: string | null;
+  files?: string[];
+  quarantined?: boolean;
+  stashed?: boolean;
+  sha256: string;
+  duplicateStatus: DuplicateStatus;
+}
+
+export interface StashedHookEntry {
+  id: string;
+  harness: HarnessId;
+  harnesses?: HarnessId[];
+  rootId: string;
+  sourceFile: string;
+  format: "json" | "toml";
+  event: string;
+  matcher: string;
+  entryJson?: Record<string, unknown>;
+  groupIndex?: number;
+  hookIndex?: number;
+  removedGroup?: boolean;
+  removedEvent?: boolean;
+  removedHooksContainer?: boolean;
+  flatEntry?: boolean;
+  tomlBlock?: string;
+  beforeFileSha256: string;
+  afterFileSha256: string;
+  beforeFileText?: string;
+  stashedAt: string;
+  hookSnapshot: {
+    name: string;
+    kind: HookKind;
+    command?: string;
+    argv?: string[];
+    url?: string;
+    timeout?: number;
+    failClosed?: boolean;
+    env?: Record<string, string>;
+  };
+}
+
+export type AgentKind = "agent" | "persona";
+
+export interface AgentRecord {
+  id: string;
+  name: string;
+  agentKind: AgentKind;
+  sourceKind: "installed" | "library";
+  rootId: string;
+  packId: string;
+  partId?: string;
+  relativePath: string;
+  description?: string;
+  model?: string;
+  tools?: string[];
+  frontmatter?: Record<string, unknown>;
+  sourceFile: string;
+  originalPath?: string;
+  quarantineTarget?: string;
+  isSymlink?: boolean;
+  symlinkTarget?: string;
+  harnesses: HarnessId[];
+  states: HarnessEntityState[];
+  quarantined: boolean;
+  sha256: string;
+  duplicateStatus: DuplicateStatus;
+}
+
+export interface EntityQuarantineEntry {
+  entityKind: "hook" | "agent";
+  harness?: HarnessId;
+  harnesses?: HarnessId[];
+  id: string;
+  rootId: string;
+  packId: string;
+  relativePath: string;
+  name: string;
+  originalPath: string;
+  quarantinePath: string;
+  isDirectory: boolean;
+  isSymlink: boolean;
+  symlinkTarget?: string;
+  sha256: string;
+  metadata?: {
+    agentKind?: AgentKind;
+    hookKind?: HookKind;
+    event?: string;
+    matcher?: string;
+    command?: string;
+    argv?: string[];
+    url?: string;
+    timeout?: number;
+    failClosed?: boolean;
+    description?: string;
+    model?: string;
+    tools?: string[];
+  };
 }
 
 export interface QuarantineEntry {
@@ -164,14 +336,23 @@ export interface Homes {
   codex: string;
   gemini: string;
   grok: string;
-  // The Pi agent folder; its settings.json switches Pi's skills.
+  // System policy directory for Grok enforced hooks (defaults to /etc/grok on Unix; overrideable in tests).
+  grokSystem?: string;
+  // The Pi agent folder; its settings.json switches Pi's skills and extensions.
   pi?: string;
+  copilot?: string;
+  kimi?: string;
+  kimiCode?: string;
+  opencode?: string;
+  cursor?: string;
+  agents?: string;
   skillRoots: SkillRoot[];
 }
 
 export interface Clash {
   name: string;
   profiles: string[];
+  kind?: ProfileMemberKind;
 }
 
 export interface ApplyReport {

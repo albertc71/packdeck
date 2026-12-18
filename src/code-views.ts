@@ -7,7 +7,7 @@ import { applyFileSet, loadPlugins } from "./plugins.ts";
 import { affected, assertHarnessOn, bindHarness, harnessSkills, readRecords, readSettings, RECORD_FILE, recordText, switchEntry, switchRecord, templates, type Binding, type Template } from "./harness-switch.ts";
 import { homesFromEnv } from "./paths.ts";
 import type { Homes } from "./types.ts";
-import { loadPacks, loadProfiles, PackdeckError } from "./store.ts";
+import { isSkillMember, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
 import { bounded, copyPackage, hash, installed, slug, type Kind } from "./view-package.ts";
 
 const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
@@ -106,7 +106,7 @@ function summaries(home: string) {
       const { name, relativePath } = skill;
       if (typeof name !== "string" || name.length > 256 || typeof pack.id !== "string" || pack.id.length > 512 ||
           (relativePath !== undefined && (typeof relativePath !== "string" || relativePath.length > 1024))) throw new PackdeckError("Invalid library summary");
-      const enabled = profiles.some(p => p.members.some(m => m.packId === pack.id && (!m.skillName || (m.skillName === name && (!m.relativePath || m.relativePath === relativePath)))));
+      const enabled = profiles.some(p => p.members.some(m => isSkillMember(m) && m.packId === pack.id && (!m.skillName || (m.skillName === name && (!m.relativePath || m.relativePath === relativePath)))));
       result.push({ pack: pack.id, name, relativePath, enabled });
       if (result.length === 256) return result;
     }
