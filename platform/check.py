@@ -173,7 +173,7 @@ def main(argv=None):
         expected_child_marker = b'CHECK preflight' if sandbox else b'CHECK complete'
         if result.returncode or expected_child_marker not in [line.rstrip() for line in result.stdout.splitlines()]:
             if sandbox:
-                raise BlockedError('Missing completion evidence or failed check', reason='preflight-failed')
+                raise BlockedError('Missing completion evidence or failed check', reason='probe-failed')
             raise RuntimeError('Missing completion evidence or failed check')
         if controller:
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
