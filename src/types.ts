@@ -142,6 +142,7 @@ export interface StateFile {
 }
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
+export type GrokDedupeMode = "smart-omission" | "disable-compat";
 
 export interface SkillRoot {
   id: string;
