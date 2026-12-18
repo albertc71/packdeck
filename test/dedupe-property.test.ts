@@ -64,9 +64,9 @@ const SPEC_HOOK_ROOTS: Record<string, string[]> = {
   antigravity: ["gemini"],
   cursor: ["cursor"],
   copilot: ["copilot"],
-  kimi: ["kimi"],
-  pi: [],
-  opencode: [],
+  kimi: ["kimi", "kimi-code"],
+  pi: ["pi"],
+  opencode: ["opencode"],
 };
 const SPEC_AGENT_ROOTS: Record<string, string[]> = {
   grok: ["grok", "claude"],
@@ -74,10 +74,10 @@ const SPEC_AGENT_ROOTS: Record<string, string[]> = {
   codex: ["codex"],
   antigravity: ["gemini"],
   cursor: ["cursor"],
-  copilot: [],
-  kimi: [],
-  pi: [],
-  opencode: [],
+  copilot: ["copilot"],
+  kimi: ["kimi", "kimi-code"],
+  pi: ["pi"],
+  opencode: ["opencode"],
 };
 
 function specActiveRoots(
