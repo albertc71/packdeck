@@ -141,9 +141,10 @@ test("the worker refuses commands before PATH and rebuilds handlers that capture
   assert.deepEqual(ran, ["/login/bin"]);
 });
 
-// A Send, a sign-in, a routes check and a link import each can start work outside the panel, a Send, sign-in or
-// routes check an AI program, here Claude Code, and Add from link a download; one asked for while the login-shell
-// lookup still runs, once a quit began, would start in an engine the quit no longer stops.
+// A Send, a sign-in, a routes check, a link import and a hook test each can start work outside the panel, a Send,
+// sign-in or routes check an AI program, here Claude Code, Add from link a download, and a hook test the tested hook
+// command; one asked for while the login-shell lookup still runs, once a quit began, would start in an engine the quit
+// no longer stops.
 test("a Send, sign-in, routes check, link import or hook test waiting for the login shell when quitting begins is refused and starts no engine", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   const send = requests.request("packdeck.send", { draftId: "d1", agent: "codex", request: "a".repeat(64) });

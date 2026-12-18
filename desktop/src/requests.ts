@@ -115,7 +115,7 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
       try {
         if (!canSkipPath(name)) await options.env;
         // A quit asked for while this request waited for the lookup asks no engine to stop what it would start, so a
-        // Send, sign-in, routes check or link import is refused here; a settings change already asked for still runs.
+        // Send, sign-in, routes check, link import or hook test is refused here; a settings change already asked for still runs.
         if (quitting && AI_STARTS.has(name)) {
           settle(id, { ok: false, message: "Packdeck is closing." });
           return answer;

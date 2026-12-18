@@ -13,8 +13,11 @@ import {
   buildWindowsJobCommandLine,
   DEFAULT_HOOK_TIMEOUT_MS,
   HOOK_DIALECTS,
+  isBlockedMetadataHost,
   MAX_HOOK_OUTPUT_BYTES,
   MAX_HOOK_TIMEOUT_MS,
+  needsShellExecution,
+  parseHookVerdict,
   resolveTimeoutMs,
   scrubHookEnv,
 } from "../src/hook-runner.ts";
@@ -875,11 +878,406 @@ test("supports CLI end-to-end options, stashed/quarantined hooks, non-runnable e
     // Windows Job Object command line quoting & PACKDECK_JOB_* scrubbing check
     const winLine = buildWindowsJobCommandLine(["C:\\Program Files\\nodejs\\node.exe", "C:\\my hooks\\check.mjs", 'say "hi"'], { PATH: "" });
     assert.equal(winLine, '"C:\\Program Files\\nodejs\\node.exe" "C:\\my hooks\\check.mjs" "say \\"hi\\""');
+    const winShellLine = buildWindowsJobCommandLine(
+      ["C:\\Windows\\System32\\cmd.exe", "/d", "/s", "/c", 'node "C:\\my hooks\\check.mjs" | findstr ok'],
+      { PATH: "" },
+      true,
+    );
+    assert.equal(winShellLine, 'C:\\Windows\\System32\\cmd.exe /d /s /c "node "C:\\my hooks\\check.mjs" | findstr ok"');
+    const winBatchLine = buildWindowsJobCommandLine(
+      ["C:\\my hooks\\guard.cmd", "hello & world", "plain"],
+      { PATH: "", SystemRoot: "C:\\Windows" },
+    );
+    assert.equal(winBatchLine, 'C:\\Windows\\System32\\cmd.exe /d /s /c ""C:\\my hooks\\guard.cmd" "hello & world" plain"');
     const scrubbed = scrubHookEnv({ PACKDECK_JOB_LINE: "evil", SAFE_VAR: "ok", MY_API_KEY: "secret" }, { envOptIn: ["PACKDECK_JOB_LINE"] });
     assert.equal(scrubbed.childEnv.PACKDECK_JOB_LINE, undefined, "PACKDECK_JOB_* must never be opt-inable");
     assert.equal(scrubbed.childEnv.MY_API_KEY, undefined);
     assert.equal(scrubbed.childEnv.SAFE_VAR, "ok");
   } finally {
+    cleanup();
+  }
+});
+
+test("review regressions: explicit args, shell syntax detection, symlinked homes, scratch stdin substitution, previewHash env/failClosed, nonstandard HTTP headers, framing/premature close/flood, metadata IPv6 SSRF, and abort-before-spawn", async () => {
+  const { root, homes, env, cleanup } = makeTempEnv();
+  let lastReqHeaders: http.IncomingHttpHeaders = {};
+  let lastReqBody = "";
+  let serverMode: "echo-headers" | "premature-close" | "flood-valid-json" = "echo-headers";
+  const server = http.createServer((req, res) => {
+    lastReqHeaders = req.headers;
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      lastReqBody = Buffer.concat(chunks).toString("utf8");
+      if (serverMode === "echo-headers") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ decision: "allow" }));
+      } else if (serverMode === "premature-close") {
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "120" });
+        res.flushHeaders();
+        res.socket?.destroy();
+      } else if (serverMode === "flood-valid-json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        // Send a valid JSON prefix followed by >16 MiB of trailing whitespace so the flood limit trips.
+        res.write("{}\n");
+        const pad = Buffer.alloc(1024 * 1024, 0x20);
+        let sent = 0;
+        const pump = () => {
+          while (sent < 18 && !res.destroyed) {
+            sent += 1;
+            if (!res.write(pad)) {
+              res.once("drain", pump);
+              return;
+            }
+          }
+          if (!res.destroyed) res.end();
+        };
+        pump();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Explicit args array in JSON and TOML runs directly without shell expansion even with metacharacters
+    const echoArgsScript = path.join(homes.claude, "hooks", "echo-args.mjs");
+    const injectedMarker = path.join(root, "shell-injection-ran.txt");
+    writeExecutableScript(
+      echoArgsScript,
+      `#!${process.execPath}
+import fs from "node:fs";
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+console.log(JSON.stringify({
+  hookSpecificOutput: {
+    additionalContext: JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), payloadCwd: payload.cwd, envFlag: process.env.HOOK_LOCAL_FLAG ?? null }),
+  },
+}));
+`,
+    );
+    const metaArg = `hello; touch ${injectedMarker} $(echo bad)`;
+    fs.writeFileSync(
+      path.join(homes.claude, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: process.execPath,
+                  args: [echoArgsScript, metaArg],
+                  env: { HOOK_LOCAL_FLAG: "v1" },
+                  failClosed: false,
+                },
+              ],
+            },
+          ],
+        },
+      }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(homes.kimi!, "config.toml"),
+      `[[hooks]]
+event = "PreToolUse"
+matcher = "Bash"
+command = ${JSON.stringify(process.execPath)}
+args = [${JSON.stringify(echoArgsScript)}, ${JSON.stringify(metaArg)}]
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "Write"
+type = "http"
+url = "${baseUrl}/kimi"
+[hooks.headers]
+Authorization = "Bearer kimi-secret"
+X-Kimi-Header = "from-toml-subtable"
+`,
+    );
+
+    // 2. Nonstandard HTTP hook headers: Antigravity named group + OpenCode JSONC + Grok TOML inline table
+    fs.writeFileSync(
+      path.join(homes.gemini, "hooks.json"),
+      JSON.stringify({
+        "security-group": {
+          enabled: true,
+          PreToolUse: [
+            {
+              matcher: "run_command",
+              hooks: [
+                {
+                  type: "http",
+                  url: `${baseUrl}/agy`,
+                  headers: {
+                    Authorization: "Bearer agy-secret",
+                    "X-Agy-Group": "yes",
+                    "Content-Length": "9999",
+                    Host: "spoofed.example",
+                    "Transfer-Encoding": "chunked",
+                  },
+                  failClosed: true,
+                },
+              ],
+            },
+          ],
+        },
+      }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(homes.opencode!, "opencode.jsonc"),
+      `{
+  // OpenCode JSONC comment
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "${baseUrl}/opencode",
+            "headers": {
+              "Authorization": "Bearer oc-secret",
+              "X-OpenCode": "jsonc-ok",
+            },
+          },
+        ],
+      },
+    ],
+  },
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(homes.grok, "config.toml"),
+      `[[hooks.PreToolUse]]
+matcher = "Bash"
+hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "Bearer grok-secret", "X-Grok-Toml" = "inline-ok" } }]
+`,
+    );
+
+    const engine = openTestEngine(homes, env);
+    const panel = createPanelRequests(engine);
+    const allHooks = engine.hooks();
+    const jsonArgsHook = allHooks.find((h) => h.rootId === "claude" && h.kind === "command")!;
+    const tomlArgsHook = allHooks.find((h) => h.rootId === "kimi" && h.kind === "command")!;
+    assert.ok(jsonArgsHook && tomlArgsHook);
+
+    for (const h of [jsonArgsHook, tomlArgsHook]) {
+      const p = panel["packdeck.hook.preview"]({ id: h.id });
+      assert.equal(p.useShell, false, `explicit args hook ${h.id} must not invoke a shell`);
+      assert.deepEqual(p.argv, [process.execPath, echoArgsScript, metaArg]);
+
+      // Passing preview.stdinJson back directly (and edited) must substitute the real scratch cwd
+      const editedStdin = JSON.stringify({ ...JSON.parse(p.stdinJson), customNote: "edited" }, null, 2);
+      const pEdited = panel["packdeck.hook.preview"]({ id: h.id, stdinJson: editedStdin });
+      const res = await panel["packdeck.hook.test"]({ id: h.id, previewHash: pEdited.previewHash, stdinJson: editedStdin });
+      assert.equal(res.exitCode, 0);
+      assert.equal(fs.existsSync(injectedMarker), false, "metacharacter arg must never be interpreted by a shell");
+      const info = JSON.parse(String(res.verdict.injectedContext));
+      assert.deepEqual(info.argv, [metaArg]);
+      assert.equal(info.cwd, res.cwd);
+      assert.equal(info.payloadCwd, res.cwd, "placeholder scratch cwd in stdinJson must be substituted with actual scratch dir");
+      assert.equal(info.payloadCwd.includes("<uuid>"), false);
+    }
+
+    // 3. Editing hook env or failClosed on an inline hook invalidates previewHash
+    const beforeEnvEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    const claudeSettingsPath = path.join(homes.claude, "settings.json");
+    const claudeDoc = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
+    claudeDoc.hooks.PreToolUse[0].hooks[0].env.HOOK_LOCAL_FLAG = "v2";
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeEnvEdit.previewHash }),
+      /preview changed/i,
+    );
+    const beforeFailEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].failClosed = true;
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeFailEdit.previewHash }),
+      /preview changed/i,
+    );
+
+    // 4. Shell syntax detection routes backslash-escaped words, subshells, brace expressions, and comments to shell
+    assert.equal(needsShellExecution("echo foo\\ bar", "linux"), true);
+    assert.equal(needsShellExecution('echo "a\\"b"', "linux"), true);
+    assert.equal(needsShellExecution("(echo ok)", "linux"), true);
+    assert.equal(needsShellExecution("echo {a,b}", "linux"), true);
+    assert.equal(needsShellExecution("echo ok # trailing comment", "linux"), true);
+    assert.equal(needsShellExecution("node /path/to/hook.js --flag", "linux"), false);
+    assert.equal(needsShellExecution('node "C:\\Program Files\\hook.js"', "win32"), false);
+
+    if (process.platform !== "win32") {
+      fs.writeFileSync(
+        path.join(homes.codex, "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "Bash",
+                hooks: [
+                  { type: "command", command: 'printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"%s\\"}" foo\\ bar # ignored comment' },
+                  { type: "command", command: '(printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"subshell\\"}")' },
+                ],
+              },
+            ],
+          },
+        }, null, 2),
+      );
+      const codexHooks = engine.hooks({ harness: "codex" });
+      assert.equal(codexHooks.length, 2);
+      for (const ch of codexHooks) {
+        const p = engine.previewHookTest(ch.id);
+        assert.equal(p.useShell, true);
+        const r = await engine.runHookTest(ch.id, { confirmed: true, previewHash: p.previewHash });
+        assert.equal(r.exitCode, 0);
+        assert.equal(r.verdict.kind, "allow");
+      }
+    }
+
+    // 5. Nonstandard HTTP headers parsed, redacted in preview, framing headers stripped, and sent live
+    const agyHttp = engine.hooks({ harness: "antigravity" }).find((h) => h.kind === "http")!;
+    const ocHttp = engine.hooks({ harness: "opencode" }).find((h) => h.kind === "http")!;
+    const grokHttp = engine.hooks({ harness: "grok" }).find((h) => h.kind === "http")!;
+    const kimiHttp = engine.hooks({ harness: "kimi" }).find((h) => h.kind === "http")!;
+    assert.ok(agyHttp && ocHttp && grokHttp && kimiHttp);
+
+    const agyPrev = panel["packdeck.hook.preview"]({ id: agyHttp.id, allowHttp: true });
+    assert.equal(agyPrev.httpRequest?.headers.Authorization, "[redacted]");
+    assert.equal(agyPrev.httpRequest?.headers["X-Agy-Group"], "yes");
+    assert.equal(agyPrev.httpRequest?.headers["Content-Length"], undefined, "framing header Content-Length must be filtered");
+    assert.equal(agyPrev.httpRequest?.headers.Host, undefined, "framing header Host must be filtered");
+    assert.equal(agyPrev.httpRequest?.headers["Transfer-Encoding"], undefined, "framing header Transfer-Encoding must be filtered");
+    const agyLive = await panel["packdeck.hook.test"]({ id: agyHttp.id, previewHash: agyPrev.previewHash, allowHttp: true });
+    assert.equal(agyLive.httpStatus, 200);
+    assert.equal(lastReqHeaders.authorization, "Bearer agy-secret");
+    assert.equal(lastReqHeaders["x-agy-group"], "yes");
+    assert.equal(lastReqHeaders["content-length"], String(Buffer.byteLength(lastReqBody, "utf8")));
+    assert.equal(lastReqHeaders.host, `127.0.0.1:${port}`);
+
+    const ocPrev = panel["packdeck.hook.preview"]({ id: ocHttp.id, allowHttp: true });
+    assert.equal(ocPrev.httpRequest?.headers.Authorization, "[redacted]");
+    assert.equal(ocPrev.httpRequest?.headers["X-OpenCode"], "jsonc-ok");
+    await panel["packdeck.hook.test"]({ id: ocHttp.id, previewHash: ocPrev.previewHash, allowHttp: true });
+    assert.equal(lastReqHeaders.authorization, "Bearer oc-secret");
+    assert.equal(lastReqHeaders["x-opencode"], "jsonc-ok");
+
+    const grokPrev = panel["packdeck.hook.preview"]({ id: grokHttp.id, allowHttp: true });
+    assert.equal(grokPrev.httpRequest?.headers.Authorization, "[redacted]");
+    assert.equal(grokPrev.httpRequest?.headers["X-Grok-Toml"], "inline-ok");
+    await panel["packdeck.hook.test"]({ id: grokHttp.id, previewHash: grokPrev.previewHash, allowHttp: true });
+    assert.equal(lastReqHeaders["x-grok-toml"], "inline-ok");
+
+    const kimiPrev = panel["packdeck.hook.preview"]({ id: kimiHttp.id, allowHttp: true });
+    assert.equal(kimiPrev.httpRequest?.headers.Authorization, "[redacted]");
+    assert.equal(kimiPrev.httpRequest?.headers["X-Kimi-Header"], "from-toml-subtable");
+    await panel["packdeck.hook.test"]({ id: kimiHttp.id, previewHash: kimiPrev.previewHash, allowHttp: true });
+    assert.equal(lastReqHeaders["x-kimi-header"], "from-toml-subtable");
+
+    // 6. Premature TCP close on HTTP 200 and flooded 200 JSON prefix never parse as allow
+    serverMode = "premature-close";
+    const prematureRes = await panel["packdeck.hook.test"]({ id: agyHttp.id, previewHash: agyPrev.previewHash, allowHttp: true });
+    assert.equal(prematureRes.verdict.kind, "fail-closed", "premature close on HTTP 200 must never parse as allow");
+
+    serverMode = "flood-valid-json";
+    const floodRes = await panel["packdeck.hook.test"]({ id: agyHttp.id, previewHash: agyPrev.previewHash, allowHttp: true });
+    assert.equal(floodRes.outputLimitExceeded, true);
+    assert.equal(floodRes.verdict.kind, "fail-closed", "flooded HTTP 200 with valid JSON prefix must never parse as allow");
+
+    // 7. IPv6 metadata SSRF bypasses and trailing-dot metadata host are blocked
+    for (const blocked of [
+      "169.254.169.254",
+      "[::ffff:169.254.169.254]",
+      "[::ffff:a9fe:a9fe]",
+      "::ffff:a9fe:a9fe",
+      "[::169.254.169.254]",
+      "[64:ff9b::169.254.169.254]",
+      "[2002:a9fe:a9fe::1]",
+      "fe80::1%eth0",
+      "[fe80::1%25eth0]",
+      "metadata.google.internal.",
+      "METADATA.GOOGLE.INTERNAL..",
+    ]) {
+      assert.equal(isBlockedMetadataHost(blocked), true, `expected ${blocked} to be blocked as metadata host`);
+    }
+    assert.equal(isBlockedMetadataHost("127.0.0.1"), false);
+    assert.equal(isBlockedMetadataHost("::1"), false);
+    assert.equal(isBlockedMetadataHost("example.com"), false);
+
+    // 8. Standalone hook under a symlinked root (like macOS /var/folders) previews and runs cleanly
+    if (process.platform !== "win32") {
+      const realParent = path.join(root, "real-parent");
+      const linkParent = path.join(root, "link-parent");
+      fs.mkdirSync(realParent, { recursive: true });
+      fs.symlinkSync(realParent, linkParent);
+      const symHomes = defaultHomes(linkParent);
+      for (const dir of [symHomes.packdeck, symHomes.claude, symHomes.codex, symHomes.gemini, symHomes.grok, symHomes.copilot!]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const symScript = path.join(symHomes.copilot!, "hooks", "sym.mjs");
+      writeExecutableScript(symScript, `#!${process.execPath}\nconsole.log(JSON.stringify({ permissionDecision: "allow" }));\n`);
+      const symEngine = openTestEngine(symHomes, env);
+      const symHook = symEngine.hooks({ harness: "copilot" })[0];
+      const symPreview = symEngine.previewHookTest(symHook.id);
+      assert.equal(symPreview.runnable, true, symPreview.refusedReason ?? "standalone hook under symlinked parent must be runnable");
+      const symRun = await symEngine.runHookTest(symHook.id, { confirmed: true, previewHash: symPreview.previewHash });
+      assert.equal(symRun.exitCode, 0);
+      assert.equal(symRun.verdict.kind, "allow");
+    }
+
+    // 9. Verdict parser: null rewrites -> allow; non-string decisions & unrecognized Antigravity Stop -> invalid-json
+    assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ updatedInput: null }), stderr: "" }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ updated_input: null }), stderr: "" }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "copilot", event: "preToolUse", exitCode: 0, stdout: JSON.stringify({ modifiedArgs: null }), stderr: "" }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ decision: 123 }), stderr: "" }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ permission: true }), stderr: "" }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "copilot", event: "preToolUse", exitCode: 0, stdout: JSON.stringify({ permissionDecision: [] }), stderr: "" }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ decision: null }), stderr: "" }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "maybe" }), stderr: "" }).kind, "invalid-json");
+
+    // 10. Abort-before-spawn race: aborting immediately after starting runHookTest still kills spawned child/grandchild cleanly
+    if (process.platform !== "win32") {
+      const racePidFile = path.join(root, "race-grand.pid");
+      const raceScript = path.join(homes.claude, "hooks", "race-hang.mjs");
+      writeExecutableScript(
+        raceScript,
+        `#!${process.execPath}
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(racePidFile)}, String(process.pid), "utf8");
+setInterval(() => {}, 1000);
+`,
+      );
+      fs.writeFileSync(
+        path.join(homes.cursor!, "hooks.json"),
+        JSON.stringify({ hooks: { beforeShellExecution: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${raceScript}` }] }] } }),
+      );
+      const raceHook = engine.hooks({ harness: "cursor" })[0];
+      const racePreview = engine.previewHookTest(raceHook.id, { timeoutSec: 30 });
+      const ac = new AbortController();
+      const runP = engine.runHookTest(raceHook.id, {
+        confirmed: true,
+        previewHash: racePreview.previewHash,
+        timeoutSec: 30,
+        signal: ac.signal,
+        stopGraceMs: 100,
+      });
+      // Abort on next microtask (before child spawn event fires)
+      queueMicrotask(() => ac.abort());
+      const raceRes = await runP;
+      assert.equal(raceRes.cancelled, true);
+      assert.equal(raceRes.verdict.kind, "cancelled");
+      assert.equal(raceRes.scratchCleanedUp, true);
+      if (fs.existsSync(racePidFile)) {
+        const pid = Number(fs.readFileSync(racePidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 1) {
+          assert.equal(isPidAlive(pid), false, `race child ${pid} must be dead after immediate abort`);
+        }
+      }
+    }
+  } finally {
+    server.close();
     cleanup();
   }
 });
