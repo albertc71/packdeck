@@ -8,7 +8,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
-import type { Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { GrokDedupeMode, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -303,6 +303,10 @@ export interface PackdeckSettings {
   // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
   // the Live tab.
   liveReply?: "thread" | "tab";
+  // How Packdeck prevents Grok Build from duplicating Claude Code and Cursor folders: "smart-omission" (the default,
+  // not written) omits duplicates per harness while keeping compatibility on; "disable-compat" sets Grok's
+  // [compat.claude] and [compat.cursor] skills, agents and hooks flags to false.
+  grokDedupeMode?: GrokDedupeMode;
 }
 
 export function loadSettings(home: string): PackdeckSettings {
@@ -319,6 +323,7 @@ export function loadSettings(home: string): PackdeckSettings {
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
     askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
     liveReply: saved?.liveReply === "tab" ? "tab" : "thread",
+    grokDedupeMode: saved?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission",
   };
 }
 
@@ -332,6 +337,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
     ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
     ...(settings.liveReply === "tab" ? { liveReply: "tab" } : {}),
+    ...(settings.grokDedupeMode === "disable-compat" ? { grokDedupeMode: "disable-compat" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
 }
