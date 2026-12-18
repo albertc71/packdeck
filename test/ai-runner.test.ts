@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { HOME_PRIVACY_RETRIES, macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
+import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
 import { createRunner } from "../src/ai-runner.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -2107,11 +2107,11 @@ test("private files survive sibling lock entries in the accounts folder and stil
 
 // Intent: docs/ai-routes.md ("one process at a time per account", "refuses to read or save accounts in a folder
 // or file another user may open") under concurrent Windows sign-in refresh.
-// Formal verification (bounded check, 16 cases on real Windows NTFS and ACLs): when sibling lock entries change
-// accountsHome timestamps during readYielding or saveYielding, Packdeck succeeds if accountsHome stays the same
-// owner-only folder with its checked SDDL and the account file is unchanged, and refuses without returning data,
-// writing tokens or replacing the account whenever accountsHome is widened, changes descriptor, is replaced, or
-// keeps changing past HOME_PRIVACY_RETRIES.
+// Formal verification (bounded check, 23 cases on real Windows NTFS and ACLs): when concurrent Packdeck processes
+// create or remove lock files in the private accounts folder while another process reads or saves a sign-in, the
+// read or save succeeds if the folder remains owned by and accessible only to this user with the same permissions
+// and the sign-in file is unchanged, and refuses without returning or writing tokens if the folder becomes open to
+// other accounts, changes permissions, is replaced, or never settles within the retry limit.
 test("Windows account reads and writes survive sibling lock entries and refuse unsafe folder changes", { skip: process.platform !== "win32" && "only Windows reads folder access lists through descriptors" }, async (t) => {
   const sid = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).stdout.match(/"(S-1-[0-9-]+)"/)![1];
   const replaceWithJunction = (root: string, accountsHome: string, tag: string) => {
@@ -2122,28 +2122,20 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
     fs.symlinkSync(outside, accountsHome, "junction");
     return outside;
   };
-  type Case =
-    | { id: string; op: "read"; boundary: "during-inspect" | "after-read"; kind: "churn" | "widen" | "descriptor-change" | "replace" | "continuous-churn" }
-    | { id: string; op: "write"; boundary: "before-open" | "before-write" | "before-rename"; kind: "churn" | "widen" | "descriptor-change" | "replace" | "continuous-churn" };
-  const cases: Case[] = [
-    { id: "read:during-inspect:churn", op: "read", boundary: "during-inspect", kind: "churn" },
-    { id: "read:during-inspect:widen", op: "read", boundary: "during-inspect", kind: "widen" },
-    { id: "read:after-read:churn", op: "read", boundary: "after-read", kind: "churn" },
-    { id: "read:after-read:widen", op: "read", boundary: "after-read", kind: "widen" },
-    { id: "read:after-read:descriptor-change", op: "read", boundary: "after-read", kind: "descriptor-change" },
-    { id: "read:after-read:replace", op: "read", boundary: "after-read", kind: "replace" },
-    { id: "write:before-open:churn", op: "write", boundary: "before-open", kind: "churn" },
-    { id: "write:before-open:widen", op: "write", boundary: "before-open", kind: "widen" },
-    { id: "write:before-open:replace", op: "write", boundary: "before-open", kind: "replace" },
-    { id: "write:before-write:churn", op: "write", boundary: "before-write", kind: "churn" },
-    { id: "write:before-write:widen", op: "write", boundary: "before-write", kind: "widen" },
-    { id: "write:before-rename:churn", op: "write", boundary: "before-rename", kind: "churn" },
-    { id: "write:before-rename:widen", op: "write", boundary: "before-rename", kind: "widen" },
-    { id: "write:before-rename:descriptor-change", op: "write", boundary: "before-rename", kind: "descriptor-change" },
-    { id: "read:during-inspect:continuous-churn", op: "read", boundary: "during-inspect", kind: "continuous-churn" },
-    { id: "write:before-write:continuous-churn", op: "write", boundary: "before-write", kind: "continuous-churn" },
-  ];
-  assert.equal(cases.length, 16);
+  const boundaries = [
+    { op: "read", boundary: "during-inspect" },
+    { op: "read", boundary: "after-read" },
+    { op: "write", boundary: "before-open" },
+    { op: "write", boundary: "before-write" },
+    { op: "write", boundary: "before-rename" },
+  ] as const;
+  const kinds = ["churn", "widen", "descriptor-change", "replace", "continuous-churn"] as const;
+  // Windows NTFS refuses renaming a directory while a file handle (the staged temporary file) is open inside it,
+  // so only write:before-write:replace and write:before-rename:replace are excluded from the 5x5 cross.
+  const cases = boundaries.flatMap((entry) => kinds
+    .filter((kind) => !(entry.op === "write" && entry.boundary !== "before-open" && kind === "replace"))
+    .map((kind) => ({ id: `${entry.op}:${entry.boundary}:${kind}`, ...entry, kind })));
+  assert.equal(cases.length, 23);
 
   for (const item of cases) {
     await t.test(item.id, async (sub) => {
@@ -2176,7 +2168,13 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
             boundaryReads += 1;
             if (item.kind === "churn" && boundaryReads <= 4) touchSiblingLock(accountsHome, `r-${boundaryReads}`);
             else if (item.kind === "widen" && !triggered) { triggered = true; widenWindowsFolder(accountsHome); }
+            else if (item.kind === "descriptor-change" && !triggered) { triggered = true; mutateNextDescriptor = true; touchSiblingLock(accountsHome, "rd"); }
+            else if (item.kind === "replace" && !triggered) { triggered = true; outside = replaceWithJunction(root, accountsHome, "rr"); }
             else if (item.kind === "continuous-churn") touchSiblingLock(accountsHome, `rc-${boundaryReads}`);
+          } else if (item.op === "read" && item.boundary === "after-read" && triggered) {
+            boundaryReads += 1;
+            if (item.kind === "churn" && boundaryReads <= 3) touchSiblingLock(accountsHome, `ar-${boundaryReads}`);
+            else if (item.kind === "continuous-churn") touchSiblingLock(accountsHome, `arc-${boundaryReads}`);
           } else if (item.op === "write" && inWriteBoundary()) {
             boundaryReads += 1;
             if (item.kind === "churn" && boundaryReads <= 4) touchSiblingLock(accountsHome, `w-${boundaryReads}`);
@@ -2196,13 +2194,14 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
           closeSync(fd);
           if (triggered) return;
           triggered = true;
-          if (item.kind === "churn") touchSiblingLock(accountsHome, "ar");
+          if (item.kind === "churn") touchSiblingLock(accountsHome, "ar-0");
           else if (item.kind === "widen") widenWindowsFolder(accountsHome);
           else if (item.kind === "descriptor-change") { mutateNextDescriptor = true; touchSiblingLock(accountsHome, "ard"); }
           else if (item.kind === "replace") outside = replaceWithJunction(root, accountsHome, "arr");
+          else if (item.kind === "continuous-churn") touchSiblingLock(accountsHome, "arc-0");
         })
         : undefined;
-      const writeHook = item.op === "write" && item.boundary === "before-write" && item.kind === "widen"
+      const writeHook = item.op === "write" && item.boundary !== "before-rename" && item.kind !== "churn"
         ? sub.mock.method(fs, "writeFileSync", (...args: Parameters<typeof writeFileSync>) => {
           if (typeof args[0] === "number") writeCalls += 1;
           return writeFileSync(...args);
@@ -2212,7 +2211,7 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
         if (item.op === "read") {
           if (item.kind === "churn") {
             assert.deepEqual(await store.readYielding("grok"), initial);
-            assert.equal(homeReads, item.boundary === "during-inspect" ? 5 : 2);
+            assert.equal(homeReads, 5);
           } else if (item.kind === "widen") {
             await assert.rejects(store.readYielding("grok"), /can be opened by other accounts/);
             assert.equal(triggered, true);
@@ -2225,7 +2224,8 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
             assert.deepEqual(fs.readdirSync(outside!), []);
           } else {
             await assert.rejects(store.readYielding("grok"), /changed after it was checked/);
-            assert.equal(boundaryReads, HOME_PRIVACY_RETRIES + 1);
+            assert.equal(homeReads, 25);
+            assert.equal(boundaryReads, item.boundary === "after-read" ? 24 : 25);
           }
         } else {
           if (item.kind === "churn") {
@@ -2236,21 +2236,24 @@ test("Windows account reads and writes survive sibling lock entries and refuse u
           } else if (item.kind === "widen") {
             await assert.rejects(store.saveYielding(refreshed), /can be opened by other accounts/);
             assert.equal(triggered, true);
-            if (item.boundary === "before-write") assert.equal(writeCalls, 0, "no token bytes were written after widening");
+            if (item.boundary !== "before-rename") assert.equal(writeCalls, 0, "no token bytes were written on refusal");
             assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
             assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
           } else if (item.kind === "descriptor-change") {
             await assert.rejects(store.saveYielding(refreshed), /changed after it was checked/);
             assert.equal(triggered, true);
+            if (item.boundary !== "before-rename") assert.equal(writeCalls, 0, "no token bytes were written on refusal");
             assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
             assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
           } else if (item.kind === "replace") {
             await assert.rejects(store.saveYielding(refreshed), /is a link|changed after it was checked/);
             assert.equal(triggered, true);
+            assert.equal(writeCalls, 0, "no token bytes were written on refusal");
             assert.deepEqual(fs.readdirSync(outside!), []);
           } else {
             await assert.rejects(store.saveYielding(refreshed), /changed after it was checked/);
-            assert.equal(boundaryReads, HOME_PRIVACY_RETRIES + 1);
+            assert.equal(boundaryReads, 25);
+            if (item.boundary !== "before-rename") assert.equal(writeCalls, 0, "no token bytes were written on refusal");
             assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
             assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
           }
