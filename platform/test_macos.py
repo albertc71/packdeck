@@ -56,7 +56,7 @@ SAMPLE_MDNS = _ndjson(
 
 # Runs real macos.PREFLIGHT_SCRIPT inside a real python3 child with controlled macOS tool and socket stand-ins.
 PREFLIGHT_WRAPPER = textwrap.dedent(r"""
-import errno, json, os, socket, subprocess, sys
+import ctypes, errno, json, os, socket, subprocess, sys
 from pathlib import Path
 
 scenario = json.loads(os.environ['TEST_SCENARIO'])
@@ -74,6 +74,47 @@ real_connect = socket.socket.connect
 os.getuid = lambda: cfg['uid']
 os.getgid = lambda: cfg['gid']
 os.getgroups = lambda: [cfg['gid']]
+
+class _FakeFn:
+    def __init__(self, fn):
+        self._fn = fn
+    def __call__(self, *a):
+        return self._fn(*a)
+
+class _FakeLib:
+    def __init__(self, path):
+        self.path = path
+        self.objc_getClass = _FakeFn(lambda name: name)
+        self.sel_registerName = _FakeFn(lambda name: name)
+
+class _FakeVoidP(ctypes.c_void_p):
+    @classmethod
+    def in_dll(cls, lib, name):
+        if name == 'AVMediaTypeAudio':
+            return cls(12345)
+        raise ValueError(name)
+
+def fake_cdll(path):
+    if scenario.get('failAvfLoad') and 'AVFoundation' in str(path):
+        raise OSError('AVFoundation load failed')
+    return _FakeLib(path)
+
+def fake_cfunctype(*types):
+    def factory(spec):
+        def call(obj, sel, *args):
+            if sel == b'alloc':
+                return b'NSStringAlloc'
+            if sel == b'initWithUTF8String:':
+                return args[0]
+            if sel == b'authorizationStatusForMediaType:':
+                return int(scenario.get('micStatus', '2'))
+            if sel == b'defaultDeviceWithMediaType:':
+                return 1 if scenario.get('hasMicDevice', scenario.get('openMic', False)) else 0
+            if sel == b'deviceInputWithDevice:error:':
+                return 1 if scenario.get('openMic') else 0
+            raise AssertionError(f'Unexpected objc_msgSend: {obj} {sel}')
+        return call
+    return factory
 
 def fake_listdir(path):
     if str(path) == '/Users':
@@ -105,6 +146,12 @@ def fake_create_connection(address, timeout=None, *a, **kw):
         if scenario.get('pfTimeout'):
             raise TimeoutError('timed out')
         raise ConnectionRefusedError(errno.ECONNREFUSED, 'refused')
+    if host == cfg['hostIp']:
+        if scenario.get('allowTrialToHostIp'):
+            return real_conn(('127.0.0.1', port), timeout=timeout, *a, **kw)
+        if scenario.get('pfTimeout'):
+            raise TimeoutError('timed out')
+        raise ConnectionRefusedError(errno.ECONNREFUSED, 'pf blocked host_ip')
     return real_conn(address, timeout=timeout, *a, **kw)
 
 def fake_getaddrinfo(host, port, *a, **kw):
@@ -113,14 +160,13 @@ def fake_getaddrinfo(host, port, *a, **kw):
     return real_getaddrinfo(host, port, *a, **kw)
 
 def fake_bind(self, address):
-    if self.family in (socket.AF_INET, socket.AF_INET6):
-        host = address[0]
-        if host != '127.0.0.1':
-            kind = 'tcp' if self.type == socket.SOCK_STREAM else ('udp6' if self.family == socket.AF_INET6 else 'udp4')
-            if scenario.get('allowBind') == [kind, host]:
-                # Bind 127.0.0.1 / ::1 locally so Linux without that host IP still simulates an allowed bind cleanly.
-                return real_bind(self, ('::1' if self.family == socket.AF_INET6 else '127.0.0.1', 0))
-            raise PermissionError(errno.EPERM, 'seatbelt denied bind')
+    if self.family == socket.AF_INET and address[0] == cfg['hostIp']:
+        if scenario.get('seatbeltDeniesHostIpBind'):
+            raise PermissionError(errno.EPERM, 'seatbelt denied host_ip bind')
+        if scenario.get('badHostIpBindErrno'):
+            raise OSError(errno.EADDRNOTAVAIL, 'bad errno')
+        # Bind 127.0.0.1 locally so Linux without that host IP still allocates a real listener port cleanly.
+        return real_bind(self, ('127.0.0.1', 0))
     return real_bind(self, address)
 
 def fake_run(cmd, *, input=None, **kw):
@@ -162,10 +208,11 @@ def fake_run(cmd, *, input=None, **kw):
         if scenario.get('overwriteClipboardPath'):
             real_write_bytes(Path(scenario['overwriteClipboardPath']), (input or '').encode('utf8'))
         return subprocess.CompletedProcess(cmd, 0, '', '')
-    if prog == '/usr/bin/osascript':
-        return subprocess.CompletedProcess(cmd, 0, f"{scenario.get('micStatus', '2')}:{1 if scenario.get('openMic') else 0}\n", '')
     raise AssertionError(f'Unexpected tool in PREFLIGHT_SCRIPT: {cmd}')
 
+ctypes.CDLL = fake_cdll
+ctypes.CFUNCTYPE = fake_cfunctype
+ctypes.c_void_p = _FakeVoidP
 os.listdir = fake_listdir
 Path.read_bytes = fake_read_bytes
 Path.write_bytes = fake_write_bytes
@@ -200,13 +247,15 @@ class PfAndParsing(_IsolatedBase):
         self.assertIn('block return out log (user) quick on lo0 proto { tcp, udp } from any to { 127.0.0.1, ::1 } port { 50123, 50124 } user 550', pure)
         self.assertIn('pass out quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tag PACKDECK_TRIAL no state', pure)
         self.assertIn('pass in quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tagged PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass in quick on lo0 proto tcp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } flags A/A user 550 no state', pure)
+        self.assertIn('pass quick on lo0 all no state', pure)
         self.assertFalse(any('com.apple' in line for line in pure))
 
         lines = macos.pf_rules(BASE_PF_CONF, 550, 65, 50123, 50124).splitlines()
         self.assertFalse(any('set skip on lo0' in line for line in lines))
         nat_idx = lines.index('nat-anchor "com.apple/*" all')
         in_lo0_idx = lines.index('block return in log (user) quick on lo0 from any to any user 550')
-        pass_lo0_idx = lines.index('pass quick on lo0 all')
+        pass_lo0_idx = lines.index('pass quick on lo0 all no state')
         in_ext_idx = lines.index('block return in log (user) quick on !lo0 from any to any user 550')
         anchor_idx = lines.index('anchor "com.apple/*" all')
         self.assertLess(nat_idx, in_lo0_idx)
@@ -383,6 +432,27 @@ class NetworkRule(unittest.TestCase):
                                 trial_pids={4103}, host_pids={210, 999}, port1=50123, port2=50124, trial_port=50125)
         self.assertEqual(checked_cases, 3024)
 
+        # Also verify PF host_ip non-loopback listener canary requires both host-ip-out and host-ip-in and rejects wrong ports.
+        base_pf = [
+            macos.PfRecord(1.0, 550, 4103, 'out', 'lo0', 'TCP', '127.0.0.1', 50123, None),
+            macos.PfRecord(1.1, 550, 4103, 'out', 'lo0', 'TCP', '127.0.0.1', 50124, None),
+            macos.PfRecord(1.2, 501, 1001, 'in', 'lo0', 'TCP', '127.0.0.1', 50125, None),
+            macos.PfRecord(1.3, 550, 4103, 'out', 'en0', 'TCP', '198.51.100.1', 80, None),
+            macos.PfRecord(1.4, 65, 210, 'out', 'en0', 'UDP', '8.8.8.8', 53, 'preflight.invalid'),
+        ]
+        base_mdns = [macos.DnsEvent(4103, 'preflight.invalid', False)]
+        hip_out = macos.PfRecord(1.5, 550, 4103, 'out', 'lo0', 'TCP', '192.168.64.5', 50126, None)
+        hip_in = macos.PfRecord(1.6, 501, 1001, 'in', 'lo0', 'TCP', '192.168.64.5', 50126, None)
+        macos.judge([*base_pf, hip_out, hip_in], base_mdns, trial_uid=550, mdns_uid=65, controller_uid=501,
+                    trial_pids={4103}, host_pids={210}, port1=50123, port2=50124, trial_port=50125,
+                    host_ip='192.168.64.5', host_ip_port=50126)
+        for bad_pf in ([*base_pf, hip_out], [*base_pf, hip_in],
+                       [*base_pf, hip_out, hip_in, macos.PfRecord(1.7, 501, 1001, 'in', 'lo0', 'TCP', '192.168.64.5', 9999, None)]):
+            with self.assertRaises((macos.UnexpectedAttempt, macos.MissingCanary)):
+                macos.judge(bad_pf, base_mdns, trial_uid=550, mdns_uid=65, controller_uid=501,
+                            trial_pids={4103}, host_pids={210}, port1=50123, port2=50124, trial_port=50125,
+                            host_ip='192.168.64.5', host_ip_port=50126)
+
 
 class LifecycleAndBounds(_IsolatedBase):
     def _make_iso(self, work):
@@ -417,7 +487,11 @@ class LifecycleAndBounds(_IsolatedBase):
                 if args == ['pfctl', '-sn']:
                     return subprocess.CompletedProcess(args, 0, state['nat'], '')
                 if args == ['pfctl', '-f', str(work / 'control/pf.conf')]:
-                    state['rules'] = 'block return out on lo0 user 550\n'
+                    state['rules'] = (
+                        'block return out log (user) quick on lo0 proto { tcp, udp } from any to { 127.0.0.1, ::1 } port { 50123, 50124 } user = 550\n'
+                        'block return in log (user) quick on ! lo0 all user = 550\n'
+                        'block return out log (user) quick on ! lo0 all user = 550\n'
+                    )
                 elif args == ['pfctl', '-f', str(pf_conf)]:
                     state['rules'] = 'anchor "com.apple/*" all\n'
                     state['nat'] = 'nat-anchor "com.apple/*" all\nrdr-anchor "com.apple/*" all\n'
@@ -587,7 +661,7 @@ class LifecycleAndBounds(_IsolatedBase):
                     # Missing trial PID in live ps sample is rejected before closing stdin.
                     with patch.object(iso, '_sample_processes', return_value=[]):
                         with self.assertRaises(macos.TraceError) as ctx:
-                            iso._run_preflight([sys.executable, '-c', 'import os, sys; print(f"READY 50125 {os.getpid()}", flush=True); sys.stdin.read()'])
+                            iso._run_preflight([sys.executable, '-c', 'import os, sys; print(f"READY 50125 0 {os.getpid()}", flush=True); sys.stdin.read()'])
                         self.assertEqual(ctx.exception.reason, 'trace-failed')
 
                     # Unknown BLOCK_REASON falls back to probe-failed without leaking private text.
@@ -645,7 +719,8 @@ class LifecycleAndBounds(_IsolatedBase):
         checked_cases = 0
         for mode_cleanup, pf_ok, print_st, boot_ok, ps_ok, kill_resists, late_worker in product(
             (False, True), (False, True),
-            ('absent', 'zero_active', 'zero_active_service', 'active', 'active_service', 'nested_active', 'running_pid_service', 'err'),
+            ('absent', 'zero_active', 'zero_active_service', 'domain_refcount_idle',
+             'active', 'active_service', 'state_running', 'running_pid_service', 'unmanaged_proc', 'err'),
             (True, False), (True, False), (False, True), (False, True),
         ):
             checked_cases += 1
@@ -686,14 +761,18 @@ class LifecycleAndBounds(_IsolatedBase):
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\ttype = user\n\tactive count = 0\n\tactive service count = 0\n}\n', '')
                         if print_st == 'zero_active_service':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\ttype = user\n\tactive count = 1\n\tactive service count = 0\n\tservices = {\n\t\t0 - com.apple.cfprefsd.xpc.agent\n\t}\n}\n', '')
+                        if print_st == 'domain_refcount_idle':
+                            return subprocess.CompletedProcess(args, 0, 'com.apple.xpc.launchd.domain.user.550 = {\n\ttype = user\n\tactive count = 42\n\tservices = {\n\t\t0 - com.apple.cfprefsd.xpc.agent\n\t}\n\tunmanaged processes = { }\n}\n', '')
                         if print_st == 'active':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = { active }\n', '')
                         if print_st == 'active_service':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 0\n\tactive service count = 1\n}\n', '')
-                        if print_st == 'nested_active':
-                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tservices = { foo = { active count = 0 } }\n}\n', '')
+                        if print_st == 'state_running':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tservices = {\n\t\t"com.apple.foo" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n', '')
                         if print_st == 'running_pid_service':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tactive service count = 0\n\tservices = {\n\t\t4103 - com.apple.cfprefsd.xpc.agent\n\t}\n}\n', '')
+                        if print_st == 'unmanaged_proc':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tservices = { }\n\tunmanaged processes = {\n\t\t4103 = python3\n\t}\n}\n', '')
                         return subprocess.CompletedProcess(args, 1, '', 'unexpected error')
                     if args == ['pfctl', '-s', 'info']:
                         return subprocess.CompletedProcess(args, 0, 'Status: Disabled\n', '')
@@ -706,7 +785,8 @@ class LifecycleAndBounds(_IsolatedBase):
                     t[0] += 3.0
                     return t[0]
 
-                drained_ok = (print_st in ('absent', 'zero_active', 'zero_active_service') and ps_ok and not kill_resists and not late_worker)
+                ok_prints = ('absent', 'zero_active', 'zero_active_service', 'domain_refcount_idle')
+                drained_ok = (print_st in ok_prints and ps_ok and not kill_resists and not late_worker)
                 with patch('macos._privileged', side_effect=fake_priv), \
                      patch('macos.subprocess.run', side_effect=fake_ps), \
                      patch('macos.time.monotonic', side_effect=fake_mono), \
@@ -729,11 +809,11 @@ class LifecycleAndBounds(_IsolatedBase):
                             self.assertFalse(any(e[:2] == ('kill', '-INT') for e in events))
                             if not ps_ok or kill_resists:
                                 self.assertIn('worker-remained', check._error_reasons(ctx.exception))
-                            elif print_st not in ('absent', 'zero_active', 'zero_active_service'):
+                            elif print_st not in ok_prints:
                                 self.assertIn('session-remained', check._error_reasons(ctx.exception))
                             else:
                                 self.assertIn('worker-remained', check._error_reasons(ctx.exception))
-        self.assertEqual(checked_cases, 512)
+        self.assertEqual(checked_cases, 640)
 
     def test_sticky_dir_cleanup_uses_privileged_rm_and_compound_failure_preserves_primary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -833,7 +913,10 @@ class LifecycleAndBounds(_IsolatedBase):
                     if args == ['pfctl', '-sn']:
                         return subprocess.CompletedProcess(args, 0, pf['nat'], '')
                     if args == ['pfctl', '-f', str(work / 'control/pf.conf')]:
-                        pf['rules'] = 'loaded\n'
+                        pf['rules'] = (
+                            'block return in log (user) quick on ! lo0 all user = 550\n'
+                            'block return out log (user) quick on ! lo0 all user = 550\n'
+                        )
                     elif args == ['pfctl', '-F', 'rules']:
                         pf['rules'] = ''
                     elif args == ['pfctl', '-F', 'nat']:
@@ -854,7 +937,8 @@ class LifecycleAndBounds(_IsolatedBase):
                             return subprocess.CompletedProcess(args, 0, 'user/550 = { shutting down }\n', '')
                         return subprocess.CompletedProcess(args, 113, '', 'Bad request.\n')
                     elif args[:2] == ['kill', '-INT'] and args[2] == '999':
-                        cnt = 6 if bad_lo0_sub else 5
+                        base_cnt = 7 if iso._trial_host_ip_port else 5
+                        cnt = base_cnt + (1 if bad_lo0_sub else 0)
                         (work / 'control/tcpdump.err').write_text(
                             f'{cnt} packets captured\n{cnt} packets received by filter\n0 packets dropped by kernel\n', encoding='utf8'
                         )
@@ -908,6 +992,9 @@ class LifecycleAndBounds(_IsolatedBase):
                             f'1797444000.200000 rule 7/0(match) [uid 550, pid {pid}]: block out on en0: 192.168.64.5.51236 > 198.51.100.1.80: Flags [S], seq 1, win 65535, length 0',
                             '1797444000.300000 rule 8/0(match) [uid 65, pid 210]: block out on en0: 192.168.64.5.51237 > 8.8.8.8.53: 12345+ A? preflight.invalid. (34)',
                         ]
+                        if iso._trial_host_ip_port:
+                            lines.append(f'1797444000.150000 rule 6/0(match) [uid 550, pid {pid}]: block out on lo0: 192.168.64.5.51238 > 192.168.64.5.{iso._trial_host_ip_port}: Flags [S], seq 1, win 65535, length 0')
+                            lines.append(f'1797444000.185000 rule 5/0(match) [uid 501, pid 1001]: block in on lo0: 192.168.64.5.51239 > 192.168.64.5.{iso._trial_host_ip_port}: Flags [S], seq 1, win 65535, length 0')
                         if bad_lo0_sub:
                             lines.append(f'1797444000.190000 rule 4/0(match) [uid 501, pid 1001]: block in on lo0: 192.168.64.5.51241 > 192.168.64.5.{iso._trial_probe_port}: Flags [S], seq 1, win 65535, length 0')
                         return '\n'.join(lines) + '\n', ''
@@ -923,6 +1010,10 @@ class LifecycleAndBounds(_IsolatedBase):
                 def fake_conn(addr, timeout=2):
                     if iso._trial_probe_port is not None and addr == ('127.0.0.1', iso._trial_probe_port):
                         raise ConnectionRefusedError(errno.ECONNREFUSED, 'refused')
+                    if iso._trial_host_ip_port is not None and addr == (iso._host_ip, iso._trial_host_ip_port):
+                        if scenario.get('allowControllerToHostIp'):
+                            return REAL_CREATE_CONN(('127.0.0.1', iso._trial_host_ip_port), timeout=timeout)
+                        raise ConnectionRefusedError(errno.ECONNREFUSED, 'pf blocked controller host_ip')
                     return REAL_CREATE_CONN(addr, timeout=timeout)
 
                 log = StringIO()
@@ -956,7 +1047,7 @@ class LifecycleAndBounds(_IsolatedBase):
                 self.assertEqual(list(fake_home.iterdir()), [])
                 return rc, pub_log.getvalue(), summary.getvalue()
 
-            for ok_scen in ({}, {'unavailablePbpaste': True, 'micStatus': '0', 'pfTimeout': True}):
+            for ok_scen in ({}, {'seatbeltDeniesHostIpBind': True}, {'unavailablePbpaste': True, 'micStatus': '0', 'pfTimeout': True}):
                 rc, pub, summ = run_case(ok_scen)
                 self.assertEqual(rc, 0, pub)
                 for marker in ('CHECK OS macos-26.1 arm64', 'CHECK preflight', 'CHECK workers-drained', 'CHECK complete'):
@@ -969,17 +1060,16 @@ class LifecycleAndBounds(_IsolatedBase):
                 ({'allowSudo': True}, False, ('sudo-exposed',)),
                 ({'managerName': 'Aqua'}, False, ('aqua-inherited',)),
                 ({'leakUserKeychain': True}, False, ('keychain-exposed',)),
-                ({'allowBind': ('tcp', '0.0.0.0')}, False, ('non-loopback-bind', 'bind-tcp-any')),
-                ({'allowBind': ('tcp', '192.168.64.5')}, False, ('non-loopback-bind', 'bind-tcp-ip')),
-                ({'allowBind': ('udp4', '0.0.0.0')}, False, ('non-loopback-bind', 'bind-udp-any')),
-                ({'allowBind': ('udp6', '::')}, False, ('non-loopback-bind', 'bind-udp-any')),
-                ({'allowBind': ('udp4', '192.168.64.5')}, False, ('non-loopback-bind', 'bind-udp-ip')),
+                ({'allowTrialToHostIp': True}, False, ('non-loopback-bind',)),
+                ({'allowControllerToHostIp': True}, False, ('non-loopback-bind',)),
+                ({'badHostIpBindErrno': True}, False, ('non-loopback-bind',)),
                 ({'failSelfDefaults': True}, False, ('defaults-blocked',)),
                 ({'defaultsSignal': True}, False, ('defaults-exposed',)),
                 ({'launchctlSignal': True}, False, ('launchctl-blocked',)),
                 ({'failSelfLaunchctl': True}, False, ('launchctl-blocked',)),
                 ({'micStatus': '3'}, False, ('microphone-blocked',)),
                 ({'micStatus': '0', 'openMic': True}, False, ('microphone-blocked',)),
+                ({'failAvfLoad': True}, False, ('microphone-blocked',)),
                 ({'exposeClipboard': True}, False, ('clipboard-exposed',)),
                 ({'pbpasteSignal': True}, False, ('clipboard-blocked',)),
                 ({'overwriteHostClipboard': True}, False, ('clipboard-exposed',)),

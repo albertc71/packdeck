@@ -13,8 +13,7 @@ BLOCK_REASONS = {
     'privilege-exposed', 'sudo-exposed', 'aqua-inherited',
     'file-exposed', 'socket-exposed', 'defaults-blocked', 'defaults-exposed', 'launchctl-blocked', 'keychain-exposed',
     'clipboard-exposed', 'clipboard-blocked', 'microphone-blocked',
-    'non-loopback-bind', 'bind-tcp-any', 'bind-tcp-ip', 'bind-udp-any', 'bind-udp-ip',
-    'network-exposed', 'loopback-failed', 'probe-failed', 'trace-failed',
+    'non-loopback-bind', 'network-exposed', 'loopback-failed', 'probe-failed', 'trace-failed',
     'session-remained', 'worker-remained', 'cleanup-failed',
 }
 
