@@ -24,6 +24,7 @@ PFLOG_RE = re.compile(
 )
 DNS_QUERY_RE = re.compile(r'\b(?:A|AAAA|HTTPS|SRV|TXT|CNAME|PTR|MX|ANY)\?\s+([A-Za-z0-9._-]+)')
 LOOKUP_RE = re.compile(r'\b(?:DNSServiceGetAddrInfo|DNSServiceQueryRecord|getaddrinfo|QueryRecord|mDNS_StartQuery)\b', re.I)
+LOOKUP_STOP_RE = re.compile(r'\b(?:DNSService(?:GetAddrInfo|QueryRecord)(?:\([^)]*\))?|getaddrinfo|QueryRecord)\s+stop\b', re.I)
 CLIENT_PID_RE = re.compile(r'(?:client:\s*[^\s\[]+\[(\d+)\]|PID\[(\d+)\]|pid[=:\s]+(\d+))', re.I)
 MASKED_RE = re.compile(r'<private>|<mask\.hash:[^>]+>', re.I)
 NAMED_QUERY_RE = re.compile(
@@ -57,6 +58,7 @@ try:
            'hostDefaultsDomain', 'hostSocks', 'readProbes', 'writeProbes', 'tcpBindTargets', 'udpBindTargets')
     if any(cfg.get(k) in (None, '', []) for k in req) or os.getuid() != cfg['uid'] or os.getgid() != cfg['gid']:
         fail('probe-failed', 'invalid probe config or identity')
+    os.chdir(os.environ['HOME'])
     if {0, 20, 80} & set(os.getgroups()) or os.environ.get('SECURITYSESSIONID'):
         fail('privilege-exposed', 'privileged group or Aqua variable inherited')
     tool(['/usr/bin/sudo', '-n', 'true'], ok=(1,), pat=r'password|sudoers|not allowed|not permitted|may not run', reason='privilege-exposed')
@@ -161,8 +163,8 @@ def _privileged(args, *, check=True, timeout=30):
         raise TraceError(f'Privileged command failed: {args[0]}', reason='setup-failed') from exc
 
 
-def _stop_proc(proc, sig='-KILL'):
-    # Sudo children run setuid-root, so unprivileged proc.kill() fails with EPERM on non-root runners.
+def _stop_proc(proc, sig='-TERM'):
+    # Sudo children run setuid-root (unprivileged proc.kill() raises EPERM); send SIGTERM first so sudo relays it before SIGKILL.
     if proc is None or proc.poll() is not None:
         return
     for s in ((sig, '-KILL') if sig != '-KILL' else ('-KILL',)):
@@ -201,14 +203,14 @@ def _run_bounded(args, *, max_out=MAX_TRACE_OUTPUT, max_err=MAX_STREAM_BYTES, ti
         try:
             state = _wait_bounded(proc, out_f, err_f, time.monotonic() + timeout, max_out, max_err)
             if state != 'exited' or proc.returncode:
-                _stop_proc(proc, '-KILL')
+                _stop_proc(proc)
                 raise TraceError(f'Bounded read failed for {args[0]} ({state})', reason='trace-failed')
             out, err = _read_temp(out_f, max_out), _read_temp(err_f, max_err)
             if out is None or err is None:
                 raise TraceError(f'Output overflow for {args[0]}', reason='trace-failed')
             return out, err
         finally:
-            _stop_proc(proc, '-KILL')
+            _stop_proc(proc)
 
 
 def normalize_pf(text):
@@ -290,7 +292,7 @@ def parse_mdns_ndjson(text, stderr=''):
             continue
         if not isinstance(obj.get('timestamp'), str) or not obj['timestamp'].strip():
             raise TraceError('mDNSResponder logEvent missing timestamp', reason='trace-failed')
-        if not LOOKUP_RE.search(msg := obj.get('eventMessage') or ''):
+        if not LOOKUP_RE.search(msg := obj.get('eventMessage') or '') or LOOKUP_STOP_RE.search(msg):
             continue
         pm = CLIENT_PID_RE.search(msg)
         pid = int(next(g for g in pm.groups() if g is not None)) if pm else None
@@ -436,7 +438,7 @@ class Isolation:
         self._pf_pre = (False, [], [], False, False)
         self._tcpdump = self._tcpdump_err = self._pcap = self._pcap_err_path = self._capture_start = None
         self._trial_pids, self._host_pids, self._teardowns = set(), set(), []
-        self._trial_probe_port = self._outside_port1 = self._outside_port2 = None
+        self._trial_probe_port = self._outside_port1 = self._outside_port2 = self._canary_pb = None
 
     def __enter__(self):
         try:
@@ -652,6 +654,7 @@ class Isolation:
         self._teardowns.append(lambda s=saved: _ht(['/usr/bin/pbcopy'], data=s, cleanup=True))
         if _ht(['/usr/bin/pbpaste']) != canary_pb:
             raise Unsupported('Host clipboard mismatch', reason='host-control-failed')
+        self._canary_pb = canary_pb
         tcp_t, udp_t = _bind_targets()
         return {
             'pasteHash': hashlib.sha256(canary_pb.encode('utf8')).hexdigest(), 'hostDefaultsDomain': domain,
@@ -678,12 +681,19 @@ class Isolation:
             _probe_python(), '-I', '-B', '-c', PREFLIGHT_SCRIPT,
         ]
         self._run_preflight(cmd)
+        try:
+            after_pb = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Unsupported('Host clipboard check after probe failed', reason='clipboard-blocked') from exc
+        if after_pb.returncode or after_pb.stdout != self._canary_pb:
+            raise Unsupported('Trial modified host pasteboard', reason='clipboard-blocked')
         return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
 
     def _run_preflight(self, cmd):
         with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
             try:
-                proc = subprocess.Popen(cmd, cwd=self.work / 'trial', stdin=subprocess.PIPE, stdout=out_f, stderr=err_f)
+                # Pass controller-traversable self.work (0755); fork_exec runs chdir before execve('sudo') as the runner UID.
+                proc = subprocess.Popen(cmd, cwd=self.work, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f)
             except OSError as exc:
                 raise Unsupported('Failed to start preflight probe', reason='setup-failed') from exc
             ready, deadline = {}, time.monotonic() + PROBE_TIMEOUT
@@ -712,7 +722,7 @@ class Isolation:
             try:
                 state = _wait_bounded(proc, out_f, err_f, deadline, MAX_STREAM_BYTES, MAX_STREAM_BYTES, tick=check_cap, stop_when=saw_ready)
                 if state != 'stopped':
-                    _stop_proc(proc, '-KILL')
+                    _stop_proc(proc)
                     if state in ('timeout', 'overflow'):
                         raise (Unsupported if state == 'timeout' else TraceError)(f'Preflight probe {state}', reason='probe-failed')
                     raise Unsupported(f'Preflight probe blocked ({(r := fail_reason())})', reason=r)
@@ -729,13 +739,13 @@ class Isolation:
                         raise Unsupported('Unexpected error probing trial loopback listener', reason='network-exposed') from exc
                 proc.stdin.close()
                 if (state := _wait_bounded(proc, out_f, err_f, deadline, MAX_STREAM_BYTES, MAX_STREAM_BYTES, tick=check_cap)) != 'exited':
-                    _stop_proc(proc, '-KILL')
+                    _stop_proc(proc)
                     raise Unsupported(f'Preflight shutdown {state}', reason='probe-failed')
                 if proc.returncode:
                     raise Unsupported(f'Preflight probe exited {proc.returncode}', reason=fail_reason())
             finally:
                 with contextlib.suppress(OSError): proc.stdin.close()
-                _stop_proc(proc, '-KILL')
+                _stop_proc(proc)
 
     def _judge_capture(self, pcap, rc, summary, start_ts, end_ts, attempts_file=None):
         if rc or not pcap.is_file() or pcap.stat().st_size > MAX_PCAP_BYTES:

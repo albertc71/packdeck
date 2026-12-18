@@ -50,6 +50,8 @@ def _ndjson(*entries):
 SAMPLE_MDNS = _ndjson(
     {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.250000+0000', 'eventMessage': 'Query suppressed: unable to transmit dropped packet on blocked interface'},
     {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.290000+0000', 'eventMessage': '[R12] DNSServiceGetAddrInfo(1D000, 0, 0, preflight.invalid.) START PID[4103](python3)'},
+    {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.310000+0000', 'eventMessage': '[R12] DNSServiceGetAddrInfo(1D000, 0, 0, preflight.invalid.) STOP PID[4103](python3)'},
+    {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.315000+0000', 'eventMessage': '[R12] DNSServiceGetAddrInfo STOP PID[4103](python3)'},
 )
 
 # Runs real macos.PREFLIGHT_SCRIPT inside a real python3 child with controlled macOS tool and socket stand-ins.
@@ -142,6 +144,8 @@ def fake_run(cmd, *, input=None, **kw):
         out = scenario['exposedClipboard'] if 'exposedClipboard' in scenario else 'empty-trial-pasteboard'
         return subprocess.CompletedProcess(cmd, 0, out, '')
     if prog == '/usr/bin/pbcopy':
+        if scenario.get('overwriteClipboardPath'):
+            real_write_bytes(Path(scenario['overwriteClipboardPath']), (input or '').encode('utf8'))
         return subprocess.CompletedProcess(cmd, 0, '', '')
     if prog == '/usr/bin/osascript':
         return subprocess.CompletedProcess(cmd, 0, scenario.get('micStatus', '2') + '\n', '')
@@ -157,6 +161,9 @@ socket.getaddrinfo = fake_getaddrinfo
 subprocess.run = fake_run
 
 exec(compile(os.environ['TEST_PREFLIGHT_SRC'], '<preflight>', 'exec'), {'__name__': '__main__'})
+if Path(os.getcwd()).resolve() != Path(os.environ['HOME']).resolve():
+    sys.stderr.write('BLOCK_REASON:probe-failed\nprobe did not chdir into trial HOME\n')
+    sys.exit(1)
 """)
 
 
@@ -228,9 +235,20 @@ class PfAndParsing(_IsolatedBase):
     def test_parse_mdns_ndjson_handles_real_entries_and_rejects_loss_or_malformed(self):
         events = macos.parse_mdns_ndjson(SAMPLE_MDNS + _ndjson({'finished': 1}))
         self.assertEqual(events, [macos.DnsEvent(4103, 'preflight.invalid', False)])
-        webkit = _ndjson({'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.300000+0000',
-                          'eventMessage': 'getaddrinfo start -- client: com.apple.WebKit[4103], hostname: preflight.invalid'})
+        webkit = _ndjson(
+            {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.300000+0000',
+             'eventMessage': 'getaddrinfo start -- client: com.apple.WebKit[4103], hostname: preflight.invalid'},
+            {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.320000+0000',
+             'eventMessage': 'getaddrinfo stop -- client: com.apple.WebKit[4103]'},
+            {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.330000+0000',
+             'eventMessage': '[R13] DNSServiceQueryRecord STOP PID[4103](python3)'},
+        )
         self.assertEqual(macos.parse_mdns_ndjson(webkit), [macos.DnsEvent(4103, 'preflight.invalid', False)])
+        stop_host = _ndjson(
+            {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.340000+0000',
+             'eventMessage': '[R14] DNSServiceGetAddrInfo(1D000, 0, 0, stop.invalid.) START PID[4103](python3)'},
+        )
+        self.assertEqual(macos.parse_mdns_ndjson(stop_host), [macos.DnsEvent(4103, 'stop.invalid', False)])
         masked = _ndjson({'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.300000+0000',
                           'eventMessage': "DNSServiceGetAddrInfo(1D000, 0, 0, <mask.hash: 'abc'>) START PID[4103](python3)"})
         self.assertEqual(macos.parse_mdns_ndjson(masked), [macos.DnsEvent(4103, None, True)])
@@ -477,9 +495,9 @@ class LifecycleAndBounds(_IsolatedBase):
         kills = []
         def fake_priv(args, **kw):
             kills.append(tuple(args))
-            if args[:2] == ['kill', '-KILL']:
+            if args[:2] in (['kill', '-TERM'], ['kill', '-KILL']):
                 try:
-                    os.kill(int(args[2]), 9)
+                    os.kill(int(args[2]), 15 if args[1] == '-TERM' else 9)
                 except ProcessLookupError:
                     pass
             return subprocess.CompletedProcess(args, 0, '', '')
@@ -506,49 +524,55 @@ class LifecycleAndBounds(_IsolatedBase):
                         macos._run_bounded([sys.executable, '-c', code], **kw)
                     self.assertEqual(ctx.exception.reason, 'trace-failed')
                     if label != 'nonzero':
-                        self.assertTrue(any(k[:2] == ('kill', '-KILL') for k in kills))
+                        self.assertTrue(kills and kills[0][:2] == ('kill', '-TERM'), kills)
 
     def test_run_preflight_uses_privileged_kill_on_timeout_overflow_and_verifies_live_pid(self):
         with tempfile.TemporaryDirectory() as tmp:
-            iso = self._make_iso(Path(tmp))
+            work = Path(tmp)
+            iso = self._make_iso(work)
             kills = []
 
             def fake_priv(args, **kw):
                 kills.append(tuple(args))
-                if args[:2] == ['kill', '-KILL']:
+                if args[:2] in (['kill', '-TERM'], ['kill', '-KILL']):
                     try:
-                        os.kill(int(args[2]), 9)
+                        os.kill(int(args[2]), 15 if args[1] == '-TERM' else 9)
                     except ProcessLookupError:
                         pass
                 return subprocess.CompletedProcess(args, 0, '', '')
 
-            with patch('macos._privileged', side_effect=fake_priv), \
-                 patch('macos.subprocess.Popen', side_effect=REAL_POPEN), \
-                 patch.object(macos, 'PROBE_TIMEOUT', 0.25):
-                # Timeout uses privileged kill (never unprivileged proc.kill) and raises probe-failed.
-                with self.assertRaises(macos.Unsupported) as ctx:
-                    iso._run_preflight([sys.executable, '-c', 'import time; time.sleep(5)'])
-                self.assertEqual(ctx.exception.reason, 'probe-failed')
-                self.assertTrue(any(k[:2] == ('kill', '-KILL') for k in kills))
-
-                # Stderr overflow triggers privileged kill and raises probe-failed.
-                kills.clear()
-                with patch.object(macos, 'MAX_STREAM_BYTES', 32):
-                    with self.assertRaises(macos.TraceError) as ctx:
-                        iso._run_preflight([sys.executable, '-c', 'import sys, time; sys.stderr.write("e" * 200); sys.stderr.flush(); time.sleep(5)'])
+            # Make trial/ untraversable to the runner UID so Popen(cwd=work/trial) would fail with EACCES.
+            os.chmod(work / 'trial', 0o000)
+            try:
+                with patch('macos._privileged', side_effect=fake_priv), \
+                     patch('macos.subprocess.Popen', side_effect=REAL_POPEN), \
+                     patch.object(macos, 'PROBE_TIMEOUT', 0.25):
+                    # Timeout sends privileged SIGTERM first (never unprivileged proc.kill) and raises probe-failed.
+                    with self.assertRaises(macos.Unsupported) as ctx:
+                        iso._run_preflight([sys.executable, '-c', 'import time; time.sleep(5)'])
                     self.assertEqual(ctx.exception.reason, 'probe-failed')
-                    self.assertTrue(any(k[:2] == ('kill', '-KILL') for k in kills))
+                    self.assertTrue(kills and kills[0][:2] == ('kill', '-TERM'), kills)
 
-                # Missing trial PID in live ps sample is rejected before closing stdin.
-                with patch.object(iso, '_sample_processes', return_value=[]):
-                    with self.assertRaises(macos.TraceError) as ctx:
-                        iso._run_preflight([sys.executable, '-c', 'import os, sys; print(f"READY 50125 {os.getpid()}", flush=True); sys.stdin.read()'])
-                    self.assertEqual(ctx.exception.reason, 'trace-failed')
+                    # Stderr overflow sends privileged SIGTERM first and raises probe-failed.
+                    kills.clear()
+                    with patch.object(macos, 'MAX_STREAM_BYTES', 32):
+                        with self.assertRaises(macos.TraceError) as ctx:
+                            iso._run_preflight([sys.executable, '-c', 'import sys, time; sys.stderr.write("e" * 200); sys.stderr.flush(); time.sleep(5)'])
+                        self.assertEqual(ctx.exception.reason, 'probe-failed')
+                        self.assertTrue(kills and kills[0][:2] == ('kill', '-TERM'), kills)
 
-                # Unknown BLOCK_REASON falls back to probe-failed without leaking private text.
-                with self.assertRaises(macos.Unsupported) as ctx:
-                    iso._run_preflight([sys.executable, '-c', 'import sys; sys.stderr.write("BLOCK_REASON:secret_leak\\n"); sys.exit(1)'])
-                self.assertEqual(ctx.exception.reason, 'probe-failed')
+                    # Missing trial PID in live ps sample is rejected before closing stdin.
+                    with patch.object(iso, '_sample_processes', return_value=[]):
+                        with self.assertRaises(macos.TraceError) as ctx:
+                            iso._run_preflight([sys.executable, '-c', 'import os, sys; print(f"READY 50125 {os.getpid()}", flush=True); sys.stdin.read()'])
+                        self.assertEqual(ctx.exception.reason, 'trace-failed')
+
+                    # Unknown BLOCK_REASON falls back to probe-failed without leaking private text.
+                    with self.assertRaises(macos.Unsupported) as ctx:
+                        iso._run_preflight([sys.executable, '-c', 'import sys; sys.stderr.write("BLOCK_REASON:secret_leak\\n"); sys.exit(1)'])
+                    self.assertEqual(ctx.exception.reason, 'probe-failed')
+            finally:
+                os.chmod(work / 'trial', 0o700)
 
     def test_judge_capture_rejects_early_exit_drops_mismatches_and_ndjson_loss(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -689,15 +713,25 @@ class LifecycleAndBounds(_IsolatedBase):
             self.assertFalse(sticky_file.exists())
 
             # CompoundFailure surfaces both primary and cleanup errors through check.cli.
+            cache = work / 'cache'
+            cache.mkdir()
+            (cache / 'ready').write_text('probe\n', encoding='ascii')
             iso = self._make_iso(work)
             iso._teardowns.append(lambda: (_ for _ in ()).throw(macos.TraceError('sticky cleanup failed', reason='cleanup-failed')))
-            with patch.object(macos.Isolation, '__enter__', lambda self: self), \
-                 patch.object(iso, '_teardown_workers'):
-                with self.assertRaises(macos.CompoundFailure) as ctx:
-                    with iso:
-                        raise macos.Unsupported('mic denied', reason='microphone-blocked')
-            reasons = check._error_reasons(ctx.exception)
-            self.assertEqual(reasons, ['microphone-blocked', 'cleanup-failed'])
+            cli_out = StringIO()
+            with patch.object(check.sys, 'platform', 'darwin'), \
+                 patch.object(check.platform, 'machine', return_value='arm64'), \
+                 patch('check.subprocess.check_output', return_value='a' * 40), \
+                 patch('macos.socket.create_connection', side_effect=REAL_CREATE_CONN), \
+                 patch('macos.Isolation', return_value=iso), \
+                 patch.object(type(iso), '__enter__', lambda self: self), \
+                 patch.object(iso, '_teardown_workers'), \
+                 patch.object(iso, 'run', side_effect=macos.Unsupported('mic denied', reason='microphone-blocked')), \
+                 redirect_stdout(cli_out):
+                rc = check.cli([str(cache), 'guards'])
+            self.assertEqual(rc, 1)
+            self.assertIn('CHECK blocked microphone-blocked', cli_out.getvalue())
+            self.assertIn('CHECK blocked cleanup-failed', cli_out.getvalue())
 
     def test_real_preflight_script_passes_and_rejects_adverse_conditions_through_cli_and_publish(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -718,6 +752,7 @@ class LifecycleAndBounds(_IsolatedBase):
                 iso._pf_pre = (False, [], [], False, False)
                 child_pids = []
                 clipboard = {'text': ''}
+                clip_file = root / f'clip-{len(list(root.iterdir()))}.txt'
                 defaults_store = {}
                 pf = {'enabled': False, 'rules': '', 'nat': '', 'pflog': False}
                 launch_cmds = []
@@ -727,6 +762,7 @@ class LifecycleAndBounds(_IsolatedBase):
                     if cmd[:4] == ['sudo', '-n', '--', 'tcpdump']:
                         (work / 'control/pflog.pcap').write_bytes(b'x' * 24)
                         return Mock(pid=999, poll=Mock(return_value=None), returncode=0, wait=Mock(return_value=0))
+                    self.assertEqual(kw.get('cwd'), work)
                     self.assertIn(macos.PREFLIGHT_SCRIPT, cmd)
                     self.assertFalse(any('check.mjs' in str(a) for a in cmd))
                     env_idx = cmd.index('-i') + 1
@@ -735,7 +771,11 @@ class LifecycleAndBounds(_IsolatedBase):
                     for kv in cmd[env_idx:sb_idx]:
                         k, v = kv.split('=', 1)
                         child_env[k] = v
-                    eff = {**scenario, 'exposedClipboard': clipboard['text']} if scenario.get('exposeClipboard') else scenario
+                    eff = dict(scenario)
+                    if scenario.get('exposeClipboard'):
+                        eff['exposedClipboard'] = clipboard['text']
+                    if scenario.get('overwriteHostClipboard'):
+                        eff['overwriteClipboardPath'] = str(clip_file)
                     child_env['TEST_SCENARIO'] = json.dumps(eff)
                     child_env['TEST_PREFLIGHT_SRC'] = macos.PREFLIGHT_SCRIPT
                     p = REAL_POPEN([sys.executable, '-I', '-B', str(wrapper_path)], cwd=kw.get('cwd'), env=child_env,
@@ -773,9 +813,9 @@ class LifecycleAndBounds(_IsolatedBase):
                         (work / 'control/tcpdump.err').write_text(
                             f'{cnt} packets captured\n{cnt} packets received by filter\n0 packets dropped by kernel\n', encoding='utf8'
                         )
-                    elif args[:2] == ['kill', '-KILL']:
+                    elif args[:2] in (['kill', '-TERM'], ['kill', '-KILL']):
                         try:
-                            os.kill(int(args[2]), 9)
+                            os.kill(int(args[2]), 15 if args[1] == '-TERM' else 9)
                         except ProcessLookupError:
                             pass
                     return subprocess.CompletedProcess(args, 0, '', '')
@@ -803,9 +843,14 @@ class LifecycleAndBounds(_IsolatedBase):
                         return subprocess.CompletedProcess(args, 0, 'user/501 = { active }\n', '')
                     if args == ['/usr/bin/pbcopy']:
                         clipboard['text'] = kw.get('input', '')
+                        if clip_file.exists():
+                            clip_file.unlink()
                         return subprocess.CompletedProcess(args, 0, '', '')
                     if args == ['/usr/bin/pbpaste']:
-                        return subprocess.CompletedProcess(args, 0, clipboard['text'], '')
+                        if scenario.get('failPostPbpaste') and child_pids:
+                            return subprocess.CompletedProcess(args, 1, '', 'pbpaste failed')
+                        text = clip_file.read_text(encoding='utf8') if clip_file.exists() else clipboard['text']
+                        return subprocess.CompletedProcess(args, 0, text, '')
                     raise AssertionError(f'Unexpected controller subprocess.run: {args}')
 
                 def fake_decode(args, **kw):
@@ -821,8 +866,14 @@ class LifecycleAndBounds(_IsolatedBase):
                         if bad_lo0_sub:
                             lines.append(f'1797444000.190000 rule 4/0(match) [uid 501, pid 1001]: block in on lo0: 192.168.64.5.51241 > 192.168.64.5.{iso._trial_probe_port}: Flags [S], seq 1, win 65535, length 0')
                         return '\n'.join(lines) + '\n', ''
-                    return _ndjson({'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.290000+0000',
-                                    'eventMessage': f'[R12] DNSServiceGetAddrInfo(1D000, 0, 0, preflight.invalid.) START PID[{pid}](python3)'}), ''
+                    return _ndjson(
+                        {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.290000+0000',
+                         'eventMessage': f'[R12] DNSServiceGetAddrInfo(1D000, 0, 0, preflight.invalid.) START PID[{pid}](python3)'},
+                        {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.310000+0000',
+                         'eventMessage': f'[R12] DNSServiceGetAddrInfo(1D000, 0, 0, preflight.invalid.) STOP PID[{pid}](python3)'},
+                        {'eventType': 'logEvent', 'timestamp': '2026-12-16 18:00:00.315000+0000',
+                         'eventMessage': f'[R12] DNSServiceGetAddrInfo STOP PID[{pid}](python3)'},
+                    ), ''
 
                 def fake_conn(addr, timeout=2):
                     if iso._trial_probe_port is not None and addr == ('127.0.0.1', iso._trial_probe_port):
@@ -876,6 +927,8 @@ class LifecycleAndBounds(_IsolatedBase):
                 ({'failSelfLaunchctl': True}, False, 'shared-resource-exposed'),
                 ({'micStatus': '0'}, False, 'microphone-blocked'),
                 ({'exposeClipboard': True}, False, 'clipboard-blocked'),
+                ({'overwriteHostClipboard': True}, False, 'clipboard-blocked'),
+                ({'failPostPbpaste': True}, False, 'clipboard-blocked'),
                 ({}, True, 'trace-failed'),
             ]
             for scen, bad_lo0, expected_reason in adverse:
