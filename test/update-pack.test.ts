@@ -73,6 +73,9 @@ test("updating a folder import keeps the chosen skill and refuses its removal", 
 test("an older Git checkout updates from its branch without changing profile membership", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-branch-"));
   const repo = plainRepository(root);
+  // The update fetches the pack's recorded commit, which the commit below leaves without a branch. GitHub serves such
+  // reachable commits; on Windows this transport speaks Git's protocol version 0, which refuses them unless allowed.
+  runGit(repo, ["config", "uploadpack.allowReachableSHA1InWant", "true"]);
   const transport = localGitTransport(repo);
   const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
   for (const [key, value] of Object.entries(env)) {
