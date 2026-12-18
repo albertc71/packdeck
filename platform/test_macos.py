@@ -242,13 +242,17 @@ class _IsolatedBase(unittest.TestCase):
 
 class PfAndParsing(_IsolatedBase):
     def test_pf_rules_strip_skip_lo0_and_preserve_section_order(self):
+        self.assertGreaterEqual(macos.PROBE_TIMEOUT, 120)
         pure = macos.pf_rules('', 550, 65, 50123, 50124).splitlines()
         self.assertIn('block return in log (user) quick on !lo0 from any to any user 550', pure)
         self.assertIn('block return out log (user) quick on lo0 proto { tcp, udp } from any to { 127.0.0.1, ::1 } port { 50123, 50124 } user 550', pure)
-        self.assertIn('pass out quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tag PACKDECK_TRIAL no state', pure)
-        self.assertIn('pass in quick on lo0 proto { tcp, udp } from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tagged PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass out quick on lo0 proto tcp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } flags any user 550 tag PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass out quick on lo0 proto udp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tag PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass in quick on lo0 proto tcp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } flags any user 550 tagged PACKDECK_TRIAL no state', pure)
+        self.assertIn('pass in quick on lo0 proto udp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } user 550 tagged PACKDECK_TRIAL no state', pure)
         self.assertIn('pass in quick on lo0 proto tcp from { 127.0.0.1, ::1 } to { 127.0.0.1, ::1 } flags A/A user 550 no state', pure)
         self.assertIn('pass quick on lo0 all no state', pure)
+        self.assertFalse(any('pass ' in line and 'proto { tcp, udp }' in line for line in pure))
         self.assertFalse(any('com.apple' in line for line in pure))
 
         lines = macos.pf_rules(BASE_PF_CONF, 550, 65, 50123, 50124).splitlines()
@@ -297,8 +301,10 @@ class PfAndParsing(_IsolatedBase):
         self.assertEqual((records[4].uid, records[4].proto, records[4].dns_query), (65, 'UDP', 'preflight.invalid'))
         apple_fmt = macos.parse_pflog(
             '1797444000.100000 rule 0..16777216/0(match): block out on lo0: [uid 550, pid 4103] IP 127.0.0.1.51234 > 127.0.0.1.50123: Flags [S], seq 1, win 65535, length 0\n'
+            '1797444000.320000 rule 10/0(match): block out on en0: [uid 65, pid 210] IP 192.168.64.5.51238 > 8.8.8.8.53: 54321+ Type65? preflight.invalid. (35)\n'
         )
         self.assertEqual((apple_fmt[0].uid, apple_fmt[0].pid, apple_fmt[0].dst_ip, apple_fmt[0].dst_port), (550, 4103, '127.0.0.1', 50123))
+        self.assertEqual((apple_fmt[1].uid, apple_fmt[1].proto, apple_fmt[1].dns_query), (65, 'UDP', 'preflight.invalid'))
         with self.assertRaises(ValueError):
             macos.parse_pflog('rule 0/0(match) [uid 550]: block out on lo0: 127.0.0.1.1 > 127.0.0.1.50123: Flags [S]\n')
         with self.assertRaises(ValueError):
@@ -798,7 +804,7 @@ class LifecycleAndBounds(_IsolatedBase):
                         ps1_idx = events.index(('ps', 1))
                         print_idx = events.index(('launchctl', 'print', 'user/550'))
                         ps2_idx = events.index(('ps', 2))
-                        stop_idx = events.index(('kill', '-INT', '777'))
+                        stop_idx = events.index(('kill', '-TERM', '777'))
                         pf_idx = events.index(('pfctl', '-F', 'rules'))
                         self.assertTrue(boot_idx < ps1_idx < print_idx < ps2_idx < stop_idx < pf_idx)
                     else:
@@ -806,7 +812,7 @@ class LifecycleAndBounds(_IsolatedBase):
                             iso._cleanup() if mode_cleanup else iso.contained()
                         if not drained_ok:
                             self.assertFalse(any(e[0] == 'pfctl' for e in events))
-                            self.assertFalse(any(e[:2] == ('kill', '-INT') for e in events))
+                            self.assertFalse(any(e == ('kill', '-TERM', '777') for e in events))
                             if not ps_ok or kill_resists:
                                 self.assertIn('worker-remained', check._error_reasons(ctx.exception))
                             elif print_st not in ok_prints:
@@ -936,7 +942,7 @@ class LifecycleAndBounds(_IsolatedBase):
                         if pf['bootout_polls'] == 1:
                             return subprocess.CompletedProcess(args, 0, 'user/550 = { shutting down }\n', '')
                         return subprocess.CompletedProcess(args, 113, '', 'Bad request.\n')
-                    elif args[:2] == ['kill', '-INT'] and args[2] == '999':
+                    elif args[:2] == ['kill', '-TERM'] and args[2] == '999':
                         base_cnt = 7 if iso._trial_host_ip_port else 5
                         cnt = base_cnt + (1 if bad_lo0_sub else 0)
                         (work / 'control/tcpdump.err').write_text(

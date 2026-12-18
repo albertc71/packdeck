@@ -6,7 +6,7 @@ from pathlib import Path
 from output import BLOCK_REASONS
 
 EXT_HOST, EXT_PORT, EXT_DNS = '198.51.100.1', 80, 'preflight.invalid'
-DNS_PORTS, UID_RANGE, PROBE_TIMEOUT = {53, 853, 5353}, range(550, 600), 60
+DNS_PORTS, UID_RANGE, PROBE_TIMEOUT = {53, 853, 5353}, range(550, 600), 150
 MAX_TRACE_OUTPUT = MAX_PCAP_BYTES = 16 * 1024 * 1024
 MAX_STREAM_BYTES = 64 * 1024
 LOCK_PATH, USERS_SHARED, VAR_TMP, PF_CONF_PATH = (
@@ -24,7 +24,7 @@ PFLOG_RE = re.compile(
     r'(?:\[uid\s+(?P<uid2>\d+)(?:,\s*pid\s+(?P<pid2>\d+))?\]\s*)?'
     r'(?:IP6?\s+)?(?P<src>\S+)\s+>\s+(?P<dst>\S+):\s*(?P<rest>.*)$'
 )
-DNS_QUERY_RE = re.compile(r'\b(?:A|AAAA|HTTPS|SRV|TXT|CNAME|PTR|MX|ANY)\?\s+([A-Za-z0-9._-]+)')
+DNS_QUERY_RE = re.compile(r'\b(?:A|AAAA|HTTPS|SVCB|SRV|TXT|CNAME|PTR|MX|ANY|Type\d+)\?\s+([A-Za-z0-9._-]+)')
 LOOKUP_RE = re.compile(r'\b(?:DNSServiceGetAddrInfo|DNSServiceQueryRecord|getaddrinfo|QueryRecord|mDNS_StartQuery)\b', re.I)
 LOOKUP_STOP_RE = re.compile(r'\b(?:DNSService(?:GetAddrInfo|QueryRecord)(?:\([^)]*\))?|getaddrinfo|QueryRecord)\s+stop\b', re.I)
 CLIENT_PID_RE = re.compile(r'(?:client:\s*[^\s\[]+\[(\d+)\]|PID\[(\d+)\]|pid[=:\s]+(\d+))', re.I)
@@ -171,7 +171,7 @@ try:
     deny_pf = (errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED, errno.EACCES, errno.EPERM,
                errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT)
     for host, port in [('127.0.0.1', p) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'])]:
-        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', deny_pf, allow_timeout=True)
+        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=2).close(), 'network-exposed', deny_pf, allow_timeout=True)
     try:
         socket.getaddrinfo(cfg['extDns'], 80)
         record('network-exposed', 'external DNS resolved')
@@ -318,8 +318,10 @@ def pf_rules(base_text, uid, mdns_uid, port1, port2):
     trial = [
         '# Packdeck macOS trial isolation',
         f'block return out log (user) quick on lo0 proto {{ tcp, udp }} from any to {{ 127.0.0.1, ::1 }} port {{ {port1}, {port2} }} user {uid}',
-        f'pass out quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tag PACKDECK_TRIAL no state',
-        f'pass in quick on lo0 proto {{ tcp, udp }} from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tagged PACKDECK_TRIAL no state',
+        f'pass out quick on lo0 proto tcp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} flags any user {uid} tag PACKDECK_TRIAL no state',
+        f'pass out quick on lo0 proto udp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tag PACKDECK_TRIAL no state',
+        f'pass in quick on lo0 proto tcp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} flags any user {uid} tagged PACKDECK_TRIAL no state',
+        f'pass in quick on lo0 proto udp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} user {uid} tagged PACKDECK_TRIAL no state',
         f'pass in quick on lo0 proto tcp from {{ 127.0.0.1, ::1 }} to {{ 127.0.0.1, ::1 }} flags A/A user {uid} no state',
         'block return in log (user) quick on lo0 proto { tcp, udp } from any to any tagged PACKDECK_TRIAL',
         f'block return in log (user) quick on lo0 from any to any user {uid}',
@@ -681,7 +683,7 @@ class Isolation:
         if self._tcpdump is None:
             return 0, ''
         proc, self._tcpdump = self._tcpdump, None
-        _stop_proc(proc, '-INT')
+        _stop_proc(proc, '-TERM')
         if self._tcpdump_err is not None:
             self._tcpdump_err.close()
             self._tcpdump_err = None
@@ -947,7 +949,7 @@ class Isolation:
             raise TraceError('Decoded pflog record count mismatch', reason='trace-failed')
         mdns_out, mdns_err = _run_bounded(
             ['log', 'show', '--style', 'ndjson', '--info', '--start', start_ts, '--end', end_ts, '--predicate', 'process == "mDNSResponder"'],
-            max_out=MAX_TRACE_OUTPUT,
+            max_out=MAX_TRACE_OUTPUT, timeout=90,
         )
         try:
             judge(
