@@ -54,23 +54,23 @@ The app and the command share one library, so a profile you make in one shows in
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills hub.** Every skill on this computer in one place, grouped by All Skills, By agent / pack, as a card grid or a compact list. Profile pills and filters sit above it.
+- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action.
 
   <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or single skills, and Packdeck names the skill when two profiles that are on hold it.
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, and agents, and Packdeck names the item when two profiles that are on hold it.
 
   <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
-- **Batch switching.** Tick several skills and Enable or Disable them together from the batch toolbar. A skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
+- **Batch switching.** Tick several skills, hooks, or agents and Enable, Disable, tag, or add them to a profile together from the batch toolbar. Batch Enable never auto-approves library hooks or toggles policy-enforced hooks, and a skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
 
-- **Inspector drawer.** Open a skill to read its files, rendered, beside the hub.
+- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt).
 
   <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 
-- **Command palette.** Ctrl+K searches skills, packs, profiles and actions, and runs an action or switches a profile from the results.
+- **Command palette.** Ctrl+K searches skills, hooks, agents, packs, profiles, and actions (including Deduplicate), and jumps to an inspector or runs an action from the results.
 
 - **Add a pack from a link or folder.** Add link or folder opens AI Studio's review. Check choices runs the checks on the chosen skills, and Save to library then adds them.
 
@@ -78,7 +78,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 - **Plugins.** Lists what Packdeck is made of, its locked core and local views. Switch a view off, press Apply, and History lists the change with Undo.
 
-- **Settings.** Zoom, switches such as Batch switch library skills, extra skill folders and each agent's connection, and Restore settings, which puts Packdeck's settings changes back.
+- **Settings.** Zoom, switches such as Batch switch library skills and Grok Build deduplication mode, extra skill folders, live-detected Infinitary harnesses with Native/Quarantine and `.agents` sharing indicators, AI connections, and Restore settings, which puts Packdeck's settings changes back.
 
 ## Keys
 
@@ -347,7 +347,7 @@ packdeck account disconnect codex|grok
 
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
 
-`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (`packdeck parts allow`).
+`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (in the desktop Hook Inspector or via `packdeck parts allow`).
 
 `packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run --preview-hash <sha256>` (matching the exact hash from preview) executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
 
@@ -565,7 +565,7 @@ A profile that holds a pack whole also carries the pack's plugin parts. Packdeck
 
 - Commands go to Claude Code as commands; Codex gets each command as a skill.
 - Subagents go to Claude Code and Grok Build.
-- Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes, typed in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
+- Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes. Approve library hooks by reviewing their full SHA-256 hash in the desktop Hook Inspector or running `packdeck parts allow <part-id>` in a terminal; tool servers require typing a yes in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
 - Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.

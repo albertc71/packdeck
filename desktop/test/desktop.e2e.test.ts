@@ -3082,3 +3082,185 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   assert.equal(await kept.locator("pre").textContent(), thinking);
   await shot(page, "live-build-history");
 });
+
+// Offline harness SVG icons (Copilot, Kimi, OpenCode), live-detected Infinitary harnesses
+// in Sidebar and Settings with Native/Quarantine and .agents sharing indicators, Grok dedupe mode setting,
+// Skills | Hooks | Agents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
+// interactive Test Run tab), Agent Inspector Overview, and Ctrl+K integration.
+test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound hook approval, Test Run, and Agent overview", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const grokSystem = path.join(root, "grok-system");
+  fs.mkdirSync(grokSystem, { recursive: true });
+  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
+  env.TEST_SECRET_API_KEY = "secret-e2e-must-scrub";
+  env.PACKDECK_JOB_RESULT = "internal-job-var-always-blocked";
+  env.PATH = `${env.PATH}${path.delimiter}${path.dirname(process.execPath)}`;
+  // Keep Cursor absent so Settings contrasts Detected vs Not detected.
+  env.PACKDECK_CURSOR_HOME = path.join(root, "cursor-absent");
+  env.PACKDECK_CURSOR_SKILLS = path.join(root, "cursor-absent", "skills");
+  env.PACKDECK_CURSOR_SYSTEM_SKILLS = path.join(root, "cursor-absent", "skills-cursor");
+
+  // Populate shared .agents skill + Grok shadow + Copilot/Kimi/OpenCode skills
+  const writeSkill = (dir: string, name: string, desc: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${desc}\n---\n\n# ${name}\n`);
+  };
+  writeSkill(path.join(env.PACKDECK_AGENTS_SKILLS!, "shared-review"), "shared-review", "Shared cross-harness review checklist.");
+  writeSkill(path.join(env.PACKDECK_GROK_SKILLS!, "shared-review"), "shared-review", "Shared cross-harness review checklist.");
+  writeSkill(path.join(env.PACKDECK_COPILOT_SKILLS!, "copilot-helper"), "copilot-helper", "Copilot CLI helper.");
+  writeSkill(path.join(env.PACKDECK_KIMI_SKILLS!, "kimi-docs"), "kimi-docs", "Kimi documentation skill.");
+  writeSkill(path.join(env.PACKDECK_OPENCODE_SKILLS!, "opencode-refactor"), "opencode-refactor", "OpenCode refactoring skill.");
+
+  // Populate installed hooks (Claude cross-platform Node command hook script, Antigravity native hook, Grok policy hook)
+  const hookScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "guard.mjs");
+  fs.mkdirSync(path.dirname(hookScript), { recursive: true });
+  fs.writeFileSync(
+    hookScript,
+    `import fs from "node:fs";
+const payload = fs.readFileSync(0, "utf8");
+process.stderr.write("guard stderr\\n");
+fs.writeFileSync("hook-audit.txt", "audit entry\\n", "utf8");
+if (payload.includes("rm -rf")) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Blocked destructive command" } }) + "\\n");
+} else {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Allowed" } }) + "\\n");
+}
+`,
+    "utf8",
+  );
+  const claudeSettingsPath = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
+  claudeSettings.hooks = {
+    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] }],
+  };
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
+  fs.writeFileSync(
+    path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ name: "agy-lint", enabled: true, matcher: "run_command", hooks: [{ type: "command", command: "echo ok" }] }] } }),
+  );
+  fs.writeFileSync(
+    path.join(grokSystem, "requirements.toml"),
+    `[[hooks.pre_tool_use]]\nname = "corp-policy"\nmatcher = "Bash"\ncommand = "echo policy"\n`,
+  );
+
+  // Populate installed agents (Claude + Grok)
+  fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_HOME!, "agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(env.PACKDECK_CLAUDE_HOME!, "agents", "code-reviewer.md"),
+    "---\nname: code-reviewer\ndescription: Reviews pull requests.\nmodel: claude-sonnet-4-5\ntools:\n  - Read\n  - Grep\n---\n\nInspect every changed line for regressions.\n",
+  );
+  fs.mkdirSync(path.join(env.PACKDECK_GROK_HOME!, "agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(env.PACKDECK_GROK_HOME!, "agents", "security-auditor.md"),
+    "---\nname: security-auditor\ndescription: Audits scripts.\nmodel: grok-code\ntools:\n  - Read\n---\n\nCheck hash-bound approvals.\n",
+  );
+
+  // Populate library pack with plugin manifest, hook needing approval, and agent
+  const guardPack = path.join(root, "guard-pack");
+  fs.mkdirSync(path.join(guardPack, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(guardPack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard-pack", version: "1.0.0" }));
+  writeSkill(path.join(guardPack, "skills", "guard-guide"), "guard-guide", "Safety guide.");
+  fs.mkdirSync(path.join(guardPack, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(guardPack, "scripts", "check.mjs"), 'process.stdout.write(JSON.stringify({ decision: "approve" }) + "\\n");\n', "utf8");
+  fs.mkdirSync(path.join(guardPack, "hooks"), { recursive: true });
+  fs.writeFileSync(
+    path.join(guardPack, "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] }] } }),
+  );
+  fs.mkdirSync(path.join(guardPack, "agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(guardPack, "agents", "pack-auditor.md"),
+    "---\nname: pack-auditor\ndescription: Checks plugin manifests.\nmodel: claude-haiku-4-5\ntools:\n  - Read\n---\n\nCheck plugin manifests.\n",
+  );
+
+  const { page } = await launch(root, env);
+  await addPack(page, guardPack);
+  await click(page, "Refresh");
+
+  // 1. Offline SVG icons + live-detected Infinitary harnesses in Sidebar & Settings
+  for (const id of ["copilot", "kimi", "opencode"]) {
+    const sideRow = page.locator(`[data-sidebar-agent="${id}"]`);
+    await sideRow.waitFor();
+    assert.equal(await sideRow.locator("svg").count(), 1, `Sidebar renders inline SVG for ${id}`);
+    assert.match(await sideRow.innerText(), /Quarantine/);
+    assert.match(await sideRow.innerText(), /\.agents/);
+  }
+  await tab(page, "Settings");
+  const agentsPanel = page.locator('[data-testid="settings-agents-panel"]');
+  await agentsPanel.scrollIntoViewIfNeeded();
+  for (const id of ["copilot", "kimi", "opencode"]) {
+    const row = agentsPanel.locator(`[data-settings-agent="${id}"]`);
+    assert.equal(await row.locator("svg").count(), 1, `Settings renders inline SVG for ${id}`);
+    assert.match(await row.innerText(), /Detected/);
+    assert.match(await row.innerText(), /\.agents shared/);
+  }
+  assert.match(await agentsPanel.locator('[data-settings-agent="cursor"]').innerText(), /Not detected/);
+  const grokDedupeSelect = page.getByLabel("Grok deduplication mode");
+  await grokDedupeSelect.selectOption("disable-compat");
+  await idle(page);
+  await grokDedupeSelect.selectOption("smart-omission");
+  await idle(page);
+
+  // 2. Unified Skills | Hooks | Agents hub + Deduplicate banner
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await idle(page);
+  const banner = page.locator('[data-testid="dedupe-banner"]');
+  await banner.waitFor();
+  assert.match(await banner.innerText(), /shadowed item/);
+  await page.locator('[data-focus-key="dedupe-details-toggle"]').click();
+  assert.match(await page.locator('[data-testid="dedupe-details"]').innerText(), /shared-review/);
+  await page.locator('[data-focus-key="dedupe-fix"]').click();
+  await idle(page);
+
+  // 3. Hooks tab: library hook Approve/Deny + installed hook interactive Test Run
+  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+  await page.locator(".hook-card").first().waitFor();
+  await page.locator('[data-focus-key^="hook-review:"]').first().click();
+  const hashText = (await page.locator('[data-testid="hook-approval-hash"]').innerText()).trim();
+  assert.match(hashText, /^[0-9a-f]{64}$/);
+  await page.locator('[data-focus-key="hook-approve"]').click();
+  await idle(page);
+  const approvalsPath = path.join(root, "packdeck", "approvals.json");
+  assert.match(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
+  await page.locator('[data-focus-key="hook-deny"]').click();
+  await idle(page);
+  assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
+  await page.locator('[data-testid="hook-preview-hash"]').waitFor();
+  const envText = await page.locator('[data-testid="hook-env-list"]').innerText();
+  assert.match(envText, /TEST_SECRET_API_KEY/);
+  assert.match(envText, /PACKDECK_JOB_RESULT/);
+  assert.match(envText, /always blocked/);
+  assert.equal(await page.locator('[aria-label="Opt in env PACKDECK_JOB_RESULT"]').count(), 0);
+  await page.locator('[data-testid="hook-stdin-json"]').fill(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "rm -rf /tmp/x" } }, null, 2));
+  await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled);
+  await page.locator('[data-focus-key="hook-test-run"]').click();
+  await page.locator('[data-testid="hook-test-result"]').waitFor();
+  assert.match(await page.locator('[data-testid="hook-verdict-badge"]').innerText(), /Deny/);
+  assert.match(await page.locator('[data-testid="hook-stdout"]').innerText(), /Blocked destructive command/);
+  assert.match(await page.locator('[data-testid="hook-stderr"]').innerText(), /guard stderr/);
+  assert.match(await page.locator('[data-testid="hook-scratch-diff"]').innerText(), /hook-audit\.txt/);
+  assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText), "Test Run never writes approvals.json");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  // 4. Agents tab & Agent Overview Inspector + Ctrl+K Command Palette
+  await page.locator('[data-focus-key="hub-tab:agents"]').click();
+  await page.locator(".agent-card").first().waitFor();
+  await page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "code-reviewer" }).click();
+  await page.locator('[data-testid="agent-raw-prompt"]').waitFor();
+  assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /claude-sonnet-4-5/);
+  assert.match(await page.locator('[data-testid="agent-tools"]').innerText(), /Read/);
+  assert.match(await page.locator('[data-testid="agent-frontmatter"]').innerText(), /Reviews pull requests/);
+  assert.match(await page.locator('[data-testid="agent-raw-prompt"]').innerText(), /Inspect every changed line/);
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Command palette search").fill("security-auditor");
+  await page.locator('.command-palette [role="option"]', { hasText: "security-auditor" }).first().click();
+  await page.locator('[data-testid="agent-overview"]').waitFor();
+  assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /grok-code/);
+  await page.locator('[data-focus-key="close-inspector"]').click();
+});

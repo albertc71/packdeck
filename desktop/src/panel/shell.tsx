@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/sidebar"
 
 import { count, OPEN_DRAFT, shortStep } from "./model"
+import { harnessCapabilities } from "./hub-shared"
 import { draftSending } from "./live-reply"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
 import { Cap } from "./parts"
@@ -87,15 +88,54 @@ export function PanelSidebar() {
           </nav>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter className="max-h-[42vh] gap-2 overflow-y-auto border-t border-sidebar-border py-3">
+      <SidebarFooter className="max-h-[42vh] gap-1.5 overflow-y-auto border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)))).map(({ id, display: name }) => {
+        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)) || state.reload.some((r) => r.agent === agent.display))).map((agent) => {
+          const { id, display: name } = agent
           const hint = state.reload.find((r) => r.agent === name)
+          const cap = harnessCapabilities(agent)
+          const modeShort = cap.mode === "quarantine" ? "Quarantine" : "Native"
           return (
-            <div key={id} title={hint ? name + " · " + hint.step : name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-              <HarnessIcon harness={id} className="size-4 shrink-0" />
-              <span className="min-w-0 truncate group-data-[collapsible=icon]:hidden">{name}</span>
-              {hint ? <Badge variant="brand" className="ml-auto max-w-full px-1.5 text-[11px] font-normal group-data-[collapsible=icon]:hidden"><span className="truncate">{shortStep(hint.step)}</span></Badge> : null}
+            <div
+              key={id}
+              data-sidebar-agent={id}
+              title={hint ? `${name} · ${hint.step}` : name}
+              className="flex flex-col gap-0.5 px-2 py-0.5 text-xs group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0"
+            >
+              <div className="flex w-full items-center gap-1.5 group-data-[collapsible=icon]:justify-center">
+                <i
+                  aria-label={cap.detected ? `${name} detected` : `${name} not detected`}
+                  title={cap.detected ? `${name} detected on this computer` : `${name} folder not found`}
+                  className={`size-1.5 shrink-0 rounded-full group-data-[collapsible=icon]:hidden ${cap.detected ? "bg-success" : "bg-muted-foreground/35"}`}
+                />
+                <HarnessIcon harness={id} className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">{name}</span>
+                <Badge
+                  variant={cap.mode === "quarantine" ? "warning" : "success"}
+                  title={cap.modeLabel}
+                  className="h-4 shrink-0 px-1 py-0 text-[9.5px] font-normal group-data-[collapsible=icon]:hidden"
+                >
+                  {modeShort}
+                </Badge>
+              </div>
+              {cap.sharesAgents || hint ? (
+                <div className="flex flex-wrap items-center gap-1 pl-3 group-data-[collapsible=icon]:hidden">
+                  {cap.sharesAgents ? (
+                    <Badge
+                      variant="outline"
+                      title={cap.agentsSwitchMode === "settings" ? "Reads ~/.agents/skills (switches via settings)" : "Reads ~/.agents/skills (switches via shared folder quarantine)"}
+                      className="h-4 px-1 py-0 font-mono text-[9.5px] font-normal text-muted-foreground"
+                    >
+                      .agents
+                    </Badge>
+                  ) : null}
+                  {hint ? (
+                    <Badge variant="brand" className="h-4 max-w-full px-1.5 py-0 text-[10px] font-normal">
+                      <span className="truncate">{shortStep(hint.step)}</span>
+                    </Badge>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           )
         })}
@@ -105,7 +145,7 @@ export function PanelSidebar() {
 }
 
 export function TopBar() {
-  const { state, packs, profiles, actions } = usePanel()
+  const { state, packs, profiles, hooks, subagents, actions } = usePanel()
   const { busy } = state
   const view = shownView(state)
   const profileView = view === "profiles"
@@ -117,9 +157,15 @@ export function TopBar() {
     settings: "Settings",
     plugins: "Plugins",
   }[view]
+  const skillsSummary = [
+    count(packs.length, "pack"),
+    count(packs.reduce((n, p) => n + p.skills.length, 0), "skill"),
+    ...(hooks.length ? [count(hooks.length, "hook")] : []),
+    ...(subagents.length ? [count(subagents.length, "agent")] : []),
+  ].join(" · ")
   const subtitle = {
-    profiles: "Turn on multiple profiles to combine their skills.",
-    skills: `${count(packs.length, "pack")} · ${count(packs.reduce((n, p) => n + p.skills.length, 0), "skill")}`,
+    profiles: "Turn on multiple profiles to combine their skills, hooks and agents.",
+    skills: skillsSummary,
     studio: "Build skills, review packs or mix profiles.",
     live: "Replies as the AI writes them",
     settings: "Manage agents, connections and preferences.",

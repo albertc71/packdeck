@@ -284,7 +284,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
       const packs = engine.list().packs;
-      return { packs, installed, crew: engine.crewPanel(installed, packs), agents: engine.harnesses(), pluginsOff, ...engine.status(), grokSkillsOff: engine.grokSkillsOff() };
+      return {
+        packs,
+        installed,
+        hooks: engine.hooks(),
+        subagents: engine.agents(),
+        dedupe: engine.dedupe(),
+        crew: engine.crewPanel(installed, packs),
+        agents: engine.harnesses(),
+        pluginsOff,
+        ...engine.status(),
+        grokSkillsOff: engine.grokSkillsOff(),
+      };
     },
     // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
     "packdeck.plugins.list": () => engine.plugins.list(),
