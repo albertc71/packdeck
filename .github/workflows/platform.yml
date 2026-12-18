@@ -6,8 +6,6 @@ on:
     - cron: '37 3 * * *'
 permissions:
   contents: read
-env:
-  MACOS_BOOTSTRAP: 30854e756497c96f28cb93f4908344a8d8fcc4cb
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
@@ -41,20 +39,14 @@ jobs:
               if result.returncode not in (0, 1):
                   raise SystemExit('Could not determine packaging changes')
               broad = result.returncode == 1
-          rows = [dict(node='24', mode='full', target='ubuntu-26.04')]
+          rows = [dict(node='24', mode='full')]
           if broad:
-              rows.append(dict(node='24', mode='unpacked', target='ubuntu-26.04'))
-              rows.extend(dict(node=node, mode='cli', target='ubuntu-26.04') for node in ('22.18.0', '26'))
-          blocked_lines = [
-              '**Blocked, not passed:** Windows Server 2025 x64 (windows-2025). No verified hosted Windows private desktop and loopback adapter.',
-              '**Blocked, not passed:** macOS Packdeck CLI and GUI modes (cli, smoke, full, broad, unpacked, installed) on macos-26 and xcode-27. Standalone isolation probes run first before enabling Packdeck workloads.',
-              'Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.',
-              'No Windows installer or Mac Packdeck CLI / GUI / copied DMG run was exercised.',
-          ]
+              rows.append(dict(node='24', mode='unpacked'))
+              rows.extend(dict(node=node, mode='cli') for node in ('22.18.0', '26'))
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              for line in blocked_lines:
-                  print(line)
-                  print(line, file=summary)
+              print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27). No verified private desktop and loopback adapter.', file=summary)
+              print('Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.', file=summary)
+              print('No Windows installer or copied Mac disk image was exercised.', file=summary)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('matrix=' + json.dumps({'include': rows}), file=output)
               print('changed=' + str(changed).lower(), file=output)
@@ -65,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    runs-on: ${{ matrix.target }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -100,7 +92,7 @@ jobs:
         shell: bash
         env:
           HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          TARGET: ${{ matrix.target }}
+          TARGET: ubuntu-26.04
           MODE: ${{ matrix.mode }}
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         working-directory: ${{ runner.temp }}
@@ -108,20 +100,15 @@ jobs:
           set -eu
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
-          # Never import a proposed controller. For an introducing change only, pin the reviewed bootstrap tree.
+          # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
           revision=$BASE_REVISION
           bootstrap=0eb584b2cecc4dff7f40078ef31d87714cdd31df
           if ! git cat-file -e "$revision:platform/hosted.py" 2>/dev/null; then
             test "$(git rev-parse HEAD:platform)" = "$bootstrap"
             revision=HEAD
-          elif ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
-            revision=HEAD
           fi
-          for file in hosted check prepare linux macos output candidate; do
-            if git cat-file -e "$revision:platform/$file.py" 2>/dev/null; then
-              git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
-            fi
+          for file in hosted check prepare linux output candidate; do
+            git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
           done
           # While the original controller is the base, supply only the new desktop tools and summary labels.
           # No proposed Python runs outside the sandbox.
@@ -129,42 +116,4 @@ jobs:
             printf '\nTOOLS.extend(["mount", "ss"])\n' >> "$controller/linux.py"
             printf '\nREASONS.update(["source-only", "windows-or-mac"])\n' >> "$controller/output.py"
           fi
-          python3 -I -B "$controller/hosted.py"
-  macos_guards:
-    needs: select
-    if: github.event.repository.visibility == 'public' && needs.select.outputs.changed == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [macos-26, xcode-27]
-    runs-on: ${{ matrix.target }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          path: proposed
-      - name: Prove macOS isolation boundary before project workloads
-        shell: bash
-        env:
-          HEAD_REVISION: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          TARGET: ${{ matrix.target }}
-          MODE: guards
-          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -eu
-          controller=$(mktemp -d)
-          cd "$GITHUB_WORKSPACE/proposed"
-          revision=$BASE_REVISION
-          if ! git cat-file -e "$revision:platform/macos.py" 2>/dev/null; then
-            test "$(git rev-parse HEAD:platform)" = "$MACOS_BOOTSTRAP"
-            revision=HEAD
-          fi
-          for file in hosted check prepare linux macos output candidate; do
-            if git cat-file -e "$revision:platform/$file.py" 2>/dev/null; then
-              git cat-file blob "$revision:platform/$file.py" > "$controller/$file.py"
-            fi
-          done
           python3 -I -B "$controller/hosted.py"

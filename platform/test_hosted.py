@@ -5,9 +5,11 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check
 import hosted
 from hosted import publish
-import macos
 
 
 class RootReport(unittest.TestCase):
@@ -96,171 +97,65 @@ class RootReport(unittest.TestCase):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
 
 
-class TargetSelection(unittest.TestCase):
-    def test_accepts_matching_darwin_arm64_targets_and_rejects_drift_with_blocked_reason(self):
-        with patch.object(hosted.sys, 'platform', 'darwin'), \
-             patch.object(hosted.platform, 'machine', return_value='arm64'):
-            with patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
-                 patch.dict(os.environ, {'TARGET': 'macos-26'}):
-                self.assertEqual(hosted.target(), 'macos-26 26.1 arm64')
-            with patch.object(hosted.platform, 'mac_ver', return_value=('27.0.1', ('', '', ''), 'arm64')), \
-                 patch.dict(os.environ, {'TARGET': 'xcode-27'}):
-                self.assertEqual(hosted.target(), 'xcode-27 27.0.1 arm64')
-            with patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
-                 patch.dict(os.environ, {
-                     'TARGET': 'xcode-27', 'MODE': 'guards',
-                     'HEAD_REVISION': 'a' * 40, 'GITHUB_SHA': 'a' * 40, 'ImageVersion': '20261216.1',
-                 }):
-                with self.assertRaises(hosted.BlockedError) as ctx:
-                    hosted.target()
-                self.assertEqual(ctx.exception.reason, 'target-drift')
-                summary, log = StringIO(), StringIO()
-                with redirect_stdout(log):
-                    rc = hosted.cli(summary)
-                self.assertEqual(rc, 1)
-                self.assertIn('CHECK blocked target-drift', log.getvalue())
-                self.assertIn('    CHECK blocked target-drift', summary.getvalue())
-        with patch.object(hosted.sys, 'platform', 'darwin'), \
-             patch.object(hosted.platform, 'machine', return_value='x86_64'), \
-             patch.dict(os.environ, {'TARGET': 'macos-26'}):
-            with self.assertRaises(hosted.BlockedError) as ctx:
-                hosted.target()
-            self.assertEqual(ctx.exception.reason, 'bad-arch')
-
-
-class TreeStaging(unittest.TestCase):
-    def test_preflight_status_line_is_accepted(self):
-        self.assertEqual(hosted.checked('CHECK preflight'), 'CHECK preflight')
-        self.assertEqual(hosted.checked('CHECK blocked microphone-blocked'), 'CHECK blocked microphone-blocked')
-        self.assertEqual(hosted.checked('CHECK blocked non-loopback-bind'), 'CHECK blocked non-loopback-bind')
-        with self.assertRaises(ValueError):
-            hosted.checked('CHECK blocked private_raw_leak')
-
-    def test_darwin_refuses_all_six_blocked_modes_across_hosted_and_check_before_setup(self):
+class MacBlocked(unittest.TestCase):
+    def test_darwin_is_refused_before_setup_in_check_and_hosted(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / 'cache'
             cache.mkdir()
-            (cache / 'ready').write_text('probe\n', encoding='ascii')
-            manifest = Path(tmp) / 'candidate.json'
-            manifest.write_text('{}', encoding='ascii')
+            (cache / 'ready').write_text('ready\n', encoding='ascii')
+            for machine in ('arm64', 'x86_64'):
+                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'):
+                    argv = ['check.py', str(cache), mode]
+                    if mode == 'installed':
+                        argv.extend(['--manifest', str(Path(tmp) / 'manifest.json')])
+                    err = StringIO()
+                    with patch.object(check.sys, 'platform', 'darwin'), \
+                         patch.object(check.platform, 'machine', return_value=machine), \
+                         patch.object(check.sys, 'argv', argv), \
+                         patch('check.subprocess.check_output', side_effect=AssertionError('Forbidden subprocess')), \
+                         patch('check.subprocess.run', side_effect=AssertionError('Forbidden subprocess')), \
+                         redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as ctx:
+                            check.main()
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn('Blocked: no supported private desktop and loopback adapter on this platform', err.getvalue())
 
+        for machine, label in (('arm64', 'macos-26'), ('arm64', 'xcode-27'), ('x86_64', 'macos-26')):
             with patch.object(hosted.sys, 'platform', 'darwin'), \
-                 patch.object(hosted.platform, 'machine', return_value='arm64'), \
-                 patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
-                 patch.object(check.sys, 'platform', 'darwin'), \
-                 patch.object(check.platform, 'machine', return_value='arm64'), \
-                 patch.object(hosted, 'prepare', side_effect=AssertionError('Forbidden prepare call')), \
-                 patch('subprocess.run', side_effect=AssertionError('Forbidden subprocess.run call')), \
-                 patch('subprocess.Popen', side_effect=AssertionError('Forbidden subprocess.Popen call')), \
-                 patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
-                 patch('macos.Isolation', side_effect=AssertionError('Forbidden Isolation init')), \
-                 patch('subprocess.check_output', return_value='a' * 40):
-                for mode in ('cli', 'smoke', 'full', 'broad', 'unpacked', 'installed'):
-                    summary, log = StringIO(), StringIO()
-                    with patch.dict(os.environ, {
-                        'MODE': mode,
-                        'HEAD_REVISION': 'a' * 40,
-                        'GITHUB_SHA': 'a' * 40,
-                        'ImageVersion': '20261216.1',
-                        'TARGET': 'macos-26',
-                    }, clear=True), redirect_stdout(log):
-                        with self.assertRaises(hosted.BlockedError) as ctx:
-                            hosted.main(summary)
-                    self.assertEqual(ctx.exception.reason, 'unsupported-mode')
-                    self.assertIn('CHECK blocked unsupported-mode', log.getvalue())
-                    self.assertIn('    CHECK blocked unsupported-mode', summary.getvalue())
+                 patch.object(hosted.platform, 'machine', return_value=machine), \
+                 patch.dict(os.environ, {'TARGET': label}):
+                with self.assertRaisesRegex(ValueError, 'No supported isolation adapter'):
+                    hosted.target()
 
-                    argv = [str(cache), mode] + (['--manifest', str(manifest)] if mode == 'installed' else [])
-                    chk_log = StringIO()
-                    with redirect_stdout(chk_log):
-                        rc = check.cli(argv)
-                    self.assertEqual(rc, 1)
-                    self.assertIn('CHECK blocked unsupported-mode', chk_log.getvalue())
-
-            with patch.object(check.sys, 'platform', 'darwin'), \
-                 patch.object(check.platform, 'machine', return_value='x86_64'), \
-                 patch('subprocess.run', side_effect=AssertionError('Forbidden subprocess.run call')), \
-                 patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
-                 patch('macos.Isolation', side_effect=AssertionError('Forbidden Isolation init')):
-                chk_log = StringIO()
-                with redirect_stdout(chk_log):
-                    rc = check.cli([str(cache), 'guards'])
-                self.assertEqual(rc, 1)
-                self.assertIn('CHECK blocked bad-arch', chk_log.getvalue())
-
-    def test_hosted_darwin_guards_passes_no_override_and_refuses_self_hosted_runner(self):
-        commands = []
-
-        def invoke_check_in_process(cmd, **kw):
-            commands.append(list(cmd))
-            child_out = StringIO()
-            with patch('subprocess.run', side_effect=AssertionError('Forbidden nested subprocess.run')), \
-                 redirect_stdout(child_out):
-                rc = check.cli([str(arg) for arg in cmd[4:]])
-            return subprocess.CompletedProcess(cmd, rc, child_out.getvalue(), '')
-
-        with patch.object(hosted.sys, 'platform', 'darwin'), \
-             patch.object(hosted.platform, 'machine', return_value='arm64'), \
-             patch.object(hosted.platform, 'mac_ver', return_value=('26.1', ('', '', ''), 'arm64')), \
-             patch.object(check.sys, 'platform', 'darwin'), \
-             patch.object(check.platform, 'machine', return_value='arm64'), \
-             patch.object(macos.sys, 'platform', 'darwin'), \
-             patch.object(macos.platform, 'machine', return_value='arm64'), \
-             patch.object(hosted, 'prepare', side_effect=AssertionError('Forbidden prepare call')), \
-             patch('macos._privileged', side_effect=AssertionError('Forbidden _privileged call')), \
-             patch('macos.subprocess.run', side_effect=AssertionError('Forbidden macos subprocess.run call')), \
-             patch('subprocess.check_output', return_value='a' * 40), \
-             patch.dict(os.environ, {
-                 'MODE': 'guards',
-                 'HEAD_REVISION': 'a' * 40,
-                 'GITHUB_SHA': 'a' * 40,
-                 'ImageVersion': '20261216.1',
-                 'TARGET': 'macos-26',
-                 'GITHUB_ACTIONS': 'true',
-                 'RUNNER_ENVIRONMENT': 'self-hosted',
-             }, clear=True), \
-             patch('hosted.subprocess.run', side_effect=invoke_check_in_process):
-            summary, log = StringIO(), StringIO()
-            with redirect_stdout(log):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    hosted.main(summary)
-            self.assertEqual(len(commands), 1)
-            self.assertNotIn('--disposable-macos-host', commands[0])
-            self.assertIn('CHECK blocked non-hosted-mac', log.getvalue())
-            self.assertIn('    CHECK blocked non-hosted-mac', summary.getvalue())
-            with self.assertRaises(macos.Unsupported) as ctx:
-                macos.Isolation()
-            self.assertEqual(ctx.exception.reason, 'non-hosted-mac')
-
-    def test_select_workflow_logs_blocked_modes_to_stdout_and_summary(self):
+    def test_workflow_keeps_macos_runners_blocked(self):
         workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/platform.yml').read_text(encoding='utf8')
-        marker = "python3 -I - <<'PY'\n"
-        start = workflow.index(marker) + len(marker)
-        end = workflow.index('\n          PY\n', start)
-        script = '\n'.join(line[10:] if line.startswith(' ' * 10) else line for line in workflow[start:end].splitlines())
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / 'repo'
-            repo.mkdir()
-            subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.email', 'test@example.invalid'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
-            (repo / 'README.md').write_text('hello\n', encoding='utf8')
-            subprocess.run(['git', 'add', 'README.md'], cwd=repo, check=True)
-            subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, check=True)
-            sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
-            summary_path = Path(tmp) / 'summary.md'
-            output_path = Path(tmp) / 'output.txt'
-            env = {
-                **os.environ,
-                'GITHUB_EVENT_NAME': 'pull_request',
-                'BASE': sha,
-                'GITHUB_STEP_SUMMARY': str(summary_path),
-                'GITHUB_OUTPUT': str(output_path),
-            }
-            proc = subprocess.run([sys.executable, '-I', '-c', script], cwd=repo, env=env, capture_output=True, text=True, check=True)
-            for stream in (proc.stdout, summary_path.read_text(encoding='utf8')):
-                self.assertIn('**Blocked, not passed:** Windows Server 2025 x64', stream)
-                self.assertIn('**Blocked, not passed:** macOS Packdeck CLI and GUI modes', stream)
+        self.assertFalse(re.search(r'runs-on:\s*(?:macos-26|xcode-27)\b', workflow))
+        self.assertIn('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27).', workflow)
+        script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        for diff_rc, expected_len in ((0, 1), (1, 4)):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
+                fake_bin = Path(tmp) / 'bin'
+                fake_bin.mkdir()
+                fake_git = fake_bin / 'git'
+                fake_git.write_text(f'#!/bin/sh\nexit {diff_rc}\n', encoding='utf8')
+                fake_git.chmod(0o755)
+                env = {
+                    'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+                    'GITHUB_EVENT_NAME': 'pull_request',
+                    'GITHUB_STEP_SUMMARY': str(summary),
+                    'GITHUB_OUTPUT': str(output),
+                    'BASE': 'a' * 40,
+                }
+                subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
+                summary_text = summary.read_text(encoding='utf8')
+                self.assertIn('**Blocked, not passed:**', summary_text)
+                self.assertIn('macos-26', summary_text)
+                self.assertIn('xcode-27', summary_text)
+                matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
+                rows = json.loads(matrix_line.split('=', 1)[1])['include']
+                self.assertEqual(len(rows), expected_len)
+                self.assertFalse(any('macos' in str(r) or 'xcode' in str(r) for r in rows))
 
 
 if __name__ == '__main__':
