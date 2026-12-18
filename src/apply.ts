@@ -2326,13 +2326,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (files.size === 0) return expected;
       const grokFiles = new Map<string, Buffer>();
       const overrides = grokOverrides.get(slug);
-      const scopedClaude = [...skillFolders].some((dir) => dir.startsWith("claude-skills/"));
       const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
       for (const [file, bytes] of files) {
         if ([...GROK_SKIP_TOP_DIRS].some((dir) => file.startsWith(`${dir}/`))) continue;
         if (overrides?.omitFiles?.has(file)) continue;
         if (file === "hooks/hooks.json" && overrides?.hooksJson === null) continue;
-        if (file === ".claude-plugin/plugin.json" && (scopedClaude || scopedGrok || hasManifestAgents(bytes))) {
+        if (GROK_MANIFEST_FILES.has(file)) {
           grokFiles.set(file, grokSkillsManifest(bytes, scopedGrok));
         } else if (file === "hooks/hooks.json" && Buffer.isBuffer(overrides?.hooksJson)) {
           grokFiles.set(file, overrides.hooksJson);
@@ -3066,24 +3065,21 @@ function assertGrokDest(options: ApplyOptions, dest: string, expect?: Custody): 
   if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for Grok Build`);
 }
 
-// Grok reads the Claude manifest from its own plugin folder, with its skills roots, hooks, and agents
-// projected from the per-harness deduplication plan so Claude-only copies are never activated in Grok.
-function hasManifestAgents(bytes: Buffer): boolean {
-  if (!bytes.includes(Buffer.from('"agents"'))) return false;
-  try {
-    const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
-    return Boolean(parsed && typeof parsed === "object" && Object.prototype.hasOwnProperty.call(parsed, "agents"));
-  } catch {
-    return false;
-  }
-}
+// Grok Build prefers root plugin.json over .claude-plugin/plugin.json when both exist, so both manifests
+// in Grok's plugin copy receive Grok's projected skills roots and drop other harnesses' agent-list overrides.
+const GROK_MANIFEST_FILES = new Set([".claude-plugin/plugin.json", "plugin.json"]);
 
 function grokSkillsManifest(bytes: Buffer, scoped: boolean): Buffer {
-  const manifest = JSON.parse(bytes.toString("utf8"));
-  manifest.skills = scoped ? ["./skills/", "./grok-skills/"] : "./skills/";
-  // Grok's copy already filters its agents/ directory directly, so drop any Claude-only agent list override.
-  if ("agents" in manifest) delete manifest.agents;
-  return Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
+  try {
+    const manifest = JSON.parse(bytes.toString("utf8"));
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return bytes;
+    manifest.skills = scoped ? ["./skills/", "./grok-skills/"] : "./skills/";
+    // Grok's copy already filters its agents/ directory directly, so drop any harness-specific agent list override.
+    if ("agents" in manifest) delete manifest.agents;
+    return Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
+  } catch {
+    return bytes;
+  }
 }
 
 const GROK_SKIP_TOP_DIRS = new Set(["claude-skills", "codex-skills", "antigravity-skills"]);
@@ -3120,8 +3116,9 @@ function copyTreeInto(from: string, to: string, grok?: GrokProjection, relative 
     } else if (entry.isFile()) {
       if (grok?.overrides?.omitFiles?.has(child)) continue;
       if (child === "hooks/hooks.json" && grok?.overrides?.hooksJson === null) continue;
-      if (grok?.manifest?.source === source) {
-        fs.writeFileSync(path.join(to, entry.name), grok.manifest.bytes, { flag: "wx" });
+      const projectedManifest = grok?.manifests?.get(source);
+      if (projectedManifest) {
+        fs.writeFileSync(path.join(to, entry.name), projectedManifest, { flag: "wx" });
       } else if (child === "hooks/hooks.json" && Buffer.isBuffer(grok?.overrides?.hooksJson)) {
         fs.writeFileSync(path.join(to, entry.name), grok.overrides.hooksJson, { flag: "wx" });
       } else {
@@ -4213,12 +4210,12 @@ function antigravityCopy(copy: string): { identity: string; hash: string } | nul
 type GrokProjection = {
   hash: ReturnType<typeof createHash>;
   overrides?: GrokPluginOverrides;
-  manifest?: { source: string; bytes: Buffer };
+  manifests?: Map<string, Buffer>;
 };
 
 // Both digests must cover the same read, even when the destination needs a scoped manifest or per-harness overrides.
 function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
-  let scopedClaude = false, scopedGrok = false;
+  let scopedGrok = false;
   const source = folderSource(copy);
   const hash = createHash("sha256");
   const visitGrokExtra = (relative: string): void => {
@@ -4238,7 +4235,6 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
     const entries = source.list(relative);
     if (!Array.isArray(entries)) return false;
     if (grok && relative === ".") {
-      scopedClaude = entries.some((e) => e.folder && e.name === "claude-skills");
       scopedGrok = entries.some((e) => e.folder && e.name === "grok-skills");
     }
     const diskByName = new Map(entries.map((entry) => [entry.name, entry]));
@@ -4293,9 +4289,13 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
         if (grok.overrides?.omitFiles?.has(child)) continue;
         if (child === "hooks/hooks.json" && grok.overrides?.hooksJson === null) continue;
         let published = bytes;
-        if (child === ".claude-plugin/plugin.json" && (scopedClaude || scopedGrok || hasManifestAgents(bytes))) {
-          published = grokSkillsManifest(bytes, scopedGrok);
-          grok.manifest = { source: path.join(copy, ...child.split("/")), bytes: published };
+        if (GROK_MANIFEST_FILES.has(child)) {
+          const rewritten = grokSkillsManifest(bytes, scopedGrok);
+          if (!rewritten.equals(bytes)) {
+            published = rewritten;
+            grok.manifests ??= new Map();
+            grok.manifests.set(path.join(copy, ...child.split("/")), published);
+          }
         } else if (child === "hooks/hooks.json" && Buffer.isBuffer(grok.overrides?.hooksJson)) {
           published = grok.overrides.hooksJson;
         }

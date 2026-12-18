@@ -94,11 +94,14 @@ test("disable-compat sets [compat.claude] and [compat.cursor] skills/agents/hook
     }
   }
 
-  // Because Grok no longer loads ~/.claude/skills under disable-compat, Grok's plugin now includes tdd in grok-skills/!
+  // Because Grok no longer loads ~/.claude/skills under disable-compat, Grok's plugin now includes tdd in grok-skills/,
+  // and both root plugin.json (read first by Grok Build) and .claude-plugin/plugin.json declare ./grok-skills/.
   const grokPlugin = path.join(homes.grok, "plugins", "pd-daily");
   assert.ok(fs.existsSync(path.join(grokPlugin, "grok-skills", "tdd", "SKILL.md")));
   const grokManifest = JSON.parse(fs.readFileSync(path.join(grokPlugin, ".claude-plugin", "plugin.json"), "utf8"));
+  const grokRootManifest = JSON.parse(fs.readFileSync(path.join(grokPlugin, "plugin.json"), "utf8"));
   assert.deepEqual(grokManifest.skills, ["./skills/", "./grok-skills/"]);
+  assert.deepEqual(grokRootManifest.skills, ["./skills/", "./grok-skills/"]);
 
   // Switching back to smart-omission reverts Packdeck's compat edits cleanly and omits grok-skills/tdd immediately.
   engine.setGrokDedupeMode("smart-omission");

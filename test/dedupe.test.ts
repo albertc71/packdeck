@@ -404,6 +404,23 @@ test("verifyGrokInspect parses clean, duplicate, and missing-binary responses de
   assert.equal(clean.available, true);
   assert.equal(clean.clean, true);
 
+  // Grok 2.0.15 still marks collidesWith against disabled compat entries when disable-compat is active;
+  // a single active plugin skill beside a disabled compat skill is not an active duplicate.
+  writeStandIn({
+    grokVersion: "2.0.15",
+    skills: [
+      { name: "tdd", disabled: true, compatibilityStatus: "disabled", collidesWith: "tdd", source: { type: "user", path: "/h/.claude/skills/tdd/SKILL.md" } },
+      { name: "tdd", collidesWith: "tdd", source: { type: "plugin", plugin_name: "pd-demo", path: "/h/.grok/plugins/pd-demo/grok-skills/tdd/SKILL.md" } },
+    ],
+    hooks: [],
+    agents: [],
+    plugins: [{ name: "pd-demo", enabled: true, path: path.join(homes.grok, "plugins", "pd-demo") }],
+  });
+  const compatDisabledClean = verifyGrokInspect(homes, { grokBin: fakeBin });
+  assert.equal(compatDisabledClean.available, true);
+  assert.equal(compatDisabledClean.clean, true);
+  assert.deepEqual(compatDisabledClean.duplicateSkills, []);
+
   writeStandIn({
     grokVersion: "2.0.15",
     skills: [
