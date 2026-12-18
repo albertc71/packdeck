@@ -34,6 +34,7 @@ export interface AccountSummary {
 
 export const LOCK_WAIT_MS = 60_000;
 export const CHECK_TIMEOUT_MS = 60_000;
+const HOME_PRIVACY_RETRIES = 24;
 const LOCK_POLL_MS = 50;
 
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
@@ -213,7 +214,12 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
     const sddl = descriptors[index];
     if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
     const dacl = new RegExp(`^O:${sid}D:([A-Z]*)(?:\\(A;[A-Z]*;\\w+;;;${sid}\\))+$`).exec(sddl);
-    if (!dacl || (fs.lstatSync(target).isDirectory() && !dacl[1].includes("P"))) {
+    if (!dacl) {
+      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    }
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!stat) throw new PackdeckError(`${what} changed after it was checked; try again`);
+    if (stat.isDirectory() && !dacl[1].includes("P")) {
       throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
     }
   });
@@ -327,25 +333,32 @@ export function renameRetrying(from: string, to: string): void {
   }
 }
 
-async function renameYielding(from: string, to: string, signal?: AbortSignal, verify?: () => Promise<() => void>): Promise<void> {
+async function renameYielding(from: string, to: string, signal?: AbortSignal, run?: (commit: () => void) => Promise<void>): Promise<void> {
   let retryUntil: number | undefined;
   for (;;) {
     throwIfCancelled(signal);
-    const current = verify && await verify();
-    throwIfCancelled(signal);
-    current?.();
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (error) {
-      if (!retryableRename(error)) throw error;
-      // The first privacy inspection is not part of the sharing-violation retry window.
-      const now = performance.now();
-      retryUntil ??= now + 2000;
-      if (now >= retryUntil) throw error;
-      try { await delay(20, undefined, { signal }); }
-      catch (error) { throwIfCancelled(signal); throw error; }
-    }
+    let renameError: unknown;
+    let committed = false;
+    const commit = () => {
+      throwIfCancelled(signal);
+      committed = true;
+      try {
+        fs.renameSync(from, to);
+      } catch (error) {
+        renameError = error;
+      }
+    };
+    if (run) await run(commit);
+    else commit();
+    if (!committed) throw new PackdeckError("rename did not run");
+    if (renameError === undefined) return;
+    if (!retryableRename(renameError)) throw renameError;
+    // The first privacy inspection is not part of the sharing-violation retry window.
+    const now = performance.now();
+    retryUntil ??= now + 2000;
+    if (now >= retryUntil) throw renameError;
+    try { await delay(20, undefined, { signal }); }
+    catch (error) { throwIfCancelled(signal); throw error; }
   }
 }
 
@@ -588,12 +601,11 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
 
   async function retireLock(parent: LockParent, target: string, lock: ObservedLock, files: Map<string, fs.BigIntStats>): Promise<Leftover> {
     const retired = path.join(parent.path, `.retired-lock-${randomUUID()}`);
-    await renameYielding(target, retired, undefined, async () => {
+    await renameYielding(target, retired, undefined, async (commit) => {
       await parent.check();
-      return () => {
-        parent.verify();
-        if (!sameLock(target, lock) || plainStat(retired)) throw changed("the account lock");
-      };
+      parent.verify();
+      if (!sameLock(target, lock) || plainStat(retired)) throw changed("the account lock");
+      commit();
     });
     return { target: retired, seen: lock.directory, files };
   }
@@ -669,15 +681,14 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       await hooks?.preparingPrivateLock?.(candidate);
       verify();
       await makePrivateYielding(candidate, what, signal);
-      await renameYielding(candidate, folder, signal, async () => {
+      await renameYielding(candidate, folder, signal, async (commit) => {
         if (plainStat(folder)) throw occupied;
         const checked = verify();
         await assertPrivateYielding([[home, `the accounts folder ${home}`], [candidate, what]], hooks, signal);
-        return () => {
-          if (!unchanged(checked, verify())) throw changed(what);
-          if (plainStat(folder)) throw occupied;
-          ready = checked;
-        };
+        if (!unchanged(checked, verify())) throw changed(what);
+        if (plainStat(folder)) throw occupied;
+        ready = checked;
+        commit();
       });
       return ready;
     } catch (error) {
@@ -800,37 +811,43 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       // Linux checks access by owner and mode. A sibling lock claim changes the directory's
       // timestamps and link count, not its privacy. Keep full stamps for files and transcript scans.
       const accountHome = process.platform === "linux" && folder === home;
-      const verify = () => {
-        assertPlainFolder();
+      const verifyOthers = () => {
         for (const [target, label] of items) {
-          const now = plainStat(target);
-          if (accountHome && target === home) {
-            if ((sameHome(now).mode & 0o077n) !== 0n) throw changed(label);
-          } else if (!unchanged(seen.get(target)!, now)) throw changed(label);
+          if (target === home) continue;
+          if (!unchanged(seen.get(target)!, plainStat(target))) throw changed(label);
         }
       };
-      let descriptors: string[];
-      for (let retry = 0; ; retry++) {
-        descriptors = await assertPrivateYielding(items, hooks, signal);
-        assertPlainFolder();
-        const now = plainStat(home);
-        if (accountHome || unchanged(seen.get(home)!, now)) break;
-        // A competing lock claim changes the accounts directory. Re-read privacy instead of inferring it from file times.
-        if (retry === 2) throw changed(parents[0][1]);
-        seen.set(home, sameHome(now));
-      }
-      verify();
-      const refreshScanHome = (scanSignal?: AbortSignal) => {
-        const now = plainStat(home);
-        if (process.platform !== "win32" || folder === home || unchanged(seen.get(home)!, now)) return;
-        const before = sameHome(now);
-        // Losing first-use candidates are siblings of the scan target. Refresh only the ancestor's stamp, and only with the same descriptor.
-        return assertPrivateYielding([parents[0]], hooks, scanSignal).then(([descriptor]) => {
-          if (descriptor !== descriptors[0] || !unchanged(before, plainStat(home))) throw changed(parents[0][1]);
-          seen.set(home, before);
-        });
+      const homeCurrent = (now: fs.BigIntStats) => {
+        if (accountHome) {
+          if ((now.mode & 0o077n) !== 0n) throw changed(parents[0][1]);
+          return true;
+        }
+        return unchanged(seen.get(home)!, now);
       };
-      return { seen, verify, refreshScanHome };
+      const descriptors = await assertPrivateYielding(items, hooks, signal);
+      // Sibling lock claims, recovery markers and leftover cleanups in the accounts folder update its
+      // directory timestamps. Re-read home privacy first when its stamps move, because Windows ACL changes
+      // on home also propagate timestamps onto child files; verify non-home targets before running action.
+      const confirm = async <T = void>(confirmSignal?: AbortSignal, action?: () => T): Promise<T> => {
+        for (let retry = 0; ; retry++) {
+          throwIfCancelled(confirmSignal);
+          assertPlainFolder();
+          const now = sameHome(plainStat(home));
+          if (homeCurrent(now)) {
+            verifyOthers();
+            return (action ? action() : undefined) as T;
+          }
+          if (retry >= HOME_PRIVACY_RETRIES) {
+            verifyOthers();
+            throw changed(parents[0][1]);
+          }
+          const [descriptor] = await assertPrivateYielding([parents[0]], hooks, confirmSignal);
+          if (process.platform === "win32" && descriptor !== descriptors[0]) throw changed(parents[0][1]);
+          seen.set(home, now);
+        }
+      };
+      await confirm(signal);
+      return { seen, confirm };
     }
 
     async function present(names: string[], signal?: AbortSignal) {
@@ -841,7 +858,14 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         // Even with no transcript folder, an existing accounts folder must pass its privacy check.
         if (plainStat(home)) return { found: [] as string[], ...await inspect([parents[0]], signal) };
-        return { found: [] as string[], seen: new Map<string, fs.BigIntStats>(), verify: () => {}, refreshScanHome: () => undefined };
+        return {
+          found: [] as string[],
+          seen: new Map<string, fs.BigIntStats>(),
+          confirm: async <T = void>(confirmSignal?: AbortSignal, action?: () => T): Promise<T> => {
+            throwIfCancelled(confirmSignal);
+            return (action ? action() : undefined) as T;
+          },
+        };
       }
       const found = names.filter((file) => {
         try {
@@ -871,20 +895,14 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       const names: string[] = [];
       const entries = await fs.promises.opendir(folder);
       try {
-        const afterOpen = prior.refreshScanHome(signal);
-        if (afterOpen) await afterOpen;
-        prior.verify();
+        await prior.confirm(signal);
         while (names.length < limit) {
           throwIfCancelled(signal);
           const entry = await entries.read();
           if (!entry) break;
           if (matches(entry.name)) names.push(entry.name);
         }
-        const afterRead = prior.refreshScanHome(signal);
-        if (afterRead) await afterRead;
-        prior.verify();
-        throwIfCancelled(signal);
-        return names;
+        return await prior.confirm(signal, () => names);
       } finally { await entries.close(); }
     }
 
@@ -895,7 +913,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       async readPrefixes(matches, limit, bytes) {
         const names = await namesUpTo(matches, limit);
         if (names.length === 0) return [];
-        const { found, seen, verify } = await present(names);
+        const { found, seen, confirm } = await present(names);
         const buffer = Buffer.alloc(bytes);
         const prefixes = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => {
           let read = 0;
@@ -906,16 +924,13 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           }
           return buffer.toString("utf8", 0, read);
         }));
-        verify();
-        return prefixes;
+        return confirm(undefined, () => prefixes);
       },
       async read(names, signal) {
         const selected = names ?? await namesUpTo((file) => file.endsWith(".json"), Infinity, signal);
-        const { found, seen, verify } = await present(selected, signal);
+        const { found, seen, confirm } = await present(selected, signal);
         const texts = found.map((file) => withCheckedFile(file, seen.get(path.join(folder, file))!, (fd) => ({ name: file, text: fs.readFileSync(fd, "utf8") })));
-        throwIfCancelled(signal);
-        verify();
-        return texts;
+        return confirm(signal, () => texts);
       },
       async write(file, text, signal) {
         throwIfCancelled(signal);
@@ -944,36 +959,38 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           const now = plainStat(target);
           if (prior ? !unchanged(prior, now) : now !== undefined) throw changed(whatFile(file));
         };
-        before.verify();
-        const temporary = openTemporary(target, `file ${target}`);
+        const temporary = await before.confirm(signal, () => {
+          assertBefore();
+          return openTemporary(target, `file ${target}`);
+        });
         try {
           await takeOwnershipYielding(...temporary.item, signal, () => { assertBefore(); temporary.check(); });
-          const check = async (expected: fs.BigIntStats) => {
+          const checkAndRun = async <T>(expected: fs.BigIntStats, action: () => T): Promise<T> => {
             assertBefore();
             temporary.check(expected);
-            const { verify } = await inspect([...parents, ...(prior ? [[target, whatFile(file)] as [string, string]] : []), temporary.item], signal);
-            return () => { verify(); assertBefore(); temporary.check(expected); };
+            const checked = await inspect([...parents, ...(prior ? [[target, whatFile(file)] as [string, string]] : []), temporary.item], signal);
+            return checked.confirm(signal, () => {
+              assertBefore();
+              temporary.check(expected);
+              return action();
+            });
           };
           // Fresh ACL reads, not directory timestamps, bind both the first write and every commit attempt.
-          const ready = await check(temporary.check());
-          throwIfCancelled(signal);
-          ready();
-          temporary.write(text);
+          await checkAndRun(temporary.check(), () => temporary.write(text));
           const written = temporary.check();
-          await renameYielding(temporary.item[0], target, signal, () => check(written));
+          await renameYielding(temporary.item[0], target, signal, (commit) => checkAndRun(written, commit));
           temporary.check(undefined, target);
         } finally {
           temporary.close();
         }
       },
       async remove(file) {
-        const { found, seen, verify } = await present([file]);
+        const { found, seen, confirm } = await present([file]);
         if (found.length) {
           const target = path.join(folder, file);
-          withCheckedFile(file, seen.get(target)!, () => {
-            verify();
+          await confirm(undefined, () => withCheckedFile(file, seen.get(target)!, () => {
             fs.unlinkSync(target);
-          });
+          }));
         }
       },
     };
