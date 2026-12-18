@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
+import { HOME_PRIVACY_RETRIES, macAclAllows, openAccounts, type Account } from "../src/accounts.ts";
 import { createRunner } from "../src/ai-runner.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -2009,4 +2009,256 @@ test("Linux account reads tolerate competing lock claims but not shared permissi
   assert.ok(claims > 0);
   fs.chmodSync(accountsHome, 0o750);
   await assert.rejects(store.readYielding("grok"), /can be opened by other users/);
+});
+
+// Step past coarse filesystem timestamp ticks so each test case moves the accounts directory stamp.
+function touchSiblingLock(accountsHome: string, tag: string): void {
+  const before = fs.lstatSync(accountsHome, { bigint: true });
+  const step = () => {
+    const claim = fs.mkdtempSync(path.join(accountsHome, `.grok-claim-${tag}-`));
+    fs.rmdirSync(claim);
+    return fs.lstatSync(accountsHome, { bigint: true });
+  };
+  let after = step();
+  for (let attempt = 0; after.mtimeNs === before.mtimeNs && after.ctimeNs === before.ctimeNs && attempt < 50; attempt++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+    after = step();
+  }
+  assert.notEqual(after.mtimeNs, before.mtimeNs, "sibling lock churn moved accountsHome mtime");
+}
+
+function widenWindowsFolder(accountsHome: string): void {
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const before = fs.lstatSync(accountsHome, { bigint: true });
+  assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)", "/q"], { windowsHide: true }).status, 0);
+  let after = fs.lstatSync(accountsHome, { bigint: true });
+  for (let attempt = 0; after.ctimeNs === before.ctimeNs && attempt < 20; attempt++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    assert.equal(spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0", "/q"], { windowsHide: true }).status, 0);
+    assert.equal(spawnSync(icacls, [accountsHome, "/grant", "*S-1-1-0:(R)", "/q"], { windowsHide: true }).status, 0);
+    after = fs.lstatSync(accountsHome, { bigint: true });
+  }
+  assert.notEqual(after.ctimeNs, before.ctimeNs, "widening accountsHome moved its change time");
+}
+
+// Intent: docs/ai-routes.md ("refuses to read or save accounts in a folder or file another user may open").
+// Concurrent sign-in refresh lock entries in accountsHome must not break private folder reads, while widening
+// accountsHome must still be refused.
+test("private files survive sibling lock entries in the accounts folder and still refuse shared folder access", async (t) => {
+  const { homes, accountsHome } = scratch(t);
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const transcript = { name: "checklist.json", text: '{"question":"Ready?","answer":"Yes."}' };
+  let churnLeft = 0;
+  let homeChecks = 0;
+  const files = openAccounts(accountsHome, homes.packdeck, {
+    checking(target) {
+      if (target !== accountsHome) return;
+      homeChecks += 1;
+      if (churnLeft > 0) {
+        churnLeft -= 1;
+        touchSiblingLock(accountsHome, `priv-${churnLeft}`);
+      }
+    },
+  }).privateFiles("conversations");
+  await files.write(transcript.name, transcript.text);
+
+  churnLeft = 4;
+  homeChecks = 0;
+  assert.deepEqual(await files.read([transcript.name]), [transcript]);
+  assert.equal(churnLeft, 0);
+  assert.equal(homeChecks, 5);
+
+  homeChecks = 0;
+  let touchedAfterRead = false;
+  const closeSync = fs.closeSync;
+  const closeHook = t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    if (!touchedAfterRead) {
+      touchedAfterRead = true;
+      touchSiblingLock(accountsHome, "after-close");
+    }
+  });
+  try {
+    assert.deepEqual(await files.read([transcript.name]), [transcript]);
+  } finally {
+    closeHook.mock.restore();
+  }
+  assert.equal(touchedAfterRead, true);
+  assert.equal(homeChecks, 2);
+
+  let widened = false;
+  const widenHook = t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    if (!widened) {
+      widened = true;
+      if (process.platform === "win32") widenWindowsFolder(accountsHome);
+      else fs.chmodSync(accountsHome, 0o750);
+    }
+  });
+  try {
+    await assert.rejects(files.read([transcript.name]), process.platform === "win32" ? /can be opened by other accounts/ : /changed after it was checked/);
+  } finally {
+    widenHook.mock.restore();
+    if (process.platform === "win32") spawnSync(icacls, [accountsHome, "/remove:g", "*S-1-1-0", "/q"], { windowsHide: true });
+    else fs.chmodSync(accountsHome, 0o700);
+  }
+  assert.equal(widened, true);
+});
+
+// Intent: docs/ai-routes.md ("one process at a time per account", "refuses to read or save accounts in a folder
+// or file another user may open") under concurrent Windows sign-in refresh.
+// Formal verification (bounded check, 16 cases on real Windows NTFS and ACLs): when sibling lock entries change
+// accountsHome timestamps during readYielding or saveYielding, Packdeck succeeds if accountsHome stays the same
+// owner-only folder with its checked SDDL and the account file is unchanged, and refuses without returning data,
+// writing tokens or replacing the account whenever accountsHome is widened, changes descriptor, is replaced, or
+// keeps changing past HOME_PRIVACY_RETRIES.
+test("Windows account reads and writes survive sibling lock entries and refuse unsafe folder changes", { skip: process.platform !== "win32" && "only Windows reads folder access lists through descriptors" }, async (t) => {
+  const sid = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).stdout.match(/"(S-1-[0-9-]+)"/)![1];
+  const replaceWithJunction = (root: string, accountsHome: string, tag: string) => {
+    const outside = path.join(root, `outside-${tag}`);
+    const moved = path.join(root, `moved-${tag}`);
+    fs.mkdirSync(outside);
+    fs.renameSync(accountsHome, moved);
+    fs.symlinkSync(outside, accountsHome, "junction");
+    return outside;
+  };
+  type Case =
+    | { id: string; op: "read"; boundary: "during-inspect" | "after-read"; kind: "churn" | "widen" | "descriptor-change" | "replace" | "continuous-churn" }
+    | { id: string; op: "write"; boundary: "before-open" | "before-write" | "before-rename"; kind: "churn" | "widen" | "descriptor-change" | "replace" | "continuous-churn" };
+  const cases: Case[] = [
+    { id: "read:during-inspect:churn", op: "read", boundary: "during-inspect", kind: "churn" },
+    { id: "read:during-inspect:widen", op: "read", boundary: "during-inspect", kind: "widen" },
+    { id: "read:after-read:churn", op: "read", boundary: "after-read", kind: "churn" },
+    { id: "read:after-read:widen", op: "read", boundary: "after-read", kind: "widen" },
+    { id: "read:after-read:descriptor-change", op: "read", boundary: "after-read", kind: "descriptor-change" },
+    { id: "read:after-read:replace", op: "read", boundary: "after-read", kind: "replace" },
+    { id: "write:before-open:churn", op: "write", boundary: "before-open", kind: "churn" },
+    { id: "write:before-open:widen", op: "write", boundary: "before-open", kind: "widen" },
+    { id: "write:before-open:replace", op: "write", boundary: "before-open", kind: "replace" },
+    { id: "write:before-write:churn", op: "write", boundary: "before-write", kind: "churn" },
+    { id: "write:before-write:widen", op: "write", boundary: "before-write", kind: "widen" },
+    { id: "write:before-rename:churn", op: "write", boundary: "before-rename", kind: "churn" },
+    { id: "write:before-rename:widen", op: "write", boundary: "before-rename", kind: "widen" },
+    { id: "write:before-rename:descriptor-change", op: "write", boundary: "before-rename", kind: "descriptor-change" },
+    { id: "read:during-inspect:continuous-churn", op: "read", boundary: "during-inspect", kind: "continuous-churn" },
+    { id: "write:before-write:continuous-churn", op: "write", boundary: "before-write", kind: "continuous-churn" },
+  ];
+  assert.equal(cases.length, 16);
+
+  for (const item of cases) {
+    await t.test(item.id, async (sub) => {
+      const { root, homes, accountsHome } = scratch(sub);
+      const initial = connected(accountsHome, homes.packdeck, "grok");
+      const refreshed: Account = { ...initial, access: "xai-access-2", refresh: "xai-refresh-2", expires: initial.expires + 3_600_000 };
+      let homeReads = 0;
+      let boundaryReads = 0;
+      let triggered = false;
+      let mutateNextDescriptor = false;
+      let outside: string | undefined;
+      let writeCalls = 0;
+      const inWriteBoundary = () => {
+        if (item.op !== "write") return false;
+        const temps = fs.existsSync(accountsHome) ? fs.readdirSync(accountsHome).filter((name) => name.endsWith(".tmp")) : [];
+        if (item.boundary === "before-open") return temps.length === 0;
+        if (temps.length === 0) return false;
+        const size = fs.statSync(path.join(accountsHome, temps[0])).size;
+        return item.boundary === "before-write" ? size === 0 : size > 0;
+      };
+      const store = openAccounts(accountsHome, homes.packdeck, {
+        descriptor(target, sddl) {
+          if (target !== accountsHome) return sddl;
+          homeReads += 1;
+          if (mutateNextDescriptor) {
+            mutateNextDescriptor = false;
+            return `${sddl}(A;;FR;;;${sid})`;
+          }
+          if (item.op === "read" && item.boundary === "during-inspect") {
+            boundaryReads += 1;
+            if (item.kind === "churn" && boundaryReads <= 4) touchSiblingLock(accountsHome, `r-${boundaryReads}`);
+            else if (item.kind === "widen" && !triggered) { triggered = true; widenWindowsFolder(accountsHome); }
+            else if (item.kind === "continuous-churn") touchSiblingLock(accountsHome, `rc-${boundaryReads}`);
+          } else if (item.op === "write" && inWriteBoundary()) {
+            boundaryReads += 1;
+            if (item.kind === "churn" && boundaryReads <= 4) touchSiblingLock(accountsHome, `w-${boundaryReads}`);
+            else if (item.kind === "widen" && !triggered) { triggered = true; widenWindowsFolder(accountsHome); }
+            else if (item.kind === "descriptor-change" && !triggered) { triggered = true; mutateNextDescriptor = true; touchSiblingLock(accountsHome, "wd"); }
+            else if (item.kind === "replace" && !triggered) { triggered = true; outside = replaceWithJunction(root, accountsHome, "wr"); }
+            else if (item.kind === "continuous-churn") touchSiblingLock(accountsHome, `wc-${boundaryReads}`);
+          }
+          return sddl;
+        },
+      });
+
+      const closeSync = fs.closeSync;
+      const writeFileSync = fs.writeFileSync;
+      const closeHook = item.op === "read" && item.boundary === "after-read"
+        ? sub.mock.method(fs, "closeSync", (fd: number) => {
+          closeSync(fd);
+          if (triggered) return;
+          triggered = true;
+          if (item.kind === "churn") touchSiblingLock(accountsHome, "ar");
+          else if (item.kind === "widen") widenWindowsFolder(accountsHome);
+          else if (item.kind === "descriptor-change") { mutateNextDescriptor = true; touchSiblingLock(accountsHome, "ard"); }
+          else if (item.kind === "replace") outside = replaceWithJunction(root, accountsHome, "arr");
+        })
+        : undefined;
+      const writeHook = item.op === "write" && item.boundary === "before-write" && item.kind === "widen"
+        ? sub.mock.method(fs, "writeFileSync", (...args: Parameters<typeof writeFileSync>) => {
+          if (typeof args[0] === "number") writeCalls += 1;
+          return writeFileSync(...args);
+        })
+        : undefined;
+      try {
+        if (item.op === "read") {
+          if (item.kind === "churn") {
+            assert.deepEqual(await store.readYielding("grok"), initial);
+            assert.equal(homeReads, item.boundary === "during-inspect" ? 5 : 2);
+          } else if (item.kind === "widen") {
+            await assert.rejects(store.readYielding("grok"), /can be opened by other accounts/);
+            assert.equal(triggered, true);
+          } else if (item.kind === "descriptor-change") {
+            await assert.rejects(store.readYielding("grok"), /changed after it was checked/);
+            assert.equal(triggered, true);
+          } else if (item.kind === "replace") {
+            await assert.rejects(store.readYielding("grok"), /is a link|changed after it was checked/);
+            assert.equal(triggered, true);
+            assert.deepEqual(fs.readdirSync(outside!), []);
+          } else {
+            await assert.rejects(store.readYielding("grok"), /changed after it was checked/);
+            assert.equal(boundaryReads, HOME_PRIVACY_RETRIES + 1);
+          }
+        } else {
+          if (item.kind === "churn") {
+            await store.saveYielding(refreshed);
+            assert.equal(boundaryReads, 5);
+            assert.deepEqual(openAccounts(accountsHome, homes.packdeck).read("grok"), refreshed);
+            assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
+          } else if (item.kind === "widen") {
+            await assert.rejects(store.saveYielding(refreshed), /can be opened by other accounts/);
+            assert.equal(triggered, true);
+            if (item.boundary === "before-write") assert.equal(writeCalls, 0, "no token bytes were written after widening");
+            assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
+            assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
+          } else if (item.kind === "descriptor-change") {
+            await assert.rejects(store.saveYielding(refreshed), /changed after it was checked/);
+            assert.equal(triggered, true);
+            assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
+            assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
+          } else if (item.kind === "replace") {
+            await assert.rejects(store.saveYielding(refreshed), /is a link|changed after it was checked/);
+            assert.equal(triggered, true);
+            assert.deepEqual(fs.readdirSync(outside!), []);
+          } else {
+            await assert.rejects(store.saveYielding(refreshed), /changed after it was checked/);
+            assert.equal(boundaryReads, HOME_PRIVACY_RETRIES + 1);
+            assert.equal(JSON.parse(fs.readFileSync(path.join(accountsHome, "grok.json"), "utf8")).refresh, initial.refresh);
+            assert.deepEqual(fs.readdirSync(accountsHome), ["grok.json"]);
+          }
+        }
+      } finally {
+        closeHook?.mock.restore();
+        writeHook?.mock.restore();
+      }
+    });
+  }
 });
