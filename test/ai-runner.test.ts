@@ -5,9 +5,10 @@
 // validates their replies through the same paste step, and records the Send on the draft.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1233,7 +1234,7 @@ test("Ask can read a private transcript while earlier holders clean up their loc
 });
 
 test("Ask can open the same private store during another Windows first-use setup", { skip: process.platform !== "win32" }, async (t) => {
-  const { homes, accountsHome } = scratch(t);
+  const { root, homes, accountsHome } = scratch(t);
   const transcript = { name: "release-checklist.json", text: '{"question":"Where is the release checklist?","answer":"Open the Skills view."}' };
   const second = openAccounts(accountsHome, homes.packdeck).privateFiles("conversations");
   await second.write(transcript.name, transcript.text);
@@ -1253,6 +1254,68 @@ test("Ask can open the same private store during another Windows first-use setup
   }
   assert.deepEqual(await opening, [transcript]);
   assert.deepEqual(fs.readdirSync(accountsHome).filter((file) => file.includes("private-locks")), ["private-locks"]);
+
+  // Opening a store whose accounts folder this process is still making private waits for it, then reads it. The
+  // checks above leave PowerShell running, so a check answers in milliseconds, well inside the icacls run that makes a
+  // new folder private.
+  for (const round of [1, 2, 3]) {
+    const fresh = path.join(root, `accounts-${round}`);
+    const writer = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+    const reader = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+    const writing = writer.locked(undefined, () => writer.write(transcript.name, transcript.text));
+    assert.ok(fs.existsSync(fresh), "the writer made the accounts folder before its first wait");
+    const [, read] = await Promise.all([writing, reader.locked(undefined, () => reader.read())]);
+    assert.deepEqual(read, read.length === 0 ? [] : [transcript], `round ${round} read the store as it was before or after the write`);
+  }
+
+  // Here icacls holds a new accounts folder's setup. A check waiting on it stops at once when cancelled, while setup
+  // and another waiting check go on. The second time, the folder is left open to everyone as icacls ends: the waiting
+  // check reads it afresh and refuses it before making anything in it, as does the opening that made it.
+  const exec = childProcess.execFile;
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  type Done = (error: Error | null, stdout: string) => void;
+  for (const widen of [false, true]) {
+    const fresh = path.join(root, widen ? "accounts-widened" : "accounts-held");
+    const holding = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const hold = t.mock.method(childProcess, "execFile", (file: string, args: string[], options: object, done: Done) => {
+      if (args[0] !== fresh || !args.includes("/inheritance:r")) return Reflect.apply(exec, childProcess, [file, args, options, done]);
+      holding.resolve();
+      void release.promise.then(() => Reflect.apply(exec, childProcess, [file, args, options, (error: Error | null, stdout: string) => {
+        if (widen && !error) assert.equal(spawnSync(icacls, [fresh, "/grant", "*S-1-1-0:(OI)(CI)R", "/q"]).status, 0);
+        done(error, stdout);
+      }]));
+    });
+    syncBuiltinESMExports();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const writer = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+      const writing = writer.locked(undefined, () => writer.write(transcript.name, transcript.text));
+      await holding.promise;
+      const cancel = new AbortController();
+      const leaving = openAccounts(fresh, homes.packdeck).privateFiles("conversations");
+      const cancelled = leaving.locked(cancel.signal, () => leaving.read());
+      let wentOn = false;
+      const staying = openAccounts(fresh, homes.packdeck, { preparingPrivateLock: () => { wentOn = true; } }).privateFiles("conversations");
+      const waiting = staying.locked(undefined, () => staying.read());
+      cancel.abort();
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the cancelled check waited for setup to end")), 30_000); });
+      await assert.rejects(Promise.race([cancelled, late]), /Send cancelled/);
+      release.resolve();
+      if (widen) {
+        await Promise.all([writing, waiting].map((opening) => assert.rejects(opening, /can be opened by other accounts/)));
+        assert.equal(wentOn, false, "the waiting check refused the folder at its own read, not a later one");
+      } else {
+        const [, read] = await Promise.all([writing, waiting]);
+        assert.deepEqual(read, read.length === 0 ? [] : [transcript], "the waiting check read the store once setup ended");
+      }
+    } finally {
+      clearTimeout(timer);
+      release.resolve();
+      hold.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
 });
 
 test("Ask history and capacity scans survive Windows first-use candidate cleanup", { skip: process.platform !== "win32" }, async (t) => {
