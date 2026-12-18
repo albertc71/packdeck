@@ -48,6 +48,22 @@ export interface HarnessReport {
   roots: { id: string; path: string; exists: boolean; shared: boolean; switch: "settings" | "folders" }[];
 }
 
+// Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
+// setups for Copilot CLI, Kimi Code, OpenCode, and Cursor are also live-detected.
+function ownHomeDirs(spec: HarnessSpec, homes: Homes): string[] {
+  const dirs: string[] = [];
+  const settingsHome = spec.settings ? homes[spec.settings.home] : undefined;
+  if (settingsHome) dirs.push(settingsHome);
+  if (spec.id === "copilot" && homes.copilot) dirs.push(homes.copilot);
+  if (spec.id === "kimi") {
+    if (homes.kimi) dirs.push(homes.kimi);
+    if (homes.kimiCode) dirs.push(homes.kimiCode);
+  }
+  if (spec.id === "opencode" && homes.opencode) dirs.push(homes.opencode);
+  if (spec.id === "cursor" && homes.cursor) dirs.push(homes.cursor);
+  return dirs;
+}
+
 // What Packdeck sees of each harness on this computer, from the folders it already resolves; it runs nothing.
 export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[] {
   const shared = new Set(sharedRoots(specs));
@@ -66,7 +82,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       hooks: spec.hooks, agents: spec.agents,
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
-      folderFound: (home !== undefined && fs.existsSync(home)) || roots.some((root) => root.exists && spec.own.includes(root.id)),
+      folderFound: ownHomeDirs(spec, homes).some((dir) => fs.existsSync(dir)) || roots.some((root) => root.exists && spec.own.includes(root.id)),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };

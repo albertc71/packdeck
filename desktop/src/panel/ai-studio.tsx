@@ -16,7 +16,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import { RouteChoicePanel, SourceChoicePanel, useCodePlugins, type RouteChoice, type SourceChoice } from "./code-choices"
-import { count, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
+import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { usePanel, type Compose, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, type SendRoute } from "./send-rule"
@@ -613,7 +613,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
 function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | null; text: string }) {
   const { state, set, run, profiles } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
-  const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => m.packId === saved.id && !m.skillName) : false
+  const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
   return (
     <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
       <b>{text}</b>
@@ -626,7 +626,7 @@ function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | nu
         </form>
       ) : null}
       {saved?.id ? (
-        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
+        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
       ) : null}
     </Card>
   )

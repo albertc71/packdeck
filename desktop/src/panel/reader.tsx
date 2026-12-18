@@ -3,12 +3,15 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+
+import { AgentInspector } from "./agent-inspector"
+import { HookInspector } from "./hook-inspector"
 
 import {
   frontMatter,
@@ -106,9 +109,31 @@ const TABS: Array<[InspectorTab, string]> = [
 const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
 
 export function Reader() {
-  const { labels } = usePanel()
-  const { state, set, packFor, installed, tags, target, memberSkills, enabled, profiles, actions } = usePanel()
+  const { state, actions } = usePanel()
   const r = state.reader
+  if (!r) return null
+
+  if (r.kind === "hook" || r.kind === "agent") {
+    const label = r.kind === "hook" ? `Inspect hook ${r.hookId}` : `Inspect agent ${r.agentId}`
+    return (
+      <Dialog open onOpenChange={(open) => { if (!open) actions.closeReader() }}>
+        <DialogContent
+          showCloseButton={false}
+          aria-label={label}
+          className="inspector-drawer top-0 right-0 bottom-0 left-auto flex h-full w-full max-w-[680px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-l bg-background p-0 shadow-xl sm:max-w-[680px]"
+        >
+          {r.kind === "hook" ? <HookInspector key={r.hookId} hookId={r.hookId} /> : <AgentInspector key={r.agentId} agentId={r.agentId} />}
+        </DialogContent>
+      </Dialog>
+    )
+  }
+
+  return <SkillReader r={r} />
+}
+
+function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: string; key?: string; draft?: string } }) {
+  const { labels } = usePanel()
+  const { state, set, packFor, installed, tags, getSkillDuplicates, target, memberSkills, enabled, profiles, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const showTags = Boolean(r && state.inspectorTab === "tags")
   const allLibraryTags = React.useMemo(() => showTags
@@ -122,6 +147,8 @@ export function Reader() {
   React.useLayoutEffect(() => { visitShown.current = visit.id }, [visit.id])
   const [copyResult, setCopyResult] = React.useState<{ status: "copied" | "failed"; visit: number } | null>(null)
   const latestCopy = React.useRef(0)
+  // Unmounting when the inspector closes invalidates every still-pending clipboard write.
+  React.useEffect(() => () => { visitShown.current = -1; latestCopy.current++ }, [])
   const copyStatus = copyResult && copyResult.visit === visit.id ? copyResult.status : "idle"
   React.useEffect(() => {
     if (copyStatus !== "copied") return
@@ -129,8 +156,6 @@ export function Reader() {
     return () => window.clearTimeout(timer)
   }, [copyStatus, copyResult])
   const [copyName, setCopyName] = React.useState("")
-
-  if (!r) return null
 
   const p = packFor(r.pack)
   const grok = grokOnly(p)
@@ -144,6 +169,7 @@ export function Reader() {
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
+  const duplicate = getSkillDuplicates().get(key)
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
   const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
@@ -395,6 +421,21 @@ export function Reader() {
                   ) : null}
                 </div>
               </section>
+
+              {duplicate && duplicate.status !== "unique" ? (
+                <section className="flex flex-col gap-2">
+                  <Cap>Duplicate / shadow status</Cap>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2.5 text-xs text-warning-foreground">
+                    <div className="min-w-0 flex-1">
+                      <b className="font-semibold">{duplicate.status === "active-duplicate" ? "Active duplicate load" : duplicate.status === "shadowed" ? "Shadowed skill" : "Symlink alias"}</b>
+                      {duplicate.detail ? <div className="mt-0.5 text-foreground">{duplicate.detail}</div> : null}
+                    </div>
+                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                      <GitCompareIcon data-icon="inline-start" />Deduplicate
+                    </Button>
+                  </div>
+                </section>
+              ) : null}
 
               <section className="flex flex-col gap-2">
                 <Cap>In profiles</Cap>
