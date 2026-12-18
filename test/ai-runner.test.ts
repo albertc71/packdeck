@@ -1075,10 +1075,13 @@ test("an accounts folder or account file that another account may open is refuse
   for (const route of ["codex", "grok"]) assert.throws(() => engine.connect(route, { emit: () => assert.fail("the sign-in started") }), /can be opened by other/, route);
   assert.equal(access(accountsHome), found);
   assert.equal(provider.seen.length, 0);
-  // A folder made before Packdeck used it, with the access its parent passes down, is refused as it stands.
+  // A pre-existing shared folder is refused as it stands. On POSIX, chmodSync bypasses restrictive umasks
+  // (such as 077) so the folder has mode 0755; Windows keeps its inherited parent access.
   const reused = path.join(path.dirname(accountsHome), "reused-accounts");
   fs.mkdirSync(reused, { mode: 0o755 });
+  if (process.platform !== "win32") fs.chmodSync(reused, 0o755);
   const foundReused = access(reused);
+  if (process.platform !== "win32") assert.equal(foundReused, String(0o755));
   assert.throws(() => openAccounts(reused, homes.packdeck).save({ route: "grok", access: "a", refresh: "r", expires: 1, connectedAt: 1 }), /can be opened by other/);
   assert.equal(access(reused), foundReused);
   assert.deepEqual(fs.readdirSync(reused), []);
