@@ -3075,12 +3075,19 @@ test('an Ask suggestion button identifies and changes exactly one of two same-na
 
 test('Ask says why when it may not read conversations (the documented storage boundary)', async t => {
   const { doc, dir, button, nav, until } = await studioWith(t, undefined, withReplyFile);
-  // A folder made the ordinary way keeps the access it inherits, which Packdeck refuses to use.
-  fs.mkdirSync(path.join(dir, 'accounts'));
+  // On POSIX, chmodSync bypasses restrictive umasks (such as 077) so the pre-existing folder has mode 0755;
+  // Windows keeps the access inherited from its parent folder.
+  const accounts = path.join(dir, 'accounts');
+  fs.mkdirSync(accounts);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(accounts, 0o755);
+    assert.equal(fs.statSync(accounts).mode & 0o777, 0o755);
+  }
   nav('studio');
   button('Ask').click();
   await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
   assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(accounts).mode & 0o777, 0o755);
 });
 
 // Ask Packdeck: a dock beside every view on Ctrl+J, or a thread in AI Studio as Settings chooses. Each answer's change
