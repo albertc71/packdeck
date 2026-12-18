@@ -49,7 +49,7 @@ const privateV4: [string, number][] = [
   ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ];
 
-function expandV6(address: string): number[] | null {
+export function expandV6(address: string): number[] | null {
   let text = address.toLowerCase().replace(/%.*$/, "");
   const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
   if (v4) {
