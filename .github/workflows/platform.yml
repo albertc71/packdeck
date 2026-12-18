@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  MACOS_BOOTSTRAP: d639838635540fea698c0a024f304b45d491074f
+  MACOS_BOOTSTRAP: ee940f37f9819f0da568d93e8ce4433c57a90c2a
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
@@ -45,11 +45,16 @@ jobs:
           if broad:
               rows.append(dict(node='24', mode='unpacked', target='ubuntu-26.04'))
               rows.extend(dict(node=node, mode='cli', target='ubuntu-26.04') for node in ('22.18.0', '26'))
+          blocked_lines = [
+              '**Blocked, not passed:** Windows Server 2025 x64 (windows-2025). No verified hosted Windows private desktop and loopback adapter.',
+              '**Blocked, not passed:** macOS Packdeck CLI and GUI modes (cli, smoke, full, broad, unpacked, installed) on macos-26 and xcode-27. Standalone isolation probes run first before enabling Packdeck workloads.',
+              'Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.',
+              'No Windows installer or Mac Packdeck CLI / GUI / copied DMG run was exercised.',
+          ]
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              print('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025). No verified hosted Windows private desktop and loopback adapter.', file=summary)
-              print('**Blocked, not passed:** macOS Packdeck CLI and GUI modes (cli, smoke, full, broad, unpacked, installed) on macos-26 and xcode-27. Standalone isolation probes run first before enabling Packdeck workloads.', file=summary)
-              print('Direct AppImage launch: blocked without an isolated FUSE mount. Unpacked tests do not cover installation.', file=summary)
-              print('No Windows installer or Mac Packdeck CLI / GUI / copied DMG run was exercised.', file=summary)
+              for line in blocked_lines:
+                  print(line)
+                  print(line, file=summary)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('matrix=' + json.dumps({'include': rows}), file=output)
               print('changed=' + str(changed).lower(), file=output)
