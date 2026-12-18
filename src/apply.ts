@@ -3484,9 +3484,10 @@ function projectedGrokCompatState(options: ApplyOptions, state: StateFile, mode:
   const book = Object.values(state.files).find((item) => sameFile(item.path, file));
   const compatEntries = book?.entries.filter((entry) => /^toml-(?:present|key):\[compat\.(?:claude|cursor)\]/.test(entry.pointer)) ?? [];
   if (mode === "disable-compat" && fs.existsSync(options.homes.grok)) {
+    const key = bookKey(file);
     const scratchState: StateFile = {
       version: 1,
-      files: { [file]: { path: file, backup: "", created: false, entries: compatEntries.map((entry) => ({ ...entry })) } },
+      files: { [key]: { path: key, backup: "", created: false, entries: compatEntries.map((entry) => ({ ...entry })) } },
       takeovers: [],
     };
     const simulated = applyGrokCompatMode(scratchState, file, text, mode);

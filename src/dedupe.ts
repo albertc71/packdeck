@@ -215,10 +215,21 @@ export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
 }
 
+// Splits a POSIX-style command line into words while joining adjacent quoted/unquoted segments
+// (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
+function splitShellWords(command: string): string[] {
+  const words: string[] = [];
+  const wordRe = /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
+  for (const match of command.matchAll(wordRe)) {
+    words.push(match[0].replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? ""));
+  }
+  return words;
+}
+
 function normalizeHookTarget(hookType: string, target: string): string {
   const collapsed = target.trim().replace(/\s+/g, " ");
   if (hookType !== "command" || !collapsed) return collapsed;
-  const tokens = collapsed.match(/(?:"([^"]+)"|'([^']+)'|(\S+))/g)?.map((tok) => tok.replace(/^["']|["']$/g, "")) ?? [];
+  const tokens = splitShellWords(collapsed);
   if (tokens.length === 0) return collapsed;
   // Packdeck's hook emitter resolves bare commands on PATH to their full executable path; normalize
   // bare program names the same way so a user hook like "echo hi" matches "/usr/bin/echo hi".
@@ -437,24 +448,90 @@ export function tomlScalarParts(raw: string): { value: string; suffix: string } 
   return { value: (match?.[1] ?? raw).trim(), suffix: match?.[2] ?? "" };
 }
 
+// Extracts a single balanced TOML inline table `{ ... }` starting at `start` so parsing never scans into later sections.
+function sliceInlineTable(text: string, start: number): string {
+  let i = start;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+  if (text[i] !== "{") return "";
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let j = i; j < text.length; j++) {
+    const ch = text[j];
+    if (quote) {
+      if (quote === '"' && ch === "\\") {
+        j++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return text.slice(i, j + 1);
+    }
+  }
+  return "";
+}
+
+// Splits a balanced TOML inline table `{ k = v, ... }` into top-level entries, ignoring commas inside strings or nested tables.
+function splitInlineTableEntries(raw: string): Array<{ key: string; value: string }> {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
+  const inner = trimmed.slice(1, -1);
+  const parts: string[] = [];
+  let start = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth--;
+    else if (ch === "," && braceDepth === 0 && bracketDepth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  const out: Array<{ key: string; value: string }> = [];
+  for (const part of parts) {
+    const match = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*([\s\S]*?)\s*$/.exec(part);
+    if (!match) continue;
+    const key = match[1] ?? match[2] ?? match[3];
+    if (key) out.push({ key, value: match[4] });
+  }
+  return out;
+}
+
 function readInlineTableBooleans(raw: string): Record<string, boolean> {
   const out: Record<string, boolean> = {};
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{")) return out;
-  const end = trimmed.indexOf("}");
-  const inner = end >= 0 ? trimmed.slice(1, end) : trimmed.slice(1);
-  for (const match of inner.matchAll(/(?:^|[,{])\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(true|false)(?=\s*(?:[,}#]|$))/g)) {
-    const key = match[1] ?? match[2] ?? match[3];
-    if (key) out[key] = match[4] === "true";
+  for (const entry of splitInlineTableEntries(raw)) {
+    if (entry.value === "true" || entry.value === "false") out[entry.key] = entry.value === "true";
   }
   return out;
 }
 
 function readNestedInlineCompat(raw: string): { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } {
   const out: { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } = {};
-  for (const target of ["claude", "cursor"] as const) {
-    const match = new RegExp(`(?:^|[,{])\\s*(?:"${target}"|'${target}'|${target})\\s*=\\s*(\\{[^}]*\\})`).exec(raw);
-    if (match?.[1]) out[target] = readInlineTableBooleans(match[1]);
+  for (const entry of splitInlineTableEntries(raw)) {
+    if ((entry.key === "claude" || entry.key === "cursor") && entry.value.startsWith("{")) {
+      out[entry.key] = readInlineTableBooleans(entry.value);
+    }
   }
   return out;
 }
@@ -494,11 +571,11 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
     const rawLine = text.slice(statement.valueStart, lineEnd < 0 ? text.length : lineEnd);
     const value = tomlScalarParts(rawLine).value;
     if (full.length === 1 && value.startsWith("{")) {
-      const nested = readNestedInlineCompat(text.slice(statement.valueStart));
+      const nested = readNestedInlineCompat(sliceInlineTable(text, statement.valueStart));
       if (nested.claude) applyMap("claude", nested.claude);
       if (nested.cursor) applyMap("cursor", nested.cursor);
     } else if (full.length === 2 && (full[1] === "claude" || full[1] === "cursor") && value.startsWith("{")) {
-      applyMap(full[1], readInlineTableBooleans(text.slice(statement.valueStart)));
+      applyMap(full[1], readInlineTableBooleans(sliceInlineTable(text, statement.valueStart)));
     } else if (
       full.length === 3 &&
       (full[1] === "claude" || full[1] === "cursor") &&
@@ -524,26 +601,36 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   };
 }
 
-export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[]): GrokCompatState {
+function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeWarning): void {
+  if (!warnings) return;
+  if (warnings.some((existing) => existing.code === warning.code && existing.path === warning.path && existing.message === warning.message)) return;
+  warnings.push(warning);
+}
+
+function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]): string {
   const lstat = fs.lstatSync(grokConfigPath, { throwIfNoEntry: false });
-  if (!lstat) return readGrokCompatStateFromText("");
+  if (!lstat) return "";
   try {
     const stat = fs.statSync(grokConfigPath);
     if (!stat.isFile()) {
-      warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
-      return readGrokCompatStateFromText("");
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
+      return "";
     }
-    return readGrokCompatStateFromText(fs.readFileSync(grokConfigPath, "utf8"));
+    return fs.readFileSync(grokConfigPath, "utf8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    warnings?.push({
+    pushWarningOnce(warnings, {
       code: lstat.isSymbolicLink() && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
       harness: "grok",
       path: grokConfigPath,
       message: lstat.isSymbolicLink() && code === "ENOENT" ? `${grokConfigPath} is a broken symbolic link` : `${grokConfigPath} could not be read (${code ?? "error"})`,
     });
-    return readGrokCompatStateFromText("");
+    return "";
   }
+}
+
+export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[]): GrokCompatState {
+  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings));
 }
 
 // A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
@@ -940,7 +1027,12 @@ function extractHooksFromObject(
     const hookType = typeof record.type === "string" ? record.type : typeof record.url === "string" ? "http" : "command";
     const rawTarget = typeof record.command === "string" ? record.command : typeof record.url === "string" ? record.url : "";
     if (!rawTarget) return;
-    const expandedTarget = pluginRoot ? rawTarget.replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot) : rawTarget;
+    const expandedTarget = pluginRoot
+      ? rawTarget
+          .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
+          .replaceAll("${PLUGIN_ROOT}", pluginRoot)
+          .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
+      : rawTarget;
     const script = hookType === "command" ? resolveLocalScriptBytes(expandedTarget, baseDir) : null;
     const identity = canonicalHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "");
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
@@ -976,7 +1068,7 @@ function extractHooksFromObject(
 // read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
 function resolveLocalScriptBytes(command: string, baseDir: string): { bytes: Buffer; args: string } | null {
   const trimmed = command.trim();
-  const tokens = trimmed.match(/(?:"([^"]+)"|'([^']+)'|(\S+))/g)?.map((t) => t.replace(/^["']|["']$/g, "")) ?? [];
+  const tokens = splitShellWords(trimmed);
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
@@ -1484,26 +1576,7 @@ export function evaluateGrokFallbacks(
 ): GrokFallbackStatus[] {
   if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  let text = "";
-  const lstat = fs.lstatSync(grokConfig, { throwIfNoEntry: false });
-  if (lstat) {
-    try {
-      const stat = fs.statSync(grokConfig);
-      if (!stat.isFile()) {
-        warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfig, message: `${grokConfig} is not a regular file` });
-      } else {
-        text = fs.readFileSync(grokConfig, "utf8");
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      warnings?.push({
-        code: lstat.isSymbolicLink() && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
-        harness: "grok",
-        path: grokConfig,
-        message: lstat.isSymbolicLink() && code === "ENOENT" ? `${grokConfig} is a broken symbolic link` : `${grokConfig} could not be read (${code ?? "error"})`,
-      });
-    }
-  }
+  const text = readGrokConfigText(grokConfig, warnings);
   const safeArray = (table: string, key: string): Set<string> => {
     try {
       return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
@@ -1997,7 +2070,15 @@ export function runDedupeCheck(
     } catch {
       configText = "";
     }
-    const book = Object.values(state.files ?? {}).find((item) => normalizePath(item.path) === normalizePath(grokConfig));
+    const resolveRealPath = (target: string): string => {
+      try {
+        return normalizePath(fs.realpathSync(target));
+      } catch {
+        return normalizePath(path.resolve(target));
+      }
+    };
+    const resolvedGrokConfig = resolveRealPath(grokConfig);
+    const book = Object.values(state.files ?? {}).find((item) => resolveRealPath(item.path) === resolvedGrokConfig);
     const missingDisable: string[] = [];
     for (const section of GROK_COMPAT_SECTIONS) {
       const header = `[${section}]`;

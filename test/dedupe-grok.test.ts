@@ -143,6 +143,37 @@ test("hand-edits to [compat.claude] survive subsequent applies under disable-com
   assert.equal(afterRestore.includes("agents = false"), false);
   assert.equal(afterRestore.includes("hooks = false"), false);
   assert.equal(afterRestore.includes("[compat.cursor]"), false);
+
+  // Also verify symlinked $GROK_HOME parent (as on macOS /var -> /private/var) preserves hand-edits without false compat-drift warnings.
+  const realBase = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-real-grok-"));
+  const linkBase = path.join(os.tmpdir(), `packdeck-link-grok-${process.pid}-${Date.now()}`);
+  t.after(() => {
+    fs.rmSync(linkBase, { recursive: true, force: true });
+    fs.rmSync(realBase, { recursive: true, force: true });
+  });
+  fs.symlinkSync(realBase, linkBase, "junction");
+  const symHomes = defaultHomes(linkBase);
+  fs.mkdirSync(symHomes.grok, { recursive: true });
+  fs.mkdirSync(symHomes.claude, { recursive: true });
+  const symConfig = path.join(symHomes.grok, "config.toml");
+  fs.writeFileSync(symConfig, original);
+  const symClaudeTdd = path.join(symHomes.claude, "skills", "tdd");
+  fs.mkdirSync(path.dirname(symClaudeTdd), { recursive: true });
+  fs.cpSync(tddFixture, symClaudeTdd, { recursive: true });
+  const symEngine = openEngine({ home: symHomes.packdeck, homes: symHomes, allowRoots: [linkBase, realBase], registerWithCli: false });
+  const symPack = symEngine.add(packFixture);
+  symEngine.createProfile("Sym");
+  symEngine.addToProfile("Sym", symPack.id, "tdd");
+  symEngine.on("Sym");
+  symEngine.setGrokDedupeMode("disable-compat");
+  fs.writeFileSync(symConfig, fs.readFileSync(symConfig, "utf8").replace("skills = false", "skills = true"));
+  symEngine.dedupe({ fix: true });
+  assert.equal(assignmentValue(fs.readFileSync(symConfig, "utf8"), "[compat.claude]", "skills"), "true");
+  const symGrokPlugin = path.join(symHomes.grok, "plugins", "pd-sym");
+  assert.equal(fs.existsSync(path.join(symGrokPlugin, "grok-skills", "tdd")), false);
+  assert.equal(fs.existsSync(path.join(symGrokPlugin, "skills", "tdd")), false);
+  const symCheck = symEngine.dedupe();
+  assert.equal(symCheck.warnings.some((w) => w.code === "grok-compat-drift"), false);
 });
 
 test("explicit pd-* guard disables Claude-enabled pd-* plugins in Grok while leaving foreign Grok folders untouched", (t) => {
@@ -182,6 +213,7 @@ test("dotted, inline-table, and array-table compat declarations warn, stay uncor
     ["dotted-false", "[compat]\nclaude.skills = false\n", false],
     ["inline-child", "[compat]\nclaude = { skills = false, hooks = true }\n", false],
     ["inline-root", "compat = { claude = { skills = false } }\n", false],
+    ["inline-root-bounded", "compat = { other = true }\n\n[other]\nnested = { a = 1, claude = { skills = false } }\n", true],
     ["array-table", "[[compat.claude]]\nskills = true\n", true],
   ] as const) {
     const { homes, engine, readConfig } = setup(t, snippet);
