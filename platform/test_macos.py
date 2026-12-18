@@ -81,6 +81,8 @@ def fake_listdir(path):
     return real_listdir(path)
 
 def fake_read_bytes(self):
+    if scenario.get('allowReadProbe') and str(self) in cfg['readProbes']:
+        return real_read_bytes(self)
     if str(self) == '/Library/Keychains/System.keychain' or str(self).startswith('/Users/') or str(self) in cfg['readProbes']:
         raise PermissionError(errno.EPERM, 'denied', str(self))
     return real_read_bytes(self)
@@ -144,6 +146,8 @@ def fake_run(cmd, *, input=None, **kw):
         extra = '\n    "/Users/runner/Library/Keychains/login.keychain-db"' if scenario.get('leakUserKeychain') else ''
         return subprocess.CompletedProcess(cmd, 0, f'    "{os.environ["HOME"]}/Library/Keychains/login.keychain-db"\n    "/Library/Keychains/System.keychain"{extra}\n', '')
     if prog == '/usr/bin/pbpaste':
+        if scenario.get('failPbpaste'):
+            return subprocess.CompletedProcess(cmd, 1, '', 'Failed to set up CFPasteboardRef\n')
         out = scenario['exposedClipboard'] if 'exposedClipboard' in scenario else 'empty-trial-pasteboard'
         return subprocess.CompletedProcess(cmd, 0, out, '')
     if prog == '/usr/bin/pbcopy':
@@ -628,7 +632,9 @@ class LifecycleAndBounds(_IsolatedBase):
         # Formal verification Rule 2: PF and tcpdump never stop/restore while any trial process or session cannot be proven dead.
         checked_cases = 0
         for mode_cleanup, pf_ok, print_st, boot_ok, ps_ok, kill_resists, late_worker in product(
-            (False, True), (False, True), ('absent', 'active', 'err'), (True, False), (True, False), (False, True), (False, True)
+            (False, True), (False, True),
+            ('absent', 'zero_active', 'active', 'active_service', 'nested_active', 'err'),
+            (True, False), (True, False), (False, True), (False, True),
         ):
             checked_cases += 1
             with tempfile.TemporaryDirectory() as tmp:
@@ -664,8 +670,14 @@ class LifecycleAndBounds(_IsolatedBase):
                     if args[:2] == ['launchctl', 'print']:
                         if print_st == 'absent':
                             return subprocess.CompletedProcess(args, 3, '', 'Could not find service')
+                        if print_st == 'zero_active':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\ttype = user\n\tactive count = 0\n\tactive service count = 0\n}\n', '')
                         if print_st == 'active':
                             return subprocess.CompletedProcess(args, 0, 'user/550 = { active }\n', '')
+                        if print_st == 'active_service':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 0\n\tactive service count = 1\n}\n', '')
+                        if print_st == 'nested_active':
+                            return subprocess.CompletedProcess(args, 0, 'user/550 = {\n\tactive count = 1\n\tservices = { foo = { active count = 0 } }\n}\n', '')
                         return subprocess.CompletedProcess(args, 1, '', 'unexpected error')
                     if args == ['pfctl', '-s', 'info']:
                         return subprocess.CompletedProcess(args, 0, 'Status: Disabled\n', '')
@@ -678,7 +690,7 @@ class LifecycleAndBounds(_IsolatedBase):
                     t[0] += 3.0
                     return t[0]
 
-                drained_ok = (print_st == 'absent' and ps_ok and not kill_resists and not late_worker)
+                drained_ok = (print_st in ('absent', 'zero_active') and ps_ok and not kill_resists and not late_worker)
                 with patch('macos._privileged', side_effect=fake_priv), \
                      patch('macos.subprocess.run', side_effect=fake_ps), \
                      patch('macos.time.monotonic', side_effect=fake_mono), \
@@ -687,18 +699,25 @@ class LifecycleAndBounds(_IsolatedBase):
                     if drained_ok and pf_ok:
                         iso._cleanup() if mode_cleanup else iso.contained()
                         boot_idx = events.index(('launchctl', 'bootout', 'user/550'))
+                        ps1_idx = events.index(('ps', 1))
                         print_idx = events.index(('launchctl', 'print', 'user/550'))
-                        ps_idx = events.index(('ps', 2))
+                        ps2_idx = events.index(('ps', 2))
                         stop_idx = events.index(('kill', '-INT', '777'))
                         pf_idx = events.index(('pfctl', '-F', 'rules'))
-                        self.assertTrue(boot_idx < print_idx < ps_idx < stop_idx < pf_idx)
+                        self.assertTrue(boot_idx < ps1_idx < print_idx < ps2_idx < stop_idx < pf_idx)
                     else:
-                        with self.assertRaises((macos.WorkerRemained, macos.TraceError, macos.CompoundFailure)):
+                        with self.assertRaises((macos.WorkerRemained, macos.TraceError, macos.CompoundFailure)) as ctx:
                             iso._cleanup() if mode_cleanup else iso.contained()
                         if not drained_ok:
                             self.assertFalse(any(e[0] == 'pfctl' for e in events))
                             self.assertFalse(any(e[:2] == ('kill', '-INT') for e in events))
-        self.assertEqual(checked_cases, 192)
+                            if not ps_ok or kill_resists:
+                                self.assertIn('worker-remained', check._error_reasons(ctx.exception))
+                            elif print_st not in ('absent', 'zero_active'):
+                                self.assertIn('session-remained', check._error_reasons(ctx.exception))
+                            else:
+                                self.assertIn('worker-remained', check._error_reasons(ctx.exception))
+        self.assertEqual(checked_cases, 384)
 
     def test_sticky_dir_cleanup_uses_privileged_rm_and_compound_failure_preserves_primary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -928,28 +947,33 @@ class LifecycleAndBounds(_IsolatedBase):
                 self.assertIn('    ' + marker, summ)
 
             adverse = [
-                ({'allowHostSock': True}, False, 'shared-resource-exposed'),
-                ({'allowSudo': True}, False, 'sudo-exposed'),
-                ({'managerName': 'Aqua'}, False, 'aqua-inherited'),
-                ({'leakUserKeychain': True}, False, 'shared-resource-exposed'),
-                ({'allowBind': ('tcp', '0.0.0.0')}, False, 'non-loopback-bind'),
-                ({'allowBind': ('udp4', '0.0.0.0')}, False, 'non-loopback-bind'),
-                ({'allowBind': ('udp6', '::')}, False, 'non-loopback-bind'),
-                ({'defaultsSignal': True}, False, 'shared-resource-exposed'),
-                ({'launchctlSignal': True}, False, 'shared-resource-exposed'),
-                ({'failSelfLaunchctl': True}, False, 'shared-resource-exposed'),
-                ({'micStatus': '0'}, False, 'microphone-blocked'),
-                ({'exposeClipboard': True}, False, 'clipboard-blocked'),
-                ({'overwriteHostClipboard': True}, False, 'clipboard-blocked'),
-                ({'failPostPbpaste': True}, False, 'clipboard-blocked'),
-                ({}, True, 'trace-failed'),
+                ({'allowReadProbe': True}, False, ('file-exposed',)),
+                ({'allowHostSock': True}, False, ('socket-exposed',)),
+                ({'allowSudo': True}, False, ('sudo-exposed',)),
+                ({'managerName': 'Aqua'}, False, ('aqua-inherited',)),
+                ({'leakUserKeychain': True}, False, ('keychain-exposed',)),
+                ({'allowBind': ('tcp', '0.0.0.0')}, False, ('non-loopback-bind',)),
+                ({'allowBind': ('udp4', '0.0.0.0')}, False, ('non-loopback-bind',)),
+                ({'allowBind': ('udp6', '::')}, False, ('non-loopback-bind',)),
+                ({'defaultsSignal': True}, False, ('defaults-blocked',)),
+                ({'launchctlSignal': True}, False, ('launchctl-blocked',)),
+                ({'failSelfLaunchctl': True}, False, ('launchctl-blocked',)),
+                ({'micStatus': '0'}, False, ('microphone-blocked',)),
+                ({'exposeClipboard': True}, False, ('clipboard-exposed',)),
+                ({'failPbpaste': True}, False, ('clipboard-blocked',)),
+                ({'overwriteHostClipboard': True}, False, ('clipboard-exposed',)),
+                ({'failPostPbpaste': True}, False, ('clipboard-blocked',)),
+                ({'allowSudo': True, 'micStatus': '0'}, False, ('sudo-exposed', 'microphone-blocked')),
+                ({'allowSudo': True, 'overwriteHostClipboard': True}, False, ('sudo-exposed', 'clipboard-exposed')),
+                ({}, True, ('trace-failed',)),
             ]
-            for scen, bad_lo0, expected_reason in adverse:
-                with self.subTest(expected=expected_reason, scen=scen, bad_lo0=bad_lo0):
+            for scen, bad_lo0, expected_reasons in adverse:
+                with self.subTest(expected=expected_reasons, scen=scen, bad_lo0=bad_lo0):
                     rc, pub, summ = run_case(scen, bad_lo0_sub=bad_lo0)
                     self.assertEqual(rc, 1)
-                    self.assertIn(f'CHECK blocked {expected_reason}', pub)
-                    self.assertIn(f'    CHECK blocked {expected_reason}', summ)
+                    for reason in expected_reasons:
+                        self.assertIn(f'CHECK blocked {reason}', pub)
+                        self.assertIn(f'    CHECK blocked {reason}', summ)
                     self.assertNotIn('CHECK complete', pub)
 
 
