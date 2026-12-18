@@ -3418,17 +3418,17 @@ export async function runHookTest(
   id: string,
   options: HookRunOptions = {},
 ): Promise<HookTestResult> {
-  if (options.confirmed !== true && !options.previewHash) {
-    throw new PackdeckError("Hook tests never auto-run; preview first and confirm execution explicitly.");
+  if (options.confirmed === false || !options.previewHash) {
+    throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.");
   }
-  if (options.previewHash !== undefined && !/^[0-9a-f]{64}$/.test(options.previewHash)) {
+  if (!/^[0-9a-f]{64}$/.test(options.previewHash)) {
     throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.");
   }
 
   const resolved = resolvePreviewInternal(homes, home, id, options);
   const { preview, rawHttpHeaders } = resolved;
 
-  if (options.previewHash && options.previewHash !== preview.previewHash) {
+  if (options.previewHash !== preview.previewHash) {
     throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.");
   }
   if (!preview.runnable) {

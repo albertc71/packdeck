@@ -298,9 +298,10 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
       assert.equal(fs.existsSync(marker), false, `preview executed ${hook.id}`);
       assert.equal(httpHits, 0, `preview hit HTTP for ${hook.id}`);
 
-      // 2. Unconfirmed runHookTest always throws without executing
+      // 2. Unconfirmed or hashless runHookTest always throws without executing
       await assert.rejects(() => engine.runHookTest(hook.id, {}), /never auto-run/i);
-      assert.equal(fs.existsSync(marker), false, `unconfirmed run executed ${hook.id}`);
+      await assert.rejects(() => engine.runHookTest(hook.id, { confirmed: true }), /never auto-run/i);
+      assert.equal(fs.existsSync(marker), false, `unconfirmed or hashless run executed ${hook.id}`);
 
       // 3. Stale previewHash always throws without executing
       await assert.rejects(

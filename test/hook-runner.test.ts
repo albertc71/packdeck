@@ -245,7 +245,8 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
       /refuses to execute/i,
     );
 
-    // 4. Bare CLI `packdeck hooks test <id>` (no --run) previews ONLY and never executes
+    // 4. Bare CLI `packdeck hooks test <id>` (no --run) previews ONLY and never executes;
+    //    `--run` without `--preview-hash` is refused without executing.
     const cliPreview = runCli(["hooks", "test", claudeHook.id, "--json"], env);
     assert.equal(cliPreview.status, 0, cliPreview.stderr);
     const cliParsed = JSON.parse(cliPreview.stdout);
@@ -253,8 +254,15 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
     assert.match(cliParsed.previewHash, /^[0-9a-f]{64}$/);
     assert.equal(fs.existsSync(markerFile), false, "preview must never execute hook script");
 
-    // 5. Direct runHookTest without confirmation/previewHash is refused
+    const cliRunNoHash = runCli(["hooks", "test", claudeHook.id, "--run"], env);
+    assert.notEqual(cliRunNoHash.status, 0);
+    assert.match(cliRunNoHash.stderr, /--preview-hash/i);
+    assert.equal(fs.existsSync(markerFile), false, "CLI --run without --preview-hash must never execute hook script");
+
+    // 5. Direct runHookTest without previewHash (even with confirmed: true) is refused
     await assert.rejects(() => engine.runHookTest(claudeHook.id, {}), /never auto-run/i);
+    await assert.rejects(() => engine.runHookTest(claudeHook.id, { confirmed: true }), /never auto-run/i);
+    await assert.rejects(() => engine.runHookTest(claudeHook.id, { confirmed: false, previewHash: cliParsed.previewHash }), /never auto-run/i);
 
     // 6. Panel packdeck.hook.test requires valid 64-char previewHash and catches option or script edits on disk
     await assert.rejects(
@@ -754,8 +762,16 @@ test("keeps HTTP hooks dry-run by default and supports explicit allowHttp opt-in
     assert.equal(dryRes.verdict.kind, "dry-run");
     assert.equal(requestsReceived, 0, "default HTTP hook test must make zero network requests");
 
-    // 3. CLI --run without --allow-http ALSO stays strictly dry-run
-    const cliDry = runCli(["hooks", "test", httpHook.id, "--run", "--json"], env);
+    // 3. CLI --run without --preview-hash is refused; CLI --run --preview-hash without --allow-http stays strictly dry-run
+    const cliNoHash = runCli(["hooks", "test", httpHook.id, "--run", "--json"], env);
+    assert.notEqual(cliNoHash.status, 0);
+    assert.match(cliNoHash.stderr, /--preview-hash/i);
+    assert.equal(requestsReceived, 0);
+
+    const cliDryPrev = runCli(["hooks", "test", httpHook.id, "--json"], env);
+    assert.equal(cliDryPrev.status, 0, cliDryPrev.stderr);
+    const cliDryHash = JSON.parse(cliDryPrev.stdout).previewHash as string;
+    const cliDry = runCli(["hooks", "test", httpHook.id, "--run", "--preview-hash", cliDryHash, "--json"], env);
     assert.equal(cliDry.status, 0, cliDry.stderr);
     assert.equal(JSON.parse(cliDry.stdout).httpDryRun, true);
     assert.equal(requestsReceived, 0);
@@ -861,10 +877,22 @@ test("supports CLI end-to-end options, stashed/quarantined hooks, non-runnable e
     assert.equal(sPreview.runnable, true);
     assert.ok(sPreview.warnings.some((w) => /stashed/i.test(w)));
 
-    // CLI --run with --stdin-file and --json works cleanly
+    // CLI two-step preview -> --run --preview-hash with --stdin-file and --json works cleanly,
+    // while omitting or mismatching --preview-hash is refused.
     const stdinFile = path.join(root, "payload.json");
     fs.writeFileSync(stdinFile, JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } }));
-    const cliRun = runCli(["hooks", "test", inlineHook.id, "--run", "--stdin-file", stdinFile, "--timeout", "10", "--json"], env);
+    const cliRunNoHash = runCli(["hooks", "test", inlineHook.id, "--run", "--stdin-file", stdinFile, "--timeout", "10", "--json"], env);
+    assert.notEqual(cliRunNoHash.status, 0);
+    assert.match(cliRunNoHash.stderr, /--preview-hash/i);
+
+    const cliPrev = runCli(["hooks", "test", inlineHook.id, "--stdin-file", stdinFile, "--timeout", "10", "--json"], env);
+    assert.equal(cliPrev.status, 0, cliPrev.stderr);
+    const cliPrevHash = JSON.parse(cliPrev.stdout).previewHash as string;
+    const cliRunWrongHash = runCli(["hooks", "test", inlineHook.id, "--run", "--preview-hash", "0".repeat(64), "--stdin-file", stdinFile, "--timeout", "10", "--json"], env);
+    assert.notEqual(cliRunWrongHash.status, 0);
+    assert.match(cliRunWrongHash.stderr, /preview changed/i);
+
+    const cliRun = runCli(["hooks", "test", inlineHook.id, "--run", "--preview-hash", cliPrevHash, "--stdin-file", stdinFile, "--timeout", "10", "--json"], env);
     assert.equal(cliRun.status, 0, cliRun.stderr);
     const parsedRun = JSON.parse(cliRun.stdout);
     assert.equal(parsedRun.verdict.kind, "allow");
