@@ -1,7 +1,7 @@
 import * as React from "react"
 import {
   agentStatusText, SHARED_FOLDER_WARNING, sharedSwitchText, skillSwitchText,
-  type CatalogSkill, type HarnessSkillState,
+  type CatalogSkill, type DuplicateStatus, type HarnessSkillState,
 } from "./model"
 
 const gap = 12
@@ -74,7 +74,7 @@ function agentBox(item: CatalogSkill, state: HarnessSkillState, labels: Record<s
   return [26 + text(name, 11) + (state.canToggle ? 0 : 16) + (suffix ? 4 + text(suffix, 11) : 0), 20]
 }
 
-function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth): Box[] {
+function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth, duplicate?: DuplicateStatus): Box[] {
   const boxes: Box[] = [[Math.min(width, 20 + text(item.sourceLabel, 12)), 16]]
   const badge = (label: string) => boxes.push([18 + text(label, 12, 500), 20])
   if (item.system) badge("System")
@@ -82,13 +82,23 @@ function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth): Box[] 
   if (shared) badge(shared)
   if (item.quarantined) badge("Quarantined")
   if (item.isSymlink) badge("Linked")
+  if (duplicate?.status === "active-duplicate") badge("Duplicate load")
+  else if (duplicate?.status === "shadowed") badge("Shadowed")
+  else if (duplicate?.status === "symlink-alias") badge("Symlink alias")
   if (item.pack.builtWithAi) badge("Built with AI")
   return boxes
 }
 
 export const selectionWidth = 40
 
-function rowLayout(catalog: CatalogSkill[], width: number, grid: boolean, labels: Record<string, string>, text: TextWidth) {
+function rowLayout(
+  catalog: CatalogSkill[],
+  width: number,
+  grid: boolean,
+  labels: Record<string, string>,
+  text: TextWidth,
+  skillDuplicates?: Map<string, DuplicateStatus>,
+) {
   // Cards have independent switches. The table must reserve the widest one, plus both 12px cell insets.
   const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
   const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item)), 0))
@@ -107,7 +117,7 @@ function rowLayout(catalog: CatalogSkill[], width: number, grid: boolean, labels
       warning ||= warningHeight(agentWidth, text)
       agents += 4 + warning
     }
-    const info = sourceBoxes(item, infoWidth, text)
+    const info = sourceBoxes(item, infoWidth, text, skillDuplicates?.get(item.key))
     const title = text(item.name, 14, 600)
     const tags = item.tags.map<Box>((tag) => [14 + text(tag, 11, 500), 20])
     const tagHeight = wrappedHeight(infoWidth, tags, 4)
@@ -129,7 +139,15 @@ function rowLayout(catalog: CatalogSkill[], width: number, grid: boolean, labels
   return { height, switchWidth }
 }
 
-export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], grid: boolean, filters: string, labels: Record<string, string>, readerKey?: string) {
+export function useVirtualRows(
+  catalog: CatalogSkill[],
+  items: CatalogSkill[],
+  grid: boolean,
+  filters: string,
+  labels: Record<string, string>,
+  readerKey?: string,
+  skillDuplicates?: Map<string, DuplicateStatus>,
+) {
   const ref = React.useRef<HTMLDivElement>(null)
   const [textWidth, setTextWidth] = React.useState<TextWidth>(() => approximateWidth)
   const [view, setView] = React.useState<{ width: number; height: number; top: number } | null>(null)
@@ -195,8 +213,8 @@ export function useVirtualRows(catalog: CatalogSkill[], items: CatalogSkill[], g
   const measured = view !== null
   const rowWidth = grid ? (noLayout ? minColumn : (width + gap) / columns - gap) : Math.max(480, width)
   const { height, switchWidth } = React.useMemo(() => measured
-    ? rowLayout(catalog, rowWidth, grid, labels, textWidth)
-    : { height: 1, switchWidth: 80 }, [catalog, rowWidth, grid, labels, textWidth, measured])
+    ? rowLayout(catalog, rowWidth, grid, labels, textWidth, skillDuplicates)
+    : { height: 1, switchWidth: 80 }, [catalog, rowWidth, grid, labels, textWidth, measured, skillDuplicates])
   const stride = height + (grid ? gap : 0)
   const total = Math.max(0, count * stride - (grid ? gap : 0))
   React.useLayoutEffect(() => {

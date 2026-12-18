@@ -3,7 +3,16 @@ import { cn } from "cn"
 import { HARNESSES, type HarnessSpec } from "../../../../src/harness-registry"
 
 export type HarnessIconKey = string
-export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile"> & { paused?: boolean; roots?: { id: string }[] }
+export type AgentRootInfo = { id: string; path?: string; exists?: boolean; shared?: boolean; switch?: "settings" | "folders" }
+export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile"> & {
+  paused?: boolean
+  roots?: AgentRootInfo[]
+  infinitary?: boolean
+  folderFound?: boolean
+  restore?: HarnessSpec["restore"]
+  settingsFile?: string
+  command?: string
+}
 const defaults = HARNESSES.filter((agent) => agent.id !== "custom")
 export const AgentContext = React.createContext<AgentIdentity[]>(defaults)
 export const useAgents = () => React.useContext(AgentContext)
@@ -113,6 +122,48 @@ function BrandMark({ name: key, className }: { name: string; className?: string 
           d="M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z"
         />
         <path fill="#FFFFFF" d="M517.36 400 H634.72 V634.72 H517.36 Z" />
+      </svg>
+    )
+  }
+
+  if (key === "copilot") {
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={base}>
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M12 2.5C7.9 2.5 5 5.1 4.6 8.8c-1.5.5-2.6 1.9-2.6 3.6v2.1c0 1.4.8 2.6 2 3.1.9 2.2 3.7 3.9 8 3.9s7.1-1.7 8-3.9c1.2-.5 2-1.7 2-3.1v-2.1c0-1.7-1.1-3.1-2.6-3.6C19 5.1 16.1 2.5 12 2.5zm0 2c2.9 0 5.1 1.7 5.5 4.4-.9-.3-1.9-.4-3-.4-1.1 0-1.9.4-2.5 1-.6-.6-1.4-1-2.5-1-1.1 0-2.1.1-3 .4C6.9 6.2 9.1 4.5 12 4.5zM6.5 10.6c1-.3 2-.4 3-.4 1.2 0 1.8.6 2 1.8.1.4.3.6.5.6s.4-.2.5-.6c.2-1.2.8-1.8 2-1.8 1 0 2 .1 3 .4 1.3.4 2 1.2 2 2.3v1.6c0 1.2-.8 2.1-2 2.4-.9.2-2.2.4-3.5.4h-4c-1.3 0-2.6-.2-3.5-.4-1.2-.3-2-1.2-2-2.4v-1.6c0-1.1.7-1.9 2-2.3z"
+        />
+        <rect x="8.2" y="12.2" width="2.1" height="3.2" rx="1.05" />
+        <rect x="13.7" y="12.2" width="2.1" height="3.2" rx="1.05" />
+      </svg>
+    )
+  }
+
+  if (key === "kimi") {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={base}>
+        <rect width="24" height="24" rx="5.5" fill="#111318" />
+        <path
+          fill="#FFFFFF"
+          d="M6.6 6h2.6v5.2L13.7 6h3.2l-4.8 5.5L17.3 18h-3.2l-3.9-4.9-1 1.1V18H6.6V6z"
+        />
+        <circle cx="17.8" cy="6.6" r="1.7" fill="#38BDF8" />
+      </svg>
+    )
+  }
+
+  if (key === "opencode") {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={base}>
+        <path
+          fill="currentColor"
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M4 3h16v18H4V3zm3 3v12h10V6H7z"
+        />
+        <rect x="9.5" y="9" width="5" height="3.5" fill="currentColor" fillOpacity="0.35" />
+        <rect x="9.5" y="12.5" width="5" height="3.5" fill="currentColor" />
       </svg>
     )
   }
