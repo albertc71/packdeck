@@ -363,6 +363,46 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     emit(engine.setWithdrawBeforeRemoval(value === "on"));
     return;
   }
+  if (command === "setting" && rest[0] === "grok-dedupe") {
+    const value = rest[1];
+    if (value !== "smart-omission" && value !== "disable-compat") throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat");
+    const report = engine.setGrokDedupeMode(value);
+    emit({ grokDedupeMode: value });
+    printReport(report);
+    return;
+  }
+  if (command === "dedupe") {
+    const allowed = new Set(["--check", "--fix", "--verify-grok"]);
+    const unknown = rest.filter((arg) => !allowed.has(arg));
+    if (unknown.length > 0) throw new PackdeckError(`dedupe takes --check, --fix, or --verify-grok (unknown: ${unknown.join(", ")})`);
+    const fix = rest.includes("--fix");
+    const check = rest.includes("--check");
+    if (fix && check) throw new PackdeckError("dedupe takes either --check or --fix, not both");
+    const verifyGrok = rest.includes("--verify-grok");
+    const report = engine.dedupe({ fix, verifyGrok });
+    if (asJson) {
+      emit(report);
+    } else {
+      console.log(`Grok deduplication mode: ${report.grokMode}`);
+      console.log(`Active duplicates: ${report.activeDuplicates.length}`);
+      console.log(`Shadowed overrides: ${report.shadowed.length}`);
+      console.log(`Symlink aliases: ${report.symlinkAliases.length}`);
+      console.log(`Profile omissions: ${report.omissions.length}`);
+      console.log(`Warnings: ${report.warnings.length}`);
+      for (const dup of report.activeDuplicates) console.log(`  duplicate [${dup.harness}/${dup.kind}]: ${dup.detail}`);
+      for (const ov of report.shadowed) console.log(`  shadowed  [${ov.harness}/${ov.kind}]: ${ov.detail}`);
+      for (const om of report.omissions) console.log(`  omitted   [${om.harness}/${om.kind}]: ${om.profileName} -> ${om.name} (${om.reason})`);
+      for (const fb of report.grokFallbacks.filter((item) => item.leaked)) console.log(`  fallback  [grok]: ${fb.slug} can leak from Claude enabledPlugins`);
+      for (const warn of report.warnings) console.log(`  warning   [${warn.code}]: ${warn.message}`);
+      if (report.grokInspect) {
+        if (!report.grokInspect.available) console.log(`  grok inspect: unavailable (${report.grokInspect.error})`);
+        else console.log(`  grok inspect (${report.grokInspect.grokVersion ?? "unknown"}): ${report.grokInspect.clean ? "clean" : "duplicates detected"}`);
+      }
+      if (report.applied) printReport(report.applied);
+    }
+    if (!fix && !report.zeroActiveDuplicates) process.exitCode = 1;
+    return;
+  }
   if (command === "fingerprint") {
     emit(engine.fingerprint());
     return;
@@ -485,7 +525,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through

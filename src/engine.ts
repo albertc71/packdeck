@@ -11,6 +11,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
+import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import { configHarnessesForRoot, defaultHomes, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
@@ -57,7 +58,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, ApplyReport, AskPerson, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -589,7 +590,7 @@ export function openEngine(options: EngineOptions) {
       const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
-    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output),
+    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output, false, undefined, options.homes),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
@@ -1812,7 +1813,34 @@ export function openEngine(options: EngineOptions) {
         withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
         askPanel: settings.askPanel ?? "dock",
         liveReply: settings.liveReply ?? "thread",
+        grokDedupeMode: settings.grokDedupeMode ?? "smart-omission",
       };
+    },
+    grokDedupeMode(): GrokDedupeMode {
+      return loadSettings(options.home).grokDedupeMode ?? "smart-omission";
+    },
+    setGrokDedupeMode(mode: GrokDedupeMode): ApplyReport {
+      if (mode !== "smart-omission" && mode !== "disable-compat") {
+        throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat");
+      }
+      return locked(() => {
+        const before = loadSettings(options.home);
+        saveSettings(options.home, { ...before, grokDedupeMode: mode });
+        try {
+          return apply(options.home, options);
+        } catch (error) {
+          saveSettings(options.home, before);
+          throw error;
+        }
+      });
+    },
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
+      const applied = opts?.fix ? locked(() => apply(options.home, options)) : undefined;
+      const report = runDedupeCheck(options.home, registry().homes, {
+        verifyGrok: opts?.verifyGrok,
+        grokBin: opts?.grokBin,
+      });
+      return applied ? { ...report, applied } : report;
     },
     grokSkillsOff() {
       return grokSkillsOff(options.home, options);
