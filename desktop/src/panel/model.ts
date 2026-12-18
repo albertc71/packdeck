@@ -8,6 +8,7 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
+export { inProfile, isSkillMember, isWholePackMember } from "./hub-shared"
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, ProfileMemberKind }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -40,7 +41,7 @@ export type InstalledSkill = {
 }
 export type CustomSkillRoot = { id: string; path: string }
 
-export type Skill = { studioKey?: string; name: string; packId: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
+export type Skill = { studioKey?: string; name: string; packId: string; directory?: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
   agent?: AgentIdentity
   sourceHarness?: HarnessIconKey
@@ -269,8 +270,6 @@ export function packSearchHaystack(pack: Pick<Pack, "sourceHarness" | "agent" | 
   const info = installedPackInfo(pack)
   return info ? info.searchText : `${pack.id} ${pack.author} ${pack.source}`.toLowerCase()
 }
-export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
-  Boolean(profile?.members.some((m) => m.packId === pack && (!m.skillName || m.skillName === skill)))
 
 export function frontMatter(text: string): { description: string; lines: string[] } {
   const lines = text.replace(/\r\n?/g, "\n").split("\n")

@@ -6,7 +6,12 @@ import type { AgentIdentity } from "@/components/harness-icons"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord } from "../../../src/types"
-import type { CatalogSkill } from "./model"
+import type { CatalogSkill, Member, Profile } from "./model"
+
+export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
+export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
+export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
+  Boolean(profile?.members.some((m) => isSkillMember(m) && m.packId === pack && (!m.skillName || m.skillName === skill)))
 
 export type HarnessSwitchMode = "native" | "mixed" | "quarantine"
 
@@ -131,11 +136,37 @@ const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
   "active-duplicate": 3,
 }
 
+export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId): HarnessId | undefined {
+  if (hook.enforced || hook.sourceKind === "library") return undefined
+  const match = harness
+    ? hook.states.find((s) => s.harness === harness && s.canToggle)
+    : hook.states.find((s) => s.canToggle)
+  return match?.harness
+}
+
+export function firstToggleableAgentHarness(agent: AgentRecord, harness?: HarnessId): HarnessId | undefined {
+  if (agent.sourceKind === "library") return undefined
+  const match = harness
+    ? agent.states.find((s) => s.harness === harness && s.canToggle)
+    : agent.states.find((s) => s.canToggle)
+  return match?.harness
+}
+
+const ALWAYS_BLOCKED_HOOK_ENV_RE = /^PACKDECK_JOB_/i
+
+export function isAlwaysBlockedHookEnv(name: string): boolean {
+  return ALWAYS_BLOCKED_HOOK_ENV_RE.test(name.trim())
+}
+
 function normPath(value: string): string {
   return value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
 }
 
-function skillMatchesOverlapItem(skill: CatalogSkill, item: DedupeOverlap["items"][number]): boolean {
+function skillMatchesOverlapItem(
+  skill: CatalogSkill,
+  item: DedupeOverlap["items"][number],
+  profilesByName: Map<string, Profile>,
+): boolean {
   if (item.kind !== "skill") return false
   if (skill.installed) {
     const skillDir = normPath(skill.installed.directory)
@@ -144,12 +175,31 @@ function skillMatchesOverlapItem(skill: CatalogSkill, item: DedupeOverlap["items
     if (item.root === skill.installed.rootId && item.name.toLowerCase() === skill.name.toLowerCase()) return true
     return false
   }
-  if (item.sourceKind === "profile" && item.skillKey && item.skillKey === skill.key) return true
+  if (item.sourceKind !== "profile") return false
+  const skillDir = skill.skill.directory ? normPath(skill.skill.directory) : ""
+  if (skillDir) {
+    const itemPath = normPath(item.path)
+    const itemSkillKey = item.skillKey ? normPath(item.skillKey) : ""
+    if ((itemPath && (itemPath === skillDir || itemPath.startsWith(`${skillDir}/`)))
+      || (itemSkillKey && (itemSkillKey === skillDir || itemSkillKey.startsWith(`${skillDir}/`)))) {
+      return true
+    }
+  }
+  if (item.name.toLowerCase() !== skill.name.toLowerCase()) return false
+  if (item.id.startsWith("profile:") && item.id.includes(`:skill:${skill.packId}:`)) return true
+  if (item.profileName) {
+    const profile = profilesByName.get(item.profileName)
+    if (profile && inProfile(profile, skill.packId, skill.name)) return true
+  }
   return false
 }
 
 // Maps each CatalogSkill.key to its highest-severity duplicate/shadow classification, invariant to overlap order.
-export function buildSkillDuplicateMap(dedupe: DedupeReport | undefined, skills: CatalogSkill[]): Map<string, DuplicateStatus> {
+export function buildSkillDuplicateMap(
+  dedupe: DedupeReport | undefined,
+  skills: CatalogSkill[],
+  profiles: Profile[] = [],
+): Map<string, DuplicateStatus> {
   const out = new Map<string, DuplicateStatus>()
   if (!dedupe) return out
   const overlaps: DedupeOverlap[] = [
@@ -157,25 +207,43 @@ export function buildSkillDuplicateMap(dedupe: DedupeReport | undefined, skills:
     ...dedupe.shadowed,
     ...dedupe.symlinkAliases,
   ]
+  if (overlaps.length === 0) return out
+  const profilesByName = new Map(profiles.map((p) => [p.name, p]))
+  const acc = new Map<string, { status: DuplicateStatus["status"]; harnesses: Set<HarnessId>; details: Set<string> }>()
   for (const overlap of overlaps) {
     if (overlap.kind !== "skill") continue
+    const nextRank = DUPLICATE_RANK[overlap.classification]
     for (const skill of skills) {
-      if (!overlap.items.some((item) => skillMatchesOverlapItem(skill, item))) continue
-      const existing = out.get(skill.key)
-      const harnesses = [...new Set([...(existing?.harnesses ?? []), overlap.harness])].sort()
-      const nextRank = DUPLICATE_RANK[overlap.classification]
-      const prevRank = existing ? DUPLICATE_RANK[existing.status] : -1
+      if (!overlap.items.some((item) => skillMatchesOverlapItem(skill, item, profilesByName))) continue
+      const existing = acc.get(skill.key)
+      if (!existing) {
+        const details = new Set<string>()
+        if (overlap.detail) details.add(overlap.detail)
+        acc.set(skill.key, {
+          status: overlap.classification,
+          harnesses: new Set<HarnessId>([overlap.harness]),
+          details,
+        })
+        continue
+      }
+      existing.harnesses.add(overlap.harness)
+      const prevRank = DUPLICATE_RANK[existing.status]
       if (nextRank > prevRank) {
-        out.set(skill.key, { status: overlap.classification, harnesses, detail: overlap.detail })
-      } else if (nextRank === prevRank && existing) {
-        const detail = existing.detail && existing.detail !== overlap.detail
-          ? `${existing.detail}; ${overlap.detail}`
-          : existing.detail ?? overlap.detail
-        out.set(skill.key, { status: existing.status, harnesses, detail })
-      } else if (existing) {
-        out.set(skill.key, { ...existing, harnesses })
+        existing.status = overlap.classification
+        existing.details.clear()
+        if (overlap.detail) existing.details.add(overlap.detail)
+      } else if (nextRank === prevRank && overlap.detail) {
+        existing.details.add(overlap.detail)
       }
     }
+  }
+  for (const [key, entry] of acc) {
+    const detail = [...entry.details].sort().join("; ")
+    out.set(key, {
+      status: entry.status,
+      harnesses: [...entry.harnesses].sort(),
+      ...(detail ? { detail } : {}),
+    })
   }
   return out
 }
@@ -267,20 +335,20 @@ export function selectBatchHookTargets(
       skippedLibrary++
       continue
     }
-    const matchingStates = harness
-      ? hook.states.filter((s) => s.harness === harness && s.canToggle)
-      : hook.states.filter((s) => s.canToggle)
-    if (matchingStates.length === 0) {
+    const targetHarness = firstToggleableHookHarness(hook, harness)
+    if (!targetHarness) {
       skippedReadOnly++
       continue
     }
-    targets.push({ id: hook.id, enabled: nextEnabled, ...(harness ? { harness } : {}) })
+    targets.push({ id: hook.id, enabled: nextEnabled, harness: targetHarness })
   }
   return { targets, skippedLibrary, skippedEnforced, skippedReadOnly }
 }
 
 export type HookTestInputState = {
   hookId: string
+  hookSha256?: string
+  approvalHash?: string
   dialect?: HookDialect
   event?: string
   stdinJson?: string
@@ -294,10 +362,12 @@ export type HookTestInputState = {
 export function hookTestInputKey(input: HookTestInputState): string {
   return JSON.stringify([
     input.hookId,
+    input.hookSha256 ?? "",
+    input.approvalHash ?? "",
     input.dialect ?? "",
     input.event ?? "",
     input.stdinJson ?? "",
-    [...input.envOptIn].sort(),
+    [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     input.cwdMode,
     input.cwdMode === "custom" ? input.customCwd.trim() : "",
     input.timeoutSec,
@@ -333,7 +403,7 @@ export function buildHookTestRequest(gate: HookTestGateState, runId: string) {
     dialect: preview.dialect,
     event: preview.event,
     stdinJson: input.stdinJson ?? preview.stdinJson,
-    envOptIn: [...input.envOptIn].sort(),
+    envOptIn: [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     ...(input.cwdMode === "custom" ? { cwd: input.customCwd.trim() } : {}),
     timeoutSec: input.timeoutSec,
     allowHttp: input.allowHttp,

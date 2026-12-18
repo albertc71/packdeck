@@ -12,11 +12,6 @@ import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadTags } from "../src/store.ts";
 import { panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
 
-function writeExecutable(filePath: string, content: string) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, content, { mode: 0o755 });
-}
-
 function writeSkill(dir: string, name: string, description: string) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
@@ -54,21 +49,23 @@ async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?
     writeSkill(path.join(opencodeHome, "skills", "opencode-refactor"), "opencode-refactor", "OpenCode refactor skill.");
   }
 
-  const guardScript = path.join(claudeHome, "hooks", "guard.sh");
-  writeExecutable(
+  const guardScript = path.join(claudeHome, "hooks", "guard.mjs");
+  fs.mkdirSync(path.dirname(guardScript), { recursive: true });
+  fs.writeFileSync(
     guardScript,
     opts.slowHook
-      ? `#!/bin/sh\nsleep 30\n`
-      : `#!/bin/sh
-payload=$(cat)
-printf 'guard stderr line\\n' >&2
-printf 'audit log entry\\n' > hook-audit.txt
-if printf '%s' "$payload" | grep -q 'rm -rf'; then
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked destructive command"}}\\n'
-else
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Safe command"}}\\n'
-fi
+      ? `setTimeout(() => {}, 30_000);\n`
+      : `import fs from "node:fs";
+const payload = fs.readFileSync(0, "utf8");
+process.stderr.write("guard stderr line\\n");
+fs.writeFileSync("hook-audit.txt", "audit log entry\\n", "utf8");
+if (payload.includes("rm -rf")) {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Blocked destructive command" } }) + "\\n");
+} else {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "Safe command" } }) + "\\n");
+}
 `,
+    "utf8",
   );
 
   fs.writeFileSync(
@@ -79,7 +76,7 @@ fi
         PreToolUse: [
           {
             matcher: "Bash",
-            hooks: [{ type: "command", command: `sh ${guardScript}`, timeout: 15 }],
+            hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(guardScript)}`, timeout: 15 }],
           },
         ],
       },
@@ -134,15 +131,16 @@ fi
   if (!opts.emptySkills) {
     writeSkill(path.join(packSrc, "skills", "guard-guide"), "guard-guide", "Safety guide.");
   }
-  const packScript = path.join(packSrc, "scripts", "pack-check.sh");
-  writeExecutable(packScript, '#!/bin/sh\necho \'{"decision":"approve"}\'\n');
+  const packScript = path.join(packSrc, "scripts", "pack-check.mjs");
+  fs.mkdirSync(path.dirname(packScript), { recursive: true });
+  fs.writeFileSync(packScript, 'process.stdout.write(JSON.stringify({ decision: "approve" }) + "\\n");\n', "utf8");
   fs.mkdirSync(path.join(packSrc, "hooks"), { recursive: true });
   fs.writeFileSync(
     path.join(packSrc, "hooks", "hooks.json"),
     JSON.stringify({
       hooks: {
         PreToolUse: [
-          { matcher: "Bash", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/scripts/pack-check.sh"' }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/pack-check.mjs"' }] },
         ],
       },
     }),
@@ -155,7 +153,7 @@ fi
 
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
-    PATH: process.env.PATH,
+    PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
     PACKDECK_HOME: packdeckHome,
     PACKDECK_CLAUDE_HOME: claudeHome,
     PACKDECK_CODEX_HOME: codexHome,
@@ -174,6 +172,7 @@ fi
     PACKDECK_KIMI_CODE_SKILLS: path.join(dir, ".kimi-code-absent", "skills"),
     PACKDECK_CONFIG_AGENTS_SKILLS: path.join(dir, ".config", "agents-absent", "skills"),
     TEST_SECRET_API_KEY: "secret-value-never-leak",
+    PACKDECK_JOB_RESULT: "internal-job-var-always-blocked",
   };
 
   const homes = homesFromEnv(env, dir);
@@ -382,12 +381,27 @@ test("Hook Inspector supports hash-bound Approve/Deny and interactive Test Run w
   claudeTestBtn.click();
 
   await waitForDom(doc, "preview hash loaded", () => doc.querySelector('[data-testid="hook-preview-hash"]'));
-  // Never auto-ran!
   assert.equal(calls.filter((c) => c.name === "packdeck.hook.test").length, 0, "opening Test Run never executes the hook");
+  const mountPreviewCount = calls.filter((c) => c.name === "packdeck.hook.preview").length;
+  await tick();
+  assert.equal(calls.filter((c) => c.name === "packdeck.hook.preview").length, mountPreviewCount, "preview effect does not loop on mount");
+  assert.equal(mountPreviewCount, 1, "opening Test Run fires exactly one preview call");
 
-  // Scrubbed env list shows TEST_SECRET_API_KEY stripped
+  // Scrubbed env list shows TEST_SECRET_API_KEY as opt-in and PACKDECK_JOB_RESULT as always blocked without checkbox
   const envList = doc.querySelector('[data-testid="hook-env-list"]')!;
   assert.match(envList.textContent!, /TEST_SECRET_API_KEY/);
+  assert.ok(envList.querySelector('[aria-label="Opt in env TEST_SECRET_API_KEY"]'), "Sensitive host env can be opted in");
+  assert.match(envList.textContent!, /PACKDECK_JOB_RESULT/);
+  assert.match(envList.textContent!, /always blocked/);
+  assert.equal(envList.querySelector('[aria-label="Opt in env PACKDECK_JOB_RESULT"]'), null, "Always-blocked PACKDECK_JOB_* has no opt-in checkbox");
+
+  // Manual Refresh preview button re-fetches preview cleanly
+  const beforeManualRefresh = calls.filter((c) => c.name === "packdeck.hook.preview").length;
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-preview-refresh"]')!.click();
+  await waitForDom(doc, "manual refresh preview completes", () =>
+    calls.filter((c) => c.name === "packdeck.hook.preview").length > beforeManualRefresh
+      && doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled === false,
+  );
 
   // Switching dialect and event preset updates preview cleanly
   const dialectSel = doc.querySelector<HTMLSelectElement>('select[aria-label="Hook dialect"]')!;
@@ -429,7 +443,7 @@ test("Hook Inspector supports hash-bound Approve/Deny and interactive Test Run w
   assert.equal(loadApprovals(packdeckHome).length, 0, "Test Run never mutates approvals.json");
 });
 
-test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", { skip: process.platform === "win32" }, async (t) => {
+test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", async (t) => {
   const { doc, nav, calls } = await setupHub(t, { slowHook: true });
 
   nav("skills");
@@ -483,4 +497,70 @@ test("Agent Inspector shows frontmatter, model, tools, raw prompt and toggles Gr
   grokToggle.click();
   await idle();
   assert.match(fs.readFileSync(path.join(grokHome, "config.toml"), "utf8"), /\[subagents\.toggle\]/);
+});
+
+test("Adding library hook to profile does not mark skills/whole pack as added, Ctrl+K pack navigation clears selection, and switching inspectors resets local state", async (t) => {
+  const { doc, dom, nav, idle, type, calls } = await setupHub(t);
+
+  // Select a library hook, add it to Daily profile, then jump to guard-pack via Ctrl+K
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const libHookCard = doc.querySelector<HTMLButtonElement>('[data-focus-key^="hook-review:"]')?.closest<HTMLElement>(".hook-card") ?? null;
+  assert.ok(libHookCard, "library hook card exists");
+  libHookCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-select:"]')!.click();
+  await waitForDom(doc, "hooks batch toolbar shown", () => doc.querySelector(".batch-toolbar"));
+  [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((b) => b.textContent?.trim() === "Add to profile")!.click();
+  await idle();
+
+  // Switch to guard-pack via Ctrl+K: selection must be cleared and "Add whole pack" must remain enabled (not falsely added)
+  doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+  await waitForDom(doc, "command palette opens", () => doc.querySelector(".command-palette"));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "guard-pack");
+  await waitForResults(doc);
+  const packOption = () =>
+    [...doc.querySelectorAll<HTMLElement>('.command-palette [role="option"]')].find(
+      (el) => el.textContent?.includes("guard-pack") && el.textContent?.includes("1 skill"),
+    );
+  await waitForDom(doc, "guard-pack option shown", packOption);
+  packOption()!.querySelector<HTMLButtonElement>("button")!.click();
+  await waitForDom(doc, "pack detail view opens", () => doc.querySelector('[data-focus-key="pack-add:guard-pack"]'));
+  const wholeBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack-add:guard-pack"]')!;
+  assert.equal(wholeBtn.disabled, false, "Adding a single hook member must not disable Add whole pack");
+  assert.match(wholeBtn.textContent!, /Add whole pack/);
+
+  // Switching back to All skills must have no leaked hook selection
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-mode:all"]')!.click();
+  await tick();
+  assert.equal(doc.querySelector(".batch-toolbar"), null, "Hook selection was cleared on pack navigation");
+
+  // Switching between two hooks via Ctrl+K resets local tagDraft because HookInspector is keyed by hookId
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const inspectButtons = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')];
+  assert.ok(inspectButtons.length >= 2, "at least two hooks exist");
+  inspectButtons[0]!.click();
+  await waitForDom(doc, "first hook inspector open", () => doc.querySelector('[data-focus-key="inspector-tab:tags"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:tags"]')!.click();
+  await waitForDom(doc, "tag input shown", () => doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]'));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]')!, "unsaved-draft");
+  assert.equal(doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]')!.value, "unsaved-draft");
+
+  // Switch to another hook via Ctrl+K
+  const secondHookName = inspectButtons[1]!.textContent!.trim();
+  doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+  await waitForDom(doc, "palette opens while inspector active", () => doc.querySelector(".command-palette"));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, secondHookName);
+  await waitForResults(doc);
+  const secondHookOption = () =>
+    [...doc.querySelectorAll<HTMLElement>('.command-palette [role="option"]')].find((el) => el.textContent?.includes(secondHookName));
+  await waitForDom(doc, "second hook option shown", secondHookOption);
+  secondHookOption()!.querySelector<HTMLButtonElement>("button")!.click();
+  await waitForDom(doc, "second hook inspector opened", () =>
+    doc.querySelector('.inspector-drawer')?.textContent?.includes(secondHookName),
+  );
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:tags"]')!.click();
+  await waitForDom(doc, "second hook inspector tag input reset", () => {
+    const input = doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]');
+    return input && input.value === "";
+  });
+  assert.ok(calls.filter((c) => c.name === "packdeck.hooks.read").length >= 2);
 });

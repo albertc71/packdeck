@@ -122,7 +122,7 @@ export function Reader() {
           aria-label={label}
           className="inspector-drawer top-0 right-0 bottom-0 left-auto flex h-full w-full max-w-[680px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-l bg-background p-0 shadow-xl sm:max-w-[680px]"
         >
-          {r.kind === "hook" ? <HookInspector hookId={r.hookId} /> : <AgentInspector agentId={r.agentId} />}
+          {r.kind === "hook" ? <HookInspector key={r.hookId} hookId={r.hookId} /> : <AgentInspector key={r.agentId} agentId={r.agentId} />}
         </DialogContent>
       </Dialog>
     )
@@ -133,7 +133,7 @@ export function Reader() {
 
 function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: string; key?: string; draft?: string } }) {
   const { labels } = usePanel()
-  const { state, set, packFor, installed, tags, skillDuplicates, target, memberSkills, enabled, profiles, actions } = usePanel()
+  const { state, set, packFor, installed, tags, getSkillDuplicates, target, memberSkills, enabled, profiles, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const showTags = Boolean(r && state.inspectorTab === "tags")
   const allLibraryTags = React.useMemo(() => showTags
@@ -169,7 +169,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
-  const duplicate = skillDuplicates.get(key)
+  const duplicate = getSkillDuplicates().get(key)
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
   const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []

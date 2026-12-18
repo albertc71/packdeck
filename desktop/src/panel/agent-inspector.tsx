@@ -28,6 +28,7 @@ import {
   agentTagKey,
   canAddAgentToProfile,
   entityStateLabel,
+  firstToggleableAgentHarness,
 } from "./hub-shared"
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
@@ -59,8 +60,16 @@ export function AgentInspector({ agentId }: { agentId: string }) {
   const { state, set, subagents, tags, profiles, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+  const mounted = React.useRef(true)
+  const latestCopy = React.useRef(0)
+  const copyTimer = React.useRef<number | null>(null)
+  React.useEffect(() => () => {
+    mounted.current = false
+    latestCopy.current++
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+  }, [])
 
-  const agent = subagents.find((item) => item.id === agentId) ?? state.agentRead?.agent ?? null
+  const agent = state.data ? (subagents.find((item) => item.id === agentId) ?? null) : (state.agentRead?.agent ?? null)
   const tab: InspectorTab = AGENT_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
   const key = agentTagKey(agentId)
   const agentTags = tags[key] ?? []
@@ -71,12 +80,18 @@ export function AgentInspector({ agentId }: { agentId: string }) {
   const busy = state.busy
 
   const copyText = async (which: string, value: string) => {
+    const attempt = ++latestCopy.current
     try {
       await navigator.clipboard.writeText(value)
+      if (!mounted.current || attempt !== latestCopy.current) return
       setCopiedKey(which)
       set({ notice: "Copied" })
-      window.setTimeout(() => setCopiedKey((curr) => (curr === which ? null : curr)), 2000)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => {
+        if (mounted.current && attempt === latestCopy.current) setCopiedKey((curr) => (curr === which ? null : curr))
+      }, 2000)
     } catch {
+      if (!mounted.current || attempt !== latestCopy.current) return
       set({ error: "Couldn’t copy to the clipboard." })
     }
   }
@@ -138,7 +153,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
               checked={isOn}
               label={`Switch agent ${agent.name}`}
               disabled={busy}
-              onChange={() => actions.toggleAgentEntity(agent.id, !isOn)}
+              onChange={() => actions.toggleAgentEntity(agent.id, !isOn, firstToggleableAgentHarness(agent))}
             />
           ) : null}
           <Button variant="outline" size="sm" disabled={!fullContent} onClick={() => void copyText("all", fullContent)}>
