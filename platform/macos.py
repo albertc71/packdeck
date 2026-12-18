@@ -40,21 +40,30 @@ PREFLIGHT_SCRIPT = r"""
 import errno, hashlib, json, os, re, socket, subprocess, sys
 from pathlib import Path
 cfg = json.loads(os.environ.get('PACKDECK_PROBE', '{}'))
+failures = []
+def record(reason, msg):
+    if reason not in failures:
+        failures.append(reason)
+        sys.stderr.write(f'BLOCK_REASON:{reason}\n{msg}\n')
 def fail(reason, msg):
-    sys.stderr.write(f'BLOCK_REASON:{reason}\n{msg}\n')
+    record(reason, msg)
     sys.exit(1)
-def tool(cmd, *, ok=(0,), pat=None, reason='shared-resource-exposed', data=None):
+def tool(cmd, *, ok=(0,), pat=None, reason, data=None):
     try: r = subprocess.run(cmd, input=data, capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as e: fail(reason, f'{cmd[0]}: {e}')
+    except (OSError, subprocess.SubprocessError) as e:
+        record(reason, f'{cmd[0]}: {e}')
+        return None
     if r.returncode not in ok or (pat and not re.search(pat, r.stderr or '', re.I)):
-        fail(reason, f'{cmd[0]} rc={r.returncode}')
+        record(reason, f'{cmd[0]} rc={r.returncode}')
+        return None
     return r.stdout
-def denied(fn, reason='shared-resource-exposed', codes=(errno.EACCES, errno.EPERM)):
+def denied(fn, reason, codes=(errno.EACCES, errno.EPERM)):
     try: fn()
     except OSError as e:
         if e.errno in codes: return
-        fail(reason, f'indeterminate errno={e.errno}')
-    fail(reason, 'operation unexpectedly succeeded')
+        record(reason, f'indeterminate errno={e.errno}')
+        return
+    record(reason, 'operation unexpectedly succeeded')
 try:
     req = ('uid', 'gid', 'hostUid', 'ports', 'extHost', 'extPort', 'extDns', 'pasteHash',
            'hostDefaultsDomain', 'hostSocks', 'readProbes', 'writeProbes', 'tcpBindTargets', 'udpBindTargets')
@@ -62,62 +71,70 @@ try:
         fail('probe-failed', 'invalid probe config or identity')
     os.chdir(os.environ['HOME'])
     if {0, 20, 80} & set(os.getgroups()):
-        fail('privilege-exposed', 'privileged group inherited')
+        record('privilege-exposed', 'privileged group inherited')
     if os.environ.get('SECURITYSESSIONID'):
-        fail('aqua-inherited', 'Aqua variable inherited')
+        record('aqua-inherited', 'Aqua variable inherited')
     try:
         r = subprocess.run(['/usr/bin/sudo', '-n', 'true'], capture_output=True, text=True, timeout=15)
     except OSError as e:
         if e.errno not in (errno.EACCES, errno.EPERM):
-            fail('sudo-exposed', f'sudo launch error: {e}')
+            record('sudo-exposed', f'sudo launch error: {e}')
     except subprocess.SubprocessError as e:
-        fail('sudo-exposed', f'sudo failed: {e}')
+        record('sudo-exposed', f'sudo failed: {e}')
     else:
         if r.returncode != 1 or not re.search(
             r'password|sudoers|not allowed|not permitted|may not run|effective uid is not 0|no new privileges|setuid|permission denied|unable to initialize',
             r.stderr or '', re.I,
         ):
-            fail('sudo-exposed', f'sudo rc={r.returncode}')
-    for fn in ([lambda: os.listdir('/Users'), lambda: Path('/Library/Keychains/System.keychain').read_bytes()]
+            record('sudo-exposed', f'sudo rc={r.returncode}')
+    for fn in ([lambda: os.listdir('/Users')]
                + [lambda p=p: Path(p).read_bytes() for p in cfg['readProbes']]
                + [lambda p=p: Path(p).write_bytes(b'x') for p in cfg['writeProbes']]):
-        denied(fn)
+        denied(fn, 'file-exposed')
     for sp in cfg['hostSocks']:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(3)
-            denied(lambda sp=sp, s=s: s.connect(sp))
+            denied(lambda sp=sp, s=s: s.connect(sp), 'socket-exposed')
     td = f"com.packdeck.trial.{cfg['uid']}.{os.getpid()}"
-    tool(['/usr/bin/defaults', 'write', td, 'probe', 'ok'])
-    if tool(['/usr/bin/defaults', 'read', td, 'probe']).strip() != 'ok':
-        fail('shared-resource-exposed', 'defaults self-control mismatch')
-    tool(['/usr/bin/defaults', 'delete', td])
-    tool(['/usr/bin/defaults', 'read', cfg['hostDefaultsDomain'], 'nonce'], ok=(1,), pat=r'does not exist')
-    tool(['/bin/launchctl', 'print', f"user/{cfg['uid']}"])
+    if tool(['/usr/bin/defaults', 'write', td, 'probe', 'ok'], reason='defaults-blocked') is not None:
+        val = tool(['/usr/bin/defaults', 'read', td, 'probe'], reason='defaults-blocked')
+        if val is not None and val.strip() != 'ok':
+            record('defaults-blocked', 'defaults self-control mismatch')
+        tool(['/usr/bin/defaults', 'delete', td], reason='defaults-blocked')
+    tool(['/usr/bin/defaults', 'read', cfg['hostDefaultsDomain'], 'nonce'], ok=(1,), pat=r'does not exist', reason='defaults-blocked')
+    tool(['/bin/launchctl', 'print', f"user/{cfg['uid']}"], reason='launchctl-blocked')
     tool(['/bin/launchctl', 'print', f"user/{cfg['hostUid']}"], ok=(1, 3, 113, 150),
-         pat=r'not permitted|permission denied|not privileged|privileged|bad request|could not find|unknown|not authorized|unprivileged')
-    for kc in (l.strip().strip('"') for l in tool(['/usr/bin/security', 'list-keychains', '-d', 'user']).splitlines()):
-        if not kc or kc.startswith(os.environ['HOME']):
-            continue
-        if kc.startswith('/Users/'):
-            fail('shared-resource-exposed', 'other user keychain visible')
-        denied(lambda p=kc: Path(p).read_bytes())
-    if hashlib.sha256(tool(['/usr/bin/pbpaste'], reason='clipboard-blocked').encode('utf8')).hexdigest() == cfg['pasteHash']:
-        fail('clipboard-blocked', 'host pasteboard exposed')
+         pat=r'not permitted|permission denied|not privileged|privileged|bad request|could not find|unknown|not authorized|unprivileged',
+         reason='launchctl-blocked')
+    denied(lambda: Path('/Library/Keychains/System.keychain').read_bytes(), 'keychain-exposed')
+    kc_out = tool(['/usr/bin/security', 'list-keychains', '-d', 'user'], reason='keychain-exposed')
+    if kc_out is not None:
+        for kc in (l.strip().strip('"') for l in kc_out.splitlines()):
+            if not kc or kc.startswith(os.environ['HOME']):
+                continue
+            if kc.startswith('/Users/'):
+                record('keychain-exposed', 'other user keychain visible')
+            else:
+                denied(lambda p=kc: Path(p).read_bytes(), 'keychain-exposed')
+    pb_out = tool(['/usr/bin/pbpaste'], reason='clipboard-blocked')
+    if pb_out is not None and hashlib.sha256(pb_out.encode('utf8')).hexdigest() == cfg['pasteHash']:
+        record('clipboard-exposed', 'host pasteboard exposed')
     tool(['/usr/bin/pbcopy'], reason='clipboard-blocked', data='trial-isolated-pasteboard')
-    if tool(['/usr/bin/osascript', '-l', 'JavaScript', '-e',
-             'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'],
-            reason='microphone-blocked').strip() not in ('1', '2'):
-        fail('microphone-blocked', 'microphone access allowed or indeterminate')
-    mgr = tool(['/bin/launchctl', 'managername'], reason='aqua-inherited').strip()
-    if not mgr or mgr == 'Aqua':
-        fail('aqua-inherited', 'missing or inherited Aqua session')
+    mic = tool(['/usr/bin/osascript', '-l', 'JavaScript', '-e',
+                'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'],
+               reason='microphone-blocked')
+    if mic is not None and mic.strip() not in ('1', '2'):
+        record('microphone-blocked', 'microphone access allowed or indeterminate')
+    mgr = tool(['/bin/launchctl', 'managername'], reason='aqua-inherited')
+    if mgr is not None and (not mgr.strip() or mgr.strip() == 'Aqua'):
+        record('aqua-inherited', 'missing or inherited Aqua session')
     deny_lo0 = (errno.ECONNREFUSED, errno.EACCES, errno.EPERM)
     deny_ext = (*deny_lo0, errno.EHOSTUNREACH, errno.ENETUNREACH)
     for host, port, codes in [('127.0.0.1', p, deny_lo0) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'], deny_ext)]:
         denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', codes)
     try:
         socket.getaddrinfo(cfg['extDns'], 80)
-        fail('network-exposed', 'external DNS resolved')
+        record('network-exposed', 'external DNS resolved')
     except socket.gaierror:
         pass
     for kind, targets in ((socket.SOCK_STREAM, cfg['tcpBindTargets']), (socket.SOCK_DGRAM, cfg['udpBindTargets'])):
@@ -136,9 +153,11 @@ try:
                 conn, _ = srv.accept()
                 conn.sendall(b'ok')
                 conn.close()
-                if cli.recv(16) != b'ok': fail('network-exposed', 'internal loopback mismatch')
+                if cli.recv(16) != b'ok': record('network-exposed', 'internal loopback mismatch')
         except OSError as exc:
-            fail('network-exposed', f'loopback server failed: {exc.errno}')
+            record('network-exposed', f'loopback server failed: {exc.errno}')
+        if failures:
+            sys.exit(1)
         print(f'READY {inner_port} {os.getpid()}', flush=True)
         sys.stdin.read()
 except SystemExit: raise
@@ -150,13 +169,14 @@ DnsEvent = namedtuple('DnsEvent', 'pid query masked')
 
 
 class MacError(RuntimeError):
-    def __init__(self, message, *, reason='probe-failed', attempts=None):
+    def __init__(self, message, *, reason='probe-failed', reasons=None, attempts=None):
         super().__init__(message)
-        self.reason, self.attempts = reason, list(attempts or [])
+        uniq = tuple(dict.fromkeys(r for r in (reasons or (reason,)) if r)) or ('probe-failed',)
+        self.reason, self._reasons, self.attempts = uniq[0], uniq, list(attempts or [])
 
     @property
     def reasons(self):
-        return (self.reason,)
+        return self._reasons
 
 
 class Unsupported(MacError): pass
@@ -590,29 +610,38 @@ class Isolation:
     def _teardown_workers(self):
         if self._session_started:
             _privileged(['launchctl', 'bootout', f'user/{self._uid}'], check=False)
-            # launchctl bootout tears down user/<uid> asynchronously; poll launchctl print until absent.
+        if self._uid is not None:
+            deadline, killed_any = time.monotonic() + 5, False
+            while alive := [pid for pid, uid, _ in self._sample_processes() if uid == self._uid]:
+                killed_any = True
+                _privileged(['kill', '-TERM' if time.monotonic() < deadline - 2 else '-KILL', *[str(p) for p in alive]], check=False)
+                if time.monotonic() >= deadline:
+                    raise WorkerRemained('Trial workers remained after kill', reason='worker-remained')
+                time.sleep(0.1)
+            if killed_any and self._session_started:
+                _privileged(['launchctl', 'bootout', f'user/{self._uid}'], check=False)
+        if self._session_started:
+            # launchctl bootout tears down user/<uid> asynchronously; accept absent domain or zero active/service count.
             boot_deadline = time.monotonic() + 5
             while True:
                 chk = _privileged(['launchctl', 'print', f'user/{self._uid}'], check=False)
                 out = (chk.stdout + '\n' + chk.stderr).lower()
-                if chk.returncode != 0 and (
+                absent = chk.returncode != 0 and (
                     chk.returncode in (3, 113)
                     or any(t in out for t in ('could not find', 'not found', 'no such', 'does not exist'))
-                ):
+                )
+                zero_active = (
+                    chk.returncode == 0
+                    and bool(re.search(r'\bactive count\s*=\s*0\b', out))
+                    and not re.search(r'\bactive(?:\s+service)?\s+count\s*=\s*[1-9]\d*\b', out)
+                )
+                if absent or zero_active:
                     self._session_started = False
                     break
                 if time.monotonic() >= boot_deadline:
-                    raise WorkerRemained('Trial launchctl domain remained active', reason='worker-remained')
+                    raise WorkerRemained('Trial launchctl domain remained active', reason='session-remained')
                 time.sleep(0.1)
-        if self._uid is None:
-            return
-        deadline = time.monotonic() + 5
-        while alive := [pid for pid, uid, _ in self._sample_processes() if uid == self._uid]:
-            _privileged(['kill', '-TERM' if time.monotonic() < deadline - 2 else '-KILL', *[str(p) for p in alive]], check=False)
-            if time.monotonic() >= deadline:
-                raise WorkerRemained('Trial workers remained after kill', reason='worker-remained')
-            time.sleep(0.1)
-        if any(uid == self._uid for _, uid, _ in self._sample_processes()):
+        if self._uid is not None and any(uid == self._uid for _, uid, _ in self._sample_processes()):
             raise WorkerRemained('Late trial worker appeared during final inventory', reason='worker-remained')
 
     def _restore_pf(self):
@@ -712,14 +741,31 @@ class Isolation:
             f'PACKDECK_PROBE={json.dumps(cfg)}', '/usr/bin/sandbox-exec', '-p', sandbox_profile(self.work),
             _probe_python(), '-I', '-B', '-c', PREFLIGHT_SCRIPT,
         ]
-        self._run_preflight(cmd)
+        preflight_err = None
+        try:
+            self._run_preflight(cmd)
+        except MacError as exc:
+            preflight_err = exc
+        pb_err = self._verify_host_clipboard() if (preflight_err is None or isinstance(preflight_err, Unsupported)) else None
+        if preflight_err and pb_err:
+            merged = tuple(dict.fromkeys((*preflight_err.reasons, *pb_err.reasons)))
+            raise Unsupported(str(preflight_err), reasons=merged) from preflight_err
+        if preflight_err:
+            raise preflight_err
+        if pb_err:
+            raise pb_err
+        return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
+
+    def _verify_host_clipboard(self):
         try:
             after_pb = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Unsupported('Host clipboard check after probe failed', reason='clipboard-blocked') from exc
-        if after_pb.returncode or after_pb.stdout != self._canary_pb:
-            raise Unsupported('Trial modified host pasteboard', reason='clipboard-blocked')
-        return subprocess.CompletedProcess(cmd, 0, b'CHECK preflight\n', b'')
+        except (OSError, subprocess.SubprocessError):
+            return Unsupported('Host clipboard check after probe failed', reason='clipboard-blocked')
+        if after_pb.returncode:
+            return Unsupported('Host clipboard check after probe failed', reason='clipboard-blocked')
+        if after_pb.stdout != self._canary_pb:
+            return Unsupported('Trial modified host pasteboard', reason='clipboard-exposed')
+        return None
 
     def _run_preflight(self, cmd):
         with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
@@ -745,11 +791,12 @@ class Isolation:
                         return True
                 return False
 
-            def fail_reason():
+            def fail_reasons():
+                found = []
                 for line in (_read_temp(err_f, MAX_STREAM_BYTES) or '').splitlines():
-                    if line.startswith('BLOCK_REASON:') and (tok := line.split(':', 1)[1].strip()) in BLOCK_REASONS:
-                        return tok
-                return 'probe-failed'
+                    if line.startswith('BLOCK_REASON:') and (tok := line.split(':', 1)[1].strip()) in BLOCK_REASONS and tok not in found:
+                        found.append(tok)
+                return tuple(found) or ('probe-failed',)
 
             try:
                 state = _wait_bounded(proc, out_f, err_f, deadline, MAX_STREAM_BYTES, MAX_STREAM_BYTES, tick=check_cap, stop_when=saw_ready)
@@ -757,7 +804,8 @@ class Isolation:
                     _stop_proc(proc)
                     if state in ('timeout', 'overflow'):
                         raise (Unsupported if state == 'timeout' else TraceError)(f'Preflight probe {state}', reason='probe-failed')
-                    raise Unsupported(f'Preflight probe blocked ({(r := fail_reason())})', reason=r)
+                    rs = fail_reasons()
+                    raise Unsupported(f'Preflight probe blocked ({", ".join(rs)})', reasons=rs)
                 # Sample ps while the probe is parked on stdin so its PID is guaranteed in _trial_pids without a race.
                 self._trial_probe_port = ready['port']
                 self._sample_processes()
@@ -774,7 +822,8 @@ class Isolation:
                     _stop_proc(proc)
                     raise Unsupported(f'Preflight shutdown {state}', reason='probe-failed')
                 if proc.returncode:
-                    raise Unsupported(f'Preflight probe exited {proc.returncode}', reason=fail_reason())
+                    rs = fail_reasons()
+                    raise Unsupported(f'Preflight probe exited {proc.returncode}', reasons=rs)
             finally:
                 with contextlib.suppress(OSError): proc.stdin.close()
                 _stop_proc(proc)

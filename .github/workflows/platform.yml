@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  MACOS_BOOTSTRAP: 8a2ace69c6d46b38918e5bcfff2a554a974fd0b6
+  MACOS_BOOTSTRAP: d0d7f2f7ebbdba27d88735496c9bcbc11a0ff09e
 jobs:
   select:
     if: github.event.repository.visibility == 'public'
