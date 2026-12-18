@@ -1,11 +1,12 @@
 import * as React from "react"
-import { AgentContext, harnessIconKeyFromPackId } from "@/components/harness-icons"
+import { AgentContext, harnessIconKeyFromPackId, type AgentIdentity } from "@/components/harness-icons"
 import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type CatalogSkill, type DraftSummary, type HarnessId, type Profile, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot } from "./model"
+import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -21,15 +22,25 @@ export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name:
 // can be switched on; Restore's confirmation still opens Settings, so switching Settings off never takes Restore away.
 export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[] } | null }): View =>
   viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore) ? state.view : "plugins"
+export type HubTab = "skills" | "hooks" | "agents"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
 export type InstalledStatusFilter = "all" | "on" | "off" | "external-off" | "quarantined"
 export type SkillsSourceFilter = "all" | "installed" | "github" | "local"
-export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags"
+export type HookSourceFilter = "all" | "installed" | "library" | "policy"
+export type HookStatusFilter = "all" | "on" | "off" | "needs-approval" | "quarantined-or-stashed" | "enforced" | "duplicate"
+export type AgentSourceFilter = "all" | "installed" | "library"
+export type AgentStatusFilter = "all" | "on" | "off" | "quarantined" | "duplicate"
+export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags" | "overview" | "test-run" | "source"
+export type ReaderTarget =
+  | { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string }
+  | { kind: "hook"; hookId: string; from: View; key?: string }
+  | { kind: "agent"; agentId: string; from: View; key?: string }
 export type State = {
   data: Snapshot | null
   view: View
+  hubTab: HubTab
   drafts: DraftSummary[]
   thread: string
   compose: Compose
@@ -44,6 +55,15 @@ export type State = {
   installedStatus: InstalledStatusFilter
   skillsSource: SkillsSourceFilter
   skillsTag: string
+  hookHarness: string
+  hookSource: HookSourceFilter
+  hookEvent: string
+  hookStatus: HookStatusFilter
+  hookTag: string
+  agentHarness: string
+  agentSource: AgentSourceFilter
+  agentStatus: AgentStatusFilter
+  agentTag: string
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
@@ -60,13 +80,15 @@ export type State = {
   confirmRestore: boolean
   focusConnections: boolean
   fingerprints: unknown
-  // A draft's files open in the same reader, read from the draft instead of the library.
-  reader: { pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string } | null
+  // A draft's files, a hook, or an agent opens in the same slide-over inspector drawer.
+  reader: ReaderTarget | null
   readerError: string
   inspectorTab: InspectorTab
   files: string[]
   file: string
   text: string | null
+  hookRead: HookSourceRead | null
+  agentRead: AgentSourceRead | null
   // Each agent's route as the engine last reported it; null until the first check answers.
   routes: Route[] | null
   routesError: string
@@ -133,13 +155,16 @@ export type SignIn = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, view: "profiles", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
+  data: null, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
   selected: "", pack: "", target: "", search: "", filter: "all",
   installedHarness: "all", installedStatus: "all",
-  skillsSource: "all", skillsTag: "all", selectedKeys: [], paletteOpen: false, customRootInput: "",
+  skillsSource: "all", skillsTag: "all",
+  hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all",
+  agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all",
+  selectedKeys: [], paletteOpen: false, customRootInput: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null,
+  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null,
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
   plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
@@ -418,7 +443,7 @@ function usePanelState() {
     ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
-  const agents = React.useMemo(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
+  const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
   // Rows take the labels as a property, so they keep one identity until an agent's name changes.
   const named = JSON.stringify(agents.map((agent) => [agent.id, agent.short]))
   const labels = React.useMemo<Record<string, string>>(() => Object.fromEntries([...HARNESSES.map((agent) => [agent.id, agent.short]), ...JSON.parse(named)]), [named])
@@ -433,18 +458,31 @@ function usePanelState() {
   const profileFor = (name: string) => profiles.find((p) => p.name === name)
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
-  const memberSkills = (p: Profile) => p.members.flatMap((m) => (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name))
+  const memberSkills = (p: Profile) => p.members.flatMap((m) => (!m.kind || m.kind === "skill") ? (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name) : [])
   const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
   const crew = state.data?.crew
+  const hooks = React.useMemo(() => state.data?.hooks ?? [], [state.data])
+  const subagents = React.useMemo(() => state.data?.subagents ?? [], [state.data])
+  const dedupe = state.data?.dedupe
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew)
   }, [packs, installed, enabled, tags, labels, crew])
+  const skillDuplicates = React.useMemo(() => buildSkillDuplicateMap(dedupe, getCatalog()), [dedupe, getCatalog])
   const clashes = state.data?.clashes ?? []
 
   const actions = {
-    go: (view: View, mode?: SkillsMode) => set({ view, ...(mode ? { skillsMode: mode } : {}), reader: null, confirmPack: "", confirmRestore: false, focusConnections: false }),
+    go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => set({
+      view,
+      ...(mode ? { skillsMode: mode } : {}),
+      ...(hubTab ? { hubTab, selectedKeys: [] } : {}),
+      reader: null,
+      confirmPack: "",
+      confirmRestore: false,
+      focusConnections: false,
+    }),
+    setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
     toggleProfile: (name: string, nextEnabled: boolean) => void run(
       () => request("packdeck.profile.switch", { name, enabled: nextEnabled }),
       profileSwitchLabel(name, nextEnabled, state.data),
@@ -458,8 +496,66 @@ function usePanelState() {
         `Adding ${what} to ${target.name}`,
       )
     },
-    addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string }>) =>
-      void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, "skill")} to ${name}`),
+    addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>) => {
+      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : "skill"
+      void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, noun)} to ${name}`)
+    },
+    addEntityToProfile: (name: string, pack: string, kind: "hook" | "agent", memberId: string, memberName: string) =>
+      void run(
+        () => request("packdeck.profile.add", { name, pack, kind, memberId, memberName }),
+        `Adding ${memberName} to ${name}`,
+      ),
+    toggleHook: (id: string, nextEnabled: boolean, harness?: HarnessId) => {
+      const hook = hooks.find((item) => item.id === id)
+      const what = hook?.name ?? id
+      const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
+      void run(
+        () => request("packdeck.hooks.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
+        `Switching hook ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+      )
+    },
+    toggleHooksBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) =>
+      void run(
+        () => request("packdeck.hooks.toggleMany", { items }),
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "hook")}`,
+      ),
+    approveHookPart: (id: string, hash: string, name?: string) =>
+      void run(
+        () => request("packdeck.part.allow", { id, hash }),
+        `Approving hook ${name ?? id}`,
+      ),
+    denyHookPart: (id: string, name?: string) =>
+      void run(
+        () => request("packdeck.part.deny", { id }),
+        `Revoking approval for ${name ?? id}`,
+      ),
+    toggleAgentEntity: (id: string, nextEnabled: boolean, harness?: HarnessId) => {
+      const agent = subagents.find((item) => item.id === id)
+      const what = agent?.name ?? id
+      const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
+      void run(
+        () => request("packdeck.agents.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
+        `Switching agent ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+      )
+    },
+    toggleAgentsBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) =>
+      void run(
+        () => request("packdeck.agents.toggleMany", { items }),
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "agent")}`,
+      ),
+    runDeduplicate: () =>
+      void run(async () => {
+        const res = await request("packdeck.dedupe", { fix: true })
+        const counts = dedupeIssueCounts(res)
+        const effects = [...((res?.applied?.effects ?? []) as string[])]
+        const summary = counts.activeDuplicates === 0 && counts.leakedFallbacks === 0
+          ? counts.shadowed > 0
+            ? `Deduplication applied. Zero active duplicates remain; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
+            : "Deduplication complete: no active duplicate loads remain."
+          : `Deduplication applied. ${count(counts.activeDuplicates, "manual duplicate")} and ${count(counts.shadowed, "shadowed item")} still exist on disk; Packdeck never deletes unmanaged files silently.`
+        effects.push(summary)
+        return { effects, commands: res?.applied?.commands ?? [] }
+      }, "Running deduplication"),
     setSkillTags: (skillKey: string, nextTags: string[]) =>
       void run(() => request("packdeck.tags.set", { key: skillKey, tags: nextTags }), "Updating tags"),
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
@@ -524,7 +620,8 @@ function usePanelState() {
       return { effects, commands }
     }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
     readFile: (file: string) => {
-      const r = state.reader!
+      const r = state.reader
+      if (!r || (r.kind && r.kind !== "skill")) return
       read({ file }, async () => {
         const result = r.draft
           ? await request("packdeck.draft.read", { id: r.draft, file })
@@ -545,8 +642,8 @@ function usePanelState() {
       }
       const source = { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) }
       read({
-        reader: { ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
-        inspectorTab: tab, files: [], file: "",
+        reader: { kind: "skill", ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
+        inspectorTab: tab, files: [], file: "", hookRead: null, agentRead: null,
       }, async () => {
         const { files } = await request("packdeck.read", source) as { files: string[] }
         const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
@@ -554,10 +651,72 @@ function usePanelState() {
         return { files, file, text: typeof text === "string" ? text : "" }
       }, true)
     },
+    openHookInspector: (hookId: string, tab: InspectorTab = "overview") => {
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect a hook" })
+        return
+      }
+      const trigger = document.activeElement
+      readerTrigger.current = trigger && trigger.closest("[data-hook-id]")?.getAttribute("data-hook-id") === hookId
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      const seq = ++readSeq.current
+      set({
+        reader: { kind: "hook", hookId, key: `hook:${hookId}`, from: state.view },
+        inspectorTab: tab,
+        files: [],
+        file: "",
+        text: null,
+        hookRead: null,
+        agentRead: null,
+        readerError: "",
+      })
+      void request("packdeck.hooks.read", { id: hookId }).then(
+        (hookRead: HookSourceRead) => {
+          if (readSeq.current !== seq) return
+          set({ hookRead, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" })
+        },
+        (error: unknown) => {
+          if (readSeq.current !== seq) return
+          const msg = (error as Error)?.message || String(error)
+          set({ readerError: msg, hookRead: null, text: "" })
+        },
+      )
+    },
+    openAgentInspector: (agentId: string, tab: InspectorTab = "overview") => {
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect an agent" })
+        return
+      }
+      const trigger = document.activeElement
+      readerTrigger.current = trigger && trigger.closest("[data-agent-id]")?.getAttribute("data-agent-id") === agentId
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      const seq = ++readSeq.current
+      set({
+        reader: { kind: "agent", agentId, key: `agent:${agentId}`, from: state.view },
+        inspectorTab: tab,
+        files: [],
+        file: "",
+        text: null,
+        hookRead: null,
+        agentRead: null,
+        readerError: "",
+      })
+      void request("packdeck.agents.read", { id: agentId }).then(
+        (agentRead: AgentSourceRead) => {
+          if (readSeq.current !== seq) return
+          set({ agentRead, text: agentRead.content, file: agentRead.agent.relativePath || agentRead.agent.sourceFile, readerError: "" })
+        },
+        (error: unknown) => {
+          if (readSeq.current !== seq) return
+          const msg = (error as Error)?.message || String(error)
+          set({ readerError: msg, agentRead: null, text: "" })
+        },
+      )
+    },
     openDraftFiles: (id: string, title: string) => {
       read({
-        reader: { pack: "", skill: title, draft: id, from: state.view },
-        inspectorTab: "rendered", files: [], file: "",
+        reader: { kind: "skill", pack: "", skill: title, draft: id, from: state.view },
+        inspectorTab: "rendered", files: [], file: "", hookRead: null, agentRead: null,
       }, async () => {
         const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
         const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
@@ -569,7 +728,7 @@ function usePanelState() {
       readSeq.current++
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
-      set({ reader: null })
+      set({ reader: null, hookRead: null, agentRead: null })
     },
     // AI Studio opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
@@ -805,7 +964,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, packs, installed, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, packs, installed, hooks, subagents, dedupe, skillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

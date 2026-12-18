@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, XIcon } from "@/components/icons"
+import { BotIcon, FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, WebhookIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -88,18 +88,39 @@ function FirstProfile() {
 export function Profiles() {
   const { state, set, run, profiles, packs, installed, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const busy = state.busy
-  const summary = (p: Profile) => `${count(memberSkills(p).length, "skill")} · ${count(p.members.filter((m) => !m.skillName).length, "whole pack")}`
-  const clashIn = (profile: string, skill: string) => clashes.some((c) => c.name === skill && c.profiles.includes(profile))
+  const summary = (p: Profile) => {
+    const wholeCount = p.members.filter((m) => (!m.kind || m.kind === "skill") && !m.skillName).length
+    const hookCount = p.members.filter((m) => m.kind === "hook").length
+    const agentCount = p.members.filter((m) => m.kind === "agent").length
+    return [
+      count(memberSkills(p).length, "skill"),
+      count(wholeCount, "whole pack"),
+      ...(hookCount ? [count(hookCount, "hook")] : []),
+      ...(agentCount ? [count(agentCount, "agent")] : []),
+    ].join(" · ")
+  }
+  const clashIn = (profile: string, name: string, kind?: Member["kind"]) =>
+    clashes.some((c) => c.name === name && c.profiles.includes(profile) && (!kind || !c.kind || c.kind === kind))
   const toggle = (p: Profile) => actions.toggleProfile(p.name, !p.on)
   useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name, Boolean(profileFor(state.selected)))
   if (!profiles.length) return <FirstProfile />
   const p = profileFor(state.selected) ?? profiles[0]
   const remove = (m: Member) => () => {
     const pack = packFor(m.packId)
-    const what = m.skillName ?? (pack ? packTitle(pack) : m.packId)
-    void run(() => request("packdeck.profile.remove", { name: p.name, pack: m.packId, ...(m.skillName ? { skill: m.skillName } : {}) }), `Removing ${what} from ${p.name}`)
+    const what = m.memberName ?? m.skillName ?? (pack ? packTitle(pack) : m.packId)
+    void run(() => request("packdeck.profile.remove", {
+      name: p.name,
+      pack: m.packId,
+      ...(m.skillName ? { skill: m.skillName } : {}),
+      ...(m.kind ? { kind: m.kind } : {}),
+      ...(m.memberId ? { memberId: m.memberId } : {}),
+      ...(m.memberName ? { memberName: m.memberName } : {}),
+    }), `Removing ${what} from ${p.name}`)
   }
-  const whole = p.members.filter((m) => !m.skillName), single = p.members.filter((m) => m.skillName)
+  const whole = p.members.filter((m) => (!m.kind || m.kind === "skill") && !m.skillName)
+  const single = p.members.filter((m) => (!m.kind || m.kind === "skill") && Boolean(m.skillName))
+  const hookMembers = p.members.filter((m) => m.kind === "hook")
+  const agentMembers = p.members.filter((m) => m.kind === "agent")
   const addSkills = (
     <Button
       variant={p.members.length ? "outline" : "brand"}
@@ -215,6 +236,68 @@ export function Profiles() {
                       </TableCell>
                     </TableRow>
                   ))}
+                </TableBody>
+              </Table>
+            </Card>
+          </section>
+        ) : null}
+        {hookMembers.length ? (
+          <section className="flex flex-col gap-2">
+            <Cap>Hooks</Cap>
+            <Card size="sm" className="py-0">
+              <Table>
+                <TableBody>
+                  {hookMembers.map((m) => {
+                    const label = m.memberName ?? m.memberId ?? m.packId
+                    return (
+                      <TableRow key={`hook\n${m.packId}\n${m.memberId ?? label}`} className="hover:bg-transparent">
+                        <TableCell className="px-3 whitespace-normal">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <WebhookIcon className="size-3.5 text-muted-foreground" />
+                            {m.memberId ? (
+                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openHookInspector(m.memberId!)}>{label}</Button>
+                            ) : <span className="font-semibold">{label}</span>}
+                            <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                            {clashIn(p.name, label, "hook") ? <Badge variant="warning">clash</Badge> : null}
+                          </div>
+                        </TableCell>
+                        <TableCell className="w-px px-3 text-right">
+                          <IconButton label={`Remove ${label} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:hook:${m.memberId ?? label}`} disabled={busy} onClick={remove(m)}><XIcon /></IconButton>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          </section>
+        ) : null}
+        {agentMembers.length ? (
+          <section className="flex flex-col gap-2">
+            <Cap>Agents</Cap>
+            <Card size="sm" className="py-0">
+              <Table>
+                <TableBody>
+                  {agentMembers.map((m) => {
+                    const label = m.memberName ?? m.memberId ?? m.packId
+                    return (
+                      <TableRow key={`agent\n${m.packId}\n${m.memberId ?? label}`} className="hover:bg-transparent">
+                        <TableCell className="px-3 whitespace-normal">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <BotIcon className="size-3.5 text-muted-foreground" />
+                            {m.memberId ? (
+                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openAgentInspector(m.memberId!)}>{label}</Button>
+                            ) : <span className="font-semibold">{label}</span>}
+                            <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                            {clashIn(p.name, label, "agent") ? <Badge variant="warning">clash</Badge> : null}
+                          </div>
+                        </TableCell>
+                        <TableCell className="w-px px-3 text-right">
+                          <IconButton label={`Remove ${label} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:agent:${m.memberId ?? label}`} disabled={busy} onClick={remove(m)}><XIcon /></IconButton>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
                 </TableBody>
               </Table>
             </Card>

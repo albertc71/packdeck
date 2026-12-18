@@ -3,6 +3,7 @@ import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import {
+  BotIcon,
   LayoutGridIcon,
   LibraryIcon,
   ListIcon,
@@ -11,6 +12,7 @@ import {
   SearchIcon,
   TagIcon,
   TriangleAlertIcon,
+  WebhookIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -23,6 +25,9 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Toggle } from "@/components/ui/toggle"
 
+import { AgentsView } from "./agents-view"
+import { DedupeBanner } from "./dedupe-banner"
+import { HooksView } from "./hooks-view"
 import { Library } from "./library"
 import {
   agentList,
@@ -34,10 +39,11 @@ import {
   skillSwitchText,
   tagBadgeClass,
   type CatalogSkill,
+  type DuplicateStatus,
   type HarnessId,
   type HarnessSkillState,
 } from "./model"
-import { useDescription, usePanel, viewOn, type Panel } from "./panel-state"
+import { useDescription, usePanel, viewOn, type HubTab, type Panel } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
@@ -97,7 +103,7 @@ const QuickProfileBar = React.memo(function QuickProfileBar() {
 })
 
 export function Skills() {
-  const { state, set, packs, installed, enabled, actions, installedSearch } = usePanel()
+  const { state, set, packs, installed, hooks, subagents, enabled, actions, installedSearch } = usePanel()
   const [search, updateSearch] = React.useState(() => installedSearch.current)
   const setSearch = React.useCallback((value: string) => {
     installedSearch.current = value
@@ -105,12 +111,62 @@ export function Skills() {
   }, [installedSearch])
   const deferred = React.useDeferredValue(search)
   const busy = state.busy
-  const all = state.skillsMode === "all"
+  const hubTab = state.hubTab
+  const all = hubTab !== "skills" || state.skillsMode === "all"
+  const totalSkills = React.useMemo(() => packs.reduce((n, p) => n + p.skills.length, 0), [packs])
   const anyPackOn = React.useMemo(() => packs.some((p) => packSwitchState(p, installed, enabled).onCount > 0), [packs, installed, enabled])
-  if (!packs.length && !installed.length) {
-    return (
-      <div className="flex min-h-0 flex-1 flex-col overflow-auto">
-        <QuickProfileBar />
+  const pendingHookApprovals = React.useMemo(
+    () => hooks.filter((h) => h.sourceKind === "library" && (h.approvalStatus === "needs-yes" || h.approvalStatus === "changed")).length,
+    [hooks],
+  )
+  const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number, boolean]> = [
+    ["skills", "Skills", LibraryIcon, totalSkills, false],
+    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0],
+    ["agents", "Agents", BotIcon, subagents.length, false],
+  ]
+
+  const searchPlaceholder = hubTab === "hooks"
+    ? "Search hooks, events, commands, harnesses or tags"
+    : hubTab === "agents"
+      ? "Search agents, models, tools, harnesses or tags"
+      : all
+        ? "Search skills, agents, packs or tags"
+        : "Search packs and skills"
+
+  const emptySkills = hubTab === "skills" && !packs.length && !installed.length
+
+  return (
+    <div className="skills-hub flex min-h-0 flex-1 flex-col overflow-auto">
+      <QuickProfileBar />
+      <div
+        role="tablist"
+        aria-label="Catalog sections"
+        className="hub-switcher flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-[18px] py-2"
+      >
+        {hubTabs.map(([id, label, Icon, n, attention]) => {
+          const active = hubTab === id
+          return (
+            <Button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              variant={active ? "secondary" : "ghost"}
+              size="sm"
+              data-focus-key={`hub-tab:${id}`}
+              onClick={() => actions.setHubTab(id)}
+              className={`h-8 gap-1.5 px-3 text-xs ${active ? "bg-brand-soft font-semibold text-brand-foreground hover:bg-brand-soft/90" : "text-muted-foreground"}`}
+            >
+              <Icon className="size-3.5" />
+              <span>{label}</span>
+              <span className="rounded-full bg-background/70 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums">{n}</span>
+              {attention ? <i aria-label={`${pendingHookApprovals} hooks need approval`} className="size-1.5 rounded-full bg-warning" /> : null}
+            </Button>
+          )
+        })}
+      </div>
+      <DedupeBanner />
+      {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
           <EmptyHeader>
             <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
@@ -124,76 +180,83 @@ export function Skills() {
             {viewOn(state.data, "studio") ? <Button variant="outline" onClick={actions.startAdd}>Add pack</Button> : null}
           </EmptyContent>
         </Empty>
-      </div>
-    )
-  }
-
-  return (
-    <div className="skills-hub flex min-h-0 flex-1 flex-col overflow-auto">
-      <QuickProfileBar />
-      <div className={`flex shrink-0 flex-wrap items-center gap-3 px-[18px] pt-3 ${all ? "" : "border-b pb-3"}`}>
-        <div role="group" aria-label="Skills view" className="flex rounded-lg bg-muted p-0.5">
-          {([["all", "All Skills"], ["packs", "By agent / pack"]] as const).map(([mode, label]) => (
-            <Toggle
-              key={mode}
-              size="sm"
-              pressed={state.skillsMode === mode}
-              onPressedChange={(pressed) => { if (pressed) set({ skillsMode: mode, confirmPack: "" }) }}
-              data-focus-key={`skills-mode:${mode}`}
-              className="rounded-md text-xs text-muted-foreground aria-pressed:bg-card aria-pressed:text-brand-foreground aria-pressed:shadow-sm"
-            >
-              {label}
-            </Toggle>
-          ))}
-        </div>
-        {all ? (
-          <div role="group" aria-label="Layout" className="flex gap-0.5">
-            {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon]] as const).map(([layout, label, Icon]) => (
-              <Toggle key={layout} size="sm" aria-label={label} title={label}
-                pressed={state.skillsLayout === layout}
-                onPressedChange={(pressed) => { if (pressed) set({ skillsLayout: layout }) }}
-                data-focus-key={`skills-layout:${layout}`}
-                className="size-7 rounded-md px-0 text-muted-foreground aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground">
-                <Icon />
-              </Toggle>
-            ))}
+      ) : (
+        <>
+          <div className={`flex shrink-0 flex-wrap items-center gap-3 px-[18px] pt-3 ${all ? "" : "border-b pb-3"}`}>
+            {hubTab === "skills" ? (
+              <div role="group" aria-label="Skills view" className="flex rounded-lg bg-muted p-0.5">
+                {([["all", "All Skills"], ["packs", "By agent / pack"]] as const).map(([mode, label]) => (
+                  <Toggle
+                    key={mode}
+                    size="sm"
+                    pressed={state.skillsMode === mode}
+                    onPressedChange={(pressed) => { if (pressed) set({ skillsMode: mode, confirmPack: "" }) }}
+                    data-focus-key={`skills-mode:${mode}`}
+                    className="rounded-md text-xs text-muted-foreground aria-pressed:bg-card aria-pressed:text-brand-foreground aria-pressed:shadow-sm"
+                  >
+                    {label}
+                  </Toggle>
+                ))}
+              </div>
+            ) : null}
+            {all ? (
+              <div role="group" aria-label="Layout" className="flex gap-0.5">
+                {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon]] as const).map(([layout, label, Icon]) => (
+                  <Toggle key={layout} size="sm" aria-label={label} title={label}
+                    pressed={state.skillsLayout === layout}
+                    onPressedChange={(pressed) => { if (pressed) set({ skillsLayout: layout }) }}
+                    data-focus-key={`skills-layout:${layout}`}
+                    className="size-7 rounded-md px-0 text-muted-foreground aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground">
+                    <Icon />
+                  </Toggle>
+                ))}
+              </div>
+            ) : null}
+            <InputGroup className="h-8 min-w-[180px] flex-1 max-[710px]:order-last max-[710px]:basis-full">
+              <InputGroupAddon><SearchIcon /></InputGroupAddon>
+              <InputGroupInput
+                id={all ? "skills-search" : "input-search"}
+                type="search"
+                className="text-[13px]"
+                placeholder={searchPlaceholder}
+                aria-label={hubTab === "hooks" ? "Search hooks" : hubTab === "agents" ? "Search agents" : all ? "Search skills" : "Search packs and skills"}
+                value={all ? search : state.search}
+                aria-busy={all && search !== deferred}
+                onChange={(e) => all ? setSearch(e.target.value) : set({ search: e.target.value })}
+              />
+            </InputGroup>
+            {hubTab === "skills" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                data-focus-key={all ? "skills-all-off" : "library-all-off"}
+                disabled={busy || !anyPackOn}
+                onClick={actions.allPacksOff}
+                className="ml-auto h-8 text-xs"
+              >
+                Turn off all skills
+              </Button>
+            ) : null}
           </div>
-        ) : null}
-        <InputGroup className="h-8 min-w-[180px] flex-1 max-[710px]:order-last max-[710px]:basis-full">
-          <InputGroupAddon><SearchIcon /></InputGroupAddon>
-          <InputGroupInput
-            id={all ? "skills-search" : "input-search"}
-            type="search"
-            className="text-[13px]"
-            placeholder={all ? "Search skills, agents, packs or tags" : "Search packs and skills"}
-            aria-label={all ? "Search skills" : "Search packs and skills"}
-            value={all ? search : state.search}
-            aria-busy={all && search !== deferred}
-            onChange={(e) => all ? setSearch(e.target.value) : set({ search: e.target.value })}
-          />
-        </InputGroup>
-        <Button
-          variant="outline"
-          size="sm"
-          data-focus-key={all ? "skills-all-off" : "library-all-off"}
-          disabled={busy || !anyPackOn}
-          onClick={actions.allPacksOff}
-          className="ml-auto h-8 text-xs"
-        >
-          Turn off all skills
-        </Button>
-      </div>
-      {all ? <AllSkills search={deferred} setSearch={setSearch} /> : (
-        <div className="flex min-h-48 flex-1">
-          <Library />
-        </div>
+          {hubTab === "hooks" ? (
+            <HooksView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "agents" ? (
+            <AgentsView search={deferred} setSearch={setSearch} />
+          ) : all ? (
+            <AllSkills search={deferred} setSearch={setSearch} />
+          ) : (
+            <div className="flex min-h-48 flex-1">
+              <Library />
+            </div>
+          )}
+        </>
       )}
     </div>
   )
 }
 
 const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, set, getCatalog, wantMany, generation, actions, latestActions, labels } = usePanel()
+  const { state, set, getCatalog, skillDuplicates, wantMany, generation, actions, latestActions, labels } = usePanel()
   const catalog = getCatalog()
   const { filtered, active, clear, filters } = useSkillFilters(catalog, search, setSearch)
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
@@ -214,6 +277,7 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
         <SkillResults
           catalog={catalog} items={filtered} filters={filters} selected={selected} grid={state.skillsLayout === "grid"}
           readerKey={state.reader?.key}
+          skillDuplicates={skillDuplicates}
           set={set} latestActions={latestActions} labels={labels} wantMany={wantMany} generation={generation}
         >
           {!filtered.length ? (
@@ -238,11 +302,12 @@ type ResultsProps = Pick<Panel, "set" | "latestActions" | "labels" | "wantMany" 
   selected: Set<string>
   grid: boolean
   readerKey?: string
+  skillDuplicates: Map<string, DuplicateStatus>
   children: React.ReactNode
 }
 
 const SkillResults = React.memo(function SkillResults({
-  catalog, items, filters, selected, grid, readerKey, set, latestActions, labels, wantMany, generation, children,
+  catalog, items, filters, selected, grid, readerKey, skillDuplicates, set, latestActions, labels, wantMany, generation, children,
 }: ResultsProps) {
   const { ref, measure, rows, count, columns, height, stride, total, switchWidth } = useVirtualRows(catalog, items, grid, filters, labels, readerKey)
   React.useLayoutEffect(() => {
@@ -252,7 +317,7 @@ const SkillResults = React.memo(function SkillResults({
   }, [rows, columns, items, generation, wantMany])
 
   const skill = (item: CatalogSkill, rowIndex?: number) => (
-    <SkillRow key={item.skill.studioKey ?? item.key} item={item} labels={labels} rowIndex={rowIndex} selected={selected.has(item.key)}
+    <SkillRow key={item.skill.studioKey ?? item.key} item={item} duplicate={skillDuplicates.get(item.key)} labels={labels} rowIndex={rowIndex} selected={selected.has(item.key)}
       set={set} latestActions={latestActions} />
   )
   const body: React.ReactNode[] = []
@@ -489,6 +554,7 @@ function BatchToolbar({
 
 type SkillProps = Pick<Panel, "set" | "latestActions" | "labels"> & {
   item: CatalogSkill
+  duplicate?: DuplicateStatus
   selected: boolean
   rowIndex?: number
 }
@@ -497,7 +563,7 @@ const SkillRow = React.memo(function SkillRow(props: SkillProps) {
   return props.rowIndex === undefined
     ? <div role="cell" className="min-h-0 min-w-0"><SkillCard {...props} /></div>
     : <SkillCompactRow {...props} />
-}, (a, b) => a.item.signature === b.item.signature && a.rowIndex === b.rowIndex && a.selected === b.selected &&
+}, (a, b) => a.item.signature === b.item.signature && a.duplicate?.status === b.duplicate?.status && a.duplicate?.detail === b.duplicate?.detail && a.rowIndex === b.rowIndex && a.selected === b.selected &&
   a.latestActions === b.latestActions && a.set === b.set && a.labels === b.labels)
 
 function SkillSelection({ item, selected, set }: SkillProps) {
@@ -552,7 +618,7 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
   )
 }
 
-function SkillSource({ item }: { item: CatalogSkill }) {
+function SkillSource({ item, duplicate }: { item: CatalogSkill; duplicate?: DuplicateStatus }) {
   return (
     <>
       <span title={item.packTitle} className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
@@ -563,6 +629,9 @@ function SkillSource({ item }: { item: CatalogSkill }) {
       {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
+      {duplicate && duplicate.status === "active-duplicate" ? <Badge variant="destructive" title={duplicate.detail}>Duplicate load</Badge> : null}
+      {duplicate && duplicate.status === "shadowed" ? <Badge variant="warning" title={duplicate.detail}>Shadowed</Badge> : null}
+      {duplicate && duplicate.status === "symlink-alias" ? <Badge variant="secondary" title={duplicate.detail}>Symlink alias</Badge> : null}
       {item.pack.builtWithAi ? <Badge variant="brand" title={builtTitle(item.pack.builtWithAi)}>{builtLabel(item.pack.builtWithAi)}</Badge> : null}
     </>
   )
@@ -621,7 +690,7 @@ function SkillCard(props: SkillProps) {
         <SkillSwitch {...props} />
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
-        <SkillSource item={item} />
+        <SkillSource item={item} duplicate={props.duplicate} />
         <SkillTagButton {...props} />
       </div>
       <SkillDescription item={item} />
@@ -642,7 +711,7 @@ function SkillCompactRow(props: SkillProps) {
         <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto">
           <div className="flex flex-wrap items-center gap-1.5">
             <SkillTitle {...props} />
-            <SkillSource item={item} />
+            <SkillSource item={item} duplicate={props.duplicate} />
             <SkillTags item={item} />
           </div>
           <SkillDescription item={item} compact />

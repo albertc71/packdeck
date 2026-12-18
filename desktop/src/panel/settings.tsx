@@ -10,6 +10,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
+import { harnessCapabilities } from "./hub-shared"
 import { request } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -177,6 +178,7 @@ export function Settings() {
   const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
   const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
   const livePlace = state.data?.liveReply === "tab" ? "tab" : "thread"
+  const grokDedupeMode = state.data?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission"
   const customRoots = state.data?.customSkillRoots ?? []
   const crew = state.data?.crew
   const crewStatus = crew?.state === "unknown" ? CREW_UNKNOWN : crew?.state === "off" ? "Infinitary's switch is off" : crew?.state === "on" ? "Badges on" : "Badges off in Plugins"
@@ -238,6 +240,21 @@ export function Settings() {
             <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
               <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }), "Saving setting")} />
             </Setting>
+            <Setting title="Grok Build deduplication" detail="Choose how Packdeck prevents Grok Build from double-loading Claude Code, Cursor, or shared .agents items.">
+              <NativeSelect
+                aria-label="Grok deduplication mode"
+                size="sm"
+                value={grokDedupeMode}
+                disabled={busy}
+                onChange={(e) => {
+                  const mode = e.target.value as "smart-omission" | "disable-compat"
+                  void run(() => request("packdeck.setting.grokDedupe", { mode }), "Saving Grok deduplication mode")
+                }}
+              >
+                <NativeSelectOption value="smart-omission">Per-harness omission (default)</NativeSelectOption>
+                <NativeSelectOption value="disable-compat">Disable Grok Claude/Cursor compat</NativeSelectOption>
+              </NativeSelect>
+            </Setting>
           </Card>
         </section>
         <section className="flex flex-col gap-2">
@@ -294,17 +311,46 @@ export function Settings() {
             ))}
           </Card>
         </section>
-        <section className="flex flex-col gap-2">
+        <section className="flex flex-col gap-2" data-testid="settings-agents-panel">
           <Cap>Agents</Cap>
           <Card size="sm" className="py-0">
             <Table>
               <TableBody>
-                {agents.map(({ id, display: name, profile, reload }) => {
+                {agents.map((agent) => {
+                  const { id, display: name, profile, reload } = agent
                   const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
                   const step = reload[0].toUpperCase() + reload.slice(1)
-                  return <TableRow key={id} className="hover:bg-transparent">
-                    <TableCell className="px-3 whitespace-normal"><div className="flex items-center gap-2"><HarnessIcon harness={id} /><b className="font-semibold [overflow-wrap:anywhere]">{name}</b></div></TableCell>
-                    <TableCell className="px-3"><Badge variant={level === "Full" ? "success" : "warning"}>{level}</Badge></TableCell>
+                  const cap = harnessCapabilities(agent)
+                  return <TableRow key={id} data-settings-agent={id} className="hover:bg-transparent">
+                    <TableCell className="px-3 whitespace-normal">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <HarnessIcon harness={id} />
+                        <b className="font-semibold [overflow-wrap:anywhere]">{name}</b>
+                        {cap.infinitary ? <Badge variant="brand" className="h-4 px-1.5 py-0 text-[10px] font-normal">Infinitary</Badge> : null}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1">
+                          <i className={`size-1.5 rounded-full ${cap.detected ? "bg-success" : "bg-muted-foreground/40"}`} />
+                          {cap.detected ? "Detected" : "Not detected"}
+                        </span>
+                        {agent.command ? <span className="font-mono">· {agent.command}</span> : null}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 whitespace-normal">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge variant={cap.mode === "native" ? "success" : cap.mode === "mixed" ? "brand" : "warning"}>{cap.modeLabel}</Badge>
+                        {cap.sharesAgents ? (
+                          <Badge
+                            variant="outline"
+                            title={cap.agentsSwitchMode === "settings" ? "Reads shared ~/.agents/skills and switches via native settings" : "Reads shared ~/.agents/skills; disabling moves the shared folder"}
+                            className="font-mono text-[10.5px]"
+                          >
+                            .agents shared
+                          </Badge>
+                        ) : null}
+                        <Badge variant={level === "Full" ? "success" : "secondary"}>{level}</Badge>
+                      </div>
+                    </TableCell>
                     <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
                   </TableRow>
                 })}

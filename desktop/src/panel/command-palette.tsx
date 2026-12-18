@@ -3,7 +3,9 @@ import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import {
+  BotIcon,
   CommandIcon,
+  GitCompareIcon,
   LayersIcon,
   LibraryIcon,
   LinkIcon,
@@ -13,15 +15,17 @@ import {
   ShuffleIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  WebhookIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
+import { agentStatusLabel, agentTagKey, hookStatusLabel, hookTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, packTitle, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
   id: string
-  kind: "action" | "profile" | "pack" | "skill"
+  kind: "action" | "profile" | "pack" | "skill" | "hook" | "agent"
   title: string
   subtitle: string
   badge?: string
@@ -45,7 +49,7 @@ export type PaletteResultsProps = {
 // Kept for each snapshot, so opening the palette again does not index a large library again.
 const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
 
-function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
+function buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "hooks" | "subagents" | "tags" | "labels" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
   const close = () => set({ paletteOpen: false })
 
   const allItems: PaletteItem[] = [
@@ -167,7 +171,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       subtitle: "Open the flat cross-agent Skills grid and list",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.go("skills", "all") },
+      run: () => { close(); latestActions.current.go("skills", "all", "skills") },
     },
     {
       id: "action:view-packs",
@@ -176,7 +180,35 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       subtitle: "Browse skills grouped by agent folder and library pack",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.go("skills", "packs") },
+      run: () => { close(); latestActions.current.go("skills", "packs", "skills") },
+    },
+    {
+      id: "action:view-hooks",
+      kind: "action",
+      title: "Switch to Hooks",
+      subtitle: "Inspect, approve, toggle, and safely test hooks across your agents",
+      badge: "View",
+      icon: <WebhookIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.go("skills", "all", "hooks") },
+    },
+    {
+      id: "action:view-agents",
+      kind: "action",
+      title: "Switch to Agents",
+      subtitle: "Browse and inspect subagents and personas across your agents",
+      badge: "View",
+      icon: <BotIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.go("skills", "all", "agents") },
+    },
+    {
+      id: "action:dedupe",
+      kind: "action",
+      title: "Deduplicate skills, hooks and agents",
+      subtitle: "Apply deduplication to clear duplicate loads across your agents",
+      badge: "Action",
+      icon: <GitCompareIcon className="size-4 text-muted-foreground" />,
+      writes: true,
+      run: () => { close(); latestActions.current.runDeduplicate() },
     },
   ]
 
@@ -204,7 +236,7 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", skillsMode: "packs", pack: pack.id, search: "", filter: "all", confirmPack: "", reader: null }) },
+      run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "packs", pack: pack.id, search: "", filter: "all", confirmPack: "", reader: null }) },
     })
   }
 
@@ -223,13 +255,41 @@ function buildItems({ data, set, profiles, packs, getCatalog, latestActions }: P
     })
   }
 
+  for (const hook of hooks) {
+    const hookTags = tags[hookTagKey(hook.id)] ?? []
+    const harnessNames = hook.harnesses.map((h) => labels[h] ?? h).join(", ")
+    allItems.push({
+      id: `hook:${hook.id}`,
+      kind: "hook",
+      title: hook.name,
+      subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
+      badge: `Hook · ${hookStatusLabel(hook)}`,
+      icon: <WebhookIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.openHookInspector(hook.id, "overview") },
+    })
+  }
+
+  for (const agent of subagents) {
+    const agentTags = tags[agentTagKey(agent.id)] ?? []
+    const harnessNames = agent.harnesses.map((h) => labels[h] ?? h).join(", ")
+    allItems.push({
+      id: `agent:${agent.id}`,
+      kind: "agent",
+      title: agent.name,
+      subtitle: `${agent.agentKind === "persona" ? "Persona" : "Agent"}${agent.model ? ` · ${agent.model}` : ""} · ${harnessNames}${agentTags.length ? ` · #${agentTags.join(" #")}` : ""}`,
+      badge: `Agent · ${agentStatusLabel(agent)}`,
+      icon: <BotIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
+    })
+  }
+
   // An entry that would only lead into something switched off is not offered. Restore stays whatever is off.
   const needs = (id: string): string[] =>
     id === "action:ai-mix" ? ["studio", "mix-with-ai"]
     : id.startsWith("action:ai-") || id === "action:add-from-link" ? ["studio"]
     : id === "action:new-profile" ? ["profiles"]
     : id.startsWith("action:view-") || id.startsWith("pack:") ? ["skills"]
-    : id.startsWith("skill:") ? ["inspector"]
+    : id.startsWith("skill:") || id.startsWith("hook:") || id.startsWith("agent:") ? ["inspector"]
     : []
   const offered = allItems.filter((item) => needs(item.id).every((view) => viewOn(data, view)))
 
@@ -256,17 +316,17 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
 }
 
 export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
-  const { state, set, profiles, packs, getCatalog, latestActions } = usePanel()
+  const { state, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions } = usePanel()
   const busy = state.busy
   const data = state.data
   const items = React.useMemo(() => {
     let found = data ? built.get(data) : undefined
     if (!found) {
-      found = buildItems({ data, set, profiles, packs, getCatalog, latestActions })
+      found = buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions })
       if (data) built.set(data, found)
     }
     return found
-  }, [data, set, profiles, packs, getCatalog, latestActions])
+  }, [data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions])
   const list = React.useRef<HTMLUListElement>(null)
   const deferred = React.useDeferredValue(query)
   const results = React.useMemo(() => rank(items, deferred), [items, deferred])
