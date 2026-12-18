@@ -398,3 +398,23 @@ test("verifyGrokInspect parses clean, duplicate, and missing-binary responses de
   assert.equal(missing.available, false);
   assert.equal(missing.clean, false);
 });
+
+test("unreadable unrelated harness settings warn without blocking apply or deduplication", (t) => {
+  const { homes, engine } = makeScratch(t);
+  const agentsTdd = path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "tdd");
+  fs.mkdirSync(path.dirname(agentsTdd), { recursive: true });
+  fs.cpSync(pstackTddFixture, agentsTdd, { recursive: true });
+  // Make Pi's settings.json a directory so buildInstalledInventory throws EISDIR.
+  fs.mkdirSync(path.join(homes.pi!, "settings.json"), { recursive: true });
+
+  const pack = engine.add(packFixture);
+  engine.createProfile("Dev");
+  engine.addToProfile("Dev", pack.id, "tdd");
+  engine.on("Dev");
+
+  const grokPlugin = path.join(homes.grok, "plugins", "pd-dev");
+  assert.equal(fs.existsSync(path.join(grokPlugin, "skills", "tdd")), false);
+  const check = engine.dedupe();
+  assert.ok(check.warnings.some((w) => w.code === "unreadable-path"));
+  assert.equal(check.zeroActiveDuplicates, true);
+});

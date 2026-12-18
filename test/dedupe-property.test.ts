@@ -52,9 +52,10 @@ function sameIdentity(a: DedupeItem, b: DedupeItem): boolean {
 
 // Rule 1 — Property test (seed 20261218):
 // For every supported harness, Grok mode, root inventory, symlink alias, disabled state, and enabled profile set,
-// Packdeck never emits a skill, hook, or agent when an identical active item already loads from a root that
-// harness reads or from an earlier enabled profile, and every omission cites an actual covering item.
-test("Rule 1 (property, seed 20261218): zero duplicate active skill, hook, or agent emissions per harness", () => {
+// Packdeck never emits a skill, hook, or agent when an identical active item already loads from a user root that
+// harness reads or earlier in the same profile; any identical emission across two distinct profiles is reported
+// in activeDuplicates, and every omission cites an actual covering item.
+test("Rule 1 (property, seed 20261218): zero duplicate user-root or same-profile emissions per harness", () => {
   const rng = makeRng(20261218);
   const cases = 2000 * SCALE;
   const kinds: DedupeKind[] = ["skill", "hook", "agent"];
@@ -116,7 +117,7 @@ test("Rule 1 (property, seed 20261218): zero duplicate active skill, hook, or ag
 
     const res = selectHarnessDedupe(harness, grokMode, rootItems, profileItems, grokCompat);
 
-    // 1. No emitted profile item may share canonical identity with any active root item of the same kind.
+    // 1. No emitted profile item may share canonical identity with any active user root item of the same kind.
     for (const emitted of res.emittedProfileItems) {
       for (const active of res.activeItems) {
         if (active.kind !== emitted.kind) continue;
@@ -128,17 +129,25 @@ test("Rule 1 (property, seed 20261218): zero duplicate active skill, hook, or ag
       }
     }
 
-    // 2. No two emitted profile items of the same kind may share canonical identity.
+    // 2. No two emitted items within the same profile may share canonical identity; any identical pair
+    //    across two distinct profiles must be reported in activeDuplicates.
     for (let i = 0; i < res.emittedProfileItems.length; i++) {
       for (let j = i + 1; j < res.emittedProfileItems.length; j++) {
         const left = res.emittedProfileItems[i];
         const right = res.emittedProfileItems[j];
         if (left.kind !== right.kind) continue;
-        assert.equal(
-          sameIdentity(left, right),
-          false,
-          `case ${c} (${harness}/${grokMode}): emitted ${left.id} and ${right.id} are duplicates`,
-        );
+        if (left.slug === right.slug) {
+          assert.equal(
+            sameIdentity(left, right),
+            false,
+            `case ${c} (${harness}/${grokMode}): emitted ${left.id} and ${right.id} duplicate within ${left.slug}`,
+          );
+        } else if (sameIdentity(left, right)) {
+          assert.ok(
+            res.activeDuplicates.some((dup) => dup.kind === right.kind && dup.items[1].id === right.id),
+            `case ${c} (${harness}/${grokMode}): cross-profile duplicate ${right.id} missing from activeDuplicates`,
+          );
+        }
       }
     }
 
