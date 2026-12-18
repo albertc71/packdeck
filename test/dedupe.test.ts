@@ -435,7 +435,7 @@ test("verifyGrokInspect parses clean, duplicate, and missing-binary responses de
 });
 
 test("unreadable unrelated harness settings warn without blocking apply or deduplication", (t) => {
-  const { homes, engine } = makeScratch(t);
+  const { root, homes, engine } = makeScratch(t);
   const agentsTdd = path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "tdd");
   fs.mkdirSync(path.dirname(agentsTdd), { recursive: true });
   fs.cpSync(pstackTddFixture, agentsTdd, { recursive: true });
@@ -445,13 +445,22 @@ test("unreadable unrelated harness settings warn without blocking apply or dedup
   const pack = engine.add(packFixture);
   engine.createProfile("Dev");
   engine.addToProfile("Dev", pack.id, "tdd");
-  engine.on("Dev");
+  const report = engine.on("Dev");
 
   const grokPlugin = path.join(homes.grok, "plugins", "pd-dev");
   assert.equal(fs.existsSync(path.join(grokPlugin, "skills", "tdd")), false);
+  assert.ok(report.effects.some((line) => /Dedupe warning:/i.test(line)), "unreadable-path warning must surface in apply notices");
   const check = engine.dedupe();
   assert.ok(check.warnings.some((w) => w.code === "unreadable-path"));
   assert.equal(check.zeroActiveDuplicates, true);
+
+  // Also verify readGrokCompatState surfaces broken-symlink warnings for Grok config.toml.
+  const brokenHomes = defaultHomes(path.join(root, "broken-grok"));
+  fs.mkdirSync(brokenHomes.grok, { recursive: true });
+  fs.symlinkSync(path.join(root, "missing-grok.toml"), path.join(brokenHomes.grok, "config.toml"), "junction");
+  const brokenEngine = openEngine({ home: brokenHomes.packdeck, homes: brokenHomes, allowRoots: [root], registerWithCli: false });
+  const brokenCheck = brokenEngine.dedupe();
+  assert.ok(brokenCheck.warnings.some((w) => w.code === "broken-symlink" && w.path?.endsWith("config.toml")));
 });
 
 test("dedupe --check detects stale published plugin duplicates introduced after apply and --fix repairs them", (t) => {
