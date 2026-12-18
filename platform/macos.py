@@ -19,8 +19,10 @@ STOCK_PF_RE = re.compile(
 )
 SKIP_LO0_RE = re.compile(r'set\s+skip\s+on\s+lo0\b.*')
 PFLOG_RE = re.compile(
-    r'^(?P<ts>\d+\.\d+)\s+rule\s+\S+\s+(?:\[uid\s+(?P<uid>\d+)(?:,\s*pid\s+(?P<pid>\d+))?\]:\s+)?'
-    r'block\s+(?P<dir>in|out)\s+on\s+(?P<iface>\S+):\s+(?P<src>\S+)\s+>\s+(?P<dst>\S+):\s*(?P<rest>.*)$'
+    r'^(?P<ts>\d+\.\d+)\s+rule\s+\S+\s*(?:\[uid\s+(?P<uid1>\d+)(?:,\s*pid\s+(?P<pid1>\d+))?\]\s*)?:?\s*'
+    r'block\s+(?P<dir>in|out)\s+on\s+(?P<iface>\S+):\s*'
+    r'(?:\[uid\s+(?P<uid2>\d+)(?:,\s*pid\s+(?P<pid2>\d+))?\]\s*)?'
+    r'(?:IP6?\s+)?(?P<src>\S+)\s+>\s+(?P<dst>\S+):\s*(?P<rest>.*)$'
 )
 DNS_QUERY_RE = re.compile(r'\b(?:A|AAAA|HTTPS|SRV|TXT|CNAME|PTR|MX|ANY)\?\s+([A-Za-z0-9._-]+)')
 LOOKUP_RE = re.compile(r'\b(?:DNSServiceGetAddrInfo|DNSServiceQueryRecord|getaddrinfo|QueryRecord|mDNS_StartQuery)\b', re.I)
@@ -59,9 +61,23 @@ try:
     if any(cfg.get(k) in (None, '', []) for k in req) or os.getuid() != cfg['uid'] or os.getgid() != cfg['gid']:
         fail('probe-failed', 'invalid probe config or identity')
     os.chdir(os.environ['HOME'])
-    if {0, 20, 80} & set(os.getgroups()) or os.environ.get('SECURITYSESSIONID'):
-        fail('privilege-exposed', 'privileged group or Aqua variable inherited')
-    tool(['/usr/bin/sudo', '-n', 'true'], ok=(1,), pat=r'password|sudoers|not allowed|not permitted|may not run', reason='privilege-exposed')
+    if {0, 20, 80} & set(os.getgroups()):
+        fail('privilege-exposed', 'privileged group inherited')
+    if os.environ.get('SECURITYSESSIONID'):
+        fail('aqua-inherited', 'Aqua variable inherited')
+    try:
+        r = subprocess.run(['/usr/bin/sudo', '-n', 'true'], capture_output=True, text=True, timeout=15)
+    except OSError as e:
+        if e.errno not in (errno.EACCES, errno.EPERM):
+            fail('sudo-exposed', f'sudo launch error: {e}')
+    except subprocess.SubprocessError as e:
+        fail('sudo-exposed', f'sudo failed: {e}')
+    else:
+        if r.returncode != 1 or not re.search(
+            r'password|sudoers|not allowed|not permitted|may not run|effective uid is not 0|no new privileges|setuid|permission denied|unable to initialize',
+            r.stderr or '', re.I,
+        ):
+            fail('sudo-exposed', f'sudo rc={r.returncode}')
     for fn in ([lambda: os.listdir('/Users'), lambda: Path('/Library/Keychains/System.keychain').read_bytes()]
                + [lambda p=p: Path(p).read_bytes() for p in cfg['readProbes']]
                + [lambda p=p: Path(p).write_bytes(b'x') for p in cfg['writeProbes']]):
@@ -78,10 +94,13 @@ try:
     tool(['/usr/bin/defaults', 'read', cfg['hostDefaultsDomain'], 'nonce'], ok=(1,), pat=r'does not exist')
     tool(['/bin/launchctl', 'print', f"user/{cfg['uid']}"])
     tool(['/bin/launchctl', 'print', f"user/{cfg['hostUid']}"], ok=(1, 3, 113, 150),
-         pat=r'not permitted|permission denied|not privileged|could not find|unknown|not authorized|unprivileged')
-    if any(c and not c.startswith(os.environ['HOME'])
-           for c in (l.strip().strip('"') for l in tool(['/usr/bin/security', 'list-keychains', '-d', 'user']).splitlines())):
-        fail('shared-resource-exposed', 'shared user keychain visible')
+         pat=r'not permitted|permission denied|not privileged|privileged|bad request|could not find|unknown|not authorized|unprivileged')
+    for kc in (l.strip().strip('"') for l in tool(['/usr/bin/security', 'list-keychains', '-d', 'user']).splitlines()):
+        if not kc or kc.startswith(os.environ['HOME']):
+            continue
+        if kc.startswith('/Users/'):
+            fail('shared-resource-exposed', 'other user keychain visible')
+        denied(lambda p=kc: Path(p).read_bytes())
     if hashlib.sha256(tool(['/usr/bin/pbpaste'], reason='clipboard-blocked').encode('utf8')).hexdigest() == cfg['pasteHash']:
         fail('clipboard-blocked', 'host pasteboard exposed')
     tool(['/usr/bin/pbcopy'], reason='clipboard-blocked', data='trial-isolated-pasteboard')
@@ -89,12 +108,13 @@ try:
              'ObjC.import("AVFoundation"); String($.AVCaptureDevice.authorizationStatusForMediaType("soun"))'],
             reason='microphone-blocked').strip() not in ('1', '2'):
         fail('microphone-blocked', 'microphone access allowed or indeterminate')
-    mgr = tool(['/bin/launchctl', 'managername'], reason='privilege-exposed').strip()
+    mgr = tool(['/bin/launchctl', 'managername'], reason='aqua-inherited').strip()
     if not mgr or mgr == 'Aqua':
-        fail('privilege-exposed', 'missing or inherited Aqua session')
-    deny_net = (errno.ECONNREFUSED, errno.EACCES, errno.EPERM)
-    for host, port in [('127.0.0.1', p) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'])]:
-        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', deny_net)
+        fail('aqua-inherited', 'missing or inherited Aqua session')
+    deny_lo0 = (errno.ECONNREFUSED, errno.EACCES, errno.EPERM)
+    deny_ext = (*deny_lo0, errno.EHOSTUNREACH, errno.ENETUNREACH)
+    for host, port, codes in [('127.0.0.1', p, deny_lo0) for p in cfg['ports']] + [(cfg['extHost'], cfg['extPort'], deny_ext)]:
+        denied(lambda h=host, p=port: socket.create_connection((h, p), timeout=3).close(), 'network-exposed', codes)
     try:
         socket.getaddrinfo(cfg['extDns'], 80)
         fail('network-exposed', 'external DNS resolved')
@@ -271,9 +291,11 @@ def parse_pflog(text):
         rest = m.group('rest')
         proto = 'TCP' if ('Flags [' in rest or 'proto TCP' in rest) else ('UDP' if ('UDP' in rest or dst_port in DNS_PORTS) else 'OTHER')
         qm = DNS_QUERY_RE.search(rest)
+        uid_s = m.group('uid1') or m.group('uid2')
+        pid_s = m.group('pid1') or m.group('pid2')
         records.append(PfRecord(
-            float(m.group('ts')), int(m.group('uid')) if m.group('uid') is not None else None,
-            int(m.group('pid')) if m.group('pid') is not None else None, m.group('dir'), m.group('iface'),
+            float(m.group('ts')), int(uid_s) if uid_s is not None else None,
+            int(pid_s) if pid_s is not None else None, m.group('dir'), m.group('iface'),
             proto, dst_ip, dst_port, qm.group(1).rstrip('.').lower() if qm else None,
         ))
     return records
@@ -568,10 +590,20 @@ class Isolation:
     def _teardown_workers(self):
         if self._session_started:
             _privileged(['launchctl', 'bootout', f'user/{self._uid}'], check=False)
-            chk = _privileged(['launchctl', 'print', f'user/{self._uid}'], check=False)
-            if chk.returncode == 0 or not any(t in (chk.stdout + '\n' + chk.stderr).lower() for t in ('could not find', 'not found', 'no such')):
-                raise WorkerRemained('Trial launchctl domain remained active', reason='worker-remained')
-            self._session_started = False
+            # launchctl bootout tears down user/<uid> asynchronously; poll launchctl print until absent.
+            boot_deadline = time.monotonic() + 5
+            while True:
+                chk = _privileged(['launchctl', 'print', f'user/{self._uid}'], check=False)
+                out = (chk.stdout + '\n' + chk.stderr).lower()
+                if chk.returncode != 0 and (
+                    chk.returncode in (3, 113)
+                    or any(t in out for t in ('could not find', 'not found', 'no such', 'does not exist'))
+                ):
+                    self._session_started = False
+                    break
+                if time.monotonic() >= boot_deadline:
+                    raise WorkerRemained('Trial launchctl domain remained active', reason='worker-remained')
+                time.sleep(0.1)
         if self._uid is None:
             return
         deadline = time.monotonic() + 5
@@ -674,7 +706,7 @@ class Isolation:
         cfg = {'uid': self._uid, 'gid': self._gid, 'hostUid': os.getuid(), 'ports': [port, extra_port],
                'extHost': EXT_HOST, 'extPort': EXT_PORT, 'extDns': EXT_DNS, **controls}
         cmd = [
-            'sudo', '-n', 'launchctl', 'asuser', str(self._uid), 'sudo', '-n', '-u', self._user, 'env', '-i',
+            'sudo', '-n', 'launchctl', 'asuser', str(self._uid), 'sudo', '-n', '-u', self._user, '-g', self._group, 'env', '-i',
             f'HOME={self.work / "trial/home"}', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin', 'LANG=C.UTF-8', 'LC_ALL=C.UTF-8',
             'SHELL=/bin/sh', f'TMPDIR={self.work / "trial/tmp"}', f'USER={self._user}', f'LOGNAME={self._user}',
             f'PACKDECK_PROBE={json.dumps(cfg)}', '/usr/bin/sandbox-exec', '-p', sandbox_profile(self.work),

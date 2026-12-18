@@ -10,7 +10,8 @@ REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', '
 BLOCK_REASONS = {
     'non-hosted-mac', 'bad-arch', 'target-drift', 'unsupported-mode',
     'setup-failed', 'custom-pf-state', 'pf-failed', 'host-control-failed',
-    'privilege-exposed', 'shared-resource-exposed', 'clipboard-blocked', 'microphone-blocked',
+    'privilege-exposed', 'sudo-exposed', 'aqua-inherited', 'shared-resource-exposed',
+    'clipboard-blocked', 'microphone-blocked',
     'non-loopback-bind', 'network-exposed', 'probe-failed', 'trace-failed',
     'worker-remained', 'cleanup-failed',
 }
