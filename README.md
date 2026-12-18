@@ -283,6 +283,7 @@ packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath
 packdeck hooks [list] [--harness <id>] [--source installed|library|policy] [--event <event>]
 packdeck hooks on|off <hook-id> [...] [--harness <id>]
 packdeck hooks read <hook-id>
+packdeck hooks test <hook-id> [--run] [--dialect claude|grok|antigravity|codex|cursor|copilot] [--event <event>] [--stdin <json>|--stdin-file <file>] [--env-opt-in <VAR>] [--env <K=V>] [--cwd <dir>] [--timeout <sec>] [--allow-http] [--preview-hash <sha256>]
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
@@ -347,6 +348,8 @@ packdeck account disconnect codex|grok
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
 
 `packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (`packdeck parts allow`).
+
+`packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run` executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 
