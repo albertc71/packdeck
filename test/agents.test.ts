@@ -7,7 +7,7 @@ import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
-import { loadEntityQuarantine } from "../src/store.ts";
+import { loadEntityQuarantine, loadProfiles, saveProfiles } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
@@ -415,6 +415,163 @@ test("profiles support kind hook and agent members, report hook/agent clashes, e
     assert.equal(cliRemove.status, 0, cliRemove.stderr);
     const updatedProfile = JSON.parse(cliRemove.stdout) as { members: Array<{ memberId?: string }> };
     assert.ok(!updatedProfile.members.some((m) => m.memberId === installedAgent.id));
+  } finally {
+    cleanup();
+  }
+});
+
+test("hook/agent-only profiles never misclassify as whole-pack members across parts, native takeover, and plugins", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    const packDir = createPackWithHookAndAgent(root, "combo-pack", "combo-agent", "echo combo-hook");
+    // Add a command and an MCP server to verify single-agent/single-hook profile does NOT expose whole-pack parts
+    fs.mkdirSync(path.join(packDir, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(packDir, "commands", "deploy.md"), "---\ndescription: deploy\n---\nRun deploy.\n");
+    fs.writeFileSync(
+      path.join(packDir, ".mcp.json"),
+      JSON.stringify({ mcpServers: { demo: { command: "node", args: ["server.js"] } } }),
+    );
+    fs.writeFileSync(path.join(packDir, "server.js"), "console.log('hi');\n");
+
+    const engine = openTestEngine(homes);
+    const pack = engine.add(packDir, []);
+    const libAgent = engine.agents({ sourceKind: "library" }).find((a) => a.packId === pack.id)!;
+
+    // Seed a native Claude installed plugin for the same pack name so native takeover would fire if misclassified as whole-pack
+    const nativePluginDir = path.join(homes.claude, "plugins", "cache", "combo-pack", "1.0.0");
+    fs.mkdirSync(path.join(nativePluginDir, ".claude-plugin"), { recursive: true });
+    fs.writeFileSync(path.join(nativePluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "combo-pack", version: "1.0.0" }));
+    fs.writeFileSync(
+      path.join(homes.claude, "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "combo-pack@local": [{ scope: "user", installPath: nativePluginDir, version: "1.0.0" }] } }),
+    );
+
+    engine.createProfile("AgentOnly");
+    engine.addToProfile("AgentOnly", pack.id, undefined, undefined, { kind: "agent", memberId: libAgent.id });
+
+    // engine.parts("AgentOnly") must list ONLY the selected agent, not the pack's command, hook, or MCP server
+    const profileParts = engine.parts("AgentOnly");
+    assert.equal(profileParts.length, 1);
+    assert.equal(profileParts[0].kind, "agent");
+
+    // Turning AgentOnly ON must NOT enable the native plugin takeover in Claude settings.json
+    engine.on("AgentOnly");
+    const claudeSettingsPath = path.join(homes.claude, "settings.json");
+    const claudeSettings = fs.existsSync(claudeSettingsPath)
+      ? JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8")) as { enabledPlugins?: Record<string, boolean> }
+      : {};
+    assert.equal(claudeSettings.enabledPlugins?.["combo-pack@local"], undefined);
+    const slug = pluginSlug("AgentOnly");
+    assert.equal(claudeSettings.enabledPlugins?.[`${slug}@packdeck`], true);
+
+    // plugins.check add-member for a whole pack must NOT be refused just because the profile already holds a single agent from that pack
+    const checked = engine.plugins.check({
+      operations: [{ op: "add-member", profile: "profile:AgentOnly", pack: `pack:${pack.id}` }],
+    });
+    assert.equal(checked.refusals.length, 0, JSON.stringify(checked.refusals));
+  } finally {
+    cleanup();
+  }
+});
+
+test("installed agent profile packaging rejects non-markdown/inline/linked agents, stores root-relative paths, and blocks path tampering", () => {
+  const { root, homes, env, cleanup } = makeTempEnv();
+  try {
+    // 1. Valid installed markdown agent
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "agents", "safe-bot.md"), "---\nname: safe-bot\ndescription: Safe\n---\nHello\n");
+    // 2. Codex inline agent (in config.toml) and Codex TOML agent
+    fs.writeFileSync(path.join(homes.codex, "config.toml"), '[agents.inline_bot]\ndescription = "Inline"\n');
+    fs.mkdirSync(path.join(homes.codex, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.codex, "agents", "toml-bot.toml"), 'name = "toml-bot"\ndescription = "TOML"\n');
+    // 3. Grok TOML persona
+    fs.mkdirSync(path.join(homes.grok, "personas"), { recursive: true });
+    fs.writeFileSync(path.join(homes.grok, "personas", "p1.toml"), 'name = "p1"\ndescription = "Persona"\n');
+    // 4. Symlinked installed markdown agent
+    const outsideSecret = path.join(root, "secret.md");
+    fs.writeFileSync(outsideSecret, "TOP-SECRET-CONTENT\n");
+    fs.symlinkSync(outsideSecret, path.join(homes.claude, "agents", "linked-bot.md"));
+
+    const engine = openTestEngine(homes);
+    engine.createProfile("SafeProf");
+
+    // Non-markdown, inline, persona, and symlinked agents MUST be rejected
+    assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "codex:inline-agent:inline_bot" }), /plain markdown subagent/i);
+    assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "codex:agent:agents/toml-bot.toml" }), /plain markdown subagent/i);
+    assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "grok:persona:personas/p1.toml" }), /plain markdown subagent/i);
+    assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "claude:agent:agents/linked-bot.md" }), /outside allowed agent folders|linked/i);
+
+    // CLI profile add --agent <name> WITHOUT --pack succeeds and stores root-relative path (not absolute)
+    const cliAdd = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "profile", "add", "SafeProf", "--agent", "safe-bot", "--json"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(cliAdd.status, 0, cliAdd.stderr);
+    const saved = loadProfiles(homes.packdeck).find((p) => p.name === "SafeProf")!;
+    assert.equal(saved.members.length, 1);
+    assert.equal(saved.members[0].relativePath, "agents/safe-bot.md");
+    assert.equal(path.isAbsolute(saved.members[0].relativePath!), false);
+
+    // CLI profile remove --kind bogus fails validation
+    const cliBadKind = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "SafeProf", "--kind", "bogus", "--pack", "x"],
+      { env, encoding: "utf8" },
+    );
+    assert.notEqual(cliBadKind.status, 0);
+    assert.match(cliBadKind.stderr, /--kind must be skill, hook, or agent/i);
+
+    // Tampering profiles.json with an absolute or traversal path must be ignored with notice and never leak content
+    const tampered = loadProfiles(homes.packdeck);
+    tampered[0].members.push(
+      { packId: "installed:claude", kind: "agent", memberId: "tamper-abs", memberName: "tamper-abs", relativePath: outsideSecret },
+      { packId: "installed:claude", kind: "agent", memberId: "tamper-trav", memberName: "tamper-trav", relativePath: "agents/../../secret.md" },
+      { packId: "installed:claude", kind: "agent", memberId: "tamper-link", memberName: "tamper-link", relativePath: "agents/linked-bot.md" },
+    );
+    saveProfiles(homes.packdeck, tampered);
+    const applied = engine.on("SafeProf");
+    const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("SafeProf"));
+    assert.equal(fs.existsSync(path.join(pluginDir, "agents", "safe-bot.md")), true);
+    assert.equal(fs.existsSync(path.join(pluginDir, "agents", "tamper-abs.md")), false);
+    assert.equal(fs.existsSync(path.join(pluginDir, "agents", "tamper-trav.md")), false);
+    assert.equal(fs.existsSync(path.join(pluginDir, "agents", "tamper-link.md")), false);
+    assert.ok(applied.effects.some((e) => /outside allowed agent folders|linked/i.test(e)));
+  } finally {
+    cleanup();
+  }
+});
+
+test("quarantined multi-harness and symlinked agents preserve all harnesses and read inside allowRoots only", () => {
+  const { root, homes, cleanup } = makeTempEnv();
+  try {
+    fs.mkdirSync(path.join(homes.agents!, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.agents!, "agents", "shared-reviewer.md"), "---\nname: shared-reviewer\n---\nShared\n");
+
+    const inRootTarget = path.join(homes.claude, "real-agent.md");
+    fs.writeFileSync(inRootTarget, "---\nname: in-root\n---\nIn-root body\n");
+    const outRootTarget = path.join(root, "outside-agent.md");
+    fs.writeFileSync(outRootTarget, "---\nname: out-root\n---\nSecret\n");
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.symlinkSync(inRootTarget, path.join(homes.claude, "agents", "in-root.md"));
+    fs.symlinkSync(outRootTarget, path.join(homes.claude, "agents", "out-root.md"));
+
+    const engine = openTestEngine(homes);
+    const shared = engine.agents().find((a) => a.name === "shared-reviewer")!;
+    const inRoot = engine.agents().find((a) => a.name === "in-root")!;
+    const outRoot = engine.agents().find((a) => a.name === "out-root")!;
+
+    engine.toggleAgent(shared.id, false);
+    engine.toggleAgent(inRoot.id, false);
+    engine.toggleAgent(outRoot.id, false);
+
+    // Multi-harness quarantined agent remains visible under secondary harness filter (codex)
+    const sharedUnderCodex = engine.agents({ harness: "codex" }).find((a) => a.id === shared.id);
+    assert.equal(sharedUnderCodex?.quarantined, true);
+
+    // Quarantined symlink read succeeds when target is in allowRoots and refuses when outside
+    assert.match(engine.readAgent(inRoot.id).body, /In-root body/);
+    assert.throws(() => engine.readAgent(outRoot.id), /outside allowed folders/i);
   } finally {
     cleanup();
   }

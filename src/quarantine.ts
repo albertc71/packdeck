@@ -351,6 +351,7 @@ export interface QuarantineEntityInput {
   name: string;
   targetPath: string;
   harness?: HarnessId;
+  harnesses?: HarnessId[];
   metadata?: EntityQuarantineEntry["metadata"];
 }
 
@@ -410,6 +411,7 @@ export function quarantineEntity(
   const entry: EntityQuarantineEntry = {
     entityKind: input.entityKind,
     ...(input.harness ? { harness: input.harness } : {}),
+    ...(input.harnesses && input.harnesses.length > 0 ? { harnesses: [...new Set(input.harnesses)] } : {}),
     id: input.id,
     rootId: input.rootId,
     packId: input.packId,

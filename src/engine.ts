@@ -12,7 +12,7 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
@@ -25,7 +25,7 @@ import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentS
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, listSkillFiles, readSkillFile } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -40,6 +40,8 @@ import {
   assertUniqueNames,
   ensureHome,
   fileStep,
+  isSkillMember,
+  isWholePackMember,
   loadPack,
   loadPacks,
   loadProfiles,
@@ -571,7 +573,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (profile && !profile.on) {
-        const index = profile.members.findIndex((member) => member.packId === packId && member.skillName === skillName);
+        const index = profile.members.findIndex((member) => isSkillMember(member) && member.packId === packId && member.skillName === skillName);
         if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
         profile.members.splice(index, 1);
         saveProfiles(options.home, profiles);
@@ -615,7 +617,7 @@ export function openEngine(options: EngineOptions) {
       const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
       const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored.keys()]);
       for (const profile of staying) {
-        const missing = profile.members.find((member) => !present.has(member.packId));
+        const missing = profile.members.find((member) => !(member.kind === "agent" && member.packId.startsWith("installed:")) && !present.has(member.packId));
         if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
       }
       return null;
@@ -1974,7 +1976,6 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    // Every plugin part of the library's packs, or of the whole packs one profile holds, with what each needs to run.
     hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }): HookRecord[] {
       const all = scanHooks(options.homes, options.home);
       if (!filters) return all;
@@ -2020,13 +2021,25 @@ export function openEngine(options: EngineOptions) {
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
     },
+    // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string) {
       const packs = loadPacks(options.home);
       let chosen = packs;
+      let profileFilter: { wholePackIds: Set<string>; selectedHookIds: Set<string>; selectedAgents: ProfileMember[] } | null = null;
       if (profileName !== undefined) {
         const profile = loadProfiles(options.home).find((item) => item.name === profileName);
         if (!profile) throw new PackdeckError(`no profile ${profileName}`);
-        chosen = packs.filter((pack) => profile.members.some((member) => member.packId === pack.id && member.skillName === undefined));
+        const wholePackIds = new Set(profile.members.filter(isWholePackMember).map((member) => member.packId));
+        const selectedHookIds = new Set(profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!));
+        const selectedAgents = profile.members.filter((member) => member.kind === "agent");
+        const candidatePackIds = new Set([
+          ...wholePackIds,
+          ...profile.members
+            .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+            .map((member) => member.packId),
+        ]);
+        chosen = packs.filter((pack) => candidatePackIds.has(pack.id));
+        profileFilter = { wholePackIds, selectedHookIds, selectedAgents };
       }
       const approvals = loadApprovals(options.home);
       const inventory: Inventory = new Map();
@@ -2039,10 +2052,26 @@ export function openEngine(options: EngineOptions) {
         const filesRoot = packFilesRoot(options.home, pack.id);
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
+        const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         return packParts(filesRoot, pack, inventory).flatMap((parts) => {
-          for (const part of [...parts.hooks, ...parts.servers]) listed.add(part.id);
+          const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
+          const servers = isWhole ? parts.servers : [];
+          const commands = isWhole ? parts.commands : [];
+          const agents = isWhole
+            ? parts.agents
+            : parts.agents.filter((part) => {
+                const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
+                return profileFilter!.selectedAgents.some(
+                  (member) =>
+                    member.packId === pack.id &&
+                    (member.memberId === `library:${pack.id}:agent:${part.name}` ||
+                      member.memberId === part.name ||
+                      member.memberName?.toLowerCase() === agentName.toLowerCase()),
+                );
+              });
+          for (const part of [...hooks, ...servers]) listed.add(part.id);
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
-          const text = [...parts.commands, ...parts.agents].map((part) => ({
+          const text = [...commands, ...agents].map((part) => ({
             kind: part.kind,
             packId: pack.id,
             root,
@@ -2052,7 +2081,7 @@ export function openEngine(options: EngineOptions) {
             ...(part.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : part.unreadable.length > 0 ? { leftOut: part.unreadable } : {}),
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
-          return [...text, ...[...parts.hooks, ...parts.servers].map((part) => describePart(part, approvals, active, native))];
+          return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native))];
         });
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
@@ -2199,7 +2228,7 @@ export function openEngine(options: EngineOptions) {
         const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
-            if (entityResult.restored.some((item) => item.harness === spec.id || spec.reads.includes(item.rootId))) {
+            if (entityResult.restored.some((item) => item.harnesses?.includes(spec.id) || item.harness === spec.id || spec.reads.includes(item.rootId))) {
               reloads.push(reloadLine(spec));
             }
           }
@@ -2938,7 +2967,7 @@ function findPart(home: string, id: string): ExecPart {
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const previous = loadApprovals(options.home);
-  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && member.skillName === undefined));
+  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook")));
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -2995,11 +3024,24 @@ function resolveProfileMemberInput(
   if (item.kind === "hook") {
     const query = item.memberId ?? item.memberName ?? item.packId;
     const hooks = scanHooks(options.homes, options.home);
-    const found = hooks.find((hook) =>
-      (item.memberId && hook.id === item.memberId) ||
-      (item.packId && item.memberName && hook.packId === item.packId && hook.name.toLowerCase() === item.memberName.toLowerCase()) ||
-      (!item.memberId && !item.memberName && hook.id === item.packId),
-    );
+    let found = hooks.find((hook) => item.memberId && hook.id === item.memberId && (!item.packId || hook.packId === item.packId));
+    if (!found && item.packId && item.memberName) {
+      const matches = hooks.filter((hook) => hook.packId === item.packId && hook.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple hooks match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact hook id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.packId && item.memberName) {
+      const matches = hooks.filter((hook) => hook.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple hooks match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact hook id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.memberId && !item.memberName && item.packId) {
+      found = hooks.find((hook) => hook.id === item.packId);
+    }
     if (!found) throw new PackdeckError(`no hook found: ${query}`);
     if (found.sourceKind !== "library") {
       throw new PackdeckError(`only library pack hooks can be added to a profile; toggle installed hook ${found.id} with packdeck hooks`);
@@ -3009,19 +3051,50 @@ function resolveProfileMemberInput(
   if (item.kind === "agent") {
     const query = item.memberId ?? item.memberName ?? item.packId;
     const agents = scanAgents(options.homes, options.home);
-    const found = agents.find((agent) =>
-      (item.memberId && agent.id === item.memberId) ||
-      (item.packId && item.memberName && agent.packId === item.packId && agent.name.toLowerCase() === item.memberName.toLowerCase()) ||
-      (!item.memberId && item.memberName && agent.name.toLowerCase() === item.memberName.toLowerCase()) ||
-      (!item.memberId && !item.memberName && agent.id === item.packId),
-    );
+    let found = agents.find((agent) => item.memberId && agent.id === item.memberId && (!item.packId || agent.packId === item.packId));
+    if (!found && item.packId && item.memberName) {
+      const matches = agents.filter((agent) => agent.packId === item.packId && agent.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple agents match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact agent id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.packId && item.memberName) {
+      const matches = agents.filter((agent) => agent.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple agents match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact agent id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.memberId && !item.memberName && item.packId) {
+      found = agents.find((agent) => agent.id === item.packId);
+    }
     if (!found) throw new PackdeckError(`no agent found: ${query}`);
+    if (found.sourceKind === "installed") {
+      if (found.agentKind !== "agent" || found.id.startsWith("codex:inline-agent:") || !found.sourceFile.toLowerCase().endsWith(".md")) {
+        throw new PackdeckError(`only plain markdown subagent files can be added to a profile; ${found.id} cannot be packaged`);
+      }
+      if (found.quarantined) {
+        throw new PackdeckError(`agent ${found.id} is quarantined; re-enable it before adding it to a profile`);
+      }
+      const harnessRoot = harnessRootForInstalledPack(options.homes, found.packId);
+      const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
+      if (!resolveInstalledAgentFile(options.homes, found.packId, relPath, options.allowRoots)) {
+        throw new PackdeckError(`agent ${found.id} is outside allowed agent folders, linked, or not a plain markdown file`);
+      }
+      return {
+        packId: found.packId,
+        kind: "agent",
+        memberId: found.id,
+        memberName: found.name,
+        relativePath: relPath,
+      };
+    }
     return {
       packId: found.packId,
       kind: "agent",
       memberId: found.id,
       memberName: found.name,
-      ...(found.sourceKind === "installed" ? { relativePath: found.sourceFile } : {}),
     };
   }
   return item.skillName === undefined
