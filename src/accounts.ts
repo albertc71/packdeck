@@ -219,9 +219,34 @@ function judgeWindows(items: [target: string, what: string][], descriptors: stri
   });
 }
 
+// A Windows folder made here has its parent's access until icacls has run on it, so a check that read it in between
+// would refuse a folder about to be private. While this process makes a folder private, its checks of that folder
+// wait until it is done, then read the folder as it stands. Another process's folder is read as it stands at once.
+const beingPrepared = new Map<string, Promise<void>>();
+const preparedKey = (target: string) => path.resolve(target).toLowerCase();
+
+function preparing(folder: string): () => void {
+  const key = preparedKey(folder);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  beingPrepared.set(key, promise);
+  return () => {
+    if (beingPrepared.get(key) === promise) beingPrepared.delete(key);
+    resolve();
+  };
+}
+
+async function untilPrepared(targets: string[]): Promise<void> {
+  for (;;) {
+    const pending = targets.flatMap((target) => beingPrepared.get(preparedKey(target)) ?? []);
+    if (pending.length === 0) return;
+    await Promise.all(pending);
+  }
+}
+
 async function assertPrivateYielding(items: [target: string, what: string][], hooks?: PrivacyHooks, signal?: AbortSignal): Promise<string[]> {
   throwIfCancelled(signal);
   let descriptors: string[] = [];
+  if (process.platform === "win32") await untilPrepared(items.map(([target]) => target));
   for (const [target] of items) hooks?.checking?.(target);
   if (process.platform === "win32") {
     const sid = await windowsUserSidYielding(signal);
@@ -408,6 +433,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const verify = () => {
       if (!made.isDirectory() || !sameObject(made, fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }))) throw new PackdeckError(`${what} changed while it was being prepared`);
     };
+    const prepared = preparing(folder);
     try {
       const sid = await windowsUserSidYielding(signal);
       verify();
@@ -418,6 +444,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       // An interrupted setup contains no account data. Remove only the empty directory this call made.
       try { verify(); fs.rmdirSync(folder); } catch { throw error; }
       throw error;
+    } finally {
+      prepared();
     }
   }
 
