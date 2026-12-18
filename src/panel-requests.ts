@@ -7,7 +7,7 @@ import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
-import type { HarnessId, PermissionAsk } from "./types.ts";
+import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
@@ -309,14 +309,37 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
     "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
-    "packdeck.profile.add": ({ name, pack, skill, relativePath }: { name: string; pack: string; skill?: string; relativePath?: string }) =>
-      engine.addToProfile(name, pack, skill, relativePath),
-    "packdeck.profile.addMany": ({ name, items }: { name: string; items: Array<{ packId: string; skillName?: string; relativePath?: string }> }) =>
+    "packdeck.profile.add": ({ name, pack, skill, relativePath, kind, memberId, memberName }: { name: string; pack: string; skill?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }) =>
+      engine.addToProfile(name, pack, skill, relativePath, kind ? { kind, memberId, memberName } : undefined),
+    "packdeck.profile.addMany": ({ name, items }: { name: string; items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }> }) =>
       engine.addManyToProfile(name, items),
     "packdeck.tags.set": ({ key, tags }: { key: string; tags: string[] }) => engine.setTags(key, tags),
     "packdeck.tags.batch": ({ keys, add, remove, set }: { keys: string[]; add?: string[]; remove?: string[]; set?: string[] }) =>
       engine.batchTags(keys, { add, remove, set }),
-    "packdeck.profile.remove": ({ name, pack, skill }: { name: string; pack: string; skill?: string }) => engine.removeFromProfile(name, pack, skill),
+    "packdeck.profile.remove": ({ name, pack, skill, kind, memberId, memberName }: { name: string; pack: string; skill?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }) =>
+      engine.removeFromProfile(name, pack, skill, kind ? { kind, memberId, memberName } : undefined),
+    "packdeck.hooks.list": ({ harness, sourceKind, event }: { harness?: HarnessId; sourceKind?: "installed" | "library" | "policy"; event?: string } = {}) =>
+      engine.hooks({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(event ? { event } : {}) }),
+    "packdeck.hooks.toggle": ({ id, enabled, harness, approvalHash }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }) =>
+      engine.toggleHook(id, enabled, harness, approvalHash),
+    "packdeck.hooks.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
+      engine.toggleHooksMany(items),
+    "packdeck.hooks.read": ({ id }: { id: string }) => engine.readHook(id),
+    "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
+      engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
+    "packdeck.agents.toggle": ({ id, enabled, harness }: { id: string; enabled: boolean; harness?: HarnessId }) =>
+      engine.toggleAgent(id, enabled, harness),
+    "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
+      engine.toggleAgentsMany(items),
+    "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
+    "packdeck.parts": ({ profile }: { profile?: string } = {}) => engine.parts(profile),
+    "packdeck.part.allow": ({ id, hash }: { id: string; hash: string }) => {
+      if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
+        throw new PackdeckError("packdeck.part.allow requires the exact 64-character SHA-256 hash shown to the user");
+      }
+      return engine.allowPart(id, hash);
+    },
+    "packdeck.part.deny": ({ id }: { id: string }) => engine.denyPart(id),
     "packdeck.pack.remove": ({ pack }: { pack: string }) => { const effects = engine.removePack(pack); return { removed: true, effects }; },
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),

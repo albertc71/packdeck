@@ -74,6 +74,7 @@ export function pathsOverlap(a: string, b: string): boolean {
 }
 
 export function defaultHomes(home = os.homedir()): Homes {
+  const isRealHome = path.resolve(home) === path.resolve(os.homedir());
   return {
     userHome: home,
     packdeck: path.join(home, ".packdeck"),
@@ -81,7 +82,14 @@ export function defaultHomes(home = os.homedir()): Homes {
     codex: path.join(home, ".codex"),
     gemini: path.join(home, ".gemini", "config"),
     grok: path.join(home, ".grok"),
+    ...(process.platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
     pi: path.join(home, ".pi", "agent"),
+    copilot: path.join(home, ".copilot"),
+    kimi: path.join(home, ".kimi"),
+    kimiCode: path.join(home, ".kimi-code"),
+    opencode: path.join(home, ".config", "opencode"),
+    cursor: path.join(home, ".cursor"),
+    agents: path.join(home, ".agents"),
     skillRoots: SKILL_ROOT_SPECS.map((spec) => ({
       id: spec.id,
       path: path.join(home, ...spec.relPath),
@@ -98,11 +106,24 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
   const codex = env.PACKDECK_CODEX_HOME || env.CODEX_HOME || base.codex;
   const grok = env.PACKDECK_GROK_HOME || env.GROK_HOME || base.grok;
   const pi = env.PACKDECK_PI_HOME || env.PI_CODING_AGENT_DIR || base.pi!;
+  const copilot = env.PACKDECK_COPILOT_HOME || base.copilot!;
+  const kimi = env.PACKDECK_KIMI_HOME || base.kimi!;
+  const kimiCode = env.PACKDECK_KIMI_CODE_HOME || base.kimiCode!;
+  const opencode = env.PACKDECK_OPENCODE_HOME || base.opencode!;
+  const cursor = env.PACKDECK_CURSOR_HOME || base.cursor!;
+  const agents = env.PACKDECK_AGENTS_HOME || base.agents!;
+  const grokSystem = env.PACKDECK_GROK_SYSTEM_DIR !== undefined ? env.PACKDECK_GROK_SYSTEM_DIR : base.grokSystem;
   const derivedPath = (id: string, fallbackPath: string): string => {
     if (id === "claude") return path.join(claude, "skills");
     if (id === "codex") return path.join(codex, "skills");
     if (id === "grok") return path.join(grok, "skills");
     if (id === "pi") return path.join(pi, "skills");
+    if (id === "copilot") return path.join(copilot, "skills");
+    if (id === "kimi") return path.join(kimi, "skills");
+    if (id === "kimi-code") return path.join(kimiCode, "skills");
+    if (id === "opencode") return path.join(opencode, "skills");
+    if (id === "cursor") return path.join(cursor, "skills");
+    if (id === "agents") return path.join(agents, "skills");
     return fallbackPath;
   };
   return {
@@ -112,7 +133,14 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     codex,
     gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
     grok,
+    ...(grokSystem ? { grokSystem } : {}),
     pi,
+    copilot,
+    kimi,
+    kimiCode,
+    opencode,
+    cursor,
+    agents,
     skillRoots: SKILL_ROOT_SPECS.map((spec, index) => ({
       id: spec.id,
       path: env[spec.envVar] ?? derivedPath(spec.id, base.skillRoots[index].path),
@@ -121,6 +149,65 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
       ...(spec.system ? { system: true } : {}),
     })),
   };
+}
+
+export function resolveHarnessHomes(homes: Homes): {
+  userHome: string;
+  claude: string;
+  codex: string;
+  gemini: string;
+  grok: string;
+  grokSystem: string | null;
+  pi: string;
+  copilot: string;
+  kimi: string;
+  kimiCode: string;
+  opencode: string;
+  cursor: string;
+  agents: string;
+} {
+  const userHome = homes.userHome ?? path.dirname(homes.claude);
+  const rootParent = (id: string, fallback: string): string => {
+    const found = homes.skillRoots.find((root) => root.id === id);
+    if (!found) return fallback;
+    // Derive the harness home only when the root keeps the conventional <home>/skills layout.
+    return path.basename(found.path) === "skills" ? path.dirname(found.path) : fallback;
+  };
+  return {
+    userHome,
+    claude: homes.claude,
+    codex: homes.codex,
+    gemini: homes.gemini,
+    grok: homes.grok,
+    grokSystem: homes.grokSystem !== undefined ? (homes.grokSystem || null) : null,
+    pi: homes.pi ?? rootParent("pi", path.join(userHome, ".pi", "agent")),
+    copilot: homes.copilot ?? rootParent("copilot", path.join(userHome, ".copilot")),
+    kimi: homes.kimi ?? rootParent("kimi", path.join(userHome, ".kimi")),
+    kimiCode: homes.kimiCode ?? rootParent("kimi-code", path.join(userHome, ".kimi-code")),
+    opencode: homes.opencode ?? rootParent("opencode", path.join(userHome, ".config", "opencode")),
+    cursor: homes.cursor ?? rootParent("cursor", path.join(userHome, ".cursor")),
+    agents: homes.agents ?? rootParent("agents", path.join(userHome, ".agents")),
+  };
+}
+
+// Allowed roots for safe hook and agent quarantine, stash, and settings writes.
+export function entityAllowRoots(homes: Homes): string[] {
+  const resolved = resolveHarnessHomes(homes);
+  return [
+    homes.packdeck,
+    resolved.claude,
+    resolved.codex,
+    resolved.gemini,
+    resolved.grok,
+    resolved.pi,
+    resolved.copilot,
+    resolved.kimi,
+    resolved.kimiCode,
+    resolved.opencode,
+    resolved.cursor,
+    resolved.agents,
+    ...homes.skillRoots.map((root) => root.path),
+  ];
 }
 
 export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {

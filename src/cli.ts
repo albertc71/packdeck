@@ -8,7 +8,7 @@ import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
-import type { PermissionAsk } from "./types.ts";
+import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
@@ -269,7 +269,28 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const name = required(rest[1], "profile add needs a profile name");
     const pack = flag(rest, "--pack");
     const skill = flag(rest, "--skill");
-    if (!pack) throw new PackdeckError("profile add needs --pack");
+    const hook = flag(rest, "--hook");
+    const agent = flag(rest, "--agent");
+    const kindFlag = flag(rest, "--kind") as ProfileMemberKind | undefined;
+    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent") {
+      throw new PackdeckError("--kind must be skill, hook, or agent");
+    }
+    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : kindFlag;
+    if (kind === "hook") {
+      const hookRef = required(hook ?? flag(rest, "--member"), "profile add --hook needs a hook id");
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "hook", memberId: hookRef, memberName: hookRef });
+      emit(added.profile);
+      if (added.report) printReport(added.report);
+      return;
+    }
+    if (kind === "agent") {
+      const agentRef = required(agent ?? flag(rest, "--member"), "profile add --agent needs an agent id or name");
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "agent", memberId: agentRef, memberName: agentRef });
+      emit(added.profile);
+      if (added.report) printReport(added.report);
+      return;
+    }
+    if (!pack) throw new PackdeckError("profile add needs --pack, --hook, or --agent");
     const added = engine.addToProfile(name, pack, skill);
     emit(added.profile);
     if (added.report) printReport(added.report);
@@ -278,7 +299,25 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "profile" && rest[0] === "remove") {
     const name = required(rest[1], "profile remove needs a profile name");
     const pack = flag(rest, "--pack");
-    if (!pack) throw new PackdeckError("profile remove needs --pack");
+    const hook = flag(rest, "--hook");
+    const agent = flag(rest, "--agent");
+    const kindFlag = flag(rest, "--kind") as ProfileMemberKind | undefined;
+    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : kindFlag;
+    if (kind === "hook") {
+      const hookRef = required(hook ?? flag(rest, "--member"), "profile remove --hook needs a hook id");
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "hook", memberId: hookRef, memberName: hookRef });
+      emit(removed.profile);
+      if (removed.report) printReport(removed.report);
+      return;
+    }
+    if (kind === "agent") {
+      const agentRef = required(agent ?? flag(rest, "--member"), "profile remove --agent needs an agent id or name");
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "agent", memberId: agentRef, memberName: agentRef });
+      emit(removed.profile);
+      if (removed.report) printReport(removed.report);
+      return;
+    }
+    if (!pack) throw new PackdeckError("profile remove needs --pack, --hook, or --agent");
     const removed = engine.removeFromProfile(name, pack, flag(rest, "--skill"));
     emit(removed.profile);
     if (removed.report) printReport(removed.report);
@@ -305,6 +344,120 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       : crew.state === "off" ? "Infinitary's switch is off" : "badges off in Packdeck";
     console.log(`${crew.label} (shows only)  ${crew.roots.join(", ")}  ·  ${crewStatus}`);
     return;
+  }
+  if (command === "hooks") {
+    const action = rest[0];
+    if (action === undefined || action === "list" || action.startsWith("--")) {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
+      const event = flag(rest, "--event");
+      const list = engine.hooks({
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+        ...(event ? { event } : {}),
+      });
+      if (asJson) {
+        emit(list);
+      } else if (list.length === 0) {
+        console.log("No hooks found.");
+      } else {
+        for (const hook of list) {
+          const summary = hook.states.map((s) => `${s.harness}:${s.status}`).join(", ");
+          const flagsText = [
+            hook.enforced ? "enforced" : null,
+            hook.approvalHash ? `hash:${hook.approvalHash.slice(0, 12)}` : null,
+            hook.duplicateStatus.status !== "unique" ? hook.duplicateStatus.status : null,
+          ].filter(Boolean).join(" ");
+          console.log(`${hook.id}  [${summary}]  ${hook.event}${hook.matcher ? `(${hook.matcher})` : ""}  ${hook.sourceKind}${flagsText ? `  ${flagsText}` : ""}`);
+        }
+      }
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const ids = positionalArgs(rest.slice(1));
+      const id = required(ids[0], `hooks ${action} needs a hook id`);
+      if (ids.length === 1) {
+        const result = engine.toggleHook(id, action === "on", harness);
+        emit(result);
+        printReport({ effects: [...result.effects, ...result.notices] });
+        return;
+      }
+      const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      emit(result);
+      printReport({ effects: [...result.effects, ...result.notices] });
+      return;
+    }
+    if (action === "read") {
+      const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
+      const result = engine.readHook(id);
+      if (asJson) {
+        emit(result);
+      } else {
+        process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
+        if (result.scriptPath && result.scriptContent !== undefined) {
+          console.error(`--- script: ${result.scriptPath} ---`);
+          process.stdout.write(result.scriptContent.endsWith("\n") ? result.scriptContent : `${result.scriptContent}\n`);
+        }
+      }
+      return;
+    }
+    throw new PackdeckError("hooks needs list, on <id>, off <id>, or read <id>");
+  }
+  if (command === "agents") {
+    const action = rest[0];
+    if (action === undefined || action === "list" || action.startsWith("--")) {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
+      const agentKind = flag(rest, "--kind") as "agent" | "persona" | undefined;
+      const list = engine.agents({
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+        ...(agentKind ? { agentKind } : {}),
+      });
+      if (asJson) {
+        emit(list);
+      } else if (list.length === 0) {
+        console.log("No agents found.");
+      } else {
+        for (const agent of list) {
+          const summary = agent.states.map((s) => `${s.harness}:${s.status}`).join(", ");
+          const flagsText = [
+            agent.agentKind,
+            agent.model ? `model:${agent.model}` : null,
+            agent.duplicateStatus.status !== "unique" ? agent.duplicateStatus.status : null,
+          ].filter(Boolean).join(" ");
+          console.log(`${agent.id}  [${summary}]  ${agent.name}  ${agent.sourceKind}${flagsText ? `  ${flagsText}` : ""}`);
+        }
+      }
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const ids = positionalArgs(rest.slice(1));
+      const id = required(ids[0], `agents ${action} needs an agent id`);
+      if (ids.length === 1) {
+        const result = engine.toggleAgent(id, action === "on", harness);
+        emit(result);
+        printReport({ effects: [...result.effects, ...result.notices] });
+        return;
+      }
+      const result = engine.toggleAgentsMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      emit(result);
+      printReport({ effects: [...result.effects, ...result.notices] });
+      return;
+    }
+    if (action === "read") {
+      const id = required(positionalArgs(rest.slice(1))[0], "agents read needs an agent id");
+      const result = engine.readAgent(id);
+      if (asJson) {
+        emit(result);
+      } else {
+        process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
+      }
+      return;
+    }
+    throw new PackdeckError("agents needs list, on <id>, off <id>, or read <id>");
   }
   if (command === "installed") {
     emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
@@ -525,7 +678,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -623,9 +776,12 @@ function required(value: string | undefined, message: string): string {
   return value;
 }
 
-function printReport(report: { effects: string[]; clashes?: { name: string; profiles: string[] }[]; commands?: { code: number; command: string; stderr: string; stdout: string }[] }): void {
+function printReport(report: { effects: string[]; clashes?: { name: string; profiles: string[]; kind?: ProfileMemberKind }[]; commands?: { code: number; command: string; stderr: string; stdout: string }[] }): void {
   for (const line of report.effects) console.error(line);
-  for (const clash of report.clashes ?? []) console.error(`same name ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  for (const clash of report.clashes ?? []) {
+    const label = clash.kind === "hook" || clash.kind === "agent" ? clash.kind : "name";
+    console.error(`same ${label} ${clash.name} is in ${clash.profiles.join(" and ")}`);
+  }
   for (const command of (report.commands ?? []).filter((item) => item.code !== 0)) {
     console.error(`${command.command} failed: ${command.stderr || command.stdout}`);
   }
