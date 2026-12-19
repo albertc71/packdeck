@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld("packdeckRequestWithNotes", async (name: string,
   return answer.ok ? { ok: true, value: answer.value, notes: answer.notes ?? [] } : { ok: false, message: answer.message, notes: answer.notes ?? [] };
 });
 
+contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string): Promise<string | null> =>
+  ipcRenderer.invoke("packdeck:pick-directory", defaultPath),
+);
+
 contextBridge.exposeInMainWorld("packdeckZoom", {
   get: (): Promise<number> => ipcRenderer.invoke("packdeck:zoom-get"),
   set: (action: "in" | "out" | "reset"): Promise<number> => ipcRenderer.invoke("packdeck:zoom-set", action),

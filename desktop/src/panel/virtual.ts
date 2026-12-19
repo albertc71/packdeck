@@ -99,9 +99,10 @@ function rowLayout(
   text: TextWidth,
   skillDuplicates?: Map<string, DuplicateStatus>,
 ) {
-  // Cards have independent switches. The table must reserve the widest one, plus both 12px cell insets.
+  // Cards have independent switches. The table must reserve the widest one plus the compact Test button, and both 12px cell insets.
+  const compactTestWidth = 28 + text("Test", 12, 500) + 6
   const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
-  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item)), 0))
+  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + compactTestWidth), 0))
   const agentWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.4 - 16))
   const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.6 - selectionWidth - switchWidth - 16))
   let height = 1, warning = 0
@@ -110,6 +111,9 @@ function rowLayout(
     if (item.crew) {
       const width = 26 + text(item.crew.text, 11)
       badges.push([Math.min(agentWidth, width), width > agentWidth ? 4 + warningHeight(agentWidth - 10, text, item.crew.text) : 20])
+    }
+    if (grid) {
+      badges.push([28 + text("Test in terminal", 11, 500), 24])
     }
     let agents = wrappedHeight(agentWidth, badges, 4)
     if (item.crew?.warning) agents += 4 + warningHeight(agentWidth, text, item.crew.warning)
