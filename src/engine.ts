@@ -23,6 +23,22 @@ import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restore
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import {
+  buildTerminalLaunchPreview,
+  executeTerminalLaunch,
+  getTerminalEnvironment,
+  getTerminalHarnessSpec,
+  type TerminalDetectOptions,
+  type TerminalEnvironment,
+  type TerminalHarnessId,
+  type TerminalLaunchPreview,
+  type TerminalLaunchPreviewInput,
+  type TerminalLaunchResult,
+  type TerminalLaunchRunInput,
+  type TerminalSpawnFn,
+  type TerminalTestTarget,
+  type TerminalTestTargetInfo,
+} from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -747,6 +763,133 @@ export function openEngine(options: EngineOptions) {
     const routes = switchRoutes();
     const skills = scanInstalled(options.homes, options.home, routes.observe);
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills) };
+  };
+  const resolveTerminalLaunchTarget = (
+    target: TerminalTestTarget,
+  ): {
+    targetInfo: TerminalTestTargetInfo;
+    inactiveHintForHarness: (harnessId: TerminalHarnessId) => string | null;
+  } => {
+    if (!target || (target.kind !== "skill" && target.kind !== "agent")) {
+      throw new PackdeckError("terminal launch target must be a skill or an agent");
+    }
+    if (target.kind === "agent") {
+      if (typeof target.id !== "string" || !target.id.trim()) {
+        throw new PackdeckError("agent target needs an agent id");
+      }
+      const found = scanAgents(options.homes, options.home).find((item) => item.id === target.id);
+      if (!found) throw new PackdeckError(`no agent found: ${target.id}`);
+      const activeProfiles = found.sourceKind === "library" ? loadProfiles(options.home).filter((p) => p.on) : [];
+      return {
+        targetInfo: {
+          kind: "agent",
+          id: found.id,
+          name: found.name,
+          packId: found.packId,
+          relativePath: found.relativePath,
+          agentKind: found.agentKind,
+          ...(found.description ? { description: found.description } : {}),
+          harnesses: found.harnesses,
+        },
+        inactiveHintForHarness: (harnessId) => {
+          const label = getTerminalHarnessSpec(harnessId).label;
+          if (found.quarantined) return "This agent is currently quarantined; re-enable it so the CLI can load it.";
+          const st = found.states.find((item) => item.harness === harnessId);
+          if (st && st.status !== "on") {
+            return `This agent is currently off for ${label}; switch it on so the CLI can load it.`;
+          }
+          if (found.sourceKind === "installed" && !found.harnesses.includes(harnessId)) {
+            return `This agent is installed under ${found.harnesses.join(", ")}, not ${label}.`;
+          }
+          if (found.sourceKind === "library") {
+            const inActive = activeProfiles.some((p) =>
+              p.members.some((m) => m.kind === "agent" && (m.memberId === found.id || (m.packId === found.packId && m.memberName === found.name))),
+            );
+            if (!inActive) {
+              return `This library agent is not in an active profile; turn on a profile holding it so ${label} can load it.`;
+            }
+          }
+          return null;
+        },
+      };
+    }
+
+    if (typeof target.packId !== "string" || !target.packId.trim() || typeof target.name !== "string" || !target.name.trim()) {
+      throw new PackdeckError("skill target needs a packId and skill name");
+    }
+    const installedMatch = engine.installed().find(
+      (item) =>
+        item.packId === target.packId &&
+        item.name === target.name &&
+        (!target.relativePath || item.relativePath === target.relativePath),
+    );
+    if (installedMatch) {
+      return {
+        targetInfo: {
+          kind: "skill",
+          id: installedMatch.key,
+          name: installedMatch.name,
+          packId: installedMatch.packId,
+          relativePath: installedMatch.relativePath,
+          harnesses: installedMatch.harnesses,
+        },
+        inactiveHintForHarness: (harnessId) => {
+          const label = getTerminalHarnessSpec(harnessId).label;
+          if (installedMatch.quarantined) return "This skill is currently quarantined; re-enable it so the CLI can load it.";
+          const st = installedMatch.states.find((item) => item.harness === harnessId);
+          if (st && st.status !== "on" && st.status !== "custom-external") {
+            return `This skill is currently off for ${label}; switch it on so the CLI can load it.`;
+          }
+          if (!installedMatch.harnesses.includes(harnessId)) {
+            return `This skill is installed under ${installedMatch.harnesses.join(", ")}, not ${label}.`;
+          }
+          return null;
+        },
+      };
+    }
+
+    const pack = loadPacks(options.home).find((item) => item.id === target.packId);
+    const skill = pack?.skills.find(
+      (item) =>
+        item.name === target.name &&
+        (!target.relativePath || item.relativePath === target.relativePath) &&
+        (!target.studioKey || item.studioKey === target.studioKey),
+    );
+    if (!pack || !skill) {
+      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}`);
+    }
+    const skillHarnesses = skill.harnesses?.length ? skill.harnesses : ["claude", "codex", "antigravity", "grok"];
+    const activeProfiles = loadProfiles(options.home).filter((p) => p.on);
+    const switches = loadSwitches(options.home);
+    return {
+      targetInfo: {
+        kind: "skill",
+        id: `${pack.id}:${skill.relativePath ?? skill.name}`,
+        name: skill.name,
+        packId: pack.id,
+        ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
+        harnesses: skillHarnesses,
+      },
+      inactiveHintForHarness: (harnessId) => {
+        const label = getTerminalHarnessSpec(harnessId).label;
+        const switchedOff = switches.some(
+          (sw) =>
+            sw.packId === pack.id &&
+            sw.name === skill.name &&
+            sw.enabled === false &&
+            (!sw.harness || sw.harness === harnessId) &&
+            (!sw.relativePath || sw.relativePath === skill.relativePath),
+        );
+        if (switchedOff) return `This skill is switched off for ${label}; turn it on so the CLI can load it.`;
+        const inActive = activeProfiles.some((p) =>
+          p.members.some((m) => isSkillMember(m) && m.packId === pack.id && (!m.skillName || m.skillName === skill.name)),
+        );
+        if (!inActive) {
+          return `This library skill is not in an active profile; turn on a profile holding it so ${label} can load it.`;
+        }
+        return null;
+      },
+    };
   };
   const engine = {
     codePlugins: () => code.list(),
@@ -2033,6 +2176,47 @@ export function openEngine(options: EngineOptions) {
     },
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
+    },
+    terminalEnvironment(detectOpts: TerminalDetectOptions = {}): TerminalEnvironment {
+      return getTerminalEnvironment({ env: crewEnv, ...detectOpts });
+    },
+    previewTerminalLaunch(
+      input: TerminalLaunchPreviewInput,
+      detectOpts: TerminalDetectOptions = {},
+    ): TerminalLaunchPreview {
+      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch preview needs a target");
+      const resolved = resolveTerminalLaunchTarget(input.target);
+      return buildTerminalLaunchPreview({
+        env: crewEnv,
+        ...detectOpts,
+        targetInfo: resolved.targetInfo,
+        inactiveHintForHarness: resolved.inactiveHintForHarness,
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        ...(input.command !== undefined ? { command: input.command } : {}),
+        ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
+      });
+    },
+    launchTerminalTest(
+      input: TerminalLaunchRunInput,
+      runOpts: TerminalDetectOptions & { spawnFn?: TerminalSpawnFn } = {},
+    ): Promise<TerminalLaunchResult> {
+      if (!input || typeof input !== "object") return Promise.reject(new PackdeckError("terminal launch needs a target"));
+      const resolved = resolveTerminalLaunchTarget(input.target);
+      return executeTerminalLaunch({
+        env: crewEnv,
+        ...runOpts,
+        targetInfo: resolved.targetInfo,
+        inactiveHintForHarness: resolved.inactiveHintForHarness,
+        confirmed: input.confirmed,
+        previewHash: input.previewHash,
+        ...(input.harness !== undefined ? { harness: input.harness } : {}),
+        ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        ...(input.command !== undefined ? { command: input.command } : {}),
+        ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
+      });
     },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string) {

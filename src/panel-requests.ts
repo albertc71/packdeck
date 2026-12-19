@@ -8,6 +8,7 @@ import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
 import type { HookDialect } from "./hook-runner.ts";
+import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
@@ -460,6 +461,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
       engine.toggleAgentsMany(items),
     "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
+    "packdeck.terminal.env": () => engine.terminalEnvironment(),
+    "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
+    "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
+      if (typeof input?.previewHash !== "string" || !PREVIEW_HASH_RE.test(input.previewHash)) {
+        throw new PackdeckError("packdeck.terminal.launch requires the exact 64-character previewHash returned by packdeck.terminal.preview");
+      }
+      return engine.launchTerminalTest({ ...input, confirmed: true });
+    },
     "packdeck.parts": ({ profile }: { profile?: string } = {}) => engine.parts(profile),
     "packdeck.part.allow": ({ id, hash }: { id: string; hash: string }) => {
       if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {

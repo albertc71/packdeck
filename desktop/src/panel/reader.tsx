@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, TerminalIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -293,6 +293,25 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
               </Button>
             )
           })}
+          {!r.draft ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-focus-key="inspector-test-terminal"
+              data-testid="inspector-test-terminal"
+              onClick={() => actions.openTerminalTest({
+                kind: "skill",
+                packId: r.pack,
+                name: r.skill,
+                ...(installedMatch?.relativePath ?? r.relativePath ? { relativePath: installedMatch?.relativePath ?? r.relativePath } : {}),
+                ...(r.studioKey ? { studioKey: r.studioKey } : {}),
+              })}
+              className="ml-auto h-7 gap-1.5 px-2.5 text-xs"
+            >
+              <TerminalIcon className="size-3.5" />Test in terminal
+            </Button>
+          ) : null}
         </div>
 
         <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">

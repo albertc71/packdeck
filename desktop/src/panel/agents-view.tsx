@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { BotIcon, CpuIcon, LockIcon, TagIcon, WrenchIcon } from "@/components/icons"
+import { BotIcon, CpuIcon, LockIcon, TagIcon, TerminalIcon, WrenchIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -456,17 +456,32 @@ function AgentCard({ agent, selected }: { agent: AgentRecord; selected: boolean 
         {agent.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
         {agent.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
         <DuplicateBadge agent={agent} />
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          aria-label={`Tag ${agent.name}`}
-          data-focus-key={`agent-tags:${agent.id}`}
-          onClick={() => actions.openAgentInspector(agent.id, "tags")}
-          className="ml-auto px-1 text-muted-foreground"
-        >
-          <TagIcon />{agentTags.length ? "Edit tags" : "Tag"}
-        </Button>
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={`Test ${agent.name} in terminal`}
+            title={`Test ${agent.name} in terminal`}
+            data-focus-key={`agent-terminal:${agent.id}`}
+            data-testid={`agent-terminal:${agent.id}`}
+            onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+            className="px-1.5 text-muted-foreground hover:text-foreground"
+          >
+            <TerminalIcon />Test in terminal
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={`Tag ${agent.name}`}
+            data-focus-key={`agent-tags:${agent.id}`}
+            onClick={() => actions.openAgentInspector(agent.id, "tags")}
+            className="px-1 text-muted-foreground"
+          >
+            <TagIcon />{agentTags.length ? "Edit tags" : "Tag"}
+          </Button>
+        </div>
       </div>
 
       <p
@@ -544,7 +559,22 @@ function AgentCompactRow({ agent, selected }: { agent: AgentRecord; selected: bo
         <AgentHarnessPills agent={agent} />
       </TableCell>
       <TableCell className="w-px px-3">
-        <AgentSwitchControl agent={agent} />
+        <div className="flex items-center justify-end gap-1.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={`Test ${agent.name} in terminal`}
+            title={`Test ${agent.name} in terminal`}
+            data-focus-key={`agent-terminal:${agent.id}`}
+            data-testid={`agent-terminal:${agent.id}`}
+            onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+            className="px-1.5 text-muted-foreground hover:text-foreground"
+          >
+            <TerminalIcon />Test
+          </Button>
+          <AgentSwitchControl agent={agent} />
+        </div>
       </TableCell>
     </TableRow>
   )
