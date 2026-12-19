@@ -11,6 +11,7 @@ import {
   PlusIcon,
   SearchIcon,
   TagIcon,
+  TerminalIcon,
   TriangleAlertIcon,
   WebhookIcon,
 } from "@/components/icons"
@@ -663,6 +664,30 @@ function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boo
   )
 }
 
+function SkillTerminalButton({ item, latestActions, compact }: SkillProps & { compact?: boolean }) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="xs"
+      aria-label={`Test ${item.name} in terminal`}
+      title={`Test ${item.name} in terminal`}
+      data-focus-key={`skill-terminal:${item.key}`}
+      data-testid={`skill-terminal:${item.key}`}
+      onClick={() => latestActions.current.openTerminalTest({
+        kind: "skill",
+        packId: item.packId,
+        name: item.name,
+        ...(item.installed?.relativePath ?? item.relativePath ? { relativePath: item.installed?.relativePath ?? item.relativePath } : {}),
+        ...(item.skill.studioKey ? { studioKey: item.skill.studioKey } : {}),
+      })}
+      className={compact ? "px-1.5 text-muted-foreground hover:text-foreground" : "ml-auto h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"}
+    >
+      <TerminalIcon />{compact ? "Test" : "Test in terminal"}
+    </Button>
+  )
+}
+
 function SkillTagButton({ item, latestActions }: SkillProps) {
   return (
     <Button
@@ -699,7 +724,7 @@ function SkillCard(props: SkillProps) {
       <SkillDescription item={item} />
       <SkillTags item={item} />
       <div className="mt-auto border-t pt-2">
-        <AgentBadges {...props} />
+        <AgentBadges {...props} footerAction={<SkillTerminalButton {...props} />} />
       </div>
     </Card>
   )
@@ -723,7 +748,12 @@ function SkillCompactRow(props: SkillProps) {
       <TableCell className="whitespace-normal">
         <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto"><AgentBadges {...props} /></div>
       </TableCell>
-      <TableCell className="px-3"><SkillSwitch {...props} /></TableCell>
+      <TableCell className="px-3">
+        <div className="flex items-center justify-end gap-1.5">
+          <SkillTerminalButton {...props} compact />
+          <SkillSwitch {...props} />
+        </div>
+      </TableCell>
     </TableRow>
   )
 }
@@ -733,7 +763,7 @@ function switchesSharedFolder(state: HarnessSkillState) {
   return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 }
 
-function AgentBadges({ item, latestActions, labels }: SkillProps) {
+function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps & { footerAction?: React.ReactNode }) {
   const busy = React.useContext(SkillBusy)
   return (
     <div className="flex flex-wrap items-center gap-1">
@@ -784,6 +814,7 @@ function AgentBadges({ item, latestActions, labels }: SkillProps) {
           <span className="[overflow-wrap:anywhere]">{item.crew.text}</span>
         </Badge>
       ) : null}
+      {footerAction}
       {item.states.some(movesSharedFolder) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}

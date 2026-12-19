@@ -165,6 +165,22 @@ else {
       if (action === "in" || action === "out" || action === "reset") return applyZoom(action);
       return currentZoom;
     });
+    ipcMain.handle("packdeck:pick-directory", async (event, defaultPath?: unknown) => {
+      if (!isFromPanel(event) || !window) return null;
+      const raw = typeof defaultPath === "string" ? defaultPath.trim() : "";
+      const candidate = raw === "~"
+        ? app.getPath("home")
+        : /^~[\\/]/.test(raw)
+          ? path.join(app.getPath("home"), raw.slice(2))
+          : raw;
+      const resolved = candidate && !candidate.includes("\0") && fs.existsSync(candidate) ? candidate : undefined;
+      const picked = await dialog.showOpenDialog(window, {
+        title: "Choose workspace directory",
+        ...(resolved ? { defaultPath: resolved } : {}),
+        properties: ["openDirectory"],
+      });
+      return picked.canceled ? null : (picked.filePaths[0] ?? null);
+    });
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
       { role: "fileMenu" },

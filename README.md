@@ -66,7 +66,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 - **Batch switching.** Tick several skills, hooks, or agents and Enable, Disable, tag, or add them to a profile together from the batch toolbar. Batch Enable never auto-approves library hooks or toggles policy-enforced hooks, and a skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
 
-- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt).
+- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt). Skill and Agent cards and their Inspector drawers also offer a lightweight **Test in terminal** button to pick any detected harness CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) and workspace directory, preview and edit the generated CLI command and pre-filled test prompt, and launch your native OS terminal without embedding a PTY or touching credentials (with one-click **Copy command** fallback when a CLI is absent).
 
   <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 
@@ -287,6 +287,8 @@ packdeck hooks test <hook-id> [--run --preview-hash <sha256>] [--dialect claude|
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
+packdeck launch-cmd --list-harnesses
+packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | --agent <id-or-name> | <name-or-id>] [--harness <id|agy>] [--cwd <dir>] [--prompt <text>] [--command <cmd>] [--terminal <id>] [--launch --preview-hash <sha256>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
@@ -350,6 +352,8 @@ packdeck account disconnect codex|grok
 `packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (in the desktop Hook Inspector or via `packdeck parts allow`).
 
 `packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run --preview-hash <sha256>` (matching the exact hash from preview) executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
+
+`packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 
