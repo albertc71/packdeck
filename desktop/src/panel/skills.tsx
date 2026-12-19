@@ -681,7 +681,7 @@ function SkillTerminalButton({ item, latestActions, compact }: SkillProps & { co
         ...(item.installed?.relativePath ?? item.relativePath ? { relativePath: item.installed?.relativePath ?? item.relativePath } : {}),
         ...(item.skill.studioKey ? { studioKey: item.skill.studioKey } : {}),
       })}
-      className="px-1.5 text-muted-foreground hover:text-foreground"
+      className={compact ? "px-1.5 text-muted-foreground hover:text-foreground" : "ml-auto h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"}
     >
       <TerminalIcon />{compact ? "Test" : "Test in terminal"}
     </Button>
@@ -697,7 +697,7 @@ function SkillTagButton({ item, latestActions }: SkillProps) {
       aria-label={`Tag ${item.name}`}
       data-focus-key={`skill-tags:${item.key}`}
       onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
-      className="px-1 text-muted-foreground"
+      className="ml-auto px-1 text-muted-foreground"
     >
       <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
     </Button>
@@ -719,15 +719,12 @@ function SkillCard(props: SkillProps) {
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <SkillSource item={item} duplicate={props.duplicate} />
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          <SkillTerminalButton {...props} />
-          <SkillTagButton {...props} />
-        </div>
+        <SkillTagButton {...props} />
       </div>
       <SkillDescription item={item} />
       <SkillTags item={item} />
       <div className="mt-auto border-t pt-2">
-        <AgentBadges {...props} />
+        <AgentBadges {...props} footerAction={<SkillTerminalButton {...props} />} />
       </div>
     </Card>
   )
@@ -766,7 +763,7 @@ function switchesSharedFolder(state: HarnessSkillState) {
   return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 }
 
-function AgentBadges({ item, latestActions, labels }: SkillProps) {
+function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps & { footerAction?: React.ReactNode }) {
   const busy = React.useContext(SkillBusy)
   return (
     <div className="flex flex-wrap items-center gap-1">
@@ -817,6 +814,7 @@ function AgentBadges({ item, latestActions, labels }: SkillProps) {
           <span className="[overflow-wrap:anywhere]">{item.crew.text}</span>
         </Badge>
       ) : null}
+      {footerAction}
       {item.states.some(movesSharedFolder) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}

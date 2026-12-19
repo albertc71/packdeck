@@ -44,7 +44,7 @@ The packdeck command and the desktop app share one engine and one library, so a 
 
 Packdeck is not a marketplace or an installer for agent plugins, and it bundles no curated packs.
 It never runs an agent's own install or enable command, such as `grok plugin install`.
-It runs `agy` only for a Send the person presses, as `agy acp`, unchanged, and never to sign in or to switch or install anything.
+It runs `agy` only when the person presses Send (as `agy acp`, unchanged) or launches a test in their native terminal (as `agy -i`, unchanged), and never to sign in or to switch or install anything.
 It is not a sandbox: a program running as the same account can still edit what Packdeck wrote, and a yes does not stop that.
 Each pack is added by a person, from a link or a folder, and Packdeck updates it from its source only when the person turns that setting on, showing each update it takes.
 

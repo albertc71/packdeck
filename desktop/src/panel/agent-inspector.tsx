@@ -167,27 +167,29 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         </div>
       </div>
 
-      <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
-        {AGENT_TABS.map(([id, label]) => {
-          const active = tab === id
-          return (
-            <Button
-              key={id}
-              type="button"
-              role="tab"
-              aria-label={label}
-              aria-selected={active}
-              variant={active ? "secondary" : "ghost"}
-              size="sm"
-              data-focus-key={`inspector-tab:${id}`}
-              onClick={() => set({ inspectorTab: id })}
-              className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
-            >
-              {label}
-              {id === "tags" && agentTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{agentTags.length}</span> : null}
-            </Button>
-          )
-        })}
+      <div className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
+        <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1">
+          {AGENT_TABS.map(([id, label]) => {
+            const active = tab === id
+            return (
+              <Button
+                key={id}
+                type="button"
+                role="tab"
+                aria-label={label}
+                aria-selected={active}
+                variant={active ? "secondary" : "ghost"}
+                size="sm"
+                data-focus-key={`inspector-tab:${id}`}
+                onClick={() => set({ inspectorTab: id })}
+                className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
+              >
+                {label}
+                {id === "tags" && agentTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{agentTags.length}</span> : null}
+              </Button>
+            )
+          })}
+        </div>
         <Button
           type="button"
           variant="outline"

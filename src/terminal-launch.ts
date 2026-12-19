@@ -19,6 +19,7 @@ import {
   pickDefaultTerminalHarness,
   PREVIEW_HASH_RE,
   quotePosixArg,
+  quotePowerShellArg,
   TERMINAL_HARNESSES,
   type HarnessCliStatus,
   type NativeTerminalInfo,
@@ -46,7 +47,7 @@ export interface NativeTerminalSpawnPlan {
   args: string[];
   cwd: string;
   detached: true;
-  windowsHide: false;
+  windowsHide: boolean;
   platform: NodeJS.Platform;
   terminal: NativeTerminalInfo;
 }
@@ -369,6 +370,14 @@ export function encodePowerShellScript(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
+// GLib g_shell_parse_argv (used by tilix -e) supports POSIX single quotes '...' verbatim
+// (including newlines and backslashes) but does not expand bash ANSI-C $'...' strings.
+function quoteGlibShellArg(arg: string): string {
+  if (arg === "") return "''";
+  if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 // Pure builder returning the exact detached OS spawn plan without executing anything.
 export function buildNativeTerminalSpawnPlan(
   terminal: NativeTerminalInfo,
@@ -386,8 +395,7 @@ export function buildNativeTerminalSpawnPlan(
   const checkExec = opts.isExecutable ?? ((p: string) => defaultIsExecutable(p, platform === "win32"));
 
   if (platform === "win32") {
-    const escapedCwd = cwd.replace(/'/g, "''");
-    const script = `Set-Location -LiteralPath '${escapedCwd}'\n${command}`;
+    const script = `Set-Location -LiteralPath ${quotePowerShellArg(cwd)}\n${command}`;
     const encoded = encodePowerShellScript(script);
     const available = opts.terminals ?? [];
     const psExe = terminal.id === "pwsh" || terminal.id === "powershell"
@@ -408,12 +416,16 @@ export function buildNativeTerminalSpawnPlan(
       };
     }
 
+    // Spawning standalone pwsh/powershell directly with stdio:"ignore" redirects console handles to NUL
+    // via STARTF_USESTDHANDLES. Use a hidden PowerShell Start-Process wrapper so the new window owns
+    // fresh interactive console stdin/stdout/stderr handles.
+    const launcherScript = `Start-Process -FilePath ${quotePowerShellArg(psExe)} -WorkingDirectory ${quotePowerShellArg(cwd)} -ArgumentList @('-NoExit', '-EncodedCommand', ${quotePowerShellArg(encoded)})`;
     return {
       executable: psExe,
-      args: ["-NoExit", "-EncodedCommand", encoded],
+      args: ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellScript(launcherScript)],
       cwd,
       detached: true,
-      windowsHide: false,
+      windowsHide: true,
       platform,
       terminal,
     };
@@ -509,10 +521,11 @@ export function buildNativeTerminalSpawnPlan(
       break;
     case "xfce4-terminal":
     case "mate-terminal":
+    case "terminator":
       args = ["--working-directory", cwd, "-x", ...shellCmd];
       break;
     case "tilix":
-      args = ["-w", cwd, "-e", formatShellCommand(shellCmd, "linux")];
+      args = ["-w", cwd, "-e", shellCmd.map(quoteGlibShellArg).join(" ")];
       break;
     default:
       args = ["-e", ...shellCmd];
@@ -697,7 +710,7 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
         env,
         detached: true,
         stdio: "ignore",
-        windowsHide: false,
+        windowsHide: plan.windowsHide,
       });
     } catch (error) {
       reject(new PackdeckError(`Could not launch ${preview.terminal!.label}: ${error instanceof Error ? error.message : String(error)}`));

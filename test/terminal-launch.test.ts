@@ -190,6 +190,20 @@ test("detectHarnessClis finds binaries on PATH, ignores relative entries, and ha
   assert.equal(winById.claude.detected, false);
 });
 
+test("PowerShell quoting escapes Unicode curly quote delimiters and quotes bare --", () => {
+  const cmdDash = formatShellCommand(buildHarnessArgv("claude", "--dangerously-skip-permissions"), "win32");
+  assert.equal(cmdDash, "claude '--' --dangerously-skip-permissions");
+
+  // Unicode curly single quote (U+2019) forces double-quoted fallback; curly double quotes escape via $([char]...)
+  const nasty = "O\u2019Brien said \u201chi $env:SECRET\u201d `calc`";
+  const cmdUnicode = formatShellCommand(["claude", nasty], "win32");
+  assert.ok(!/[\r\n\0]/.test(cmdUnicode));
+  assert.ok(cmdUnicode.includes("$([char]8220)"));
+  assert.ok(cmdUnicode.includes("$([char]8221)"));
+  assert.ok(cmdUnicode.includes("`$env:SECRET"));
+  assert.ok(cmdUnicode.includes("``calc``"));
+});
+
 test("buildHarnessArgv generates accurate flags for all 8 harnesses and guards leading dashes", () => {
   assert.deepEqual(buildHarnessArgv("claude", "hello"), ["claude", "hello"]);
   assert.deepEqual(buildHarnessArgv("codex", "hello"), ["codex", "hello"]);
@@ -238,7 +252,7 @@ test("detectNativeTerminals and buildNativeTerminalSpawnPlan cover Windows, macO
   });
   assert.deepEqual(winTerms.map((t) => t.id), ["windows-terminal", "pwsh", "powershell"]);
 
-  const winCwd = "C:\\Users\\dev\\O'Brien; $(calc)";
+  const winCwd = "C:\\Users\\dev\\O\u2019Brien; $(calc)";
   const winCmd = formatShellCommand(buildHarnessArgv("antigravity", "Test skill; 'quote' & $env:SECRET"), "win32");
   const wtPlan = buildNativeTerminalSpawnPlan(winTerms[0], winCwd, winCmd, { platform: "win32", terminals: winTerms });
   assert.equal(wtPlan.executable, winTerms[0].executable);
@@ -247,15 +261,20 @@ test("detectNativeTerminals and buildNativeTerminalSpawnPlan cover Windows, macO
   assert.equal(wtPlan.args[2], winTerms[1].executable);
   assert.equal(wtPlan.args[3], "-NoExit");
   assert.equal(wtPlan.args[4], "-EncodedCommand");
+  assert.equal(wtPlan.windowsHide, false);
   const decodedWt = Buffer.from(wtPlan.args[5], "base64").toString("utf16le");
-  assert.equal(decodedWt, `Set-Location -LiteralPath 'C:\\Users\\dev\\O''Brien; $(calc)'\n${winCmd}`);
+  assert.ok(decodedWt.startsWith('Set-Location -LiteralPath "C:\\Users\\dev\\O\u2019Brien; `$(calc)"\n'));
+  assert.ok(decodedWt.endsWith(`\n${winCmd}`));
 
-  // Standalone PowerShell spawns directly detached without cmd.exe
+  // Standalone PowerShell uses a hidden Start-Process bootstrap so the new window gets real console stdio (not NUL)
   const psPlan = buildNativeTerminalSpawnPlan(winTerms[1], winCwd, winCmd, { platform: "win32", terminals: winTerms });
   assert.equal(psPlan.executable, winTerms[1].executable);
-  assert.deepEqual(psPlan.args.slice(0, 2), ["-NoExit", "-EncodedCommand"]);
+  assert.deepEqual(psPlan.args.slice(0, 4), ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand"]);
   assert.equal(psPlan.detached, true);
-  assert.equal(psPlan.windowsHide, false);
+  assert.equal(psPlan.windowsHide, true);
+  const decodedOuter = Buffer.from(psPlan.args[4], "base64").toString("utf16le");
+  assert.match(decodedOuter, /^Start-Process -FilePath /);
+  assert.ok(decodedOuter.includes(wtPlan.args[5]), "outer Start-Process must forward the exact inner EncodedCommand");
 
   // macOS: iTerm2 + Terminal.app via osascript `on run argv`
   const macTerms = detectNativeTerminals({
@@ -310,6 +329,24 @@ test("detectNativeTerminals and buildNativeTerminalSpawnPlan cover Windows, macO
   });
   assert.equal(xdgPlan.args[0], "--dir=/tmp/work dir");
   assert.equal(xdgPlan.args[1], "--");
+
+  // Terminator uses --working-directory + -x argv; Tilix uses GLib-safe quoting with no bash $'...'
+  const terminatorInfo: NativeTerminalInfo = { id: "terminator", label: "Terminator", short: "Terminator", executable: "/usr/bin/terminator", platform: "linux" };
+  const termPlan = buildNativeTerminalSpawnPlan(terminatorInfo, "/tmp/work dir", "claude 'hi'", {
+    platform: "linux",
+    env: { SHELL: "/bin/bash" },
+    isExecutable: (p) => p === "/bin/bash",
+  });
+  assert.deepEqual(termPlan.args.slice(0, 3), ["--working-directory", "/tmp/work dir", "-x"]);
+
+  const tilixInfo: NativeTerminalInfo = { id: "tilix", label: "Tilix", short: "Tilix", executable: "/usr/bin/tilix", platform: "linux" };
+  const tilixPlan = buildNativeTerminalSpawnPlan(tilixInfo, "/tmp/work dir", "claude 'line1'\n'line2'", {
+    platform: "linux",
+    env: { SHELL: "/bin/bash" },
+    isExecutable: (p) => p === "/bin/bash",
+  });
+  assert.deepEqual(tilixPlan.args.slice(0, 3), ["-w", "/tmp/work dir", "-e"]);
+  assert.ok(!tilixPlan.args[3].includes("$'"), "tilix -e must not emit bash ANSI-C $'...' unsupported by GLib g_shell_parse_argv");
 });
 
 test("executeTerminalLaunch handles spawn success with unref and surfaces spawn error cleanly", async (t) => {
@@ -379,15 +416,39 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   );
 });
 
-test("engine and panel IPC preview, validate hash, refuse absent CLI, and launch detached stand-in terminal", async (t) => {
-  const { workspace, launchLog, engine } = setupFixtureEnv(t, ["grok", "claude", "codex", "agy", "pi"]);
+test("engine and panel IPC preview, validate hash, refuse absent CLI, handle whole-pack library agents, and launch detached stand-in terminal", async (t) => {
+  const { root, workspace, launchLog, engine } = setupFixtureEnv(t, ["grok", "claude", "codex", "agy", "pi"]);
   const handlers = createPanelRequests(engine);
 
-  const envInfo = handlers["packdeck.terminal.env"]();
+  const envInfo = engine.terminalEnvironment();
   assert.equal(envInfo.harnesses.length, 8);
   assert.equal(envInfo.harnesses.find((h) => h.id === "antigravity")?.detected, true);
   assert.equal(envInfo.harnesses.find((h) => h.id === "copilot")?.detected, false);
   assert.equal(envInfo.defaultTerminalId, "packdeck-terminal");
+
+  // Async rejection (never synchronous throw) when target does not exist
+  const badPromise = engine.launchTerminalTest({ target: { kind: "agent", id: "missing:agent" }, confirmed: true, previewHash: "0".repeat(64) });
+  assert.ok(badPromise instanceof Promise);
+  await assert.rejects(() => badPromise, /no agent found/);
+
+  // Library pack with an agent added as whole-pack member to an active profile has no false inactive hint
+  const libPackDir = path.join(root, "lib-pack");
+  fs.mkdirSync(path.join(libPackDir, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(libPackDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lib-pack", version: "1.0.0" }));
+  fs.mkdirSync(path.join(libPackDir, "skills", "lib-skill"), { recursive: true });
+  fs.writeFileSync(path.join(libPackDir, "skills", "lib-skill", "SKILL.md"), "---\nname: lib-skill\ndescription: Lib.\n---\n");
+  fs.mkdirSync(path.join(libPackDir, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(libPackDir, "agents", "lib-agent.md"), "---\nname: lib-agent\ndescription: Lib agent.\n---\nPrompt.\n");
+  const added = engine.add(libPackDir, []);
+  const libAgent = engine.agents().find((a) => a.packId === added.id && a.name === "lib-agent");
+  assert.ok(libAgent);
+  const inactiveLibPreview = engine.previewTerminalLaunch({ target: { kind: "agent", id: libAgent.id }, harness: "claude", cwd: workspace });
+  assert.match(inactiveLibPreview.target.inactiveHint ?? "", /not in an active profile/);
+  engine.createProfile("ActiveWhole");
+  engine.addToProfile("ActiveWhole", added.id);
+  engine.on("ActiveWhole");
+  const libAgentPreview = engine.previewTerminalLaunch({ target: { kind: "agent", id: libAgent.id }, harness: "claude", cwd: workspace });
+  assert.equal(libAgentPreview.target.inactiveHint, null, "whole-pack active profile should mark library agent active");
 
   // Preview for skill defaults to detected claude CLI
   const preview = handlers["packdeck.terminal.preview"]({

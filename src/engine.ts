@@ -794,20 +794,32 @@ export function openEngine(options: EngineOptions) {
         inactiveHintForHarness: (harnessId) => {
           const label = getTerminalHarnessSpec(harnessId).label;
           if (found.quarantined) return "This agent is currently quarantined; re-enable it so the CLI can load it.";
-          const st = found.states.find((item) => item.harness === harnessId);
-          if (st && st.status !== "on") {
-            return `This agent is currently off for ${label}; switch it on so the CLI can load it.`;
-          }
-          if (found.sourceKind === "installed" && !found.harnesses.includes(harnessId)) {
-            return `This agent is installed under ${found.harnesses.join(", ")}, not ${label}.`;
-          }
           if (found.sourceKind === "library") {
             const inActive = activeProfiles.some((p) =>
-              p.members.some((m) => m.kind === "agent" && (m.memberId === found.id || (m.packId === found.packId && m.memberName === found.name))),
+              p.members.some(
+                (m) =>
+                  (isWholePackMember(m) && m.packId === found.packId) ||
+                  (m.kind === "agent" && (m.memberId === found.id || (m.packId === found.packId && m.memberName === found.name))),
+              ),
             );
             if (!inActive) {
               return `This library agent is not in an active profile; turn on a profile holding it so ${label} can load it.`;
             }
+            return null;
+          }
+          const st = found.states.find((item) => item.harness === harnessId);
+          if (
+            st &&
+            st.status !== "on" &&
+            st.status !== "read-only" &&
+            st.status !== "enforced" &&
+            st.status !== "allowed" &&
+            st.status !== "still-active"
+          ) {
+            return `This agent is currently off for ${label}; switch it on so the CLI can load it.`;
+          }
+          if (found.sourceKind === "installed" && !found.harnesses.includes(harnessId)) {
+            return `This agent is installed under ${found.harnesses.join(", ")}, not ${label}.`;
           }
           return null;
         },
@@ -858,7 +870,10 @@ export function openEngine(options: EngineOptions) {
     if (!pack || !skill) {
       throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}`);
     }
-    const skillHarnesses = skill.harnesses?.length ? skill.harnesses : ["claude", "codex", "antigravity", "grok"];
+    const skillHarnesses = skillRootMeta({
+      packId: pack.id,
+      ...(skill.harnesses?.length ? { harnesses: skill.harnesses } : {}),
+    }).harnesses;
     const activeProfiles = loadProfiles(options.home).filter((p) => p.on);
     const switches = loadSwitches(options.home);
     return {
@@ -2198,13 +2213,13 @@ export function openEngine(options: EngineOptions) {
         ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
       });
     },
-    launchTerminalTest(
+    async launchTerminalTest(
       input: TerminalLaunchRunInput,
       runOpts: TerminalDetectOptions & { spawnFn?: TerminalSpawnFn } = {},
     ): Promise<TerminalLaunchResult> {
-      if (!input || typeof input !== "object") return Promise.reject(new PackdeckError("terminal launch needs a target"));
+      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch needs a target");
       const resolved = resolveTerminalLaunchTarget(input.target);
-      return executeTerminalLaunch({
+      return await executeTerminalLaunch({
         env: crewEnv,
         ...runOpts,
         targetInfo: resolved.targetInfo,

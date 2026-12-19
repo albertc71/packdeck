@@ -112,6 +112,9 @@ function rowLayout(
       const width = 26 + text(item.crew.text, 11)
       badges.push([Math.min(agentWidth, width), width > agentWidth ? 4 + warningHeight(agentWidth - 10, text, item.crew.text) : 20])
     }
+    if (grid) {
+      badges.push([28 + text("Test in terminal", 11, 500), 24])
+    }
     let agents = wrappedHeight(agentWidth, badges, 4)
     if (item.crew?.warning) agents += 4 + warningHeight(agentWidth, text, item.crew.warning)
     if (item.states.some(movesSharedFolder)) {
@@ -125,8 +128,7 @@ function rowLayout(
     // Reserve descriptions before their reads finish. Only the complete height of one skill can set the maximum.
     if (grid) {
       const header = title > infoWidth - 16 - 2 * 8 - controlWidth(item) ? 40 : 20
-      const actionsWidth = 28 + text("Test in terminal", 12, 500) + 2 + 26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500)
-      info.push([Math.min(infoWidth, actionsWidth), 24])
+      info.push([26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500), 24])
       const metadata = wrappedHeight(infoWidth, info, 6)
       height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + (tagHeight ? tagHeight + 6 : 0) + agents)
     } else {

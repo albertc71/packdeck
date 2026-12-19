@@ -255,7 +255,8 @@ function Panel() {
           {docked && state.data ? <AskDock /> : null}
         </div>
         <Reader open={!!state.reader} />
-        {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
+        {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
+        {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
         {state.confirmOff ? <ConfirmOff /> : null}
         <ZoomHud />
