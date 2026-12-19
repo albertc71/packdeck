@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { BotIcon, CpuIcon, LockIcon, TagIcon, WrenchIcon } from "@/components/icons"
+import { BotIcon, CpuIcon, LockIcon, TagIcon, TerminalIcon, WrenchIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -502,8 +502,21 @@ function AgentCard({ agent, selected }: { agent: AgentRecord; selected: boolean 
         </div>
       ) : null}
 
-      <div className="mt-auto border-t pt-2">
+      <div className="mt-auto flex flex-wrap items-center gap-1 border-t pt-2">
         <AgentHarnessPills agent={agent} />
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          aria-label={`Test ${agent.name} in terminal`}
+          title={`Test ${agent.name} in terminal`}
+          data-focus-key={`agent-terminal:${agent.id}`}
+          data-testid={`agent-terminal:${agent.id}`}
+          onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+          className="ml-auto h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+        >
+          <TerminalIcon />Test in terminal
+        </Button>
       </div>
     </Card>
   )
@@ -544,7 +557,22 @@ function AgentCompactRow({ agent, selected }: { agent: AgentRecord; selected: bo
         <AgentHarnessPills agent={agent} />
       </TableCell>
       <TableCell className="w-px px-3">
-        <AgentSwitchControl agent={agent} />
+        <div className="flex items-center justify-end gap-1.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={`Test ${agent.name} in terminal`}
+            title={`Test ${agent.name} in terminal`}
+            data-focus-key={`agent-terminal:${agent.id}`}
+            data-testid={`agent-terminal:${agent.id}`}
+            onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+            className="px-1.5 text-muted-foreground hover:text-foreground"
+          >
+            <TerminalIcon />Test
+          </Button>
+          <AgentSwitchControl agent={agent} />
+        </div>
       </TableCell>
     </TableRow>
   )

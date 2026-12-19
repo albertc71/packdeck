@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, TerminalIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input"
 
 import { AgentInspector } from "./agent-inspector"
 import { HookInspector } from "./hook-inspector"
+import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
 import {
   frontMatter,
@@ -116,7 +117,7 @@ export function Reader() {
   if (r.kind === "hook" || r.kind === "agent") {
     const label = r.kind === "hook" ? `Inspect hook ${r.hookId}` : `Inspect agent ${r.agentId}`
     return (
-      <Dialog open onOpenChange={(open) => { if (!open) actions.closeReader() }}>
+      <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget) actions.closeReader() }}>
         <DialogContent
           showCloseButton={false}
           aria-label={label}
@@ -124,6 +125,7 @@ export function Reader() {
         >
           {r.kind === "hook" ? <HookInspector key={r.hookId} hookId={r.hookId} /> : <AgentInspector key={r.agentId} agentId={r.agentId} />}
         </DialogContent>
+        {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
       </Dialog>
     )
   }
@@ -216,7 +218,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
     : "Read-only"
 
   return (
-    <Dialog open={Boolean(r)} onOpenChange={(open) => { if (!open) actions.closeReader() }}>
+    <Dialog open={Boolean(r)} onOpenChange={(open) => { if (!open && !state.terminalTarget) actions.closeReader() }}>
       <DialogContent
         showCloseButton={false}
         aria-label={`Inspect ${r.skill}`}
@@ -271,28 +273,49 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
         </div>
 
         {copyStatus === "failed" && <p role="alert" className="px-4 py-2 text-sm text-destructive">Couldn’t copy to the clipboard. Select the text in Raw and copy it manually.</p>}
-        <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
-          {TABS.filter(([id]) => !r.draft || DRAFT_TABS.includes(id)).map(([id, label]) => {
-            const active = state.inspectorTab === id
-            return (
-              <Button
-                key={id}
-                type="button"
-                role="tab"
-                aria-label={label}
-                aria-selected={active}
-                variant={active ? "secondary" : "ghost"}
-                size="sm"
-                data-focus-key={`inspector-tab:${id}`}
-                onClick={() => set({ inspectorTab: id })}
-                className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
-              >
-                {label}
-                {id === "files" && state.files.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{state.files.length}</span> : null}
-                {id === "tags" && skillTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{skillTags.length}</span> : null}
-              </Button>
-            )
-          })}
+        <div className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
+          <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1">
+            {TABS.filter(([id]) => !r.draft || DRAFT_TABS.includes(id)).map(([id, label]) => {
+              const active = state.inspectorTab === id
+              return (
+                <Button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-label={label}
+                  aria-selected={active}
+                  variant={active ? "secondary" : "ghost"}
+                  size="sm"
+                  data-focus-key={`inspector-tab:${id}`}
+                  onClick={() => set({ inspectorTab: id })}
+                  className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
+                >
+                  {label}
+                  {id === "files" && state.files.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{state.files.length}</span> : null}
+                  {id === "tags" && skillTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{skillTags.length}</span> : null}
+                </Button>
+              )
+            })}
+          </div>
+          {!r.draft ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              data-focus-key="inspector-test-terminal"
+              data-testid="inspector-test-terminal"
+              onClick={() => actions.openTerminalTest({
+                kind: "skill",
+                packId: r.pack,
+                name: r.skill,
+                ...(installedMatch?.relativePath ?? r.relativePath ? { relativePath: installedMatch?.relativePath ?? r.relativePath } : {}),
+                ...(r.studioKey ? { studioKey: r.studioKey } : {}),
+              })}
+              className="ml-auto h-7 gap-1.5 px-2.5 text-xs"
+            >
+              <TerminalIcon className="size-3.5" />Test in terminal
+            </Button>
+          ) : null}
         </div>
 
         <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
@@ -515,6 +538,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
           ) : null}
         </div>
       </DialogContent>
+      {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
     </Dialog>
   )
 }

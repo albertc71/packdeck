@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot, type TerminalTestTarget } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -89,6 +89,9 @@ export type State = {
   text: string | null
   hookRead: HookSourceRead | null
   agentRead: AgentSourceRead | null
+  // Quick-launch "Test in terminal" dialog target (keeps Inspector open when opened from inside it).
+  terminalTarget: TerminalTestTarget | null
+  lastTerminalCwd: string
   // Each agent's route as the engine last reported it; null until the first check answers.
   routes: Route[] | null
   routesError: string
@@ -165,6 +168,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null,
+  terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
   plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
@@ -791,6 +795,12 @@ function usePanelState() {
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
       set({ reader: null, hookRead: null, agentRead: null })
+    },
+    openTerminalTest: (target: TerminalTestTarget) => {
+      set({ terminalTarget: target })
+    },
+    closeTerminalTest: () => {
+      set({ terminalTarget: null })
     },
     // AI Studio opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),

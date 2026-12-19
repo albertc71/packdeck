@@ -60,6 +60,7 @@ function ReaderPending() {
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
 const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
+const TerminalLaunchDialog = onFirstOpen(() => import("./terminal-launch-dialog").then((m) => m.TerminalLaunchDialog), { terminalTarget: null })
 const AskDock = onFirstOpen(() => import("./ask-packdeck").then((m) => m.AskDock), { askDock: false })
 // Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
 const PaletteResults = React.memo(onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false }))
@@ -121,8 +122,8 @@ function CommandPalette() {
   React.useEffect(() => {
     if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff) return
-      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget) return
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen && !state.terminalTarget) {
         const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
         if (search) {
           event.preventDefault()
@@ -137,7 +138,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, on])
+  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, state.terminalTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -254,6 +255,8 @@ function Panel() {
           {docked && state.data ? <AskDock /> : null}
         </div>
         <Reader open={!!state.reader} />
+        {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
+        {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
         {state.confirmOff ? <ConfirmOff /> : null}
         <ZoomHud />
