@@ -226,12 +226,20 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
   await waitForDom(doc, "grid skill test btn", () => doc.querySelector('.skill-card [data-focus-key^="skill-terminal:"]'));
 
-  // 7. Skill Inspector drawer has Test in terminal button and keeps Inspector open when dialog closes
+  // 7. Skill Inspector drawer has Test in terminal button outside role="tablist" and keeps Inspector open on Cancel and Escape
   doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"][title="ub-mode"]')!.click();
   await waitForDom(doc, "inspector test btn", () => doc.querySelector('[data-testid="inspector-test-terminal"]'));
-  doc.querySelector<HTMLButtonElement>('[data-testid="inspector-test-terminal"]')!.click();
+  const skillInspBtn = doc.querySelector<HTMLButtonElement>('[data-testid="inspector-test-terminal"]')!;
+  assert.ok(!skillInspBtn.closest('[role="tablist"]'), "Test in terminal action button must sit outside role=tablist");
+  skillInspBtn.click();
   await waitForDom(doc, "dialog opened from inspector", () => doc.querySelector('[data-testid="terminal-launch-dialog"]'));
-  // Close terminal dialog via Cancel -> Skill Inspector remains open behind it
+  // Close terminal dialog via Escape -> Skill Inspector remains open behind it
+  doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await waitForDom(doc, "dialog closed via Escape back to inspector", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
+  assert.ok(doc.querySelector(".inspector-drawer"), "Inspector drawer should stay open after pressing Escape in Test in terminal dialog");
+  // Reopen and close via Cancel -> Skill Inspector still stays open
+  skillInspBtn.click();
+  await waitForDom(doc, "dialog reopened from inspector", () => doc.querySelector('[data-testid="terminal-launch-dialog"]'));
   const cancelBtn = [...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
   cancelBtn.click();
   await waitForDom(doc, "dialog closed back to inspector", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
@@ -239,13 +247,14 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "inspector closed", () => !doc.querySelector(".inspector-drawer") ? true : null);
 
-  // 8. Agents view (Agent card + Agent Inspector) also exposes Test in terminal
+  // 8. Agents view (Agent card + Agent Inspector) also exposes Test in terminal outside role="tablist"
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:agents"]')!.click();
   await waitForDom(doc, "agent card test btn", () => doc.querySelector('[data-focus-key^="agent-terminal:"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key^="agent-inspect:"][title="code-reviewer"]')!.click();
   await waitForDom(doc, "agent overview", () => doc.querySelector('[data-testid="agent-overview"]'));
   const agentInspTerm = doc.querySelector<HTMLButtonElement>('[data-testid="inspector-test-terminal"]');
   assert.ok(agentInspTerm, "Agent Inspector should render Test in terminal button");
+  assert.ok(!agentInspTerm.closest('[role="tablist"]'), "Agent Inspector Test in terminal button must sit outside role=tablist");
   agentInspTerm.click();
   await waitForDom(doc, "agent prompt prefilled", () => doc.querySelector<HTMLTextAreaElement>('[data-testid="terminal-prompt-input"]')?.value.includes("code-reviewer") ? true : null);
 
@@ -279,7 +288,7 @@ test("Unsaved staged draft opened in Skill Inspector hides Test in terminal butt
   const readBtn = [...doc.querySelectorAll("#content button")].find((b) => /Open files/i.test(b.textContent ?? "")) as HTMLButtonElement;
   readBtn.click();
   await waitForDom(doc, "draft inspector open", () => doc.querySelector(".inspector-drawer"));
-  assert.equal(doc.querySelector('[data-testid="inspector-test-terminal"]'), null, "unsaved draft Inspector must not show Test in terminal");
+  assert.ok(!doc.querySelector('[data-testid="inspector-test-terminal"]'), "unsaved draft Inspector must not show Test in terminal");
 });
 
 test("Zero detected CLIs and zero detected terminals still allow preview, edit, and Copy command fallback", async (t) => {

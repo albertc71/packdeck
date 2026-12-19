@@ -456,32 +456,17 @@ function AgentCard({ agent, selected }: { agent: AgentRecord; selected: boolean 
         {agent.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
         {agent.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
         <DuplicateBadge agent={agent} />
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            aria-label={`Test ${agent.name} in terminal`}
-            title={`Test ${agent.name} in terminal`}
-            data-focus-key={`agent-terminal:${agent.id}`}
-            data-testid={`agent-terminal:${agent.id}`}
-            onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
-            className="px-1.5 text-muted-foreground hover:text-foreground"
-          >
-            <TerminalIcon />Test in terminal
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            aria-label={`Tag ${agent.name}`}
-            data-focus-key={`agent-tags:${agent.id}`}
-            onClick={() => actions.openAgentInspector(agent.id, "tags")}
-            className="px-1 text-muted-foreground"
-          >
-            <TagIcon />{agentTags.length ? "Edit tags" : "Tag"}
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          aria-label={`Tag ${agent.name}`}
+          data-focus-key={`agent-tags:${agent.id}`}
+          onClick={() => actions.openAgentInspector(agent.id, "tags")}
+          className="ml-auto px-1 text-muted-foreground"
+        >
+          <TagIcon />{agentTags.length ? "Edit tags" : "Tag"}
+        </Button>
       </div>
 
       <p
@@ -517,8 +502,21 @@ function AgentCard({ agent, selected }: { agent: AgentRecord; selected: boolean 
         </div>
       ) : null}
 
-      <div className="mt-auto border-t pt-2">
+      <div className="mt-auto flex flex-wrap items-center gap-1 border-t pt-2">
         <AgentHarnessPills agent={agent} />
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          aria-label={`Test ${agent.name} in terminal`}
+          title={`Test ${agent.name} in terminal`}
+          data-focus-key={`agent-terminal:${agent.id}`}
+          data-testid={`agent-terminal:${agent.id}`}
+          onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+          className="ml-auto h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+        >
+          <TerminalIcon />Test in terminal
+        </Button>
       </div>
     </Card>
   )

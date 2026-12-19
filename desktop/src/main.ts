@@ -173,7 +173,7 @@ else {
         : /^~[\\/]/.test(raw)
           ? path.join(app.getPath("home"), raw.slice(2))
           : raw;
-      const resolved = candidate && fs.existsSync(candidate) ? candidate : undefined;
+      const resolved = candidate && !candidate.includes("\0") && fs.existsSync(candidate) ? candidate : undefined;
       const picked = await dialog.showOpenDialog(window, {
         title: "Choose workspace directory",
         ...(resolved ? { defaultPath: resolved } : {}),

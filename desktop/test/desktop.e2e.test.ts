@@ -3368,12 +3368,12 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
     await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   }
 
-  // 4. Skill Inspector drawer exposes Test in terminal and stays open when dialog closes
+  // 4. Skill Inspector drawer exposes Test in terminal and stays open when dialog closes via Escape
   await page.locator('[data-focus-key^="skill-inspect:"][title="ub-mode"]').first().click();
   await page.locator('[data-testid="inspector-test-terminal"]').waitFor();
   await page.locator('[data-testid="inspector-test-terminal"]').click();
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
-  await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+  await page.keyboard.press("Escape");
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   assert.equal(await page.locator(".inspector-drawer").isVisible(), true);
   await page.locator('[data-focus-key="close-inspector"]').click();

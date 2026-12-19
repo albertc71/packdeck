@@ -3,39 +3,14 @@
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
-import type {
-  HarnessCliStatus,
-  NativeTerminalInfo,
-  TerminalEnvironment,
-  TerminalHarnessId,
-  TerminalLaunchPreview,
-  TerminalLaunchResult,
-  TerminalTestTarget,
-} from "../../../src/terminal-command"
+import type { TerminalTestTarget } from "../../../src/terminal-command"
 import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, ProfileMemberKind } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
 export { inProfile, isSkillMember, isWholePackMember } from "./hub-shared"
-export type {
-  AgentRecord,
-  DedupeReport,
-  DuplicateStatus,
-  GrokDedupeMode,
-  HarnessCliStatus,
-  HookDialect,
-  HookRecord,
-  HookTestPreview,
-  HookTestResult,
-  NativeTerminalInfo,
-  ProfileMemberKind,
-  TerminalEnvironment,
-  TerminalHarnessId,
-  TerminalLaunchPreview,
-  TerminalLaunchResult,
-  TerminalTestTarget,
-}
+export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, ProfileMemberKind, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
 

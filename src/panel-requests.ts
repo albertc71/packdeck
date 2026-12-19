@@ -461,7 +461,6 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
       engine.toggleAgentsMany(items),
     "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
-    "packdeck.terminal.env": () => engine.terminalEnvironment(),
     "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
     "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
       if (typeof input?.previewHash !== "string" || !PREVIEW_HASH_RE.test(input.previewHash)) {

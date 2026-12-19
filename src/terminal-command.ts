@@ -2,6 +2,7 @@
 // shared by the Packdeck engine, `packdeck launch-cmd` CLI, desktop Test in terminal dialog,
 // and formal verification checks. Contains no Node built-ins and never reads credentials.
 
+import { HARNESSES } from "./harness-registry.ts";
 import type { HarnessId } from "./types.ts";
 
 export const TERMINAL_HARNESS_IDS = [
@@ -27,16 +28,33 @@ export interface TerminalHarnessSpec {
   promptFlag: string | null;
 }
 
-export const TERMINAL_HARNESSES: readonly TerminalHarnessSpec[] = [
-  { id: "grok", binary: "grok", label: "Grok Build CLI", short: "Grok", promptFlag: null },
-  { id: "claude", binary: "claude", label: "Claude Code", short: "Claude", promptFlag: null },
-  { id: "codex", binary: "codex", label: "Codex", short: "Codex", promptFlag: null },
-  { id: "antigravity", binary: "agy", label: "Antigravity", short: "Antigravity", aliases: ["agy"], promptFlag: "-i" },
-  { id: "pi", binary: "pi", label: "Pi", short: "Pi", promptFlag: null },
-  { id: "copilot", binary: "copilot", label: "GitHub Copilot CLI", short: "Copilot", promptFlag: "-i" },
-  { id: "kimi", binary: "kimi", label: "Kimi Code CLI", short: "Kimi", promptFlag: "--prompt" },
-  { id: "opencode", binary: "opencode", label: "OpenCode", short: "OpenCode", promptFlag: "--prompt" },
-];
+const PROMPT_FLAGS: Record<TerminalHarnessId, { promptFlag: string | null; aliases?: readonly string[] }> = {
+  grok: { promptFlag: null },
+  claude: { promptFlag: null },
+  codex: { promptFlag: null },
+  antigravity: { promptFlag: "-i", aliases: ["agy"] },
+  pi: { promptFlag: null },
+  copilot: { promptFlag: "-i" },
+  kimi: { promptFlag: "--prompt" },
+  opencode: { promptFlag: "--prompt" },
+};
+
+// Derived from HARNESSES so labels, short names, and CLI binary names stay single-sourced.
+export const TERMINAL_HARNESSES: readonly TerminalHarnessSpec[] = TERMINAL_HARNESS_IDS.map((id) => {
+  const registrySpec = HARNESSES.find((item) => item.id === id);
+  if (!registrySpec || !registrySpec.command) {
+    throw new Error(`Harness registry entry missing command for ${id}`);
+  }
+  const extra = PROMPT_FLAGS[id];
+  return {
+    id,
+    binary: registrySpec.command,
+    label: registrySpec.label,
+    short: registrySpec.short,
+    ...(extra.aliases ? { aliases: extra.aliases } : {}),
+    promptFlag: extra.promptFlag,
+  };
+});
 
 export interface HarnessCliStatus {
   id: TerminalHarnessId;
@@ -206,13 +224,20 @@ export function quotePosixArg(arg: string): string {
 }
 
 const POWERSHELL_SAFE_RE = /^[A-Za-z0-9_./:\\-]+$/;
+// PowerShell's parser treats Unicode curly single quotes (U+2018-U+201B) as single-quote
+// string delimiters and Unicode curly double quotes (U+201C-U+201E) as double-quote delimiters.
+const PS_UNICODE_SINGLE_QUOTE_RE = /[\u2018-\u201b]/;
+const PS_UNICODE_DOUBLE_QUOTE_RE = /[\u201c-\u201e]/;
 
-// Single-line PowerShell literal quoting. Single quotes never interpolate $variables or
-// backticks; double quotes with backtick escapes are used only when newlines/tabs appear.
+// Single-line PowerShell literal quoting. Quotes bare `--` (which PowerShell otherwise consumes as
+// end-of-options), uses single quotes when no control chars or Unicode single-quote delimiters
+// appear, and otherwise falls back to double quotes escaping $, `, ", control chars, and Unicode
+// double-quote delimiters via $([char]...) so every code point passes verbatim.
 export function quotePowerShellArg(arg: string): string {
   if (arg === "") return "''";
+  if (arg === "--") return "'--'";
   if (POWERSHELL_SAFE_RE.test(arg)) return arg;
-  if (!CONTROL_OR_NEWLINE_RE.test(arg)) {
+  if (!CONTROL_OR_NEWLINE_RE.test(arg) && !PS_UNICODE_SINGLE_QUOTE_RE.test(arg)) {
     return `'${arg.replace(/'/g, "''")}'`;
   }
   let out = '"';
@@ -225,7 +250,7 @@ export function quotePowerShellArg(arg: string): string {
     else if (ch === "\n") out += "`n";
     else if (ch === "\r") out += "`r";
     else if (ch === "\t") out += "`t";
-    else if (code < 0x20 || code === 0x7f) out += `$([char]${code})`;
+    else if (code < 0x20 || code === 0x7f || PS_UNICODE_DOUBLE_QUOTE_RE.test(ch)) out += `$([char]${code})`;
     else out += ch;
   }
   return `${out}"`;
@@ -241,8 +266,7 @@ export function formatCopyCommandWithCwd(command: string, cwd: string, platform:
   const trimmedCwd = cwd.trim();
   if (!trimmedCwd) return trimmedCmd;
   if (platform === "win32") {
-    const escapedCwd = `'${trimmedCwd.replace(/'/g, "''")}'`;
-    return `Set-Location -LiteralPath ${escapedCwd}; ${trimmedCmd}`;
+    return `Set-Location -LiteralPath ${quotePowerShellArg(trimmedCwd)}; ${trimmedCmd}`;
   }
   return `cd -- ${quotePosixArg(trimmedCwd)} && ${trimmedCmd}`;
 }

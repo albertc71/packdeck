@@ -1256,6 +1256,7 @@ function findSkillTargets(
     }
   }
   for (const p of engine.list().packs) {
+    if (p.id.startsWith("installed:")) continue;
     if (pack && p.id !== pack) continue;
     for (const s of p.skills) {
       if (relativePath && s.relativePath !== relativePath) continue;
