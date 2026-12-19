@@ -3264,3 +3264,129 @@ if (payload.includes("rm -rf")) {
   assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /grok-code/);
   await page.locator('[data-focus-key="close-inspector"]').click();
 });
+
+test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawer", { timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const bin = programFolder(root);
+  const workspace = path.join(root, "test-workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const launchLog = path.join(root, "terminal-launch.json");
+
+  if (!windows) {
+    for (const extra of ["grok", "pi"]) {
+      fs.writeFileSync(path.join(bin, extra), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    const fakeTerm = path.join(bin, "fake-terminal");
+    fs.writeFileSync(
+      fakeTerm,
+      `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }, null, 2));\n`,
+      { mode: 0o755 },
+    );
+    env.PACKDECK_TERMINAL = fakeTerm;
+    // Isolate login-shell PATH to stand-in bin so absent CLIs (copilot, kimi, opencode) stay deterministically absent.
+    const isolatedShell = path.join(root, "isolated-terminal-shell");
+    fs.writeFileSync(isolatedShell, `#!/bin/sh\nPATH='${bin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+    env.SHELL = isolatedShell;
+  }
+
+  fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_HOME!, "agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(env.PACKDECK_CLAUDE_HOME!, "agents", "code-reviewer.md"),
+    "---\nname: code-reviewer\ndescription: Reviews diffs cleanly.\nmodel: claude-sonnet-4-5\ntools:\n  - Read\n---\n\nReview changed lines carefully.\n",
+  );
+
+  const { page } = await launch(root, env);
+  await click(page, "Refresh");
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await idle(page);
+
+  // 1. Skill card "Test in terminal" opens dialog with all 8 harness CLIs
+  const skillCardBtn = page.locator('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]').first();
+  await skillCardBtn.waitFor();
+  await skillCardBtn.click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
+  await page.locator('[data-testid="terminal-command-input"]').waitFor();
+
+  for (const id of ["grok", "claude", "codex", "antigravity", "pi", "copilot", "kimi", "opencode"]) {
+    await page.locator(`[data-testid="terminal-harness:${id}"]`).waitFor();
+  }
+  assert.equal(await page.locator('[data-testid="terminal-harness:claude"]').getAttribute("data-detected"), "true");
+  assert.equal(await page.locator('[data-testid="terminal-harness:antigravity"]').getAttribute("data-detected"), "true");
+
+  if (!windows) {
+    // 2. Absent CLI (copilot) disables Launch and offers one-click Copy command fallback
+    assert.equal(await page.locator('[data-testid="terminal-harness:copilot"]').getAttribute("data-detected"), "false");
+    await page.locator('[data-testid="terminal-harness:copilot"]').click();
+    await page.locator('[data-testid="terminal-cli-absent-alert"]').waitFor();
+    assert.equal(await page.locator('[data-testid="terminal-launch-submit"]').isDisabled(), true);
+    const copilotCmd = await page.locator('[data-testid="terminal-command-input"]').inputValue();
+    assert.match(copilotCmd, /^copilot -i /);
+    await page.locator('[data-testid="terminal-copy-command"]').click();
+    await page.locator('[data-testid="terminal-copy-command"]', { hasText: /Copied command/ }).waitFor();
+
+    // 3. Switch to detected agy, set workspace dir, edit prompt, verify sync + direct edit + Reset, then launch
+    await page.locator('[data-testid="terminal-harness:antigravity"]').click();
+    await page.locator('[data-testid="terminal-cli-status"]').waitFor();
+    await page.locator('[data-testid="terminal-cwd-input"]').fill(path.join(workspace, "does-not-exist"));
+    await page.locator('[data-testid="terminal-cwd-error"]').waitFor();
+    assert.equal(await page.locator('[data-testid="terminal-launch-submit"]').isDisabled(), true);
+
+    await page.locator('[data-testid="terminal-cwd-input"]').fill(workspace);
+    await page.locator('[data-testid="terminal-prompt-input"]').fill("Check ub-mode skill trigger");
+    await page.waitForFunction(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]');
+      const btn = document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]');
+      return Boolean(el?.value.includes("Check ub-mode skill trigger") && btn && !btn.disabled);
+    });
+
+    await page.locator('[data-testid="terminal-command-input"]').fill("agy -i 'Manual override'");
+    await page.locator('[data-testid="terminal-reset-command"]').waitFor();
+    await page.locator('[data-testid="terminal-reset-command"]').click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]');
+      const btn = document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]');
+      return Boolean(el?.value.includes("Check ub-mode skill trigger") && btn && !btn.disabled);
+    });
+
+    await page.locator('[data-testid="terminal-launch-submit"]').click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+
+    let recorded: { argv: string[]; cwd: string } | null = null;
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(launchLog)) {
+        recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
+        break;
+      }
+      await delay(50);
+    }
+    assert.ok(recorded, "stand-in native terminal should have been launched");
+    assert.equal(recorded.cwd, workspace);
+    assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Check ub-mode skill trigger'")));
+  } else {
+    await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  }
+
+  // 4. Skill Inspector drawer exposes Test in terminal and stays open when dialog closes
+  await page.locator('[data-focus-key^="skill-inspect:"][title="ub-mode"]').first().click();
+  await page.locator('[data-testid="inspector-test-terminal"]').waitFor();
+  await page.locator('[data-testid="inspector-test-terminal"]').click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
+  await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  assert.equal(await page.locator(".inspector-drawer").isVisible(), true);
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  // 5. Agent card and Agent Inspector drawer also expose Test in terminal
+  await page.locator('[data-focus-key="hub-tab:agents"]').click();
+  await page.locator('[data-focus-key^="agent-terminal:"]').first().waitFor();
+  await page.locator('[data-focus-key^="agent-inspect:"][title="code-reviewer"]').first().click();
+  await page.locator('[data-testid="inspector-test-terminal"]').waitFor();
+  await page.locator('[data-testid="inspector-test-terminal"]').click();
+  await page.locator('[data-testid="terminal-prompt-input"]').waitFor();
+  assert.match(await page.locator('[data-testid="terminal-prompt-input"]').inputValue(), /code-reviewer/);
+  await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  await page.locator('[data-focus-key="close-inspector"]').click();
+});

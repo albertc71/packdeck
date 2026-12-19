@@ -11,6 +11,7 @@ import {
   PlusIcon,
   SearchIcon,
   TagIcon,
+  TerminalIcon,
   TriangleAlertIcon,
   WebhookIcon,
 } from "@/components/icons"
@@ -663,6 +664,30 @@ function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boo
   )
 }
 
+function SkillTerminalButton({ item, latestActions, compact }: SkillProps & { compact?: boolean }) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="xs"
+      aria-label={`Test ${item.name} in terminal`}
+      title={`Test ${item.name} in terminal`}
+      data-focus-key={`skill-terminal:${item.key}`}
+      data-testid={`skill-terminal:${item.key}`}
+      onClick={() => latestActions.current.openTerminalTest({
+        kind: "skill",
+        packId: item.packId,
+        name: item.name,
+        ...(item.installed?.relativePath ?? item.relativePath ? { relativePath: item.installed?.relativePath ?? item.relativePath } : {}),
+        ...(item.skill.studioKey ? { studioKey: item.skill.studioKey } : {}),
+      })}
+      className="px-1.5 text-muted-foreground hover:text-foreground"
+    >
+      <TerminalIcon />{compact ? "Test" : "Test in terminal"}
+    </Button>
+  )
+}
+
 function SkillTagButton({ item, latestActions }: SkillProps) {
   return (
     <Button
@@ -672,7 +697,7 @@ function SkillTagButton({ item, latestActions }: SkillProps) {
       aria-label={`Tag ${item.name}`}
       data-focus-key={`skill-tags:${item.key}`}
       onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
-      className="ml-auto px-1 text-muted-foreground"
+      className="px-1 text-muted-foreground"
     >
       <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
     </Button>
@@ -694,7 +719,10 @@ function SkillCard(props: SkillProps) {
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <SkillSource item={item} duplicate={props.duplicate} />
-        <SkillTagButton {...props} />
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          <SkillTerminalButton {...props} />
+          <SkillTagButton {...props} />
+        </div>
       </div>
       <SkillDescription item={item} />
       <SkillTags item={item} />
@@ -723,7 +751,12 @@ function SkillCompactRow(props: SkillProps) {
       <TableCell className="whitespace-normal">
         <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto"><AgentBadges {...props} /></div>
       </TableCell>
-      <TableCell className="px-3"><SkillSwitch {...props} /></TableCell>
+      <TableCell className="px-3">
+        <div className="flex items-center justify-end gap-1.5">
+          <SkillTerminalButton {...props} compact />
+          <SkillSwitch {...props} />
+        </div>
+      </TableCell>
     </TableRow>
   )
 }

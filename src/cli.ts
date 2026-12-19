@@ -10,6 +10,7 @@ import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replie
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 import type { HookDialect, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
+import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, TerminalTestTarget } from "./terminal-launch.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
@@ -719,7 +720,45 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     printReport(report);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  if (command === "launch-cmd") {
+    const parsed = parseLaunchCmdArgs(rest);
+    if (parsed.listHarnesses) {
+      const envInfo = engine.terminalEnvironment();
+      if (asJson) emit(envInfo);
+      else printTerminalEnvironment(envInfo);
+      return;
+    }
+    const target = resolveCliLaunchTarget(engine, parsed);
+    const input = {
+      target,
+      ...(parsed.harness !== undefined ? { harness: parsed.harness } : {}),
+      ...(parsed.cwd !== undefined ? { cwd: parsed.cwd } : {}),
+      ...(parsed.prompt !== undefined ? { prompt: parsed.prompt } : {}),
+      ...(parsed.command !== undefined ? { command: parsed.command } : {}),
+      ...(parsed.terminalId !== undefined ? { terminalId: parsed.terminalId } : {}),
+    };
+    if (parsed.launch) {
+      if (!parsed.previewHash) {
+        const preview = engine.previewTerminalLaunch(input);
+        throw new PackdeckError(
+          `launch-cmd --launch requires --preview-hash from a preview first; run without --launch or pass --preview-hash ${preview.previewHash}`,
+        );
+      }
+      const result = await engine.launchTerminalTest({
+        ...input,
+        confirmed: true,
+        previewHash: parsed.previewHash,
+      });
+      if (asJson) emit(result);
+      else printTerminalLaunchResult(result);
+      return;
+    }
+    const preview = engine.previewTerminalLaunch(input);
+    if (asJson) emit(preview);
+    else printTerminalLaunchPreview(preview);
+    return;
+  }
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -1085,6 +1124,241 @@ function printHookTestResult(result: HookTestResult): void {
   for (const warn of result.warnings) {
     console.error(`warning: ${visible(warn)}`);
   }
+}
+
+interface ParsedLaunchCmdArgs {
+  listHarnesses: boolean;
+  skill?: string;
+  agent?: string;
+  positional?: string;
+  pack?: string;
+  relativePath?: string;
+  harness?: string;
+  cwd?: string;
+  prompt?: string;
+  command?: string;
+  terminalId?: string;
+  launch: boolean;
+  previewHash?: string;
+}
+
+function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
+  const positionals: string[] = [];
+  let listHarnesses = false;
+  let skill: string | undefined;
+  let agent: string | undefined;
+  let pack: string | undefined;
+  let relativePath: string | undefined;
+  let harness: string | undefined;
+  let cwd: string | undefined;
+  let prompt: string | undefined;
+  let command: string | undefined;
+  let terminalId: string | undefined;
+  let launch = false;
+  let previewHash: string | undefined;
+
+  const needVal = (i: number, name: string): string => {
+    const next = argv[i + 1];
+    if (next === undefined) throw new PackdeckError(`${name} needs a value`);
+    return next;
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--list-harnesses") {
+      listHarnesses = true;
+    } else if (arg === "--launch") {
+      launch = true;
+    } else if (arg === "--skill") {
+      skill = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--agent") {
+      agent = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--pack") {
+      pack = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--path") {
+      relativePath = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--harness") {
+      harness = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--cwd") {
+      cwd = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--prompt") {
+      prompt = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--command") {
+      command = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--terminal") {
+      terminalId = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--preview-hash") {
+      previewHash = needVal(i, arg);
+      i += 1;
+    } else if (arg.startsWith("--")) {
+      throw new PackdeckError(`unknown option for launch-cmd: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  if (skill && agent) {
+    throw new PackdeckError("launch-cmd cannot combine --skill with --agent");
+  }
+  if (listHarnesses && (skill || agent || positionals.length > 0 || launch)) {
+    throw new PackdeckError("launch-cmd --list-harnesses cannot be combined with a target or --launch");
+  }
+  if (positionals.length > 1) {
+    throw new PackdeckError(`launch-cmd accepts at most one target name (got: ${positionals.join(", ")})`);
+  }
+
+  return {
+    listHarnesses,
+    ...(skill !== undefined ? { skill } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    ...(positionals[0] !== undefined ? { positional: positionals[0] } : {}),
+    ...(pack !== undefined ? { pack } : {}),
+    ...(relativePath !== undefined ? { relativePath } : {}),
+    ...(harness !== undefined ? { harness } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(terminalId !== undefined ? { terminalId } : {}),
+    launch,
+    ...(previewHash !== undefined ? { previewHash } : {}),
+  };
+}
+
+function findSkillTargets(
+  engine: ReturnType<typeof engineFromEnv>,
+  query: string,
+  pack?: string,
+  relativePath?: string,
+): Array<Extract<TerminalTestTarget, { kind: "skill" }>> {
+  const seen = new Set<string>();
+  const matches: Array<Extract<TerminalTestTarget, { kind: "skill" }>> = [];
+  const add = (target: Extract<TerminalTestTarget, { kind: "skill" }>) => {
+    const id = `${target.packId}\0${target.name}\0${target.relativePath ?? ""}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    matches.push(target);
+  };
+
+  for (const item of engine.installed()) {
+    if (pack && item.packId !== pack) continue;
+    if (relativePath && item.relativePath !== relativePath) continue;
+    if (item.key === query || item.name === query || item.name.toLowerCase() === query.toLowerCase()) {
+      add({ kind: "skill", packId: item.packId, name: item.name, relativePath: item.relativePath });
+    }
+  }
+  for (const p of engine.list().packs) {
+    if (pack && p.id !== pack) continue;
+    for (const s of p.skills) {
+      if (relativePath && s.relativePath !== relativePath) continue;
+      const skillKey = `${p.id}:${s.relativePath ?? s.name}`;
+      if (skillKey === query || s.name === query || s.name.toLowerCase() === query.toLowerCase()) {
+        add({
+          kind: "skill",
+          packId: p.id,
+          name: s.name,
+          ...(s.relativePath ? { relativePath: s.relativePath } : {}),
+          ...(s.studioKey ? { studioKey: s.studioKey } : {}),
+        });
+      }
+    }
+  }
+  return matches;
+}
+
+function findAgentTargets(
+  engine: ReturnType<typeof engineFromEnv>,
+  query: string,
+  pack?: string,
+): Array<Extract<TerminalTestTarget, { kind: "agent" }>> {
+  const all = engine.agents().filter((a) => !pack || a.packId === pack);
+  const exact = all.filter((a) => a.id === query);
+  if (exact.length > 0) return exact.map((a) => ({ kind: "agent", id: a.id }));
+  return all
+    .filter((a) => a.name === query || a.name.toLowerCase() === query.toLowerCase())
+    .map((a) => ({ kind: "agent", id: a.id }));
+}
+
+function resolveCliLaunchTarget(
+  engine: ReturnType<typeof engineFromEnv>,
+  parsed: ParsedLaunchCmdArgs,
+): TerminalTestTarget {
+  if (parsed.skill) {
+    const matches = findSkillTargets(engine, parsed.skill, parsed.pack, parsed.relativePath);
+    if (matches.length === 0) throw new PackdeckError(`no skill found: ${parsed.skill}`);
+    if (matches.length > 1) {
+      const list = matches.map((m) => `${m.packId}${m.relativePath ? ` (${m.relativePath})` : ""}`).join(", ");
+      throw new PackdeckError(`multiple skills match "${parsed.skill}": ${list}; pass --pack <id> (and --path <relpath> if needed)`);
+    }
+    return matches[0];
+  }
+  if (parsed.agent) {
+    const matches = findAgentTargets(engine, parsed.agent, parsed.pack);
+    if (matches.length === 0) throw new PackdeckError(`no agent found: ${parsed.agent}`);
+    if (matches.length > 1) {
+      throw new PackdeckError(`multiple agents match "${parsed.agent}": ${matches.map((m) => m.id).join(", ")}; pass an exact agent id`);
+    }
+    return matches[0];
+  }
+  const query = required(parsed.positional, "launch-cmd needs --skill <name>, --agent <id-or-name>, a target name, or --list-harnesses");
+  const skills = findSkillTargets(engine, query, parsed.pack, parsed.relativePath);
+  const agents = parsed.relativePath ? [] : findAgentTargets(engine, query, parsed.pack);
+  if (skills.length === 1 && agents.length === 0) return skills[0];
+  if (agents.length === 1 && skills.length === 0) return agents[0];
+  if (skills.length === 0 && agents.length === 0) {
+    throw new PackdeckError(`no skill or agent found: ${query}`);
+  }
+  throw new PackdeckError(`"${query}" matched multiple items (${skills.length} skill(s), ${agents.length} agent(s)); pass --skill or --agent (and --pack if needed)`);
+}
+
+function printTerminalEnvironment(envInfo: TerminalEnvironment): void {
+  console.log(`Platform:   ${envInfo.platform}`);
+  console.log(`Workspace:  ${visible(envInfo.defaultCwd)}`);
+  console.log("Harness CLIs:");
+  for (const h of envInfo.harnesses) {
+    console.log(`  ${h.id.padEnd(12)} ${h.binary.padEnd(10)} ${h.detected ? `detected (${visible(h.binaryPath ?? "")})` : "not found on PATH"}`);
+  }
+  console.log("Native terminals:");
+  if (envInfo.terminals.length === 0) {
+    console.log("  (none detected)");
+  } else {
+    for (const t of envInfo.terminals) {
+      const tag = t.id === envInfo.defaultTerminalId ? " [default]" : "";
+      console.log(`  ${t.id.padEnd(20)} ${visible(t.label)}${tag}`);
+    }
+  }
+}
+
+function printTerminalLaunchPreview(preview: TerminalLaunchPreview): void {
+  console.log(`Target:     ${preview.target.kind} ${visible(preview.target.name)} (${visible(preview.target.id)})`);
+  console.log(`Harness:    ${visible(preview.harness.label)} (${preview.harness.binary}) — ${preview.harness.detected ? `detected at ${visible(preview.harness.binaryPath ?? "")}` : "NOT FOUND on PATH"}`);
+  console.log(`Workspace:  ${visible(preview.cwd)}${preview.cwdValid ? "" : ` (invalid: ${visible(preview.cwdError ?? "unavailable")})`}`);
+  console.log(`Terminal:   ${preview.terminal ? `${visible(preview.terminal.label)} (${preview.terminal.id})` : "none detected"}`);
+  console.log(`Prompt:     ${visible(preview.prompt)}`);
+  console.log(`Command:    ${visible(preview.command)}`);
+  console.log(`Hash:       ${preview.previewHash}`);
+  for (const warn of preview.warnings) {
+    console.error(`warning: ${visible(warn)}`);
+  }
+  if (preview.canLaunch) {
+    console.error(`Nothing was launched. Pass --launch --preview-hash ${preview.previewHash} to open ${preview.terminal?.label}, or copy the command above.`);
+  } else {
+    console.error(`Launch unavailable: ${visible(preview.launchUnavailableReason ?? "unavailable")}. Copy the command above to run it manually.`);
+  }
+}
+
+function printTerminalLaunchResult(result: TerminalLaunchResult): void {
+  console.log(`Launched ${result.binary} in ${visible(result.terminal.label)}`);
+  console.log(`Workspace:  ${visible(result.cwd)}`);
+  console.log(`Command:    ${visible(result.command)}`);
 }
 
 function emit(value: unknown): void {

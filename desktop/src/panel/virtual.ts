@@ -99,9 +99,10 @@ function rowLayout(
   text: TextWidth,
   skillDuplicates?: Map<string, DuplicateStatus>,
 ) {
-  // Cards have independent switches. The table must reserve the widest one, plus both 12px cell insets.
+  // Cards have independent switches. The table must reserve the widest one plus the compact Test button, and both 12px cell insets.
+  const compactTestWidth = 28 + text("Test", 12, 500) + 6
   const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
-  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item)), 0))
+  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + compactTestWidth), 0))
   const agentWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.4 - 16))
   const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.6 - selectionWidth - switchWidth - 16))
   let height = 1, warning = 0
@@ -124,7 +125,8 @@ function rowLayout(
     // Reserve descriptions before their reads finish. Only the complete height of one skill can set the maximum.
     if (grid) {
       const header = title > infoWidth - 16 - 2 * 8 - controlWidth(item) ? 40 : 20
-      info.push([26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500), 24])
+      const actionsWidth = 28 + text("Test in terminal", 12, 500) + 2 + 26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500)
+      info.push([Math.min(infoWidth, actionsWidth), 24])
       const metadata = wrappedHeight(infoWidth, info, 6)
       height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + (tagHeight ? tagHeight + 6 : 0) + agents)
     } else {

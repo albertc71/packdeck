@@ -11,6 +11,7 @@ import {
   LockIcon,
   PlusIcon,
   TagIcon,
+  TerminalIcon,
   WrenchIcon,
   XIcon,
 } from "@/components/icons"
@@ -187,6 +188,17 @@ export function AgentInspector({ agentId }: { agentId: string }) {
             </Button>
           )
         })}
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          data-focus-key="inspector-test-terminal"
+          data-testid="inspector-test-terminal"
+          onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}
+          className="ml-auto h-7 gap-1.5 px-2.5 text-xs"
+        >
+          <TerminalIcon className="size-3.5" />Test in terminal
+        </Button>
       </div>
 
       <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
