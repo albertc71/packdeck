@@ -11,7 +11,7 @@ import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, profileSkills } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillSwitch } from "./types.ts";
 
@@ -1587,7 +1587,7 @@ export function buildProfileItems(
       const pack = packsById.get(packId);
       if (!pack || pack.libraryOnly) continue;
       const isWhole = wholePackIds.has(packId);
-      const roots = packParts(packFilesRoot(home, pack.id), pack, inventory);
+      const roots = packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) });
       for (const parts of roots) {
         for (const hook of parts.hooks) {
           if (!isWhole && !selectedHookIds.has(hook.id)) continue;

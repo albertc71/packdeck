@@ -558,6 +558,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     emit(engine.setWithdrawBeforeRemoval(value === "on"));
     return;
   }
+  if (command === "setting" && rest[0] === "package-runners") {
+    const value = rest[1];
+    if (value !== "on" && value !== "off") throw new PackdeckError("package-runners needs on or off");
+    const result = engine.setPackageRunners(value === "on");
+    emit({ packageRunners: result.packageRunners });
+    for (const line of result.effects) console.error(line);
+    return;
+  }
   if (command === "setting" && rest[0] === "grok-dedupe") {
     const value = rest[1];
     if (value !== "smart-omission" && value !== "disable-compat") throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat");
@@ -758,7 +766,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     else printTerminalLaunchPreview(preview);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
