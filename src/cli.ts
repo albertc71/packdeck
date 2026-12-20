@@ -802,7 +802,11 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     console.log(`Read-only global instructions and modular rules (${report.summary.globalFound}/${report.summary.globalExpected} global, ${report.summary.rulesFound} rules, ${report.summary.totalBytes} bytes, ~${report.summary.totalEstimatedTokens} tokens)`);
     for (const f of report.files) {
       const status = !f.exists ? "missing" : !f.readable ? "unreadable" : `${f.bytes} B · ~${f.estimatedTokens} tok`;
-      const tools = f.loadedBy.map((t) => t.label).join(", ");
+      const tools = f.overriddenBy
+        ? `overridden by ${f.overriddenBy}`
+        : f.loadedBy.length > 0
+          ? f.loadedBy.map((t) => t.label).join(", ")
+          : "not loaded";
       console.log(`${f.category === "global-instruction" ? "global" : "rule"} · ${f.displayPath} · ${tools} · ${status}`);
       for (const w of f.warnings) console.log(`  warning: ${w}`);
     }

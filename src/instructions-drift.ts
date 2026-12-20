@@ -33,6 +33,7 @@ export interface InstructionFileRecord {
   path: string;
   stem: string;
   loadedBy: InstructionToolRef[];
+  overriddenBy?: string;
   exists: boolean;
   readable: boolean;
   isSymlink: boolean;
@@ -539,7 +540,7 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
       id: "global:codex:AGENTS.override.md",
       fileName: "AGENTS.override.md",
       fullPath: path.join(resolved.codex, "AGENTS.override.md"),
-      loadedBy: [{ id: "codex", label: "Codex", note: "overrides ~/.codex/AGENTS.md when present" }],
+      loadedBy: [{ id: "codex", label: "Codex", note: "overrides ~/.codex/AGENTS.md when non-empty" }],
       optional: true,
     },
   ];
@@ -562,6 +563,22 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
     if (spec.optional && !item.record.exists) continue;
     seenGlobalPaths.add(resolvedKey);
     loadedGlobals.push(item);
+  }
+
+  // Codex loads only the first non-empty file of AGENTS.override.md and AGENTS.md in its home.
+  const codexOverride = loadedGlobals.find((item) => item.record.id === "global:codex:AGENTS.override.md");
+  const codexOverrideReadable = Boolean(codexOverride?.record.readable && codexOverride.rawText !== null);
+  const codexOverrideActive = codexOverrideReadable && codexOverride!.rawText!.trim().length > 0;
+  if (codexOverride && codexOverrideReadable && !codexOverrideActive) {
+    codexOverride.record.loadedBy = [];
+    codexOverride.record.warnings.push("Empty file; Codex falls back to ~/.codex/AGENTS.md");
+  }
+  if (codexOverrideActive && codexOverride) {
+    const codexDefault = loadedGlobals.find((item) => item.record.id === "global:codex:AGENTS.md");
+    if (codexDefault && codexDefault.record.exists) {
+      codexDefault.record.loadedBy = [];
+      codexDefault.record.overriddenBy = codexOverride.record.displayPath;
+    }
   }
 
   const claudeRules = collectRuleFiles(
