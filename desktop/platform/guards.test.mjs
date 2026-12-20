@@ -337,6 +337,30 @@ test('staged reads optional upgradeFrom only for Windows exe manifests', async t
   assert.throws(() => staged(folder), assert.AssertionError);
 });
 
+test('built picks up upgrade-from.json only for Windows exe candidates', async t => {
+  const { built } = await import('./packages.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/built-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const releaseDir = path.join(folder, 'release');
+  const candidateDir = path.join(folder, 'candidate');
+  fs.mkdirSync(releaseDir);
+  fs.mkdirSync(candidateDir);
+  fs.writeFileSync(path.join(releaseDir, 'Packdeck Setup 0.2.0.exe'), 'setup-bytes');
+  const prevHash = 'c'.repeat(64);
+  const plain = built({ platform: 'win32', releaseDir, candidateDir });
+  assert.equal(plain.kind, 'exe');
+  assert.equal(plain.upgradeFrom, undefined);
+
+  fs.writeFileSync(path.join(candidateDir, 'upgrade-from.json'), JSON.stringify({ sha256: prevHash }));
+  const withUpgrade = built({ platform: 'win32', releaseDir, candidateDir });
+  assert.equal(withUpgrade.upgradeFrom, path.join(candidateDir, 'previous.exe'));
+  assert.equal(withUpgrade.upgradeFromHash, prevHash);
+
+  fs.writeFileSync(path.join(candidateDir, 'upgrade-from.json'), JSON.stringify({ sha256: 'not-a-hash' }));
+  assert.throws(() => built({ platform: 'win32', releaseDir, candidateDir }), assert.AssertionError);
+});
+
 test('snapshotFiles and assertFilesIntact detect changed, missing, and extra local data files', async t => {
   const { assertFilesIntact, snapshotFiles } = await import('./packages.mjs');
   const { tmpdir } = await import('node:os');

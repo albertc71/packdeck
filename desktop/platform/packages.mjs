@@ -87,6 +87,13 @@ do {
 } | ConvertTo-Json -Compress
 `;
 
+export function defaultUserData(productName = 'Packdeck') {
+  if (process.platform !== 'win32') return path.join(process.env.APPDATA || process.env.HOME, productName);
+  const roaming = powershell("[Environment]::GetFolderPath('ApplicationData')");
+  assert.ok(roaming, 'roaming ApplicationData path missing');
+  return path.join(roaming, productName);
+}
+
 export function nsisState(target) {
   return JSON.parse(powershell(NSIS_STATE_SCRIPT, { target }));
 }
@@ -112,15 +119,25 @@ export function assertFilesIntact(root, expected) {
   assert.deepEqual(actual, expected, 'local data changed');
 }
 
-export function built() {
-  const kind = { linux: 'AppImage', win32: 'exe', darwin: 'dmg' }[process.platform];
-  const file = unique(release, new RegExp(`\\.${kind}$`));
+export function built(options = {}) {
+  const targetPlatform = options.platform ?? process.platform;
+  const releaseDir = options.releaseDir ?? release;
+  const candidateDir = options.candidateDir ?? path.join(work, 'candidate');
+  const kind = { linux: 'AppImage', win32: 'exe', darwin: 'dmg' }[targetPlatform];
+  const file = unique(releaseDir, new RegExp(`\\.${kind}$`));
   const candidate = { kind, file, sha256: digest(file) };
   if (kind === 'AppImage') {
-    const deb = unique(release, /\.deb$/);
+    const deb = unique(releaseDir, /\.deb$/);
     console.log(`CHECK deb-built-only ${digest(deb)}`);
-    candidate.unpacked = unique(path.join(release, 'linux-unpacked'), /^packdeck(-desktop)?$/);
+    candidate.unpacked = unique(path.join(releaseDir, 'linux-unpacked'), /^packdeck(-desktop)?$/);
     candidate.unpackedHash = digest(candidate.unpacked);
+  }
+  const upgradeFile = path.join(candidateDir, 'upgrade-from.json');
+  if (kind === 'exe' && fs.existsSync(upgradeFile)) {
+    const upgrade = JSON.parse(fs.readFileSync(upgradeFile, 'utf8'));
+    assert.match(upgrade.sha256, /^[0-9a-f]{64}$/);
+    candidate.upgradeFrom = path.join(candidateDir, 'previous.exe');
+    candidate.upgradeFromHash = upgrade.sha256;
   }
   return candidate;
 }
@@ -168,9 +185,8 @@ export function installedUninstallInfo(target, before = { keys: [], shortcuts: [
   const after = nsisState(target);
   const createdKeys = after.keys.filter(key => !before.keys.includes(key));
   const createdShortcuts = after.shortcuts.filter(shortcut => !before.shortcuts.includes(shortcut));
-  const keys = createdKeys.length ? createdKeys : after.keys;
-  assert.ok(keys.length > 0, 'per-user Uninstall registry entry missing after NSIS install');
-  return { keys, shortcuts: createdShortcuts };
+  assert.ok(createdKeys.length > 0, 'per-user Uninstall registry entry missing after NSIS install');
+  return { keys: createdKeys, shortcuts: createdShortcuts };
 }
 
 export function uninstallExe(candidate, run) {
@@ -194,7 +210,7 @@ export async function install(candidate, run, options = {}) {
   const { kind, file, sha256, unpacked, unpackedHash } = candidate;
   console.log(`CHECK candidate ${kind} ${verify(file, sha256)}`);
   const target = options.target ?? path.join(work, 'installed');
-  if (!options.reuseTarget) fs.mkdirSync(target);
+  if (kind !== 'exe') fs.mkdirSync(target);
   const before = kind === 'exe' && !options.before ? nsisState(target) : (options.before ?? { keys: [], shortcuts: [] });
   let exe;
   let uninstallKeys;
