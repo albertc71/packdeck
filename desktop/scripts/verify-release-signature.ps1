@@ -99,7 +99,8 @@ public static class PackdeckPeDigest {
   if (-not $RequestDirectory) { Write-Output $inputDigest; return }
   $returnedDlls = @()
   $dllDirectory = Join-Path $RequestDirectory 'signed/dlls'
-  $returnedFiles = if (Test-Path -LiteralPath $dllDirectory) { @(Get-ChildItem -LiteralPath $dllDirectory -Force) } else { @() }
+  # An if statement unrolls an empty array to $null, and strict mode refuses $null.Count, so wrap the whole statement.
+  $returnedFiles = @(if (Test-Path -LiteralPath $dllDirectory) { Get-ChildItem -LiteralPath $dllDirectory -Force })
   if ($returnedFiles.Count -ne @($request.dlls).Count -or @($returnedFiles | Where-Object { $_.PSIsContainer }).Count -ne 0) { throw 'Unexpected signed DLL set' }
   foreach ($dll in @($request.dlls)) {
     if ($dll.name -cnotmatch '^owned-[0-9]{4}\.dll$') { throw 'Invalid signed DLL name' }
