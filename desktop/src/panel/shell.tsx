@@ -43,7 +43,7 @@ export function PanelSidebar() {
     ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, running.length || ""] as [View, string, React.ComponentType, number | ""]] : []),
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
-  ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
+  ].filter(([id]) => viewOn(state.data, id as string)) as Array<[View, string, React.ComponentType, number | ""]>
   return (
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">

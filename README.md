@@ -183,7 +183,7 @@ The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the s
 
 Its window has:
 
-- a sidebar with Profiles, Skills, Loadout, AI Studio, Plugins and Settings;
+- a sidebar with Profiles, Skills, AI Studio, Plugins and Settings (Loadout is hidden by default; enable it under Settings → Display → Loadout view);
 - a unified Skills hub, By agent / pack or All Skills, as a card grid or a compact list;
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;

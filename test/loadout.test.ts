@@ -460,3 +460,20 @@ test("loadout deduplicates duplicate skill folders, servers, commands, and subag
   assert.equal(profileEntries.filter((e) => e.kind === "command" && e.name === "shared-cmd").length, 1);
   assert.equal(profileEntries.filter((e) => e.kind === "agent" && e.name === "shared-agent").length, 1);
 });
+
+test("loadoutView setting defaults off, persists on, and clears back to omitted default", (t) => {
+  const { packdeck, engine } = makeFixture(t);
+  const requests = createPanelRequests(engine);
+  const settingsPath = path.join(packdeck, "settings.json");
+
+  assert.equal(engine.status().loadoutView, "off");
+  assert.equal(requests["packdeck.snapshot"]().loadoutView, "off");
+
+  assert.deepEqual(requests["packdeck.setting.loadoutView"]({ enabled: true }), { loadoutView: "on" });
+  assert.equal(engine.status().loadoutView, "on");
+  assert.equal(JSON.parse(fs.readFileSync(settingsPath, "utf8")).loadoutView, "on");
+
+  assert.deepEqual(requests["packdeck.setting.loadoutView"]({ enabled: false }), { loadoutView: "off" });
+  assert.equal(engine.status().loadoutView, "off");
+  assert.equal(JSON.parse(fs.readFileSync(settingsPath, "utf8")).loadoutView, undefined);
+});
