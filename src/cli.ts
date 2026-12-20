@@ -604,7 +604,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const agentFilter = flag(rest, "--agent");
     const report = engine.loadout(workspaceDir ? { workspaceDir } : undefined);
     if (asJson) {
-      emit(report);
+      const filtered = agentFilter
+        ? {
+            ...report,
+            agents: report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase()),
+          }
+        : report;
+      emit(filtered);
     } else {
       console.log(visible(formatLoadoutText(report, agentFilter)));
     }

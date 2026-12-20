@@ -276,6 +276,7 @@ export function Loadout() {
               return (
                 <Badge
                   key={dir}
+                  data-detected={found ? "true" : "false"}
                   variant={found ? "brand" : "outline"}
                   className={`font-mono text-[10.5px] font-normal ${found ? "" : "text-muted-foreground/60"}`}
                 >
@@ -330,7 +331,7 @@ export function Loadout() {
             <Card size="sm" className="gap-0.5 p-3">
               <span className="text-[11px] font-medium text-muted-foreground">Estimate method</span>
               <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
-                ceil(UTF-8 bytes / 4) for session-loaded descriptions. Env and header secrets are redacted.
+                ceil(UTF-8 bytes / 4) for prompt descriptions; hooks and MCP show config-only bytes separately. Secrets redacted.
               </div>
             </Card>
           </div>
@@ -410,6 +411,7 @@ export function Loadout() {
                 </div>
                 <div className="text-xs text-muted-foreground tabular-nums" data-testid="loadout-agent-bytes">
                   {fmtBytes(activeAgent.totals.descriptionBytes)} desc · {fmtBytes(activeAgent.totals.totalFileBytes)} full
+                  {activeAgent.totals.configOnlyBytes > 0 ? ` · ${fmtBytes(activeAgent.totals.configOnlyBytes)} config-only` : ""}
                 </div>
               </div>
             </div>
@@ -443,7 +445,9 @@ export function Loadout() {
                     <Icon className="size-3" />
                     <span>{label}</span>
                     <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
-                      {bucket.loaded} · ~{bucket.descriptionTokens} tok
+                      {kind === "mcp" || kind === "hook"
+                        ? `${bucket.loaded} · ${fmtBytes(bucket.configOnlyBytes)} cfg`
+                        : `${bucket.loaded} · ~${bucket.descriptionTokens} tok`}
                     </span>
                   </Button>
                 )
@@ -459,7 +463,7 @@ export function Loadout() {
                 <h3 className="text-sm font-semibold">Profile toggle impact (read-only preview)</h3>
               </div>
               <span className="text-xs text-muted-foreground">
-                Exact delta after shadow resolution if one profile flips on or off
+                Preview delta after overlap resolution if one profile flips on or off
               </span>
             </div>
             {activeAgent.profileImpacts.length === 0 ? (
@@ -654,13 +658,26 @@ export function Loadout() {
                             </div>
                           </TableCell>
                           <TableCell className="text-right whitespace-nowrap tabular-nums">
-                            <div className={`text-xs font-medium ${entry.activeOnSession ? "" : "text-muted-foreground line-through"}`}>
-                              ~{entry.descriptionTokens.toLocaleString()} tok
-                            </div>
-                            <div className="text-[10.5px] text-muted-foreground">
-                              {fmtBytes(entry.descriptionBytes)} desc
-                              {entry.totalFileBytes > entry.descriptionBytes ? ` · ${fmtBytes(entry.totalFileBytes)} full` : ""}
-                            </div>
+                            {entry.costKind === "config-metadata" ? (
+                              <>
+                                <div className={`text-xs font-medium ${entry.activeOnSession ? "text-muted-foreground" : "text-muted-foreground line-through"}`}>
+                                  {fmtBytes(entry.descriptionBytes)}
+                                </div>
+                                <div className="text-[10.5px] text-muted-foreground">
+                                  config-only
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className={`text-xs font-medium ${entry.activeOnSession ? "" : "text-muted-foreground line-through"}`}>
+                                  ~{entry.descriptionTokens.toLocaleString()} tok
+                                </div>
+                                <div className="text-[10.5px] text-muted-foreground">
+                                  {fmtBytes(entry.descriptionBytes)} desc
+                                  {entry.totalFileBytes > entry.descriptionBytes ? ` · ${fmtBytes(entry.totalFileBytes)} full` : ""}
+                                </div>
+                              </>
+                            )}
                           </TableCell>
                         </TableRow>
                       )
