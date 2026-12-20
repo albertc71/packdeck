@@ -256,6 +256,31 @@ export function resolveInstalledAgentFile(
   return { file: candidate, root };
 }
 
+// Resolves a root-relative installed slash command or prompt markdown path strictly inside its harness's commands/prompts folder.
+export function resolveInstalledCommandFile(
+  homes: Homes,
+  packId: string,
+  relativePath: string,
+  allowRoots?: string[],
+): { file: string; root: string } | null {
+  const root = harnessRootForInstalledPack(homes, packId);
+  if (!root || !relativePath) return null;
+  if (path.isAbsolute(relativePath)) return null;
+  const normalized = relativePath.replaceAll("\\", "/");
+  const segments = normalized.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
+  const first = segments[0];
+  const validFolder = first === "commands" || ((packId === "installed:codex" || packId === "installed:pi") && first === "prompts");
+  if (!validFolder) return null;
+  if (!normalized.toLowerCase().endsWith(".md")) return null;
+  const candidate = path.resolve(root, ...segments);
+  if (!insideRoot(candidate, [root])) return null;
+  if (allowRoots && !insideRoot(candidate, allowRoots)) return null;
+  const leaf = routeLeaf(candidate, root);
+  if (!leaf || !leaf.isFile()) return null;
+  return { file: candidate, root };
+}
+
 export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {
   if (!customRoots.length) return homes;
   const existing = new Set(homes.skillRoots.map((root) => root.id));

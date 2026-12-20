@@ -343,7 +343,7 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
 }
 
 export interface QuarantineEntityInput {
-  entityKind: "hook" | "agent";
+  entityKind: "hook" | "agent" | "command";
   id: string;
   rootId: string;
   packId: string;
@@ -391,7 +391,7 @@ export function quarantineEntity(
     }
   };
 
-  const bucket = input.entityKind === "hook" ? "hooks" : "agents";
+  const bucket = input.entityKind === "hook" ? "hooks" : input.entityKind === "command" ? "commands" : "agents";
   const safeRel = input.relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
   if (!safeRel) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
   const quarantinePath = path.join(home, "disabled", bucket, input.rootId, safeRel);
@@ -494,13 +494,17 @@ export function quarantineEntity(
   return entry;
 }
 
-export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[]): void {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
   assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
+}
+
+export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+  assertEntityRestoreRoute(entry, allowRoots);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }

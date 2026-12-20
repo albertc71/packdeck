@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { BotIcon, FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, WebhookIcon, XIcon } from "@/components/icons"
+import { BotIcon, CommandIcon, FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -10,6 +10,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
+import { ContentsSummary } from "./contents-summary"
 import { count, installedPackInfo, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
 import { useKeepShown, usePanel, viewOn } from "./panel-state"
 import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows } from "./parts"
@@ -86,20 +87,24 @@ function FirstProfile() {
 }
 
 export function Profiles() {
-  const { state, set, run, profiles, packs, installed, hooks, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const busy = state.busy
   const summary = (p: Profile) => {
     const wholeCount = p.members.filter(isWholePackMember).length
     const hookCount = p.members.filter((m) => m.kind === "hook").length
     const agentCount = p.members.filter((m) => m.kind === "agent").length
+    const mcpCount = p.members.filter((m) => m.kind === "mcp").length
+    const cmdCount = p.members.filter((m) => m.kind === "command").length
     return [
       count(memberSkills(p).length, "skill"),
       count(wholeCount, "whole pack"),
       ...(hookCount ? [count(hookCount, "hook")] : []),
       ...(agentCount ? [count(agentCount, "agent")] : []),
+      ...(mcpCount ? [count(mcpCount, "MCP")] : []),
+      ...(cmdCount ? [count(cmdCount, "command")] : []),
     ].join(" · ")
   }
-  const clashIn = (profile: string, name: string, kind: "skill" | "hook" | "agent") => {
+  const clashIn = (profile: string, name: string, kind: "skill" | "hook" | "agent" | "mcp" | "command") => {
     const needle = name.toLowerCase()
     return clashes.some((c) => (c.kind ?? "skill") === kind && c.profiles.includes(profile) && c.name.toLowerCase() === needle)
   }
@@ -123,6 +128,14 @@ export function Profiles() {
   const single = p.members.filter((m) => isSkillMember(m) && Boolean(m.skillName))
   const hookMembers = p.members.filter((m) => m.kind === "hook")
   const agentMembers = p.members.filter((m) => m.kind === "agent")
+  const mcpMembers = p.members.filter((m) => m.kind === "mcp")
+  const commandMembers = p.members.filter((m) => m.kind === "command")
+  const wholePackIds = new Set(whole.map((m) => m.packId))
+  const profileHooks = hooks.filter((h) => wholePackIds.has(h.packId) || hookMembers.some((m) => m.memberId === h.id))
+  const profileAgents = subagents.filter((a) => wholePackIds.has(a.packId) || agentMembers.some((m) => m.memberId === a.id || (m.packId === a.packId && m.memberName?.toLowerCase() === a.name.toLowerCase())))
+  const profileMcp = mcpServers.filter((srv) => wholePackIds.has(srv.packId) || mcpMembers.some((m) => m.memberId === srv.id))
+  const profileCommands = commands.filter((cmd) => wholePackIds.has(cmd.packId) || commandMembers.some((m) => (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName?.toLowerCase() === cmd.name.toLowerCase())))
+  const profileParts = parts.filter((part) => (part.packId && wholePackIds.has(part.packId)) || hookMembers.some((m) => m.memberId === part.id) || mcpMembers.some((m) => m.memberId === part.id))
   const addSkills = (
     <Button
       variant={p.members.length ? "outline" : "brand"}
@@ -174,6 +187,17 @@ export function Profiles() {
             <PanelSwitch checked={p.on} label={`Switch ${p.name}`} disabled={busy} onChange={() => toggle(p)} />
           </div>
         </div>
+        <ContentsSummary
+          label="Contents"
+          focusKey={`profile-contents-toggle:${p.name}`}
+          skillsCount={memberSkills(p).length}
+          hooks={profileHooks}
+          agents={profileAgents}
+          mcpServers={profileMcp}
+          commands={profileCommands}
+          parts={profileParts}
+          partsError={partsError}
+        />
         {whole.length ? (
           <section className="flex flex-col gap-2">
             <Cap>Whole packs</Cap>
@@ -303,6 +327,68 @@ export function Profiles() {
                         </TableCell>
                         <TableCell className="w-px px-3 text-right">
                           <IconButton label={`Remove ${label} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:agent:${m.memberId ?? label}`} disabled={busy} onClick={remove(m)}><XIcon /></IconButton>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          </section>
+        ) : null}
+        {mcpMembers.length ? (
+          <section className="flex flex-col gap-2">
+            <Cap>MCP servers</Cap>
+            <Card size="sm" className="py-0">
+              <Table>
+                <TableBody>
+                  {mcpMembers.map((m) => {
+                    const label = m.memberName ?? m.memberId ?? m.packId
+                    return (
+                      <TableRow key={`mcp\n${m.packId}\n${m.memberId ?? label}`} className="hover:bg-transparent">
+                        <TableCell className="px-3 whitespace-normal">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <ServerIcon className="size-3.5 text-muted-foreground" />
+                            {m.memberId ? (
+                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openMcpInspector(m.memberId!)}>{label}</Button>
+                            ) : <span className="font-semibold">{label}</span>}
+                            <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                            {clashIn(p.name, label, "mcp") ? <Badge variant="warning">clash</Badge> : null}
+                          </div>
+                        </TableCell>
+                        <TableCell className="w-px px-3 text-right">
+                          <IconButton label={`Remove ${label} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:mcp:${m.memberId ?? label}`} disabled={busy} onClick={remove(m)}><XIcon /></IconButton>
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          </section>
+        ) : null}
+        {commandMembers.length ? (
+          <section className="flex flex-col gap-2">
+            <Cap>Commands</Cap>
+            <Card size="sm" className="py-0">
+              <Table>
+                <TableBody>
+                  {commandMembers.map((m) => {
+                    const label = m.memberName ?? m.memberId ?? m.packId
+                    return (
+                      <TableRow key={`command\n${m.packId}\n${m.memberId ?? label}`} className="hover:bg-transparent">
+                        <TableCell className="px-3 whitespace-normal">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <CommandIcon className="size-3.5 text-muted-foreground" />
+                            {m.memberId ? (
+                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-mono font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openCommandInspector(m.memberId!)}>/{label}</Button>
+                            ) : <span className="font-mono font-semibold">/{label}</span>}
+                            <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                            {clashIn(p.name, label, "command") ? <Badge variant="warning">clash</Badge> : null}
+                          </div>
+                        </TableCell>
+                        <TableCell className="w-px px-3 text-right">
+                          <IconButton label={`Remove ${label} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:command:${m.memberId ?? label}`} disabled={busy} onClick={remove(m)}><XIcon /></IconButton>
                         </TableCell>
                       </TableRow>
                     )

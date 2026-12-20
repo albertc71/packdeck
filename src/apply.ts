@@ -2,11 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
+import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -60,7 +61,7 @@ export interface ApplyOptions {
 // once the source is repaired the saved profile must still name the same members.
 function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
   const members = profile.members.filter((member) => {
-    if (member.kind === "hook" || member.kind === "agent") {
+    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
       if (member.packId.startsWith("installed:")) return true;
       const pack = packs.find((item) => item.id === member.packId);
       return !pack?.manifestHome || !pack.libraryOnly;
@@ -80,6 +81,8 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
   const names = new Map<string, string[]>();
   const hookHolders = new Map<string, { name: string; profiles: string[] }>();
   const agentHolders = new Map<string, { name: string; profiles: string[] }>();
+  const mcpHolders = new Map<string, { name: string; profiles: string[] }>();
+  const commandHolders = new Map<string, { name: string; profiles: string[] }>();
   const recordHolder = (map: Map<string, { name: string; profiles: string[] }>, key: string, displayName: string, profileName: string) => {
     const entry = map.get(key) ?? { name: displayName, profiles: [] };
     if (!entry.profiles.includes(profileName)) entry.profiles.push(profileName);
@@ -101,10 +104,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     );
     const hookMembers = avail.members.filter((member) => member.kind === "hook");
     const agentMembers = avail.members.filter((member) => member.kind === "agent");
+    const mcpMembers = avail.members.filter((member) => member.kind === "mcp");
+    const commandMembers = avail.members.filter((member) => member.kind === "command");
     const candidatePackIds = [
       ...new Set([
         ...wholePackIds,
-        ...[...hookMembers, ...agentMembers]
+        ...[...hookMembers, ...agentMembers, ...mcpMembers, ...commandMembers]
           .filter((member) => !member.packId.startsWith("installed:"))
           .map((member) => member.packId),
       ]),
@@ -115,7 +120,9 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
       const pack = packsById.get(packId);
       if (!pack || pack.libraryOnly) continue;
       const isWhole = wholePackIds.has(packId);
-      for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
+      const packRoot = packFilesRoot(home, pack.id);
+      for (const parts of packParts(packRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
+        const rootRel = path.relative(packRoot, parts.root).split(path.sep).join("/") || ".";
         for (const hook of parts.hooks) {
           if (hook.inText) continue;
           const explicitlyPicked = hookMembers.some((member) => member.packId === packId && member.memberId === hook.id);
@@ -137,6 +144,24 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
           if (!isWhole && !explicitlyPicked) continue;
           recordHolder(agentHolders, agentName.toLowerCase(), agentName, profile.name);
         }
+        for (const server of parts.servers) {
+          if (server.inText) continue;
+          const explicitlyPicked = mcpMembers.some((member) => member.packId === packId && member.memberId === server.id);
+          if (!isWhole && !explicitlyPicked) continue;
+          if (!explicitlyPicked && !approvedNow(approvals, server)) continue;
+          recordHolder(mcpHolders, server.key.toLowerCase(), server.key, profile.name);
+        }
+        for (const command of parts.commands) {
+          const cmdName = command.name.replace(/\.md$/i, "");
+          const cmdId = libraryCommandId(packId, rootRel, command.file);
+          const explicitlyPicked = commandMembers.some(
+            (member) =>
+              member.packId === packId &&
+              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+          );
+          if (!isWhole && !explicitlyPicked) continue;
+          recordHolder(commandHolders, cmdName.toLowerCase(), cmdName, profile.name);
+        }
       }
     }
     for (const member of hookMembers) {
@@ -150,6 +175,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
       const displayName = member.memberName ?? fallback;
       recordHolder(agentHolders, displayName.toLowerCase(), displayName, profile.name);
     }
+    for (const member of commandMembers) {
+      if (!member.packId.startsWith("installed:")) continue;
+      const fallback = path.basename(member.relativePath ?? member.memberId ?? member.packId).replace(/\.md$/i, "");
+      const displayName = member.memberName ?? fallback;
+      recordHolder(commandHolders, displayName.toLowerCase(), displayName, profile.name);
+    }
   }
   return [
     ...[...names.entries()]
@@ -161,6 +192,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     ...[...agentHolders.values()]
       .filter(({ profiles: holders }) => holders.length > 1)
       .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "agent" as const })),
+    ...[...mcpHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "mcp" as const })),
+    ...[...commandHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "command" as const })),
   ];
 }
 
@@ -1140,6 +1177,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
 
 // Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
 export const PARTS_RECORD = ".packdeck-parts.json";
+export const COMMANDS_RECORD = ".packdeck-commands.json";
 // Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
 // hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
 const CODEX_HOOKS = "hooks/codex-hooks.json";
@@ -1229,6 +1267,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // by the file's full path.
     const inText = new Map<string, { hooks: Map<string, unknown[]>; servers: Map<string, unknown> }>();
     const written: { id: string; hash: string }[] = [];
+    const writtenCommands: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string }[] = [];
     // Each part file to write, with the bytes read and hashed in this pass, never a later read of the pack. A file
     // several parts bring is written once, executable when any of them starts it directly.
     const partFiles = new Map<string, { bytes: Buffer; executable: boolean }>();
@@ -1249,25 +1288,37 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const selectedHookIds = new Set(
       profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!),
     );
+    const selectedMcpIds = new Set(
+      profile.members.filter((member) => member.kind === "mcp" && member.memberId).map((member) => member.memberId!),
+    );
     const selectedAgentMembers = profile.members.filter((member) => member.kind === "agent");
+    const selectedCommandMembers = profile.members.filter((member) => member.kind === "command");
     const candidatePackIds = [
       ...new Set([
         ...wholePackIds,
         ...profile.members
-          .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+          .filter((member) => (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") && !member.packId.startsWith("installed:"))
           .map((member) => member.packId),
       ]),
     ];
     const partSources = candidatePackIds
       .map((packId) => packs.find((pack) => pack.id === packId))
       .filter((pack): pack is PackRecord => Boolean(pack))
-      .map((pack) => ({ pack, isWhole: wholePackIds.has(pack.id), roots: packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) }));
+      .map((pack) => {
+        const filesRoot = packFilesRoot(home, pack.id);
+        return { pack, filesRoot, isWhole: wholePackIds.has(pack.id), roots: packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) };
+      });
     const whole = partSources.filter((entry) => entry.isWhole);
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
           if (!isWhole) {
-            if (part.kind !== "hook" || !selectedHookIds.has(part.id)) continue;
+            const picked = (part.kind === "hook" && selectedHookIds.has(part.id)) || (part.kind === "server" && selectedMcpIds.has(part.id));
+            if (!picked) continue;
+            if (part.kind === "server" && part.inText) {
+              notices.push(`${profile.name}: left out the embedded ${part.label} from ${pack.id}; ${part.refused ?? "front-matter tool servers are refused and never started by Packdeck"}`);
+              continue;
+            }
             if (!approvedNow(approvals, part)) {
               notices.push(`${profile.name}: left out the ${part.label} from ${pack.id}; approve its current hash before it can run`);
               continue;
@@ -1432,8 +1483,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let claudeOmittedAnyAgent = false;
     const antigravityKeptAgents: string[] = [];
     let antigravityOmittedAnyAgent = false;
-    for (const { pack, isWhole, roots } of partSources) {
+    for (const { pack, filesRoot, isWhole, roots } of partSources) {
       for (const parts of roots) {
+        const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
         const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
           const holder = taken[kind].get(key.toLowerCase());
           if (holder !== undefined) {
@@ -1443,11 +1495,25 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
-        if (isWhole) for (const found of parts.commands) {
+        for (const found of parts.commands) {
+          const cmdName = found.name.replace(/\.md$/i, "");
+          const cmdId = libraryCommandId(pack.id, rootRel, found.file);
+          const cmdSelected = isWhole || selectedCommandMembers.some(
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+          );
+          if (!cmdSelected) continue;
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
           if (!bytes) continue;
           const published = claim("command", found.name, `the command ${found.name}`);
-          if (published) write(`commands/${found.name}`, bytes);
+          let cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } | null = null;
+          if (published) {
+            const fileRel = `commands/${found.name}`;
+            write(fileRel, bytes);
+            cmdRec = { id: cmdId, file: fileRel, sha256: digest(bytes) };
+            writtenCommands.push(cmdRec);
+          }
           // Codex reads no hooks or tool servers from a skill's front matter, so its command skill has none.
           const offered = commandSkill({ ...found, bytes: found.written! });
           // Codex 26.1201 turns a plugin command that no skill covers into a skill named source-command-<name>, while
@@ -1466,7 +1532,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           if (codexShadow && agyShadow || !claim("commandSkill", offered.name, `the command skill ${offered.name}`)) continue;
           const root = codexShadow ? scopedSkillRoot("antigravity") : agyShadow ? scopedSkillRoot("codex") : "command-skills";
           if (root === "command-skills") sharedCommandSkills = true;
-          write(`${root}/${offered.name}/SKILL.md`, offered.text);
+          const skillRel = `${root}/${offered.name}/SKILL.md`;
+          write(skillRel, offered.text);
+          if (cmdRec) { cmdRec.skillFile = skillRel; cmdRec.skillSha256 = digest(offered.text); }
         }
         for (const part of parts.agents) {
           const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
@@ -1538,6 +1606,49 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         grokExtraFiles.set(`agents/${partName}`, rendered);
       }
     }
+    for (const member of selectedCommandMembers) {
+      if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
+      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots) : null;
+      if (!resolved) {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
+        continue;
+      }
+      const leaf = routeLeaf(resolved.file, resolved.root);
+      if (!leaf || !leaf.isFile() || leaf.size > BigInt(SOURCE_LIMITS.bytes)) {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
+        continue;
+      }
+      let rawBytes: Buffer;
+      try {
+        rawBytes = readPlain(resolved.file, resolved.root, leaf, (fd) => fs.readFileSync(fd));
+      } catch {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file changed or could not be read safely`);
+        continue;
+      }
+      const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
+      const cmdName = subRel.replace(/\.md$/i, "");
+      const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+      const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false);
+      if (!bytes) continue;
+      if (taken.command.has(partName.toLowerCase())) {
+        notices.push(`${profile.name}: left out the command ${cmdName} from ${member.packId}; ${taken.command.get(partName.toLowerCase())} already has that name`);
+        continue;
+      }
+      taken.command.set(partName.toLowerCase(), member.packId);
+      const fileRel = `commands/${partName}`;
+      write(fileRel, bytes);
+      const cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } = { id: member.memberId ?? member.packId, file: fileRel, sha256: digest(bytes) };
+      writtenCommands.push(cmdRec);
+      const offered = commandSkill({ file: fileRel, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
+      if (offered && !skillNames.get("codex")!.has(offered.name) && !skillNames.get("antigravity")!.has(offered.name) && !taken.commandSkill.has(offered.name.toLowerCase())) {
+        taken.commandSkill.set(offered.name.toLowerCase(), member.packId);
+        sharedCommandSkills = true;
+        const skillRel = `command-skills/${offered.name}/SKILL.md`;
+        write(skillRel, offered.text);
+        cmdRec.skillFile = skillRel;
+        cmdRec.skillSha256 = digest(offered.text);
+      }
+    }
     if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
     if (grokHookDiffers) {
       if (grokHooks.size > 0) {
@@ -1561,6 +1672,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
+    if (writtenCommands.length > 0) write(COMMANDS_RECORD, JSON.stringify({ commands: writtenCommands }, null, 2) + "\n");
     const skillPaths = (harness: Target) => {
       const paths = ["./skills/"];
       if (scoped.has(harness)) paths.push(`./${harness}-skills/`);

@@ -13,6 +13,7 @@ import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMe
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
+import { ContentsSummary } from "./contents-summary"
 
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
@@ -99,7 +100,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   skills: Skill[]
   switchInfo: { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string }
 }) {
-  const { state, set, run, profiles, target, memberSkills, enabled, wantMany, generation, actions } = usePanel()
+  const { state, set, run, profiles, target, memberSkills, enabled, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
@@ -163,6 +164,17 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </div>
       </div>
       {add}
+      <ContentsSummary
+        label="Contents"
+        focusKey={`pack-contents-toggle:${p.id}`}
+        skillsCount={p.skills.length}
+        hooks={hooks.filter((h) => h.packId === p.id)}
+        agents={subagents.filter((a) => a.packId === p.id)}
+        mcpServers={mcpServers.filter((m) => m.packId === p.id)}
+        commands={commands.filter((c) => c.packId === p.id)}
+        parts={parts.filter((part) => part.packId === p.id)}
+        partsError={partsError}
+      />
       {skills.length !== p.skills.length ? (
         <span className="text-xs text-muted-foreground">{`Showing ${skills.length} of ${count(p.skills.length, "skill")}`}</span>
       ) : null}

@@ -1530,7 +1530,7 @@ export function buildProfileItems(
     const profile = {
       ...rawProfile,
       members: rawProfile.members.filter((member) => {
-        if (member.kind === "hook" || member.kind === "agent") return true;
+        if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") return true;
         const pack = packsById.get(member.packId);
         if (!pack || pack.libraryOnly) return false;
         return !member.skillName || pack.skills.some((skill) =>
