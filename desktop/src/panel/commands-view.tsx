@@ -235,7 +235,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see slash commands and prompts."
-                  : "Packdeck scans Claude, Grok Build, Cursor, Codex prompts, Pi prompts, and OpenCode commands plus library packs."}
+                  : "Packdeck scans Claude Code, Grok Build, Cursor, and OpenCode commands, Pi prompt templates, and library packs."}
               </EmptyDescription>
             </EmptyHeader>
             {active ? <ClearFilters onClear={clear} /> : null}
