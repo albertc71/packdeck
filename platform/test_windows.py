@@ -519,6 +519,30 @@ class WindowsCandidate(unittest.TestCase):
             names = set(tar.getnames())
         self.assertTrue({'candidate/manifest.json', 'candidate/Packdeck.exe', 'candidate/previous.exe'} <= names)
 
+    def test_stage_upgrade_verifies_digest_and_writes_marker(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        prev_bytes = b'v0.2.0-nsis-bytes'
+        prev = root / 'Packdeck-Setup-0.2.0.exe'
+        prev.write_bytes(prev_bytes)
+        prev_hash = hashlib.sha256(prev_bytes).hexdigest()
+        work = root / 'work'
+        work.mkdir()
+        candidate.stage_upgrade(prev, prev_hash, work)
+        self.assertEqual((work / 'candidate' / 'previous.exe').read_bytes(), prev_bytes)
+        self.assertEqual(json.loads((work / 'candidate' / 'upgrade-from.json').read_text()), {'sha256': prev_hash})
+        bad_work = root / 'bad-work'
+        bad_work.mkdir()
+        with self.assertRaises(ValueError):
+            candidate.stage_upgrade(prev, '0' * 64, bad_work)
+        link = root / 'link.exe'
+        link.symlink_to(prev)
+        sym_work = root / 'sym-work'
+        sym_work.mkdir()
+        with self.assertRaises(ValueError):
+            candidate.stage_upgrade(link, prev_hash, sym_work)
+
     def test_stage_refuses_bad_target_hash_path_or_upgrade_from(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

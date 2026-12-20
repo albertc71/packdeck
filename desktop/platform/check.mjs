@@ -1,6 +1,6 @@
 import { report } from './suites.mjs';
 import { verify } from './evidence.mjs';
-import { assertFilesIntact, built, install, installExe, installedUninstallInfo, nsisState, snapshotFiles, staged, uninstallExe, digest } from './packages.mjs';
+import { assertFilesIntact, built, defaultUserData, install, installExe, installedUninstallInfo, nsisState, snapshotFiles, staged, uninstallExe, digest } from './packages.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -176,7 +176,7 @@ async function main() {
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
-      if (linux) {
+      if (!win) {
         for (const tool of ['rustc', 'cargo']) {
           const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
           console.log(`CHECK ${tool} ${version}`);
@@ -201,7 +201,7 @@ async function main() {
         { ...process.env, PACKDECK_DESKTOP_EXE: prevExe });
       assert.ok(seedOutput.split(/\r?\n/).includes('CHECK upgrade-seed'));
       upgradeState = JSON.parse(fs.readFileSync(path.join(home, 'upgrade-manifest.json'), 'utf8'));
-      candidate = await install(input, run, { target, reuseTarget: true, before, label: 'upgrade' });
+      candidate = await install(input, run, { target, before, label: 'upgrade' });
       candidate.uninstallKeys = [...new Set([...prevInfo.keys, ...(candidate.uninstallKeys || [])])];
       candidate.createdShortcuts = [...new Set([...prevInfo.shortcuts, ...(candidate.createdShortcuts || [])])];
       if (input.sha256 !== input.upgradeFromHash) {
@@ -214,9 +214,8 @@ async function main() {
       console.log('CHECK upgraded');
     } else {
       candidate = await install(input, run);
-      fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
     }
-    if (linux && (mode !== 'installed' || input.kind === 'deb')) {
+    if (!win && (mode !== 'installed' || input.kind === 'deb')) {
       const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
       console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
       console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);
@@ -227,23 +226,26 @@ async function main() {
       candidate.exe = input.unpacked;
       console.log('CHECK unpacked-only');
     }
+    fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
     verify(candidate.file, candidate.sha256);
     journey(candidate);
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
     verify(candidate.file, candidate.sha256);
     if (win && input.kind === 'exe') {
       phase = 'uninstall';
-      const beforeUninstall = upgradeState ? {
-        library: path.join(home, 'upgrade-data'),
-        files: snapshotFiles(path.join(home, 'upgrade-data')),
-        uiPrefs: path.join(home, 'upgrade-electron', 'ui-prefs.json'),
-        uiPrefsHash: digest(path.join(home, 'upgrade-electron', 'ui-prefs.json')),
-      } : null;
+      const userData = defaultUserData('Packdeck');
+      const protectedDirs = [path.join(home, 'library', 'installed')];
+      if (upgradeState) protectedDirs.push(path.join(home, 'upgrade-data'));
+      const snapshots = protectedDirs.map(dir => ({ dir, exists: fs.existsSync(dir), files: fs.existsSync(dir) ? snapshotFiles(dir) : null }));
+      const userDataExists = fs.existsSync(userData);
+      const userDataFiles = userDataExists ? snapshotFiles(userData) : null;
       uninstallExe(candidate, run);
-      if (beforeUninstall) {
-        assertFilesIntact(beforeUninstall.library, beforeUninstall.files);
-        verify(beforeUninstall.uiPrefs, beforeUninstall.uiPrefsHash);
+      for (const entry of snapshots) {
+        assert.equal(fs.existsSync(entry.dir), entry.exists, `uninstall changed ${entry.dir}`);
+        if (entry.exists) assertFilesIntact(entry.dir, entry.files);
       }
+      assert.equal(fs.existsSync(userData), userDataExists, `uninstall changed ${userData}`);
+      if (userDataExists) assertFilesIntact(userData, userDataFiles);
     }
   }
   await finish();

@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { requireDenied } from './boundary.mjs';
 import { complete, restore, verify } from './evidence.mjs';
-import { assertFilesIntact, digest, snapshotFiles } from './packages.mjs';
+import { assertFilesIntact, defaultUserData, digest, snapshotFiles } from './packages.mjs';
 
 const win = process.platform === 'win32';
 const mac = process.platform === 'darwin';
@@ -23,7 +23,7 @@ const results = {};
 const record = key => { results[key] = true; console.log(`CHECK ${key}`); };
 
 function link(prefixName = 'prefix') {
-  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(outside);
   const prefix = path.join(home, prefixName);
   process.env.npm_config_prefix = prefix;
   const launch = (file, args, cwd) => execFileSync(win ? 'cmd.exe' : file,
@@ -44,7 +44,7 @@ function link(prefixName = 'prefix') {
 async function windowCheck(action, dataName = scope + '-electron') {
   const { chromium } = await import('playwright-core');
   const exe = process.env.PACKDECK_DESKTOP_EXE;
-  const data = path.join(home, dataName);
+  const data = path.isAbsolute(dataName) ? dataName : path.join(home, dataName);
   const portFile = path.join(data, 'DevToolsActivePort');
   fs.rmSync(portFile, { force: true });
   const { runElectronProof, watchElectron } = await import('../test/electron-cleanup.ts');
@@ -119,7 +119,7 @@ async function run() {
   results.contained = boundary.contained;
   if (upgradeStep) {
     const upgradeRoot = path.join(home, 'upgrade-data');
-    const upgradeElectron = path.join(home, 'upgrade-electron');
+    const upgradeElectron = defaultUserData('Packdeck');
     const upgradeManifest = path.join(home, 'upgrade-manifest.json');
     const uiPrefs = path.join(upgradeElectron, 'ui-prefs.json');
     const settings = path.join(upgradeRoot, 'claude', 'settings.json');
@@ -145,7 +145,7 @@ async function run() {
       fs.copyFileSync(path.join(repo, 'test/fixtures/settings/codex-config.toml'), codex);
       fs.writeFileSync(uiPrefs, JSON.stringify({ theme: 'dark', zoom: 1.1 }) + '\n');
       link('upgrade-prefix');
-      await windowCheck(async () => {}, 'upgrade-electron');
+      await windowCheck(async () => {}, upgradeElectron);
       const saved = {
         files: snapshotFiles(upgradeRoot),
         uiPrefsHash: digest(uiPrefs),
@@ -161,7 +161,7 @@ async function run() {
     const saved = JSON.parse(fs.readFileSync(upgradeManifest, 'utf8'));
     assertFilesIntact(upgradeRoot, saved.files);
     verify(uiPrefs, saved.uiPrefsHash);
-    await windowCheck(async () => {}, 'upgrade-electron');
+    await windowCheck(async () => {}, upgradeElectron);
     record('upgraded');
     return;
   }
