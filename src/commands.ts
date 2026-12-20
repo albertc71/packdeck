@@ -8,10 +8,11 @@ import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
 import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
-import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import type {
   CommandSkillCollision,
+  EntityQuarantineEntry,
   HarnessEntityState,
   HarnessId,
   Homes,
@@ -282,6 +283,14 @@ function joinDetails(...parts: Array<string | undefined>): string | undefined {
   return kept.length > 0 ? kept.join(" ") : undefined;
 }
 
+function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState[] {
+  const pubUnknownNote = publicationUnknownNote(unavailableProfiles);
+  return [
+    { harness: "claude", status: "read-only", canToggle: false, mode: "read-only", detail: joinDetails("Manage through a profile", pubUnknownNote) },
+    { harness: "codex", status: "read-only", canToggle: false, mode: "read-only", detail: joinDetails("Loaded as a skill in Codex profiles", pubUnknownNote) },
+  ];
+}
+
 function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loadProfiles>): EmittedCommandsIndex {
   const byProfile = new Map<string, EmittedCommandRecord[]>();
   const unavailable = new Set<string>();
@@ -404,7 +413,8 @@ const QUARANTINE_CONFLICT_BACKUP_DETAIL =
 type CommandDestinationState = { status: "absent" | "occupied" | "unverified"; reason?: string };
 
 // No-follow occupancy check: separates absent, occupied (including dangling symlinks), and unsafe/unreadable routes.
-function installedCommandDestinationState(homes: Homes, id: string): CommandDestinationState {
+// When a quarantine entry is provided, also runs the exact restore guard covering ancestors above the harness home.
+function installedCommandDestinationState(homes: Homes, id: string, entry?: EntityQuarantineEntry): CommandDestinationState {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const spec = commandRoots(homes).find((s) => baseId.startsWith(`${s.rootId}:command:`));
   if (!spec) return { status: "unverified", reason: "command source root is unknown" };
@@ -418,28 +428,43 @@ function installedCommandDestinationState(homes: Homes, id: string): CommandDest
   }
   try {
     const homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
-    if (!homeStat) return { status: "absent" };
-    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+    if (homeStat && (homeStat.isSymbolicLink() || !homeStat.isDirectory())) {
       return { status: "unverified", reason: "harness home is linked or not a plain folder" };
     }
-    const rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
-    if (!rootStat) return { status: "absent" };
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      return { status: "unverified", reason: "command folder is linked or not a plain folder" };
-    }
-    let current = spec.folder;
-    for (let i = 0; i < segments.length - 1; i++) {
-      current = path.join(current, segments[i]);
-      const dirStat = fs.lstatSync(current, { throwIfNoEntry: false });
-      if (!dirStat) return { status: "absent" };
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return { status: "unverified", reason: `parent folder ${segments[i]} is linked or not a plain folder` };
+    if (homeStat) {
+      const rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
+      if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+        return { status: "unverified", reason: "command folder is linked or not a plain folder" };
+      }
+      if (rootStat) {
+        let current = spec.folder;
+        let stoppedEarly = false;
+        for (let i = 0; i < segments.length - 1; i++) {
+          current = path.join(current, segments[i]);
+          const dirStat = fs.lstatSync(current, { throwIfNoEntry: false });
+          if (!dirStat) {
+            stoppedEarly = true;
+            break;
+          }
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+            return { status: "unverified", reason: `parent folder ${segments[i]} is linked or not a plain folder` };
+          }
+        }
+        if (!stoppedEarly) {
+          const candidate = path.join(current, segments[segments.length - 1]);
+          if (fs.lstatSync(candidate, { throwIfNoEntry: false }) !== undefined) {
+            return { status: "occupied" };
+          }
+        }
       }
     }
-    const candidate = path.join(current, segments[segments.length - 1]);
-    return fs.lstatSync(candidate, { throwIfNoEntry: false }) !== undefined
-      ? { status: "occupied" }
-      : { status: "absent" };
+    if (entry) {
+      assertEntityRestoreRoute(entry, entityAllowRoots(homes));
+      if (fs.lstatSync(entry.originalPath, { throwIfNoEntry: false }) !== undefined) {
+        return { status: "occupied" };
+      }
+    }
+    return { status: "absent" };
   } catch (err) {
     return { status: "unverified", reason: err instanceof Error ? err.message : String(err) };
   }
@@ -447,9 +472,9 @@ function installedCommandDestinationState(homes: Homes, id: string): CommandDest
 
 function commandQuarantineState(homes: Homes, home: string, id: string): CommandDestinationState | null {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
-  const hasQuarantined = loadEntityQuarantine(home).some((item) => item.entityKind === "command" && item.id === baseId);
-  if (!hasQuarantined) return null;
-  return installedCommandDestinationState(homes, baseId);
+  const entry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === baseId);
+  if (!entry) return null;
+  return installedCommandDestinationState(homes, baseId, entry);
 }
 
 function commandQuarantineConflict(homes: Homes, home: string, id: string): boolean {
@@ -568,7 +593,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       (p) => p.members.some((m) => m.kind === "command" && m.memberId === entry.id),
     );
     const activeInProfiles = emitted.activeProfiles;
-    const destState = installedCommandDestinationState(homes, entry.id);
+    const destState = installedCommandDestinationState(homes, entry.id, entry);
     const hasLiveConflict = liveIds.has(entry.id) || destState.status === "occupied";
     const isRouteUnverified = !hasLiveConflict && destState.status === "unverified";
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
@@ -646,10 +671,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
           relativePath: cmd.file,
           sourceFile: path.join(parts.root, cmd.file),
           harnesses: ["claude", "codex", "antigravity"],
-          states: [
-            { harness: "claude", status: "read-only", canToggle: false, mode: "read-only", detail: "Manage through a profile" },
-            { harness: "codex", status: "read-only", canToggle: false, mode: "read-only", detail: "Loaded as a skill in Codex profiles" },
-          ],
+          states: libraryCommandStates(emitted.unavailableProfiles),
           quarantined: false,
           sha256: sha256Buffer(cmd.bytes),
           duplicateStatus: { status: "unique" },
@@ -771,9 +793,9 @@ export function toggleCommandsMany(
 export function readCommandSource(homes: Homes, home: string, id: string): CommandSourceRead {
   // Check quarantine first without scanning every harness and pack (supports conflict IDs ending in #quarantined).
   const lookupQuarantineId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
-  const destState = installedCommandDestinationState(homes, lookupQuarantineId);
-  const isQuarantineConflict = commandQuarantineConflict(homes, home, id);
   const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === lookupQuarantineId);
+  const destState = installedCommandDestinationState(homes, lookupQuarantineId, quarantinedEntry);
+  const isQuarantineConflict = destState.status === "occupied" && Boolean(quarantinedEntry);
   if (quarantinedEntry && (id.endsWith("#quarantined") || destState.status !== "occupied")) {
     const isConflict = isQuarantineConflict || id.endsWith("#quarantined");
     const isRouteUnverified = !isConflict && destState.status === "unverified";
@@ -919,10 +941,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
               relativePath: cmd.file,
               sourceFile: path.join(parts.root, cmd.file),
               harnesses: ["claude", "codex", "antigravity"],
-              states: [
-                { harness: "claude", status: "read-only", canToggle: false, mode: "read-only", detail: "Manage through a profile" },
-                { harness: "codex", status: "read-only", canToggle: false, mode: "read-only", detail: "Loaded as a skill in Codex profiles" },
-              ],
+              states: libraryCommandStates(emitted.unavailableProfiles),
               quarantined: false,
               sha256: sha256Buffer(bytes),
               duplicateStatus: { status: "unique" },

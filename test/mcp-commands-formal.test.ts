@@ -1513,3 +1513,118 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
     cleanup();
   }
 });
+
+test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, library command publication uncertainty, and linked ancestor above harness home", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  const origPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    // 1. Even when platform is darwin, case-distinct allowed settings locations are never equated.
+    const upperCursor = path.join(root, "CaseCursor");
+    const lowerCursor = path.join(root, "casecursor");
+    const upperFile = path.join(upperCursor, "mcp.json");
+    const lowerFile = path.join(lowerCursor, "mcp.json");
+    const serverOrig = JSON.stringify({ mcpServers: { cs: { command: "echo", args: ["upper"] } } }, null, 2) + "\n";
+    writeFile(upperFile, serverOrig);
+    writeFile(lowerFile, JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+    const csHomes: Homes = { ...homes, cursor: upperCursor };
+    const csEngine = openEngine({
+      home: csHomes.packdeck,
+      homes: csHomes,
+      allowRoots: [...new Set([...entityAllowRoots(csHomes), lowerCursor, ...csHomes.skillRoots.map((r) => r.path)])],
+      registerWithCli: false,
+      crewEnv: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    });
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    csEngine.toggleMcpServer("cursor:mcp:cs", false);
+    const csTampered = loadStashedMcp(homes.packdeck).map((e) => ({ ...e, sourceFile: lowerFile }));
+    saveStashedMcp(homes.packdeck, csTampered);
+    assert.throws(() => csEngine.toggleMcpServer("cursor:mcp:cs", true), /points to .* instead of configured source/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const csRestoreNotices = csEngine.restore(false);
+    assert.ok(csRestoreNotices.some((n) => /points to .* instead of configured source/i.test(n)));
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    assert.equal(fs.readFileSync(lowerFile, "utf8"), JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+    Object.defineProperty(process, "platform", origPlatform);
+    saveStashedMcp(homes.packdeck, []);
+
+    // 2. JSON stash binds the entire removed value including any `enabled` property on both On and global Restore.
+    const cursorFile = path.join(homes.cursor!, "mcp.json");
+    const jsonWithEnabled = `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    "flagSrv": { "command": "echo", "enabled": true }\n  }\n}\n`;
+    writeFile(cursorFile, jsonWithEnabled);
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:flagSrv", false);
+    const afterOff = fs.readFileSync(cursorFile, "utf8");
+    const drifted = afterOff.replace('"command": "true"', '"command": "true", "note": "unrelated"');
+    writeFile(cursorFile, drifted);
+    const flipped = loadStashedMcp(homes.packdeck).map((e) => {
+      const removed = e.delta!.removed.replace('"enabled": true', '"enabled": false');
+      return { ...e, delta: { ...e.delta!, removed, valueLength: e.delta!.valueLength! + 1 } };
+    });
+    saveStashedMcp(homes.packdeck, flipped);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:flagSrv", true), /does not match its recorded definition/i);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const flippedNotices = engine.restore(false);
+    assert.ok(flippedNotices.some((n) => /does not match its recorded definition/i.test(n)));
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    saveStashedMcp(homes.packdeck, []);
+
+    // 3. Library command scan and direct read both surface publication uncertainty when metadata is missing.
+    const packRoot = path.join(homes.packdeck, "library", "lib-pub");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lib-pub" }));
+    writeFile(path.join(filesRoot, "commands", "libcmd.md"), "---\ndescription: Library cmd\n---\nRun.\n");
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+      id: "lib-pub",
+      source: filesRoot,
+      author: "tester",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      skills: [],
+      installedPluginNames: [],
+    }, null, 2) + "\n");
+    const libCmd = engine.commands().find((c) => c.sourceKind === "library" && c.name === "libcmd")!;
+    engine.createProfile("LibPub");
+    engine.addToProfile("LibPub", "lib-pub", undefined, undefined, { kind: "command", memberId: libCmd.id, memberName: libCmd.name });
+    engine.on("LibPub");
+    const libRecPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("LibPub"), ".packdeck-commands.json");
+    fs.unlinkSync(libRecPath);
+    const libScan = engine.commands().find((c) => c.id === libCmd.id)!;
+    assert.equal(libScan.activeInProfiles, undefined);
+    assert.ok(libScan.states.every((s) => /Publication status unverified/i.test(s.detail ?? "")));
+    const libRead = engine.readCommand(libCmd.id).command;
+    assert.equal(libRead.activeInProfiles, undefined);
+    assert.ok(libRead.states.every((s) => /Publication status unverified/i.test(s.detail ?? "")));
+
+    // 4. Symlink ABOVE the harness home blocks backup restore preflight across scan, read, and toggle.
+    const realParent = path.join(root, "real-parent");
+    const aliasParent = path.join(root, "alias-parent");
+    const nestedClaude = path.join(realParent, ".claude");
+    const nestedCmd = path.join(nestedClaude, "commands", "above.md");
+    writeFile(nestedCmd, "---\ndescription: above\n---\nbody\n");
+    const nestedHomes: Homes = { ...homes, claude: nestedClaude };
+    const nestedEngine = openTestEngine(nestedHomes, binDir);
+    nestedEngine.toggleCommand("claude:command:above.md", false);
+    // Retarget via a parent alias above .claude (simulating a parent directory turning into a symlink).
+    const manifestPath = path.join(homes.packdeck, "disabled", "entities.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Array<{ id: string; originalPath: string }>;
+    fs.symlinkSync(realParent, aliasParent);
+    const aliasedHomes: Homes = { ...homes, claude: path.join(aliasParent, ".claude") };
+    const aliasedOrig = path.join(aliasParent, ".claude", "commands", "above.md");
+    const updatedManifest = manifest.map((m) => (m.id === "claude:command:above.md" ? { ...m, originalPath: aliasedOrig } : m));
+    writeFile(manifestPath, JSON.stringify(updatedManifest, null, 2) + "\n");
+    const aliasedEngine = openTestEngine(aliasedHomes, binDir);
+    const aboveScan = aliasedEngine.commands().find((c) => c.id === "claude:command:above.md")!;
+    assert.equal(aboveScan.states[0].canToggle, false);
+    assert.match(aboveScan.states[0].detail ?? "", /Cannot verify restore route/i);
+    const aboveRead = aliasedEngine.readCommand("claude:command:above.md").command;
+    assert.equal(aboveRead.states[0].canToggle, false);
+    assert.match(aboveRead.states[0].detail ?? "", /Cannot verify restore route/i);
+    assert.throws(() => aliasedEngine.toggleCommand("claude:command:above.md", true), /cannot verify restore route/i);
+  } finally {
+    Object.defineProperty(process, "platform", origPlatform);
+    cleanup();
+  }
+});

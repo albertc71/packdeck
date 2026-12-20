@@ -321,6 +321,12 @@ test("commands view labels unverified installed backups Unverified and inspector
     memberId: "claude:command:review.md",
     memberName: "review",
   });
+  const shipCmd = engine.commands().find((c) => c.sourceKind === "library" && c.name === "ship")!;
+  engine.addToProfile("PubCheck", "demo-pack", undefined, undefined, {
+    kind: "command",
+    memberId: shipCmd.id,
+    memberName: "ship",
+  });
   engine.on("PubCheck");
   engine.toggleCommand("claude:command:review.md", false);
   const recPath = path.join(env.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubCheck"), ".packdeck-commands.json");
@@ -344,13 +350,33 @@ test("commands view labels unverified installed backups Unverified and inspector
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
   await waitForDom(doc, "review command row", () => Boolean(doc.querySelector('[data-command-row="claude:command:review.md"]')));
 
-  const rowText = doc.querySelector('[data-command-row="claude:command:review.md"]')!.textContent ?? "";
-  assert.match(rowText, /Unverified/);
-  assert.doesNotMatch(rowText, /\bPack\b/);
+  // Verify grid view label
+  const gridRowText = doc.querySelector('[data-command-row="claude:command:review.md"]')!.textContent ?? "";
+  assert.match(gridRowText, /Unverified/);
+  assert.doesNotMatch(gridRowText, /\bPack\b/);
 
-  doc.querySelector<HTMLElement>('[data-command-row="claude:command:review.md"]')!.click();
+  // Verify list view label too
+  doc.querySelector<HTMLElement>('[data-focus-key="skills-layout:list"]')!.click();
+  await waitForDom(doc, "table row in list view", () => Boolean(doc.querySelector('tr[data-command-row="claude:command:review.md"]')));
+  const listRowText = doc.querySelector('tr[data-command-row="claude:command:review.md"]')!.textContent ?? "";
+  assert.match(listRowText, /Unverified/);
+  assert.doesNotMatch(listRowText, /\bPack\b/);
+
+  // Verify installed command inspector shows route and publication warnings
+  doc.querySelector<HTMLElement>('tr[data-command-row="claude:command:review.md"]')!.click();
   await waitForDom(doc, "command overview", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
   const overviewText = doc.querySelector('[data-testid="command-overview"]')!.textContent ?? "";
   assert.match(overviewText, /Cannot verify restore route/i);
   assert.match(overviewText, /Publication status unverified/i);
+
+  // Verify library command inspector shows Publication status unverified without warning on generic Codex guidance
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
+  await tick();
+  doc.querySelector<HTMLElement>(`tr[data-command-row="${shipCmd.id}"]`)!.click();
+  await waitForDom(doc, "library command overview", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
+  const libOverview = doc.querySelector('[data-testid="command-overview"]')!;
+  assert.match(libOverview.textContent ?? "", /Publication status unverified/i);
+  const libAlerts = [...libOverview.querySelectorAll('[role="alert"]')].map((el) => el.textContent ?? "");
+  assert.equal(libAlerts.filter((t) => /Publication status unverified/i.test(t)).length, 1);
+  assert.ok(libAlerts.every((t) => !/Loaded as a skill in Codex profiles/i.test(t)));
 });

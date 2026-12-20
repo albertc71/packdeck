@@ -124,7 +124,14 @@ export function CommandInspector({ commandId }: { commandId: string }) {
           <div data-testid="command-overview" className="flex flex-col gap-4">
             {cmd.description ? <p className="m-0 text-sm text-foreground">{cmd.description}</p> : null}
 
-            {[...new Set(cmd.states.filter((s) => s.detail && (!s.canToggle || s.detail.includes("Publication status unverified"))).map((s) => s.detail!))].map((detail, idx) => (
+            {[...new Set(cmd.states.flatMap((s) => {
+              if (!s.detail) return []
+              if (cmd.sourceKind === "library") {
+                const idx = s.detail.indexOf("Publication status unverified")
+                return idx >= 0 ? [s.detail.slice(idx)] : []
+              }
+              return !s.canToggle || s.detail.includes("Publication status unverified") ? [s.detail] : []
+            }))].map((detail, idx) => (
               <Alert
                 key={`state-detail-${idx}`}
                 variant={detail.startsWith("Conflict:") ? "destructive" : "default"}
