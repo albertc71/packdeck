@@ -1,0 +1,397 @@
+// Intent: PACK-391 part 9 (bundled-desktop-cli) — headless --cli invocation parsing, APPIMAGE target resolution,
+// reversible per-user PATH shim ownership invariants, cross-platform Windows/macOS quoting, and intact electronFuses.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { parseCliInvocation, resolveDesktopTarget } from "../desktop/src/cli-mode.ts";
+import {
+  addDirToPathValue,
+  buildShimContent,
+  cliShimStatus,
+  defaultShimLocation,
+  installCliShim,
+  isDirInPath,
+  POSIX_SHIM_MARKER,
+  posixPathHint,
+  removeCliShim,
+  removeDirFromPathValue,
+  sha256Hex,
+  WIN_SHIM_MARKER,
+  type CliShimRecord,
+  type WinUserPathAdapter,
+} from "../desktop/src/cli-shim.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+function fakeWinPath(initial: string, options: { failWrite?: boolean } = {}): WinUserPathAdapter & { value: string; writes: number } {
+  const state = {
+    value: initial,
+    writes: 0,
+    read() {
+      return state.value;
+    },
+    write(next: string) {
+      if (options.failWrite) throw new Error("registry access denied");
+      state.writes += 1;
+      state.value = next;
+    },
+  };
+  return state;
+}
+
+test("desktop/package.json keeps all six electronFuses intact with runAsNode disabled", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../desktop/package.json"), "utf8")) as {
+    build: { electronFuses: Record<string, boolean> };
+  };
+  assert.deepEqual(pkg.build.electronFuses, {
+    runAsNode: false,
+    enableNodeOptionsEnvironmentVariable: false,
+    enableNodeCliInspectArguments: false,
+    enableEmbeddedAsarIntegrityValidation: true,
+    onlyLoadAppFromAsar: true,
+    enableCookieEncryption: true,
+    resetAdHocDarwinSignature: true,
+  });
+});
+
+test("bounded check: parseCliInvocation enters headless CLI mode only for a leading --cli", () => {
+  const cases: Array<{ userArgs: string[]; expected: { mode: "gui" } | { mode: "cli"; args: string[] } }> = [
+    { userArgs: [], expected: { mode: "gui" } },
+    { userArgs: ["--cli"], expected: { mode: "cli", args: [] } },
+    { userArgs: ["--cli", "--"], expected: { mode: "cli", args: [] } },
+    { userArgs: ["--cli", "list", "--json"], expected: { mode: "cli", args: ["list", "--json"] } },
+    { userArgs: ["--cli", "--", "--flag", "value"], expected: { mode: "cli", args: ["--flag", "value"] } },
+    { userArgs: ["--cli", "stage", "build", "--text", "--cli"], expected: { mode: "cli", args: ["stage", "build", "--text", "--cli"] } },
+    { userArgs: ["open-file", "--cli"], expected: { mode: "gui" } },
+    { userArgs: ["--remote-debugging-port=0", "--cli", "list"], expected: { mode: "gui" } },
+  ];
+  for (const isPackaged of [false, true]) {
+    const prefix = isPackaged ? ["/app/Packdeck"] : ["/app/electron", "/app/desktop"];
+    for (const item of cases) {
+      assert.deepEqual(parseCliInvocation([...prefix, ...item.userArgs], isPackaged), item.expected);
+    }
+  }
+});
+
+test("resolveDesktopTarget prefers an existing APPIMAGE on packaged Linux and keeps appPath in dev mode", () => {
+  const appImage = "/home/user/Applications/Packdeck-0.2.0.AppImage";
+  assert.deepEqual(
+    resolveDesktopTarget({
+      isPackaged: true,
+      execPath: "/tmp/.mount_PackdeXYZ/packdeck",
+      appPath: "/tmp/.mount_PackdeXYZ/resources/app.asar",
+      env: { APPIMAGE: appImage },
+      platform: "linux",
+      exists: (p) => p === appImage,
+    }),
+    { executable: appImage, args: [] },
+  );
+  assert.deepEqual(
+    resolveDesktopTarget({
+      isPackaged: true,
+      execPath: "/tmp/.mount_PackdeXYZ/packdeck",
+      appPath: "/tmp/.mount_PackdeXYZ/resources/app.asar",
+      env: { APPIMAGE: "/missing/Packdeck.AppImage" },
+      platform: "linux",
+      exists: () => false,
+    }),
+    { executable: "/tmp/.mount_PackdeXYZ/packdeck", args: [] },
+  );
+  assert.deepEqual(
+    resolveDesktopTarget({
+      isPackaged: true,
+      execPath: "/tmp/.mount_PackdeXYZ/packdeck",
+      appPath: "/tmp/.mount_PackdeXYZ/resources/app.asar",
+      env: { APPIMAGE: "/bad\npath.AppImage" },
+      platform: "linux",
+      exists: () => true,
+    }),
+    { executable: "/tmp/.mount_PackdeXYZ/packdeck", args: [] },
+  );
+  assert.deepEqual(
+    resolveDesktopTarget({
+      isPackaged: false,
+      execPath: "/usr/bin/electron",
+      appPath: "/repo/desktop",
+      env: { APPIMAGE: appImage },
+      platform: "linux",
+      exists: () => true,
+    }),
+    { executable: "/usr/bin/electron", args: ["/repo/desktop"] },
+  );
+});
+
+test("buildShimContent quotes safely across Linux, macOS, and Windows and clears ELECTRON_RUN_AS_NODE", () => {
+  const posix = buildShimContent({ executable: "/Applications/Jane's App/Packdeck", args: [] }, "darwin");
+  assert.ok(posix.startsWith("#!/bin/sh\n"));
+  assert.ok(posix.includes(POSIX_SHIM_MARKER));
+  assert.ok(posix.includes("unset ELECTRON_RUN_AS_NODE\n"));
+  assert.ok(posix.includes("exec '/Applications/Jane'\\''s App/Packdeck' --cli \"$@\"\n"));
+
+  const win = buildShimContent(
+    { executable: "C:\\Users\\Jane %DOE%\\AppData\\Local\\Programs\\Packdeck\\Packdeck.exe", args: [] },
+    "win32",
+  );
+  assert.ok(win.startsWith("@echo off\r\n"));
+  assert.ok(win.includes(WIN_SHIM_MARKER));
+  assert.ok(win.includes('set "ELECTRON_RUN_AS_NODE="\r\n'));
+  assert.ok(win.includes('"C:\\Users\\Jane %%DOE%%\\AppData\\Local\\Programs\\Packdeck\\Packdeck.exe" --cli %*\r\n'));
+  assert.ok(win.includes("exit /b %ERRORLEVEL%\r\n"));
+
+  assert.throws(() => buildShimContent({ executable: "/bad\npath", args: [] }, "linux"), /invalid executable path/);
+  assert.throws(() => buildShimContent({ executable: "/bad\0path", args: [] }, "darwin"), /invalid executable path/);
+  assert.throws(() => buildShimContent({ executable: 'C:\\bad"quote\\Packdeck.exe', args: [] }, "win32"), /cannot contain quotes/);
+});
+
+test("Windows user PATH helpers add, detect, and remove entries reversibly without disturbing others", () => {
+  const dir = "C:\\Users\\Jane\\AppData\\Local\\Packdeck\\bin";
+  assert.equal(isDirInPath(dir, `"${dir}\\";C:\\Windows\\System32`, "win32"), true);
+  assert.equal(isDirInPath(dir, "C:\\Windows\\System32;C:\\Tools", "win32"), false);
+
+  const empty = addDirToPathValue("", dir, "win32");
+  assert.deepEqual(empty, { next: dir, added: true });
+  assert.deepEqual(removeDirFromPathValue(empty.next, dir, "win32"), { next: "", removed: true });
+
+  const existing = "C:\\Windows\\System32;C:\\Program Files\\Git\\cmd";
+  const added = addDirToPathValue(existing, dir, "win32");
+  assert.deepEqual(added, { next: `${existing};${dir}`, added: true });
+  assert.deepEqual(addDirToPathValue(added.next, dir.toLowerCase() + "\\", "win32"), { next: added.next, added: false });
+  assert.deepEqual(removeDirFromPathValue(added.next, dir, "win32"), { next: existing, removed: true });
+  assert.deepEqual(removeDirFromPathValue(existing, dir, "win32"), { next: existing, removed: false });
+
+  assert.equal(posixPathHint("/home/jane/.local/bin", "/home/jane"), 'export PATH="$HOME/.local/bin:$PATH"');
+  assert.equal(posixPathHint("/tmp/other's/bin", "/home/jane"), "export PATH='/tmp/other'\\''s/bin':\"$PATH\"");
+});
+
+// Formal verification (method bounded): exhaustive matrix over platform x target file state x record state x initial PATH state.
+// Rule: installing or removing the packdeck shim never overwrites or deletes a file, symlink, or folder that does not match
+// Packdeck's recorded SHA-256, and removing an intact Packdeck-owned shim restores the exact user PATH entries that existed
+// before install (deleting only an entry Packdeck recorded adding).
+test("bounded check: shim install and remove preserve unowned files and restore Windows PATH exactly", (t) => {
+  const platforms: NodeJS.Platform[] = ["linux", "darwin", "win32"];
+  const fileStates = ["missing", "owned-intact", "owned-modified", "foreign-file", "foreign-symlink", "foreign-dir"] as const;
+  const recordStates = ["none", "matching", "different-hash", "different-path"] as const;
+  const winPathStates = ["empty", "has-other", "already-has-dir"] as const;
+
+  let checked = 0;
+  for (const platform of platforms) {
+    const pathModes = platform === "win32" ? winPathStates : (["unused"] as const);
+    for (const fileState of fileStates) {
+      for (const recordState of recordStates) {
+        for (const pathMode of pathModes) {
+          // owned-intact and owned-modified only exist relative to a matching record on the same path.
+          if ((fileState === "owned-intact" || fileState === "owned-modified") && recordState !== "matching") continue;
+
+          checked += 1;
+          const root = scratchFolder(t, "packdeck-shim-fv-");
+          const home = path.join(root, "home");
+          const localAppData = path.join(root, "localappdata");
+          const recordPath = path.join(root, "user-data", "cli-shim.json");
+          const outside = path.join(root, "outside-target");
+          fs.mkdirSync(home, { recursive: true });
+          fs.writeFileSync(outside, "do-not-touch");
+
+          const env: NodeJS.ProcessEnv = platform === "win32" ? { LOCALAPPDATA: localAppData } : { HOME: home };
+          const target = platform === "win32"
+            ? { executable: "C:\\Apps\\Packdeck\\Packdeck.exe", args: [] }
+            : { executable: "/opt/Packdeck/packdeck", args: [] };
+          const { shimDir, shimPath } = defaultShimLocation(platform, env, home);
+          const expectedContent = buildShimContent(target, platform);
+          const expectedSha = sha256Hex(expectedContent);
+
+          const initialWinPath = pathMode === "empty"
+            ? ""
+            : pathMode === "has-other"
+              ? "C:\\Windows\\System32;C:\\Tools"
+              : `C:\\Windows\\System32;${shimDir}`;
+          const winAdapter = platform === "win32" ? fakeWinPath(initialWinPath) : undefined;
+          const addedToPath = platform === "win32" && pathMode !== "already-has-dir";
+
+          if (recordState !== "none") {
+            const record: CliShimRecord = {
+              version: 1,
+              platform,
+              shimPath: recordState === "different-path" ? path.join(root, "other", "packdeck") : shimPath,
+              shimDir: path.dirname(recordState === "different-path" ? path.join(root, "other", "packdeck") : shimPath),
+              shimSha256: recordState === "different-hash" ? "0".repeat(64) : expectedSha,
+              targetExecutable: target.executable,
+              targetArgs: target.args,
+              addedToUserPath: addedToPath,
+              ...(addedToPath ? { addedPathEntry: shimDir } : {}),
+              installedAt: "2026-12-20T00:00:00.000Z",
+            };
+            fs.mkdirSync(path.dirname(recordPath), { recursive: true });
+            fs.writeFileSync(recordPath, JSON.stringify(record));
+          }
+
+          let originalBytes: Buffer | null = null;
+          fs.mkdirSync(shimDir, { recursive: true });
+          if (fileState === "owned-intact") {
+            originalBytes = Buffer.from(expectedContent, "utf8");
+            fs.writeFileSync(shimPath, originalBytes);
+          } else if (fileState === "owned-modified") {
+            originalBytes = Buffer.from(expectedContent + "# user edit\n", "utf8");
+            fs.writeFileSync(shimPath, originalBytes);
+          } else if (fileState === "foreign-file") {
+            originalBytes = Buffer.from("#!/bin/sh\necho foreign\n", "utf8");
+            fs.writeFileSync(shimPath, originalBytes);
+          } else if (fileState === "foreign-symlink") {
+            fs.symlinkSync(outside, shimPath);
+          } else if (fileState === "foreign-dir") {
+            fs.mkdirSync(shimPath);
+            fs.writeFileSync(path.join(shimPath, "keep.txt"), "keep");
+          }
+
+          const options = {
+            platform,
+            home,
+            env,
+            pathEnv: platform === "win32" ? initialWinPath : "",
+            recordPath,
+            target,
+            winPathAdapter: winAdapter,
+            now: () => "2026-12-20T01:00:00.000Z",
+          };
+          const canMutate = fileState === "missing" || fileState === "owned-intact";
+
+          // Check install
+          const installCase = `${platform}/${fileState}/${recordState}/${pathMode}/install`;
+          if (!canMutate) {
+            assert.throws(
+              () => installCliShim(options),
+              (error: unknown) => error instanceof Error && error.message.includes(shimPath),
+              installCase,
+            );
+            if (fileState === "owned-modified" || fileState === "foreign-file") {
+              assert.deepEqual(fs.readFileSync(shimPath), originalBytes, installCase);
+            } else if (fileState === "foreign-symlink") {
+              assert.equal(fs.lstatSync(shimPath).isSymbolicLink(), true, installCase);
+              assert.equal(fs.readFileSync(outside, "utf8"), "do-not-touch", installCase);
+            } else if (fileState === "foreign-dir") {
+              assert.equal(fs.readFileSync(path.join(shimPath, "keep.txt"), "utf8"), "keep", installCase);
+            }
+            if (winAdapter) assert.equal(winAdapter.value, initialWinPath, installCase);
+          } else {
+            const installed = installCliShim(options);
+            assert.equal(installed.state, "installed", installCase);
+            assert.equal(fs.readFileSync(shimPath, "utf8"), expectedContent, installCase);
+            if (platform !== "win32") {
+              assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111, installCase);
+            }
+            const removed = removeCliShim(options);
+            assert.equal(removed.state, "not-installed", installCase);
+            assert.equal(fs.existsSync(shimPath), false, installCase);
+            assert.equal(fs.existsSync(recordPath), false, installCase);
+            if (winAdapter) {
+              assert.equal(
+                winAdapter.value,
+                pathMode === "already-has-dir" ? initialWinPath : pathMode === "empty" ? "" : "C:\\Windows\\System32;C:\\Tools",
+                installCase,
+              );
+            }
+          }
+
+          // Check remove refusal on unowned/modified states (fresh check since canMutate already ran above).
+          if (!canMutate) {
+            const removeCase = `${platform}/${fileState}/${recordState}/${pathMode}/remove`;
+            assert.throws(
+              () => removeCliShim(options),
+              (error: unknown) => error instanceof Error && error.message.includes(shimPath),
+              removeCase,
+            );
+            if (fileState === "owned-modified" || fileState === "foreign-file") {
+              assert.deepEqual(fs.readFileSync(shimPath), originalBytes, removeCase);
+            } else if (fileState === "foreign-symlink") {
+              assert.equal(fs.lstatSync(shimPath).isSymbolicLink(), true, removeCase);
+              assert.equal(fs.readFileSync(outside, "utf8"), "do-not-touch", removeCase);
+            } else if (fileState === "foreign-dir") {
+              assert.equal(fs.readFileSync(path.join(shimPath, "keep.txt"), "utf8"), "keep", removeCase);
+            }
+            if (winAdapter) assert.equal(winAdapter.value, initialWinPath, removeCase);
+          }
+        }
+      }
+    }
+  }
+  // Sanity: all 120 reachable combinations (20 linux + 20 darwin + 60 win32? 6x4=24 minus 2x3=6 => 18 per platform, 18+18+54 = 90).
+  assert.equal(checked, 90);
+});
+
+test("Windows install rolls back the written shim if updating user PATH fails", (t) => {
+  const root = scratchFolder(t, "packdeck-shim-rollback-");
+  const localAppData = path.join(root, "localappdata");
+  const recordPath = path.join(root, "user-data", "cli-shim.json");
+  const env = { LOCALAPPDATA: localAppData };
+  const target = { executable: "C:\\Apps\\Packdeck\\Packdeck.exe", args: [] };
+  const { shimPath } = defaultShimLocation("win32", env, root);
+
+  assert.throws(
+    () => installCliShim({
+      platform: "win32",
+      home: root,
+      env,
+      recordPath,
+      target,
+      winPathAdapter: fakeWinPath("C:\\Windows\\System32", { failWrite: true }),
+    }),
+    /Could not add/,
+  );
+  assert.equal(fs.existsSync(shimPath), false);
+  assert.equal(fs.existsSync(recordPath), false);
+});
+
+test("Windows remove leaves a pre-existing PATH entry untouched even if addedPathEntry is populated", (t) => {
+  const root = scratchFolder(t, "packdeck-shim-preexisting-path-");
+  const localAppData = path.join(root, "localappdata");
+  const recordPath = path.join(root, "user-data", "cli-shim.json");
+  const env = { LOCALAPPDATA: localAppData };
+  const target = { executable: "C:\\Apps\\Packdeck\\Packdeck.exe", args: [] };
+  const { shimDir, shimPath } = defaultShimLocation("win32", env, root);
+  const content = buildShimContent(target, "win32");
+  fs.mkdirSync(shimDir, { recursive: true });
+  fs.writeFileSync(shimPath, content);
+  fs.mkdirSync(path.dirname(recordPath), { recursive: true });
+  fs.writeFileSync(recordPath, JSON.stringify({
+    version: 1,
+    platform: "win32",
+    shimPath,
+    shimDir,
+    shimSha256: sha256Hex(content),
+    targetExecutable: target.executable,
+    targetArgs: target.args,
+    addedToUserPath: false,
+    addedPathEntry: shimDir,
+    installedAt: "2026-12-20T00:00:00.000Z",
+  }));
+  const initialPath = `C:\\Windows\\System32;${shimDir}`;
+  const winAdapter = fakeWinPath(initialPath);
+  const removed = removeCliShim({ platform: "win32", home: root, env, recordPath, target, winPathAdapter: winAdapter });
+  assert.equal(removed.state, "not-installed");
+  assert.equal(winAdapter.value, initialPath);
+  assert.equal(winAdapter.writes, 0);
+});
+
+test("cliShimStatus flags installed-stale when the executable path changes and updates cleanly", (t) => {
+  const root = scratchFolder(t, "packdeck-shim-stale-");
+  const home = path.join(root, "home");
+  const recordPath = path.join(root, "user-data", "cli-shim.json");
+  const env = { HOME: home };
+  const first = { executable: "/opt/Packdeck-1/packdeck", args: [] };
+  const second = { executable: "/opt/Packdeck-2/packdeck", args: [] };
+
+  const installed = installCliShim({ platform: "linux", home, env, pathEnv: "/usr/bin", recordPath, target: first });
+  assert.equal(installed.state, "installed");
+  assert.equal(installed.inPath, false);
+  assert.equal(installed.pathHint, 'export PATH="$HOME/.local/bin:$PATH"');
+
+  const stale = cliShimStatus({ platform: "linux", home, env, pathEnv: `${path.join(home, ".local", "bin")}:/usr/bin`, recordPath, target: second });
+  assert.equal(stale.state, "installed-stale");
+  assert.equal(stale.inPath, true);
+  assert.equal(stale.pathHint, undefined);
+  assert.equal(stale.canInstall, true);
+  assert.equal(stale.canRemove, true);
+
+  const updated = installCliShim({ platform: "linux", home, env, pathEnv: "/usr/bin", recordPath, target: second });
+  assert.equal(updated.state, "installed");
+  assert.ok(fs.readFileSync(updated.shimPath, "utf8").includes("/opt/Packdeck-2/packdeck"));
+});

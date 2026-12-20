@@ -124,12 +124,32 @@ declare global {
     packdeckNotes?: () => string[]
     packdeckRequestWithNotes?: (name: string, input?: unknown) => Promise<{ ok: boolean; value?: any; message?: string; notes: string[] }>
     packdeckPickDirectory?: (defaultPath?: string) => Promise<string | null>
+    packdeckCliShim?: {
+      status: () => Promise<CliShimStatus>
+      install: () => Promise<CliShimStatus>
+      remove: () => Promise<CliShimStatus>
+    }
     packdeckZoom?: {
       get: () => Promise<number>
       set: (action: "in" | "out" | "reset") => Promise<number>
       onChange: (listener: (factor: number) => void) => () => void
     }
   }
+}
+
+export type CliShimStatus = {
+  state: "not-installed" | "installed" | "installed-stale" | "modified" | "conflict"
+  platform: string
+  shimPath: string
+  shimDir: string
+  inPath: boolean
+  pathHint?: string
+  targetExecutable: string
+  targetArgs: string[]
+  canInstall: boolean
+  canRemove: boolean
+  addedToUserPath: boolean
+  message?: string
 }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
