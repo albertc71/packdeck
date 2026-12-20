@@ -21,7 +21,7 @@ import type { PackRecord, Profile, ProfileMember } from "../src/types.ts";
 // Rule 3: Previewing or importing never fetches packs, never writes approvals.json, never turns on
 //         imported profiles, and flags every unapproved executable part as requiring fresh local approval.
 // Rule 4: Round-tripping export -> import into an empty home (with matching portable packs) -> export
-//         yields byte-for-byte identical portable JSON.
+//         preserves identical portable packs, profiles, and tags (excluding source-machine omitted counts).
 
 const SCALE = Math.max(1, Number(process.env.PACKDECK_PROPERTY_SCALE ?? 1));
 const CASES = 60 * SCALE;
@@ -128,7 +128,7 @@ test(`property: determinism, zero leakage, import safety, and round-trip (${CASE
         const source = isLocal ? path.join(a.userHome, `local-${secret}-${p}`) : rng.pick(REMOTE_TEMPLATES)(slug, secret);
         const commit = isLocal || rng.chance(0.2) ? null : `${i.toString(16).padStart(4, "0")}${p.toString(16).padStart(4, "0")}`.repeat(5);
         const skillCount = 1 + rng.int(3);
-        const skills = Array.from({ length: skillCount }, (_, s) => `skill-${s}`);
+        const skills = Array.from({ length: skillCount }, (_, s) => `p${p}-skill-${s}`);
         const withHook = rng.chance(0.5);
         portableSpecs.push({ id, source, commit, skills, withHook });
       }

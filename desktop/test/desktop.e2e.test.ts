@@ -3552,3 +3552,169 @@ journey("Settings packdeck command installs a working headless shim, runs built-
     await page.screenshot({ path: path.join(shots, "after-settings-blocked.png") });
   }
 });
+
+test("Profiles UI exports deterministic JSON and imports after preview without auto-fetching or auto-approving", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  // Intent: goal Profiles UI export and import with preview of missing packs, differences, and fresh approval requirements.
+  const root = scratchRoot(t, "packdeck-sync-e2e-");
+  const env = scratch(root);
+  const packdeckHome = env.PACKDECK_HOME!;
+  const accountsHome = env.PACKDECK_ACCOUNTS_HOME!;
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", "alpha"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", "hooks"), { recursive: true });
+  fs.mkdirSync(accountsHome, { recursive: true });
+
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "starter" }));
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: alpha test skill\n---\n# alpha\n");
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "check.js"), "console.log('ok');\n");
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__starter", "files", "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/check.js" }] }] } }),
+  );
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__starter", "pack.json"),
+    JSON.stringify({
+      id: "acme/starter",
+      source: "https://github.com/acme/starter",
+      author: "acme",
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      branch: "main",
+      defaultBranch: "main",
+      skills: [{
+        packId: "acme/starter",
+        name: "alpha",
+        author: "acme",
+        directory: path.join(packdeckHome, "library", "acme__starter", "files", "alpha"),
+        relativePath: "alpha",
+      }],
+      installedPluginNames: ["starter"],
+    }, null, 2) + "\n",
+  );
+  fs.writeFileSync(path.join(packdeckHome, "profiles.json"), JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "acme/starter" }] }], null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "tags.json"), JSON.stringify({ "acme/starter:alpha": ["core", "writing"] }, null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "plugin-history.json"), JSON.stringify({ version: 1, keep: 20, sets: [{ id: "CANARY_UI_HISTORY", targets: [] }] }));
+  fs.writeFileSync(path.join(accountsHome, "accounts.json"), JSON.stringify({ codex: { access: "CANARY_UI_ACCOUNT" } }));
+
+  const importBundle = JSON.stringify({
+    format: "packdeck-profiles",
+    version: 1,
+    packs: [
+      {
+        id: "acme/starter",
+        source: "https://github.com/acme/starter",
+        sourceKind: "github",
+        commit: "fedcba9876543210fedcba9876543210fedcba98",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "alpha", relativePath: "alpha" }, { name: "gamma", relativePath: "gamma" }],
+        parts: [{
+          id: "hook-remote-1",
+          kind: "hook",
+          root: ".",
+          config: "hooks/hooks.json",
+          key: "PostToolUse/0/0",
+          label: "hook on PostToolUse matching Write",
+          hash: "a".repeat(64),
+          refused: false,
+        }],
+      },
+      {
+        id: "acme/missing-pack",
+        source: "https://github.com/acme/missing-pack",
+        sourceKind: "github",
+        commit: "1111111111111111111111111111111111111111",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "remote-only" }],
+        parts: [{
+          id: "hook-missing-1",
+          kind: "hook",
+          root: ".",
+          config: "hooks/hooks.json",
+          key: "PreToolUse/0/0",
+          label: "hook on PreToolUse matching Bash",
+          hash: "b".repeat(64),
+          refused: false,
+        }],
+      },
+    ],
+    profiles: [{
+      name: "Synced Review",
+      members: [
+        { packId: "acme/starter", kind: "skill", skillName: "gamma" },
+        { packId: "acme/missing-pack", kind: "skill" },
+      ],
+    }],
+    tags: { "acme/starter:alpha": ["synced"] },
+    excluded: { approvals: true, pluginHistory: true, state: true, codeViews: true, localPaths: true, accounts: true },
+  }, null, 2);
+
+  const { page } = await launch(root, env);
+  await page.waitForSelector(".detail-head", { timeout: 30_000 });
+  await idle(page);
+  await page.getByRole("button", { name: "Export" }).waitFor({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Import" }).waitFor({ timeout: 10_000 });
+  await shot(page, "after-profiles");
+
+  await page.getByRole("button", { name: "Export" }).click();
+  const exportBox = page.locator("#profile-export-json");
+  await exportBox.waitFor({ timeout: 10_000 });
+  await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
+  const exportedText = await exportBox.inputValue();
+  assert.equal(exportedText.includes("CANARY_UI_HISTORY"), false);
+  assert.equal(exportedText.includes("CANARY_UI_ACCOUNT"), false);
+  assert.equal(exportedText.includes(root), false);
+  assert.match(exportedText, /"commit": "0123456789abcdef0123456789abcdef01234567"/);
+  await shot(page, "after-export-dialog");
+  await page.getByRole("button", { name: "Close" }).first().click();
+
+  await page.getByRole("button", { name: "Import" }).click();
+  const importBox = page.locator("#profile-import-json");
+  await importBox.waitFor({ timeout: 10_000 });
+  const applyBtn = page.getByRole("button", { name: "Import profiles" });
+  assert.equal(await applyBtn.isDisabled(), true);
+
+  await importBox.fill(importBundle);
+  assert.equal(await applyBtn.isDisabled(), true);
+  await page.getByRole("button", { name: "Preview import" }).click();
+
+  const preview = page.getByTestId("profile-import-preview");
+  await preview.waitFor({ timeout: 10_000 });
+  const previewText = await preview.innerText();
+  assert.match(previewText, /acme\/missing-pack/);
+  assert.match(previewText, /gamma/);
+  assert.match(previewText, /fedcba9/);
+  assert.match(previewText, /fresh local exact-byte approval/i);
+  assert.equal(await applyBtn.isEnabled(), true);
+  await shot(page, "after-import-preview");
+
+  if (shots) {
+    await page.setViewportSize({ width: 760, height: 560 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await delay(250);
+    await shot(page, "after-import-preview-compact-dark");
+    await page.setViewportSize({ width: 1180, height: 760 });
+    await page.emulateMedia({ colorScheme: "light" });
+    await delay(250);
+  }
+
+  await applyBtn.click();
+  await page.waitForFunction(() => document.body.innerText.includes("Synced Review"), { timeout: 10_000 });
+
+  const savedProfiles = JSON.parse(fs.readFileSync(path.join(packdeckHome, "profiles.json"), "utf8"));
+  const imported = savedProfiles.find((p: { name: string }) => p.name === "Synced Review");
+  assert.ok(imported, "Synced Review profile saved");
+  assert.equal(imported.on, false, "Imported profile must start off");
+  assert.equal(fs.existsSync(path.join(packdeckHome, "approvals.json")), false, "approvals.json must never be written on import");
+  assert.equal(fs.existsSync(path.join(packdeckHome, "library", "acme__missing-pack")), false, "missing pack must never be auto-fetched");
+
+  // Post-import switching: Daily still switches on and off even though Synced Review (off) references missing pack/skill.
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
+});

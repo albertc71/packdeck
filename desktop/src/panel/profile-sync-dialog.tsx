@@ -228,23 +228,33 @@ function ImportPane({ onClose }: { onClose: () => void }) {
     if (!preview || !preview.canApply) return
     setImporting(true)
     setError("")
+    let started = false
+    let failed = ""
     try {
       await run(async () => {
-        const result = await request("packdeck.profile.import.apply", {
-          json,
-          mode,
-          digest: preview.digest,
-        }) as ImportProfilesResult
-        const firstSelected = result.createdProfiles[0] ?? result.updatedProfiles[0] ?? result.unchangedProfiles[0]
-        const summary = result.effects.length > 0 ? result.effects.join(". ") : "Profiles already matched this export."
-        set({
-          ...(firstSelected ? { selected: firstSelected, target: firstSelected } : {}),
-          notice: summary,
-        })
-        onClose()
+        started = true
+        try {
+          const result = await request("packdeck.profile.import.apply", {
+            json,
+            mode,
+            digest: preview.digest,
+          }) as ImportProfilesResult
+          const firstSelected = result.createdProfiles[0] ?? result.updatedProfiles[0] ?? result.unchangedProfiles[0]
+          const summary = result.effects.length > 0 ? result.effects.join(". ") : "Profiles already matched this export."
+          set({
+            ...(firstSelected ? { selected: firstSelected, target: firstSelected } : {}),
+            notice: summary,
+          })
+          onClose()
+        } catch (err) {
+          failed = err instanceof Error ? err.message : String(err)
+          setError(failed)
+          throw err
+        }
       }, "Importing profiles")
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (!started) {
+        setError("Another action is still running. Wait for it to finish and try again.")
+      }
     } finally {
       setImporting(false)
     }

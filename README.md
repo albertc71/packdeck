@@ -60,7 +60,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it.
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it. Use **Export** and **Import** (or `packdeck profile export` and `packdeck profile import`) to move deterministic portable JSON profiles—pack sources with pinned commits, memberships, and tags—between computers without syncing `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths, or accounts. Imports preview missing packs, skill or part differences, and executable parts that need fresh local exact-byte approval, and never auto-fetch or auto-approve.
 
   <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -268,6 +268,8 @@ packdeck profile add <name> --pack <pack> [--skill <skill>]
 packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
 packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
+packdeck profile export [--profile <name>]... [--out <file>]
+packdeck profile import <file|-> [--preview|--apply] [--mode merge|replace] [--digest <sha256>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 ```
 
