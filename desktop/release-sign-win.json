@@ -1,0 +1,13 @@
+{
+  "forceCodeSigning": true,
+  "artifactName": "Packdeck-Setup-${version}.${ext}",
+  "nsis": { "packElevateHelper": false },
+  "win": {
+    "signExecutable": true,
+    "signExts": [".dll"],
+    "signtoolOptions": {
+      "signingHashAlgorithms": ["sha256"],
+      "sign": "scripts/signpath-hook.cjs"
+    }
+  }
+}

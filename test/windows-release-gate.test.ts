@@ -1,0 +1,27 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { checkReleaseGate } from '../desktop/scripts/release-windows-gate.mjs';
+
+// PACK-391 requires an approved, protected release environment and excludes pull requests.
+test('the Windows release gate requires every protected-tag and review condition', () => {
+  const events = ['push', 'workflow_dispatch', 'pull_request'];
+  const refs = ['refs/tags/v0.2.0', 'refs/heads/main'];
+  const protections = ['true', 'false'];
+  const attempts = ['1', '2'];
+  const environments = [
+    { name: 'release', can_admins_bypass: false, protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { id: 123, login: 'maintainer' } }] }] },
+    { name: 'release', can_admins_bypass: true, protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { id: 123, login: 'maintainer' } }] }] },
+    { name: 'release', can_admins_bypass: false, protection_rules: [] },
+    { name: 'other', can_admins_bypass: false, protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { id: 123, login: 'maintainer' } }] }] },
+  ];
+  const reviews = [
+    [{ state: 'approved', environments: [{ name: 'release' }], user: { login: 'maintainer' } }],
+    [{ state: 'rejected', environments: [{ name: 'release' }], user: { login: 'maintainer' } }],
+    [],
+  ];
+  for (const event of events) for (const ref of refs) for (const protectedRef of protections) for (const attempt of attempts) for (const environment of environments) for (const approval of reviews) for (const preflight of [false, true]) {
+    const run = () => checkReleaseGate({ event, ref, protectedRef, attempt, environment, reviews: approval, preflight });
+    if (event !== 'pull_request' && ref === refs[0] && protectedRef === 'true' && attempt === '1' && environment === environments[0] && (preflight || approval === reviews[0])) assert.doesNotThrow(run);
+    else assert.throws(run);
+  }
+});
