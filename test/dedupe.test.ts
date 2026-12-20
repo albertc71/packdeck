@@ -159,8 +159,8 @@ test("canonicalHookIdentity normalizes event casing across Claude and Grok and d
 
 // Packdeck writes a program path it found with forward slashes on Windows, and a person may spell the same path with
 // backslashes; Windows reads either separator, so a duplicate hook is recognized whichever spelling each side uses. A
-// backslash a POSIX shell reads as an escape names another program, and installed hook ids keep the spelling as
-// written, since saved tags and CLI references name them.
+// backslash a POSIX shell reads as an escape names another program, as do spaces inside quotes and the bounds between
+// words, and installed hook ids keep the spelling as written, since saved tags and CLI references name them.
 // Bounded check: every mix of the two separators in each path below, single-quoted, and double-quoted where a shell
 // reads it as written.
 test("comparableHookIdentity on Windows gives one hook for every separator spelling a shell reads as written", { skip: process.platform !== "win32" && "only Windows reads a program path with either separator" }, () => {
@@ -186,6 +186,10 @@ test("comparableHookIdentity on Windows gives one hook for every separator spell
   for (const [program, written] of [[programs[2], programs[2]], [programs[1], `"${programs[1]}"`]]) {
     assert.notEqual(compared(written), compared(`'${program}'`), `${written} names another program`);
   }
+  const line = (written: string) => comparableHookIdentity("PreToolUse", "Bash", "command", written).sha256;
+  assert.notEqual(line("'C:\\Tools\\QA  Tools\\guard.exe'"), line("'C:/Tools/QA Tools/guard.exe'"), "a space inside a quoted path was dropped");
+  assert.notEqual(line("'D:/hooks/bin/check.exe' 'a b' c"), line("'D:/hooks/bin/check.exe' a 'b c'"), "words were joined across their bounds");
+  assert.equal(line("'D:\\hooks\\bin\\check.exe'   --strict"), line("'D:/hooks/bin/check.exe' --strict"), "more spaces between words made another hook");
   const id = (word: string) => canonicalHookIdentity("PreToolUse", "Bash", "command", `${word} --strict`).sha256;
   assert.notEqual(id(`'${programs[2]}'`), id(`'${programs[2].replaceAll("\\", "/")}'`), "an installed hook id changed with its spelling");
 });

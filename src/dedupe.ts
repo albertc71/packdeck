@@ -238,19 +238,23 @@ function literalShellWord(word: string): boolean {
 function normalizeHookTarget(hookType: string, target: string, comparable: boolean): string {
   const collapsed = target.trim().replace(/\s+/g, " ");
   if (hookType !== "command" || !collapsed) return collapsed;
-  const tokens = splitShellWords(collapsed);
+  // The Windows comparison reads the words a shell gives, keeping spaces inside quotes and the bounds between words, so
+  // that only a program path's separators are read in one spelling there.
+  const windowsComparison = comparable && process.platform === "win32";
+  const line = windowsComparison ? target.trim() : collapsed;
+  const tokens = splitShellWords(line);
   if (tokens.length === 0) return collapsed;
   // Packdeck's hook emitter resolves bare commands on PATH to their full executable path; normalize
   // bare program names the same way so a user hook like "echo hi" matches "/usr/bin/echo hi".
   const first = tokens[0];
   const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
   const program = resolved ?? first;
+  if (!windowsComparison) return [program, ...tokens.slice(1)].join(" ");
   // On Windows the emitter writes that path with forward slashes, and Windows reads either separator. A path found on
   // PATH, or one a shell reads as written, is compared in that spelling; backslashes a shell reads as escapes name
   // another program.
-  const literal = resolved !== null || literalShellWord(collapsed.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/)![0]);
-  const normalizedFirst = comparable && process.platform === "win32" && literal ? program.replaceAll("\\", "/") : program;
-  return [normalizedFirst, ...tokens.slice(1)].join(" ");
+  const literal = resolved !== null || literalShellWord(line.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/)![0]);
+  return JSON.stringify([literal ? program.replaceAll("\\", "/") : program, ...tokens.slice(1)]);
 }
 
 // A hook's identity as written. Installed hook ids are built from it and key saved tags and CLI references, so its
