@@ -552,7 +552,7 @@ function tomlNonFlagDefinitionHash(text: string, serverName: string): string {
   return sha256Text(def.nonFlagCanonical);
 }
 function definitionHashFromRaw(rawEntry: Record<string, unknown>, omitEnabled = true): string {
-  const copy: Record<string, unknown> = {};
+  const copy: Record<string, unknown> = Object.create(null);
   for (const [k, v] of Object.entries(rawEntry)) {
     if (omitEnabled && k === "enabled") continue;
     copy[k] = v;
@@ -563,7 +563,7 @@ function definitionHashFromRaw(rawEntry: Record<string, unknown>, omitEnabled = 
 function sortKeysDeep(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (!isRecord(value)) return value;
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(value).sort()) {
     out[key] = sortKeysDeep(value[key]);
   }
