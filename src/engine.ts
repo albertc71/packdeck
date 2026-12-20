@@ -69,6 +69,7 @@ import {
   loadSwitches,
   loadTags,
   normalizeTags,
+  packageRunnersAllowed,
   saveSettings,
   saveTags,
   saveTagsYielding,
@@ -2010,6 +2011,7 @@ export function openEngine(options: EngineOptions) {
         withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
         askPanel: settings.askPanel ?? "dock",
         liveReply: settings.liveReply ?? "thread",
+        packageRunners: settings.packageRunners ?? "off",
         grokDedupeMode: settings.grokDedupeMode ?? "smart-omission",
       };
     },
@@ -2083,6 +2085,49 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(options.home, { ...loadSettings(options.home), withdrawBeforeRemoval: next });
       return { withdrawBeforeRemoval: next };
+    },
+    setPackageRunners(enabled: boolean): { packageRunners: "on" | "off"; effects: string[] } {
+      const next = enabled === true ? "on" : "off";
+      saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
+      if (next === "on") return { packageRunners: next, effects: [] };
+      const approvals = loadApprovals(options.home);
+      const runnerPartIds = new Set<string>();
+      for (const pack of loadPacks(options.home)) {
+        for (const rootParts of packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners: false })) {
+          for (const part of [...rootParts.hooks, ...rootParts.servers]) {
+            if (part.packageRunner !== undefined) runnerPartIds.add(part.id);
+          }
+        }
+      }
+      const removed = approvals.filter((approval) => runnerPartIds.has(approval.id));
+      if (removed.length === 0) return { packageRunners: next, effects: [] };
+      const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
+      const removedPackIds = new Set(removed.map((approval) => approval.packId));
+      const removedIds = new Set(removed.map((approval) => approval.id));
+      saveApprovals(options.home, kept);
+      const holds = loadProfiles(options.home).some((profile) =>
+        profile.on &&
+        profile.members.some((member) =>
+          (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
+          (member.kind === "hook" && member.memberId !== undefined && removedIds.has(member.memberId)),
+        ),
+      );
+      const inventory: Inventory = new Map();
+      let effects: string[] = [];
+      try {
+        effects = writeProfilePlugins(options.home, kept, inventory, undefined, undefined, options.homes);
+        if (holds) {
+          const applied = apply(options.home, options, { approvals: kept });
+          return { packageRunners: next, effects: [...new Set([...effects, ...applied.effects])] };
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          packageRunners: next,
+          effects: [...effects, `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies: ${message}`, ...stillActive(options.home, options.homes, kept)],
+        };
+      }
+      return { packageRunners: next, effects: [...effects, ...stillActive(options.home, options.homes, kept, inventory)] };
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
@@ -2265,7 +2310,7 @@ export function openEngine(options: EngineOptions) {
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
-        return packParts(filesRoot, pack, inventory).flatMap((parts) => {
+        return packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) }).flatMap((parts) => {
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : [];
           const commands = isWhole ? parts.commands : [];
@@ -2490,6 +2535,7 @@ export function openEngine(options: EngineOptions) {
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
+    setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
     restore: (includeReloads = false) => {
       let trouble: string | null = null;
@@ -3163,8 +3209,9 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
 }
 
 function findPart(home: string, id: string): ExecPart {
+  const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of loadPacks(home)) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack)) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, undefined, { allowPackageRunners })) {
       const found = [...parts.hooks, ...parts.servers].find((part) => part.id === id);
       if (found) return found;
     }

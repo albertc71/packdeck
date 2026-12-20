@@ -570,7 +570,7 @@ A profile that holds a pack whole also carries the pack's plugin parts. Packdeck
 - Commands go to Claude Code as commands; Codex gets each command as a skill.
 - Subagents go to Claude Code and Grok Build.
 - Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes. Approve library hooks by reviewing their full SHA-256 hash in the desktop Hook Inspector or running `packdeck parts allow <part-id>` in a terminal; tool servers require typing a yes in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
-- Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
+- Packdeck refuses a part that starts through a package runner unless Allow package runners is turned on in Settings (off by default, permitting only direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations for exact-byte approval), or runs a program that is neither inside the pack nor installed on this computer. Downloaders and wrappers such as `env` and `cmd` stay refused in all modes.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
 
@@ -617,7 +617,7 @@ Warnings never block saving:
 - a skill name already in the library
 - hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
 
-A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
+A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked` by default, and Packdeck will not switch it on. When you turn on Allow package runners in Settings (`packdeck setting package-runners on`), direct exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations can be reviewed for exact-byte approval while wrappers, downloaders, unpinned versions and non-opt-in runners stay blocked. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
 
 ### More about checks
 

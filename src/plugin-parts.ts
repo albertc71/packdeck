@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { commandLine, hookWords, launchOf, LIMITS, programKind, setsStartupEnv } from "./checks.ts";
+import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
@@ -43,7 +43,7 @@ const EMBEDDED_KEYS = ["hooks", "mcpServers"];
 // pack, since then the code is part of what the person agrees to; an option or inline code first is refused.
 const INTERPRETERS = new Set(["node", "nodejs", "bun", "python", "python3", "py", "pythonw", "ruby", "perl", "php", "sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "tsx", "ts-node", "lua", "rscript", "osascript", "cscript", "wscript"]);
 // Programs that download and run packages, images or modules through their own subcommands, whatever words follow.
-const FETCHERS = new Set(["npm", "pnpm", "yarn", "uv", "pip", "pip3", "pipx", "poetry", "cargo", "go", "deno", "gem", "bundle", "bundler", "dotnet", "docker", "podman", "nix", "brew", "conda", "mamba", "mvn", "gradle"]);
+const FETCHERS = new Set(["npm", "pnpm", "yarn", "uv", "pip", "pip3", "pipx", "poetry", "cargo", "go", "deno", "gem", "bundle", "bundler", "dotnet", "docker", "podman", "nix", "brew", "conda", "mamba", "mvn", "gradle", "curl", "wget"]);
 // Programs that start another program named later in their words, whose own options Packdeck does not read.
 const WRAPPERS = new Set(["env", "exec", "command", "nohup", "time", "nice", "sudo", "doas", "call", "start", "xargs", "cmd", "fish"]);
 // Claude Code hook event names are plain words; anything else is not written, so it cannot reach an object's
@@ -116,6 +116,9 @@ export interface ExecPart {
   hash: string;
   // Why Packdeck will never switch it on, or null.
   refused: string | null;
+  // Set when the part is a direct invocation of an opt-in package runner (npx, uvx, bunx, pnpm dlx, pipx run),
+  // whether currently refused or permitted, so turning the setting off can withdraw its approval reliably.
+  packageRunner?: string;
   // Set when the part is declared in a command, subagent or skill's front matter, which config names.
   inText?: true;
   // Set when it is declared in front matter no agent reads it from; refused then says why.
@@ -440,6 +443,11 @@ interface RootContext {
   digests: Map<string, string>;
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
   keeps: Keeps;
+  allowPackageRunners: boolean;
+}
+
+export interface PartPolicy {
+  allowPackageRunners?: boolean;
 }
 
 // What a caller keeps of a root, by paths relative to it: a part whose declaring file it does not keep brings no files,
@@ -492,7 +500,7 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
 // no code Packdeck cannot see. Package runners, programs that fetch code, wrappers and inline code are refused.
 // program is the installed program written in place of the first word; interpreter is the one a directly run file's
 // first line names, and runWith that one again when it is written before the file. All go into the part's hash.
-type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null; interpreter?: string | null; runWith?: string[] | null };
+type Judged = { refused: string | null; named: string[]; entryPoints: string[]; program: string | null; interpreter?: string | null; runWith?: string[] | null; packageRunner?: string };
 
 // The files or folders of the pack a command's words name under the plugin root, relative to it.
 const namedUnderRoot = (tokens: string[]) =>
@@ -501,7 +509,7 @@ const namedUnderRoot = (tokens: string[]) =>
     .map((token) => underRoot(token.slice(token.indexOf(ROOT_MARK) + ROOT_MARK.length).replace(/^[\\/]+/, "")))
     .filter((item): item is string => item !== null && item !== ".");
 
-function judgeLaunch(tokens: string[], context: RootContext): Judged {
+function judgeLaunch(tokens: string[], context: RootContext, serverEnv?: unknown): Judged {
   const references = tokens.filter((token) => token.includes(ROOT_MARK));
   const named = namedUnderRoot(tokens);
   const refuse = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null });
@@ -515,10 +523,24 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
     return !context.reader.read(file) && !context.reader.folder(file);
   });
   if (unresolved !== undefined) return refuse(`it names ${unresolved.replaceAll(ROOT_MARK, ROOT_WORD)}, which is not one file or folder in the pack`);
-  const launch = launchOf(tokens.map((token) => token.replaceAll(ROOT_MARK, "plugin-root")));
-  if (launch.runner) return refuse(`it starts through the package runner ${launch.runner}, which downloads code each time`);
+  const sanitized = tokens.map((token) => token.replaceAll(ROOT_MARK, "plugin-root"));
+  const launch = launchOf(sanitized);
+  const directOptIn = launch.runner && OPT_IN_RUNNERS.has(launch.runner) ? checkOptInRunner(sanitized) : null;
+  const packageRunner = directOptIn?.runner ?? undefined;
+  const refuseRunner = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null, ...(packageRunner ? { packageRunner } : {}) });
+  if (launch.runner) {
+    if (!context.allowPackageRunners || !OPT_IN_RUNNERS.has(launch.runner) || !directOptIn || directOptIn.runner === null) {
+      return refuseRunner(`it starts through the package runner ${launch.runner}, which downloads code each time`);
+    }
+    if (!directOptIn.allowed) {
+      return refuseRunner(directOptIn.reason);
+    }
+    if (setsRunnerEnv(serverEnv)) {
+      return refuseRunner(`it sets environment variables that redirect the package runner ${launch.runner}`);
+    }
+  }
   const program = locate(tokens[0], context);
-  if (!program) return refuse(`it runs ${tokens[0].replaceAll(ROOT_MARK, ROOT_WORD)}, which is neither inside the pack nor installed on this computer`);
+  if (!program) return refuseRunner(`it runs ${tokens[0].replaceAll(ROOT_MARK, ROOT_WORD)}, which is neither inside the pack nor installed on this computer`);
   if ("inside" in program) {
     const file = path.join(context.root, program.inside);
     if (!context.reader.executable(file)) return refuse(`it runs ${program.inside} directly, which is not marked executable`);
@@ -532,9 +554,10 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
   }
   // Packdeck writes the path it found, which Windows starts only as a program of its own; a batch file would run
   // through cmd, which reads its words again.
-  if (process.platform === "win32" && !windowsProgram(program.installed)) return refuse(`it runs ${tokens[0]}, which is ${program.installed}, not a Windows program Packdeck can check`);
+  if (process.platform === "win32" && !windowsProgram(program.installed)) return refuseRunner(`it runs ${tokens[0]}, which is ${program.installed}, not a Windows program Packdeck can check`);
   const name = programName(tokens[0]);
-  if (FETCHERS.has(name)) return refuse(`it starts through ${name}, which can download and run code`);
+  const optedInRunner = context.allowPackageRunners && directOptIn?.allowed === true;
+  if (FETCHERS.has(name) && !optedInRunner) return refuse(`it starts through ${name}, which can download and run code`);
   if (WRAPPERS.has(name)) return refuse(`it starts through ${name}; Packdeck switches on a part only when it names its program directly`);
   if (INTERPRETERS.has(name)) {
     const script = tokens[1] === undefined ? null : locate(tokens[1], context);
@@ -542,7 +565,7 @@ function judgeLaunch(tokens: string[], context: RootContext): Judged {
     return { refused: null, named, entryPoints: [], program: program.installed };
   }
   if (launch.unverified) return refuse("it starts through a shell or script Packdeck cannot read, so Packdeck cannot rule out a package runner");
-  return { refused: null, named, entryPoints: [], program: program.installed };
+  return { refused: null, named, entryPoints: [], program: program.installed, ...(optedInRunner && packageRunner ? { packageRunner } : {}) };
 }
 
 // The files a part brings with it: each file it names under the plugin root, and when that file sits in a folder below
@@ -636,7 +659,7 @@ function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoi
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
-  return { ...part, program: settled.program, runWith: settled.runWith ?? null, support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: namedUnderRoot(words ?? part.launch?.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)) ?? []), hash: hashOf(context, part, declared, settled, kept), refused };
+  return { ...part, program: settled.program, runWith: settled.runWith ?? null, ...(judged.packageRunner ? { packageRunner: judged.packageRunner } : {}), support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: namedUnderRoot(words ?? part.launch?.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)) ?? []), hash: hashOf(context, part, declared, settled, kept), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
@@ -738,7 +761,7 @@ function serverPart(context: RootContext, config: string, name: string, server: 
   }
   if (server.cwd !== undefined) return done(part, refusedAs("it sets the folder it starts in, which changes which files its words name"));
   // A conflict refuses it before its launch is judged, so nothing is looked up for a server that is never offered.
-  return done(part, conflict ?? judgeLaunch(tokens, context));
+  return done(part, conflict ?? judgeLaunch(tokens, context, server.env));
 }
 
 function hookParts(context: RootContext, config: string, value: unknown): ExecPart[] {
@@ -899,9 +922,9 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 // skillFiles are the SKILL.md files of the pack's skills under this root, relative to it; skillsOnly reads only them,
 // for skills under no plugin manifest, whose own folder stands as their root. A caller keeping only part of the root
 // passes what it keeps.
-export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL): PluginParts {
+export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL, allowPackageRunners = false): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners };
   // A manifest or config the caller does not keep is not there once the pack is saved, so it neither selects nor
   // declares anything.
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
@@ -992,16 +1015,17 @@ export type Inventory = Map<string, PluginParts[]>;
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
 // it holds no skills.
-export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory): PluginParts[] {
-  const key = `${pack.id}\0${path.resolve(filesRoot)}`;
+export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory, policy?: PartPolicy): PluginParts[] {
+  const allowPackageRunners = policy?.allowPackageRunners === true;
+  const key = `${pack.id}\0${path.resolve(filesRoot)}\0${allowPackageRunners ? "1" : "0"}`;
   const known = inventory?.get(key);
   if (known) return known;
-  const parts = readPackParts(filesRoot, pack);
+  const parts = readPackParts(filesRoot, pack, allowPackageRunners);
   inventory?.set(key, parts);
   return parts;
 }
 
-function readPackParts(filesRoot: string, pack: PackRecord): PluginParts[] {
+function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PluginParts[] {
   if (pack.origin === "installed" || pack.libraryOnly) return [];
   const reader = new PackReader(filesRoot);
   const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader);
@@ -1014,8 +1038,8 @@ function readPackParts(filesRoot: string, pack: PackRecord): PluginParts[] {
     else loose.add(path.resolve(skill.directory));
   }
   return [
-    ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [])),
-    ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true)),
+    ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
+    ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
 }
 

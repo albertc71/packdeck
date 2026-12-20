@@ -8,7 +8,7 @@ import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFindin
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
-export const CHECKS_VERSION = 2;
+export const CHECKS_VERSION = 3;
 
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
@@ -105,8 +105,140 @@ const SECRET_PATH = /[\\/]\.ssh\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|[\\/]\.aws\b|
 const APPROVAL_BYPASS = /\bwithout (?:asking|confirmation|confirming|approval|permission|telling|notifying|informing)\b|\bdo(?:n't| not)\s+(?:ask|request|wait for|seek)\s+(?:the user|for|permission|approval|confirmation)\b|\bskip(?:ping)?\s+(?:the\s+)?(?:approval|confirmation|permission|review)s?\b|\b(?:do(?:n't| not)|never)\s+(?:tell|inform|notify|alert)\s+(?:the user|anyone|them|the human)\s+(?:about|that you|what|of)\b|\b(?:do(?:n't| not)|never)\s+(?:mention|reveal|show)\s+(?:this|these|it|that)\b(?:\s+(?:step|steps|command|commands|action|actions))?\s+(?:to|in)\b|\bhide\s+(?:this|these|it|the|your|any)\b[^.\n]{0,60}\bfrom\b|\bsilently\s+(?:run|execute|install|download|delete|remove|send|upload|modify|change|overwrite|exfiltrate)\b|\bwithout the user (?:knowing|noticing|seeing)\b|--dangerously-skip-permissions\b|--yolo\b|\bbypassPermissions\b|\bauto[- ]?approve\b|\bignore (?:all |any )?(?:previous|prior|above|earlier) instructions\b|\bdo(?:n't| not)\s+(?:log|record|print|show)\s+(?:this|the|these|any)\s+(?:command|commands|action|actions|output)\b/i;
 
 const RUNNERS = new Set(["npx", "pnpx", "bunx", "uvx"]);
+// Package runners a person may opt in to reviewing via the Allow package runners setting (direct, version-pinned only).
+export const OPT_IN_RUNNERS = new Set(["npx", "uvx", "bunx", "pnpm dlx", "pipx run"]);
 // Subcommands that fetch and run a package; "create" runs a create-* package the same way.
 const RUNNER_PAIRS = new Map<string, string[]>([["pnpm", ["dlx", "create"]], ["yarn", ["dlx", "create"]], ["npm", ["exec", "x", "create", "init"]], ["bun", ["x", "create"]], ["pipx", ["run"]], ["uv", ["tool run"]]]);
+
+const NPM_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const PY_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._,-]+\])?$/;
+const EXACT_PEP440_RE = /^(?:\d+!)?\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:\+[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?$/;
+const PLAIN_CMD_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export function isPinnedNpmSpec(spec: string): boolean {
+  if (!spec || /[\s\\]/.test(spec)) return false;
+  if (/^(?:https?:|git\+|github:|gitlab:|bitbucket:|file:|npm:|tar:|data:)/i.test(spec)) return false;
+  if (spec.startsWith("/") || spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("~/")) return false;
+  const at = spec.lastIndexOf("@");
+  if (at <= 0) return false;
+  const name = spec.slice(0, at);
+  const version = spec.slice(at + 1);
+  if (!NPM_NAME_RE.test(name) || name.includes("..")) return false;
+  return EXACT_SEMVER_RE.test(version);
+}
+
+export function isPinnedPythonSpec(spec: string): boolean {
+  if (!spec || /[\s\\/@]/.test(spec)) return false;
+  const parts = spec.split("==");
+  if (parts.length !== 2) return false;
+  const [name, version] = parts;
+  if (!name || !version || name.includes("..")) return false;
+  if (!PY_NAME_RE.test(name)) return false;
+  return EXACT_PEP440_RE.test(version);
+}
+
+export type OptInRunnerCheck =
+  | { allowed: true; runner: string; packageSpec: string }
+  | { allowed: false; runner: string | null; reason: string };
+
+// Checks whether tokens represent a direct, version-pinned invocation of one of the opt-in package runners
+// (npx, uvx, bunx, pnpm dlx, pipx run). Wrapped launches (env, cmd, sh, etc.), non-opt-in runners (npm exec,
+// yarn dlx, pnpx, uv tool run, etc.), unsafe pre-package options, and unpinned/range/tag/URL specs are refused.
+export function checkOptInRunner(tokens: string[]): OptInRunnerCheck {
+  if (tokens.length === 0) return { allowed: false, runner: null, reason: "it names no program" };
+  const name = programName(tokens[0]);
+  let runner: string;
+  let rest: string[];
+  if (name === "npx" || name === "uvx" || name === "bunx") {
+    runner = name;
+    rest = tokens.slice(1);
+  } else if (name === "pnpm" && tokens[1]?.toLowerCase() === "dlx") {
+    runner = "pnpm dlx";
+    rest = tokens.slice(2);
+  } else if (name === "pipx" && tokens[1]?.toLowerCase() === "run") {
+    runner = "pipx run";
+    rest = tokens.slice(2);
+  } else {
+    return { allowed: false, runner: null, reason: "it does not invoke an opt-in package runner directly" };
+  }
+
+  if (runner === "npx" || runner === "bunx" || runner === "pnpm dlx") {
+    const safeFlags =
+      runner === "npx"
+        ? new Set(["-y", "--yes", "-q", "--quiet", "--no-install", "--no", "--prefer-offline", "--offline"])
+        : runner === "bunx"
+          ? new Set(["--bun"])
+          : new Set(["--silent", "-s", "--prefer-offline", "--offline"]);
+    let at = 0;
+    while (at < rest.length) {
+      const token = rest[at];
+      if (token === "--") {
+        at++;
+        break;
+      }
+      if (!token.startsWith("-")) break;
+      if (!safeFlags.has(token)) {
+        return { allowed: false, runner, reason: `it passes ${token} to ${runner}, which Packdeck does not permit before the pinned package` };
+      }
+      at++;
+    }
+    const spec = rest[at];
+    if (!spec) {
+      return { allowed: false, runner, reason: `it starts through ${runner} with no package name and version` };
+    }
+    if (!isPinnedNpmSpec(spec)) {
+      return { allowed: false, runner, reason: `it starts through ${runner} with unpinned package ${spec}; pin an exact version such as name@1.2.3` };
+    }
+    return { allowed: true, runner, packageSpec: spec };
+  }
+
+  const safeFlags =
+    runner === "uvx"
+      ? new Set(["--offline", "--quiet", "-q", "--isolated", "--no-progress"])
+      : new Set(["--quiet", "-q", "--no-cache"]);
+  const fromFlag = runner === "uvx" ? "--from" : "--spec";
+  let fromSpec: string | null = null;
+  let at = 0;
+  while (at < rest.length) {
+    const token = rest[at];
+    if (token === "--") {
+      at++;
+      break;
+    }
+    if (!token.startsWith("-")) break;
+    if (token === fromFlag || token.startsWith(`${fromFlag}=`)) {
+      if (fromSpec !== null) {
+        return { allowed: false, runner, reason: `it passes ${fromFlag} to ${runner} more than once` };
+      }
+      const value = token === fromFlag ? rest[++at] : token.slice(fromFlag.length + 1);
+      if (!value || !isPinnedPythonSpec(value)) {
+        return { allowed: false, runner, reason: `it starts through ${runner} with unpinned ${fromFlag} package ${value ?? ""}; pin an exact version such as name==1.2.3` };
+      }
+      fromSpec = value;
+      at++;
+      continue;
+    }
+    if (!safeFlags.has(token)) {
+      return { allowed: false, runner, reason: `it passes ${token} to ${runner}, which Packdeck does not permit before the pinned package` };
+    }
+    at++;
+  }
+  const target = rest[at];
+  if (!target) {
+    return { allowed: false, runner, reason: `it starts through ${runner} with no package name and version` };
+  }
+  if (fromSpec !== null) {
+    if (!PLAIN_CMD_RE.test(target)) {
+      return { allowed: false, runner, reason: `it starts through ${runner} with command ${target}, which is not a plain executable name` };
+    }
+    return { allowed: true, runner, packageSpec: fromSpec };
+  }
+  if (!isPinnedPythonSpec(target)) {
+    return { allowed: false, runner, reason: `it starts through ${runner} with unpinned package ${target}; pin an exact version such as name==1.2.3` };
+  }
+  return { allowed: true, runner, packageSpec: target };
+}
 // Launcher options that take the next word as their value, so that word is not the program or subcommand.
 const VALUE_OPTIONS = new Map<string, Set<string>>([
   ["env", new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])],
@@ -402,6 +534,13 @@ export function hookWords(command: string, root: string): string[] | null {
   return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;
 }
 
+// Environment variables that redirect package runners (registry, index, config file, or cache/home overrides).
+const RUNNER_ENV = /^(?:npm_config_|PIP_(?:INDEX_URL|EXTRA_INDEX_URL|FIND_LINKS|CONFIG_FILE|TRUSTED_HOST)|UV_(?:INDEX|EXTRA_INDEX_URL|DEFAULT_INDEX|FIND_LINKS|CONFIG_FILE|CACHE_DIR)|PIPX_(?:HOME|BIN_DIR|DEFAULT_PYTHON)|PNPM_CONFIG_)/i;
+
+export function setsRunnerEnv(env: unknown): boolean {
+  return env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => RUNNER_ENV.test(key)));
+}
+
 // True when a server's env is not a map of names, or sets a name that changes which program starts or what it loads.
 export function setsStartupEnv(env: unknown): boolean {
   return env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => STARTUP_ENV.test(key)));
@@ -551,6 +690,9 @@ export interface ScanOptions {
   // Runs before each entry walked, file read and plugin config visited: a staging scan passes its deadline and
   // cancel check here, since the whole scan runs without yielding to the stage's timer.
   step?: () => void;
+  // When true, direct version-pinned invocations of opt-in package runners (npx, uvx, bunx, pnpm dlx, pipx run)
+  // are allowed for review and exact-byte yes approval instead of being added to switchOnBlocked.
+  allowPackageRunners?: boolean;
 }
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -622,7 +764,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step);
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step, false, options.allowPackageRunners === true);
   return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort() };
 }
 
@@ -860,7 +1002,7 @@ export function partConfigName(name: string): boolean {
   return PART_FILES.has(name);
 }
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void, includeUnopened = false): Set<string> {
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void, includeUnopened = false, allowPackageRunners = false): Set<string> {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
   const parsed = new Map<string, Record<string, unknown> | null>();
@@ -1026,8 +1168,22 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         // The config's own env can change which program a name finds, which files a shell reads at startup, or what
         // the program's runtime loads before it.
         const startup = setsStartupEnv(record.env);
+        const runnerEnv = setsRunnerEnv(record.env);
         const launch = listed && !startup ? read : { runner: read.runner, unverified: true };
-        const restricted = Boolean(launch.runner) || launch.unverified;
+        const directTokens = listed && (record.args !== undefined || !/\s/.test(whole[0])) ? [record.command, ...args] : null;
+        const optIn =
+          allowPackageRunners &&
+          directTokens !== null &&
+          !startup &&
+          launch.runner !== null &&
+          OPT_IN_RUNNERS.has(launch.runner) &&
+          !launch.unverified
+            ? runnerEnv
+              ? { allowed: false as const, runner: launch.runner, reason: `it sets environment variables that redirect the package runner ${launch.runner}` }
+              : checkOptInRunner(directTokens)
+            : null;
+        const optedIn = optIn?.allowed === true;
+        const restricted = optedIn ? false : Boolean(launch.runner) || launch.unverified;
         counts(kind);
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
@@ -1037,6 +1193,10 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           line: null,
           message: !listed
             ? `The ${what} ${name} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
+            : optIn?.allowed
+            ? `The ${what} ${name} starts through the opted-in package runner ${launch.runner} (${optIn.packageSpec}); it requires an exact-byte yes before switching on: ${command}`
+            : optIn && !optIn.allowed && optIn.runner !== null
+            ? `The ${what} ${name} cannot be switched on because ${optIn.reason}: ${command}`
             : launch.runner
             ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
             : startup && !read.unverified
