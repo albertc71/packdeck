@@ -54,13 +54,13 @@ The app and the command share one library, so a profile you make in one shows in
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
+- **Skills, Hooks, Agents, MCP & Commands hub.** Every skill, hook, agent, MCP server, and slash command on this computer in one place under a top-level Skills | Hooks | Agents | MCP | Commands | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. Installed MCP servers are scanned without executing them, redacted on display, and switched reversibly under Packdeck's private ownership record; library MCP servers use hash-bound interactive approval (`packdeck parts allow` or the desktop inspector). Slash commands and prompts flag duplicates and skill name collisions and switch reversibly through quarantine. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
 
   <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, and agents, and Packdeck names the item when two profiles that are on hold it.
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it.
 
   <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -265,9 +265,9 @@ packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
-packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
+packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
-packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
+packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 ```
 
@@ -287,6 +287,12 @@ packdeck hooks test <hook-id> [--run --preview-hash <sha256>] [--dialect claude|
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
+packdeck mcp [list] [--harness <id>] [--source installed|library] [--transport stdio|http|sse|unknown]
+packdeck mcp read <mcp-id>
+packdeck mcp on|off <installed-mcp-id> [--harness <id>]   # installed switches only; use `packdeck parts allow|deny <id>` for library servers
+packdeck commands [list] [--harness <id>] [--source installed|library]
+packdeck commands read <command-id>
+packdeck commands on|off <command-id>
 packdeck native-plugins
 packdeck instructions
 packdeck launch-cmd --list-harnesses
