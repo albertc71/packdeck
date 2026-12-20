@@ -7,7 +7,7 @@ import { confirmImport, stageFolder, stageImport, validateImport } from "./impor
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
-import { addPack, assertUniqueNames, checkImportSlot, checkPackSlot, ensureHome, loadPack, loadPacks, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, profileSkills, removeTree, savePack } from "./store.ts";
+import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, loadPack, loadPacks, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
 import type { PackRecord } from "./types.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
@@ -118,10 +118,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
       current(home, id, roots, check);
       if (writeDigest(target) !== expected) throw new PackdeckError(`${id} changed during the update; try again`);
       if (changed || !pack.refresh) {
-        const packs = loadPacks(home).map((item) => item.id === id ? next : item);
-        for (const profile of loadProfiles(home)) {
-          if (profile.members.some((member) => member.packId === id)) assertUniqueNames(profileSkills(profile, packs), profile.name);
-        }
+        assertProfilesCompatibleWithPack(home, next);
         // Old Git metadata was never fingerprinted. Keep it with the original checkout rather than discarding it.
         const retain = !pack.refresh && !old.staged && pack.commit ? path.join(home, "backups", `pack-${randomUUID()}`) : undefined;
         withPluginWrites(home, () => replacePluginPath(target, from, { expected, retain }), [[from, prepared]]);

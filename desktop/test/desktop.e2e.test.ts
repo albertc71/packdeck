@@ -3627,3 +3627,390 @@ journey("Settings packdeck command installs a working headless shim, runs built-
     await page.screenshot({ path: path.join(shots, "after-settings-blocked.png") });
   }
 });
+
+test("Profiles UI exports deterministic JSON and imports after preview without auto-fetching or auto-approving", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  // Intent: goal Profiles UI export and import with preview of missing packs, differences, and fresh approval requirements.
+  // Where two whole packs of an imported profile bring a slash command by the same name, the import preview asks which
+  // pack goes first and Import waits for the pick.
+  const root = scratchRoot(t, "packdeck-sync-e2e-");
+  const env = scratch(root);
+  const packdeckHome = env.PACKDECK_HOME!;
+  const accountsHome = env.PACKDECK_ACCOUNTS_HOME!;
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", "alpha"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__starter", "files", "hooks"), { recursive: true });
+  fs.mkdirSync(accountsHome, { recursive: true });
+
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "starter" }));
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: alpha test skill\n---\n# alpha\n");
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "check.js"), "console.log('ok');\n");
+  for (const [folder, id] of [["acme__starter", "acme/starter"], ["acme__helper", "acme/helper"]]) {
+    fs.mkdirSync(path.join(packdeckHome, "library", folder, "files", "commands"), { recursive: true });
+    fs.writeFileSync(path.join(packdeckHome, "library", folder, "files", "commands", "review.md"), `---\ndescription: review from ${id}\n---\nFrom ${id}.\n`);
+  }
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__helper", "files", ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__helper", "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "helper" }));
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes", "SKILL.md"), "---\nname: helper-notes\ndescription: helper test skill\n---\n# helper-notes\n");
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__helper", "pack.json"),
+    JSON.stringify({
+      id: "acme/helper",
+      source: "https://github.com/acme/helper",
+      author: "acme",
+      commit: "2222222222222222222222222222222222222222",
+      branch: "main",
+      defaultBranch: "main",
+      skills: [{
+        packId: "acme/helper",
+        name: "helper-notes",
+        author: "acme",
+        directory: path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes"),
+        relativePath: "helper-notes",
+      }],
+      installedPluginNames: ["helper"],
+    }, null, 2) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__starter", "files", "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/check.js" }] }] } }),
+  );
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__starter", "pack.json"),
+    JSON.stringify({
+      id: "acme/starter",
+      source: "https://github.com/acme/starter",
+      author: "acme",
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      branch: "main",
+      defaultBranch: "main",
+      skills: [{
+        packId: "acme/starter",
+        name: "alpha",
+        author: "acme",
+        directory: path.join(packdeckHome, "library", "acme__starter", "files", "alpha"),
+        relativePath: "alpha",
+      }],
+      installedPluginNames: ["starter"],
+    }, null, 2) + "\n",
+  );
+  fs.writeFileSync(path.join(packdeckHome, "profiles.json"), JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "acme/starter" }] }], null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "tags.json"), JSON.stringify({ "acme/starter:alpha": ["core", "writing"] }, null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "plugin-history.json"), JSON.stringify({ version: 1, keep: 20, sets: [{ id: "CANARY_UI_HISTORY", targets: [] }] }));
+  fs.writeFileSync(path.join(accountsHome, "accounts.json"), JSON.stringify({ codex: { access: "CANARY_UI_ACCOUNT" } }));
+
+  const importBundle = JSON.stringify({
+    format: "packdeck-profiles",
+    version: 1,
+    packs: [
+      {
+        id: "acme/starter",
+        source: "https://github.com/acme/starter",
+        sourceKind: "github",
+        commit: "fedcba9876543210fedcba9876543210fedcba98",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "alpha", relativePath: "alpha" }, { name: "gamma", relativePath: "gamma" }],
+        parts: [{
+          id: "hook-remote-1",
+          kind: "hook",
+          root: ".",
+          config: "hooks/hooks.json",
+          key: "PostToolUse/0/0",
+          label: "hook on PostToolUse matching Write",
+          hash: "a".repeat(64),
+          refused: false,
+        }],
+      },
+      {
+        id: "acme/helper",
+        source: "https://github.com/acme/helper",
+        sourceKind: "github",
+        commit: "2222222222222222222222222222222222222222",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "helper-notes", relativePath: "helper-notes" }],
+        parts: [],
+      },
+      {
+        id: "acme/missing-pack",
+        source: "https://github.com/acme/missing-pack",
+        sourceKind: "github",
+        commit: "1111111111111111111111111111111111111111",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "remote-only" }],
+        parts: [{
+          id: "hook-missing-1",
+          kind: "hook",
+          root: ".",
+          config: "hooks/hooks.json",
+          key: "PreToolUse/0/0",
+          label: "hook on PreToolUse matching Bash",
+          hash: "b".repeat(64),
+          refused: false,
+        }],
+      },
+    ],
+    profiles: [{
+      name: "Synced Review",
+      members: [
+        { packId: "acme/starter", kind: "skill", skillName: "gamma" },
+        { packId: "acme/starter", kind: "command", memberId: "library:acme/starter:.:commands/triage.md", memberName: "triage" },
+        { packId: "acme/missing-pack", kind: "skill" },
+      ],
+    }, {
+      name: "Synced Writing",
+      members: [
+        { packId: "acme/helper", kind: "skill" },
+        { packId: "acme/starter", kind: "skill" },
+      ],
+    }],
+    tags: { "acme/starter:alpha": ["synced"] },
+    excluded: { approvals: true, pluginHistory: true, state: true, codeViews: true, localPaths: true, accounts: true },
+  }, null, 2);
+
+  const { page } = await launch(root, env);
+  await page.waitForSelector(".detail-head", { timeout: 30_000 });
+  await idle(page);
+  await page.getByRole("button", { name: "Export" }).waitFor({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Import" }).waitFor({ timeout: 10_000 });
+  await shot(page, "after-profiles");
+
+  await page.getByRole("button", { name: "Export" }).click();
+  const exportBox = page.locator("#profile-export-json");
+  await exportBox.waitFor({ timeout: 10_000 });
+  await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
+  const exportedText = await exportBox.inputValue();
+  assert.equal(exportedText.includes("CANARY_UI_HISTORY"), false);
+  assert.equal(exportedText.includes("CANARY_UI_ACCOUNT"), false);
+  assert.equal(exportedText.includes(root), false);
+  assert.match(exportedText, /"commit": "0123456789abcdef0123456789abcdef01234567"/);
+  await shot(page, "after-export-dialog");
+  await page.getByRole("button", { name: "Close" }).first().click();
+
+  await page.getByRole("button", { name: "Import" }).click();
+  const importBox = page.locator("#profile-import-json");
+  await importBox.waitFor({ timeout: 10_000 });
+  const applyBtn = page.getByRole("button", { name: "Import profiles" });
+  assert.equal(await applyBtn.isDisabled(), true);
+
+  await importBox.fill(importBundle);
+  assert.equal(await applyBtn.isDisabled(), true);
+  await page.getByRole("button", { name: "Preview import" }).click();
+
+  const preview = page.getByTestId("profile-import-preview");
+  await preview.waitFor({ timeout: 10_000 });
+  const previewText = await preview.innerText();
+  assert.match(previewText, /acme\/missing-pack/);
+  assert.match(previewText, /gamma/);
+  assert.match(previewText, /Missing part: acme\/starter slash command triage/);
+  assert.match(previewText, /fedcba9/);
+  assert.match(previewText, /fresh local exact-byte approval/i);
+  const packChoices = page.getByTestId("profile-import-pack-choices");
+  assert.match(await packChoices.innerText(), /Pick the pack that goes first \(1\)\nSynced Writing · slash command review\n/i);
+  const packChoice = packChoices.getByLabel(/Synced Writing/);
+  assert.deepEqual(await packChoice.locator("option").allTextContents(), ["Choose", "acme/helper", "acme/starter"]);
+  await applyBtn.waitFor({ timeout: 10_000 });
+  // Adverse case: Import profiles waits for a pick of the pack that goes first.
+  assert.equal(await applyBtn.isDisabled(), true);
+  await packChoice.selectOption("acme/starter");
+  assert.equal(await applyBtn.isEnabled(), true);
+  await preview.scrollIntoViewIfNeeded();
+  await shot(page, "after-import-preview");
+
+  if (shots) {
+    await page.setViewportSize({ width: 760, height: 560 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await preview.scrollIntoViewIfNeeded();
+    await delay(250);
+    await shot(page, "after-import-preview-compact-dark");
+    await page.setViewportSize({ width: 1180, height: 760 });
+    await page.emulateMedia({ colorScheme: "light" });
+    await delay(250);
+  }
+
+  // Adverse case 1: editing JSON after preview disables Import profiles again until re-previewed and picked again.
+  await importBox.fill(`${importBundle}\n`);
+  assert.equal(await applyBtn.isDisabled(), true);
+  await importBox.fill(importBundle);
+  await page.getByRole("button", { name: "Preview import" }).click();
+  await preview.waitFor({ timeout: 10_000 });
+  assert.equal(await packChoice.inputValue(), "");
+  assert.equal(await applyBtn.isDisabled(), true);
+  await packChoice.selectOption("acme/starter");
+  assert.equal(await applyBtn.isEnabled(), true);
+
+  // Adverse case 2: if apply fails (e.g. an active profile with the same name appears), the refusal shows inside the open dialog.
+  const profilesFile = path.join(packdeckHome, "profiles.json");
+  const originalProfilesText = fs.readFileSync(profilesFile, "utf8");
+  fs.writeFileSync(
+    profilesFile,
+    JSON.stringify([
+      ...JSON.parse(originalProfilesText),
+      { name: "Synced Review", on: true, members: [] },
+    ], null, 2) + "\n",
+  );
+  await applyBtn.click();
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: /turn off active profile/i }).waitFor({ timeout: 10_000 });
+  assert.equal(await page.getByRole("dialog").isVisible(), true);
+
+  fs.writeFileSync(profilesFile, originalProfilesText);
+  await applyBtn.click();
+  await page.waitForFunction(() => document.body.innerText.includes("Synced Review"), { timeout: 10_000 });
+
+  const savedProfiles = JSON.parse(fs.readFileSync(path.join(packdeckHome, "profiles.json"), "utf8"));
+  const imported = savedProfiles.find((p: { name: string }) => p.name === "Synced Review");
+  assert.ok(imported, "Synced Review profile saved");
+  assert.equal(imported.on, false, "Imported profile must start off");
+  const writing = savedProfiles.find((p: { name: string }) => p.name === "Synced Writing");
+  assert.deepEqual(writing.members.map((member: { packId: string }) => member.packId), ["acme/starter", "acme/helper"], "the picked pack goes first");
+  assert.equal(fs.existsSync(path.join(packdeckHome, "approvals.json")), false, "approvals.json must never be written on import");
+  assert.equal(fs.existsSync(path.join(packdeckHome, "library", "acme__missing-pack")), false, "missing pack must never be auto-fetched");
+
+  // Post-import switching: Daily still switches on and off even though Synced Review (off) references missing pack/skill.
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
+
+  // Importing again: Synced Writing's members are unchanged while its pack choice still decides the order, and a pack
+  // this computer lacks is offered as waiting to be added; Apply says the profile cannot be turned on until it is.
+  const againBundle = JSON.parse(importBundle);
+  againBundle.profiles.push({
+    name: "Synced Later",
+    members: [
+      { packId: "acme/helper", kind: "skill" },
+      { packId: "acme/missing-pack", kind: "skill" },
+      { packId: "acme/missing-pack", kind: "command", memberId: "library:acme/missing-pack:.:commands/review.md", memberName: "review" },
+    ],
+  });
+  await page.getByRole("button", { name: "Import" }).click();
+  await importBox.waitFor({ timeout: 10_000 });
+  await importBox.fill(JSON.stringify(againBundle, null, 2));
+  await page.getByRole("button", { name: "Preview import" }).click();
+  await preview.waitFor({ timeout: 10_000 });
+  assert.match(await preview.innerText(), /Synced Writing\s+Unchanged\s+\+0\s+Members unchanged; the pack you pick can change which part loads/);
+  assert.doesNotMatch(await preview.innerText(), /Synced Review\s+Unchanged\s+\+0\s+Members unchanged/);
+  const later = packChoices.getByLabel(/Synced Later/);
+  assert.deepEqual(await later.locator("option").allTextContents(), ["Choose", "acme/helper", "acme/missing-pack (not on this computer)"]);
+  await packChoice.selectOption("acme/starter");
+  await later.selectOption("acme/missing-pack");
+  await packChoices.scrollIntoViewIfNeeded();
+  await shot(page, "after-import-preview-again");
+  await applyBtn.click();
+  await page.waitForFunction(() => document.querySelector("#messages")?.textContent?.includes("Synced Later reads acme/missing-pack first"), { timeout: 10_000 });
+  const notice = await page.locator("#messages").innerText();
+  assert.match(notice, /Synced Writing already uses acme\/starter first for slash command review/);
+  assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: Synced Later cannot be turned on until acme\/missing-pack is on this computer/);
+});
+
+test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {
+  timeout: 180_000 + QUIT_ROOM_MS,
+  skip: (windows && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+}, async (t) => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so." A pack with no skills is searched for plugin manifests, so a folder that cannot be listed may hide a plugin:
+  // Export warns that the plugin may be left out, and the import preview sets aside only the part that folder could
+  // hide, naming the folder, while a part removed from a readable plugin of the same pack still shows as missing. A hook
+  // whose command alone was edited keeps its label, so the preview tells the two apart by id.
+  const root = scratchRoot(t, "packdeck-sync-unlisted-e2e-");
+  const env = scratch(root);
+  const packdeckHome = env.PACKDECK_HOME!;
+  const files = path.join(packdeckHome, "library", "acme__suite", "files");
+  // One PostToolUse hook for each matcher, running the plugin's script with the given arguments.
+  const writeHooks = (name: string, script: string, hooks: ReadonlyArray<readonly [matcher: string, args: string]>) => {
+    const groups = hooks.map(([matcher, args]) => ({ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}${args}` }] }));
+    fs.writeFileSync(path.join(files, "plugins", name, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: groups } }, null, 2) + "\n");
+  };
+  for (const [name, script, hooks] of [["open", "lint.js", [["Write", ""], ["Read", ""], ["Glob", ""]]], ["locked", "guard.js", [["Edit", ""]]]] as const) {
+    const plugin = path.join(files, "plugins", name);
+    fs.mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(plugin, "hooks"));
+    fs.writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name, author: { name: "acme" } }, null, 2) + "\n");
+    fs.writeFileSync(path.join(plugin, script), `console.log(${JSON.stringify(name)});\n`);
+    writeHooks(name, script, hooks);
+  }
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__suite", "pack.json"), JSON.stringify({
+    id: "acme/suite",
+    source: "https://github.com/acme/suite",
+    author: "acme",
+    commit: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    branch: "main",
+    defaultBranch: "main",
+    skills: [],
+    installedPluginNames: ["open", "locked"],
+  }, null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "profiles.json"), JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "acme/suite" }] }], null, 2) + "\n");
+
+  const { page } = await launch(root, env);
+  await page.waitForSelector(".detail-head", { timeout: 30_000 });
+  await idle(page);
+  const dialog = page.getByRole("dialog");
+  const exportJson = async () => {
+    await page.getByRole("button", { name: "Export" }).click();
+    await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
+    return page.locator("#profile-export-json").inputValue();
+  };
+
+  // The bundle another computer, which lists every folder of the pack, whose open plugin also hooks Read and whose Glob
+  // hook runs without --fix, would export.
+  const whole = await exportJson();
+  assert.equal(await page.getByTestId("profile-export-warnings").count(), 0);
+  await dialog.getByRole("button", { name: "Close" }).first().click();
+
+  writeHooks("open", "lint.js", [["Write", ""], ["Glob", " --fix"]]);
+  const locked = path.join(files, "plugins", "locked");
+  fs.chmodSync(locked, 0o000);
+  try {
+    const here = await exportJson();
+    const globId = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: Array<{ id: string; label: string }> }> }).packs[0].parts.find((part) => part.label === "hook on PostToolUse matching Glob")!.id;
+    const [bundledGlob, localGlob] = [globId(whole), globId(here)];
+    assert.notEqual(bundledGlob, localGlob);
+    assert.equal(
+      (await page.getByTestId("profile-export-warnings").innerText()).trim(),
+      "A plugin or part in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins and their parts.",
+    );
+    await shot(page, "after-export-warning");
+    await dialog.getByRole("button", { name: "Close" }).first().click();
+
+    await page.getByRole("button", { name: "Import" }).click();
+    await page.locator("#profile-import-json").fill(whole);
+    await page.getByRole("button", { name: "Preview import" }).click();
+    const preview = page.getByTestId("profile-import-preview");
+    await preview.waitFor({ timeout: 10_000 });
+    const previewText = await preview.innerText();
+    assert.match(previewText, /A plugin or part in acme\/suite may not have been compared; this computer could not list plugins\/locked while looking for plugins and their parts\./);
+    assert.match(previewText, /Not compared hook on PostToolUse matching Edit: this computer could not list plugins\/locked while looking for plugins and their parts/);
+    const line = (start: string) => previewText.split("\n").find((text) => text.startsWith(start));
+    assert.deepEqual(line("Missing parts locally: ")?.slice("Missing parts locally: ".length).split(", ").sort(), [`hook on PostToolUse matching Glob (${bundledGlob})`, "hook on PostToolUse matching Read"]);
+    assert.equal(line("Extra parts locally: "), `Extra parts locally: hook on PostToolUse matching Glob (${localGlob})`);
+    assert.equal(line(`acme/suite · hook on PostToolUse matching Glob (${bundledGlob})`), `acme/suite · hook on PostToolUse matching Glob (${bundledGlob})`);
+    assert.equal(line(`acme/suite · hook on PostToolUse matching Glob (${localGlob})`), `acme/suite · hook on PostToolUse matching Glob (${localGlob})`);
+    assert.doesNotMatch(previewText, /Not compared hook on PostToolUse matching (Write|Read|Glob)/);
+    const badgeOf = async (label: string) => (await preview.getByRole("listitem").filter({ hasText: `acme/suite · ${label}` }).innerText()).includes("Folder not listed");
+    assert.equal(await badgeOf("hook on PostToolUse matching Edit"), true);
+    assert.equal(await badgeOf("hook on PostToolUse matching Write"), false);
+    await preview.scrollIntoViewIfNeeded();
+    await shot(page, "after-import-preview-unlisted");
+
+    if (shots) {
+      await page.setViewportSize({ width: 760, height: 560 });
+      await page.emulateMedia({ colorScheme: "dark" });
+      await preview.scrollIntoViewIfNeeded();
+      await settled(page);
+      await shot(page, "after-import-preview-unlisted-compact-dark");
+      await page.setViewportSize({ width: 1180, height: 760 });
+      await page.emulateMedia({ colorScheme: "light" });
+    }
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+  } finally {
+    // The scratch folder's cleanup cannot remove a folder it cannot list.
+    fs.chmodSync(locked, 0o755);
+  }
+});

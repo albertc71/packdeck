@@ -11,9 +11,9 @@ import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packF
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -55,22 +55,6 @@ export interface ApplyOptions {
   beforeWrite?: (file: string) => void;
   registerWithCli?: boolean;
   runner?: CommandRunner;
-}
-
-// Missing Agent files must block publication, not deactivation. Only filter the working copy:
-// once the source is repaired the saved profile must still name the same members.
-function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
-  const members = profile.members.filter((member) => {
-    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
-      if (member.packId.startsWith("installed:")) return true;
-      const pack = packs.find((item) => item.id === member.packId);
-      return !pack?.manifestHome || !pack.libraryOnly;
-    }
-    const pack = packs.find((item) => item.id === member.packId);
-    return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
-      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
-  });
-  return { ...profile, members };
 }
 
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
@@ -1140,7 +1124,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   ensurePluginDirectory(path.join(directory, ".agents", "plugins"));
   const plugins = profiles.map((profile) => ({
     name: pluginSlug(profile.name),
-    description: describe(profile.on ? profile : availableMembers(profile, packs), packs),
+    description: describe(profile.on ? profile : availableMembers(profile, packs, true), packs),
   }));
   const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
   write(
@@ -1200,7 +1184,7 @@ type GrokPluginOverrides = {
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[]): string[] {
-  if (!profile.on) profile = availableMembers(profile, packs);
+  if (!profile.on) profile = availableMembers(profile, packs, true);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
@@ -1302,13 +1286,20 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       ]),
     ];
     const partSources = candidatePackIds
-      .map((packId) => packs.find((pack) => pack.id === packId))
+      .map((packId) => {
+        const pack = packs.find((item) => item.id === packId);
+        if (!pack && profile.on) throw new PackdeckError(`unknown pack ${packId}`);
+        return pack;
+      })
       .filter((pack): pack is PackRecord => Boolean(pack))
       .map((pack) => {
         const filesRoot = packFilesRoot(home, pack.id);
         return { pack, filesRoot, isWhole: wholePackIds.has(pack.id), roots: packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) };
       });
     const whole = partSources.filter((entry) => entry.isWhole);
+    for (const { pack, roots } of partSources) {
+      if (roots.unsearched.length > 0) notices.push(`${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`);
+    }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
