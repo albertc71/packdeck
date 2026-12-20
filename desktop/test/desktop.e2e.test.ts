@@ -3689,11 +3689,13 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   assert.match(previewText, /fresh local exact-byte approval/i);
   await applyBtn.waitFor({ timeout: 10_000 });
   assert.equal(await applyBtn.isEnabled(), true);
+  await preview.scrollIntoViewIfNeeded();
   await shot(page, "after-import-preview");
 
   if (shots) {
     await page.setViewportSize({ width: 760, height: 560 });
     await page.emulateMedia({ colorScheme: "dark" });
+    await preview.scrollIntoViewIfNeeded();
     await delay(250);
     await shot(page, "after-import-preview-compact-dark");
     await page.setViewportSize({ width: 1180, height: 760 });

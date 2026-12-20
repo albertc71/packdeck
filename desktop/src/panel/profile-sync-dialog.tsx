@@ -152,7 +152,7 @@ function ExportPane({ onClose }: { onClose: () => void }) {
             id="profile-export-json"
             readOnly
             value={loading ? "Preparing export…" : (result?.json ?? "")}
-            className="min-h-[200px] flex-1 resize-y font-mono text-xs leading-relaxed"
+            className="field-sizing-fixed h-[260px] min-h-[160px] max-h-[360px] overflow-y-auto resize-y font-mono text-xs leading-relaxed"
             spellCheck={false}
           />
           <p className="text-xs text-muted-foreground">
@@ -302,7 +302,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
             placeholder='{"format": "packdeck-profiles", "version": 1, ...}'
             value={json}
             onChange={(e) => handleJsonChange(e.target.value)}
-            className="min-h-[120px] resize-y font-mono text-xs leading-relaxed"
+            className="field-sizing-fixed h-[120px] min-h-[96px] max-h-[240px] overflow-y-auto resize-y font-mono text-xs leading-relaxed"
             spellCheck={false}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
