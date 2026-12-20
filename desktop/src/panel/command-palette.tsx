@@ -5,6 +5,7 @@ import { HarnessIcon } from "@/components/harness-icons"
 import {
   BotIcon,
   CommandIcon,
+  CpuIcon,
   FileIcon,
   GitCompareIcon,
   LayersIcon,
@@ -156,6 +157,15 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); set({ view: "settings", reader: null, confirmRestore: true, focusConnections: false }) },
     },
+    ...(viewOn(data, "loadout") ? [{
+      id: "action:loadout",
+      kind: "action" as const,
+      title: "Go to Loadout",
+      subtitle: "Inspect effective loadout, shadow winners, reload status and context cost per agent",
+      badge: "View",
+      icon: <CpuIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.go("loadout") },
+    }] : []),
     {
       id: "action:plugins",
       kind: "action",

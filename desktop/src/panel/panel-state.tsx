@@ -12,16 +12,22 @@ import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
-export type View = "profiles" | "skills" | "studio" | "live" | "plugins" | "settings"
+export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
-// Whether a part of the app is switched on in Plugins.
-export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name: string) => !data?.pluginsOff?.includes(`view:${name}`)
+// Whether a part of the app is switched on in Plugins (or in Settings for the default-off Loadout view).
+export const viewOn = (data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null | undefined, name: string) =>
+  name === "loadout" ? data?.loadoutView === "on" : !data?.pluginsOff?.includes(`view:${name}`)
 // The view on screen, which the header, sidebar and body all follow. A view switched off gives way to Plugins, where it
-// can be switched on; Restore's confirmation still opens Settings, so switching Settings off never takes Restore away.
-export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[] } | null }): View =>
-  viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore) ? state.view : "plugins"
+// can be switched on (except Loadout, which lives in Settings and falls back to Profiles); Restore's confirmation still
+// opens Settings, so switching Settings off never takes Restore away.
+export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null }): View =>
+  viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore)
+    ? state.view
+    : state.view === "loadout"
+      ? "profiles"
+      : "plugins"
 export type HubTab = "skills" | "hooks" | "agents" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
@@ -67,6 +73,7 @@ export type State = {
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
+  loadoutWorkspace: string
   create: boolean
   name: string
   error: string
@@ -164,7 +171,7 @@ const initial: State = {
   skillsSource: "all", skillsTag: "all",
   hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all",
   agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all",
-  selectedKeys: [], paletteOpen: false, customRootInput: "",
+  selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null,

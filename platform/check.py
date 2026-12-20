@@ -38,6 +38,10 @@ def main():
     parser.add_argument('cache', type=Path)
     parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'])
     parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--upgrade-from', type=Path,
+                        help='previous Windows NSIS installer for a broad guest round to upgrade from')
+    parser.add_argument('--upgrade-from-sha256',
+                        help='expected lowercase SHA-256 digest of --upgrade-from')
     parser.add_argument('--root-failures-fd', type=int)
     parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
@@ -50,8 +54,12 @@ def main():
         parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
-    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full'):
-        parser.error('The Windows guest runs guards, cli, smoke and full')
+    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full', 'installed', 'broad'):
+        parser.error('The Windows guest runs guards, cli, smoke, full, installed and broad')
+    if bool(options.upgrade_from) != bool(options.upgrade_from_sha256):
+        parser.error('--upgrade-from and --upgrade-from-sha256 must be given together')
+    if options.upgrade_from and not (options.windows_guest and options.mode == 'broad'):
+        parser.error('--upgrade-from is only for Windows guest broad rounds; installed takes upgradeFrom in its manifest')
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
@@ -91,7 +99,10 @@ def main():
         kind = None
         if options.manifest:
             from candidate import stage
-            kind = stage(options.manifest, work, revision)
+            kind = stage(options.manifest, work, revision, 'win32' if guest else sys.platform)
+        if options.upgrade_from:
+            from candidate import stage_upgrade
+            stage_upgrade(options.upgrade_from, options.upgrade_from_sha256, work)
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):

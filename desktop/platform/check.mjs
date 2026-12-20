@@ -1,6 +1,6 @@
 import { report } from './suites.mjs';
 import { verify } from './evidence.mjs';
-import { built, staged, install, digest } from './packages.mjs';
+import { assertFilesIntact, built, defaultUserData, install, installExe, installedUninstallInfo, nsisState, snapshotFiles, staged, uninstallExe, digest } from './packages.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -176,17 +176,47 @@ async function main() {
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
-      for (const tool of ['rustc', 'cargo']) {
-        const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
-        console.log(`CHECK ${tool} ${version}`);
+      if (!win) {
+        for (const tool of ['rustc', 'cargo']) {
+          const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
+          console.log(`CHECK ${tool} ${version}`);
+        }
+        console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       }
-      console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
-      run('dist', npm('run', 'dist'));
+      // On Windows electron-builder checks %LOCALAPPDATA%\electron\Cache for SHASUMS256.txt instead of electron_config_cache.
+      run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
     }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
-    const candidate = await install(input, run);
-    if (mode !== 'installed' || input.kind === 'deb') {
+    let candidate;
+    let upgradeState;
+    if (win && input.kind === 'exe' && input.upgradeFrom) {
+      const target = path.join(root, 'installed');
+      const before = nsisState(target);
+      console.log(`CHECK upgrade-from ${verify(input.upgradeFrom, input.upgradeFromHash)}`);
+      const prevExe = installExe(input.upgradeFrom, target, run, 'install-previous');
+      const prevInfo = installedUninstallInfo(target, before);
+      const prevBinaryHash = digest(prevExe);
+      fs.writeFileSync(path.join(home, 'upgrade-previous.json'), JSON.stringify({ exe: prevExe, binaryHash: prevBinaryHash }));
+      const seedOutput = run('upgrade-seed', [node, 'desktop/platform/journey.mjs', 'upgrade-seed'],
+        { ...process.env, PACKDECK_DESKTOP_EXE: prevExe });
+      assert.ok(seedOutput.split(/\r?\n/).includes('CHECK upgrade-seed'));
+      upgradeState = JSON.parse(fs.readFileSync(path.join(home, 'upgrade-manifest.json'), 'utf8'));
+      candidate = await install(input, run, { target, before, label: 'upgrade' });
+      candidate.uninstallKeys = [...new Set([...prevInfo.keys, ...(candidate.uninstallKeys || [])])];
+      candidate.createdShortcuts = [...new Set([...prevInfo.shortcuts, ...(candidate.createdShortcuts || [])])];
+      if (input.sha256 !== input.upgradeFromHash) {
+        assert.notEqual(candidate.binaryHash, prevBinaryHash, 'upgrade did not replace Packdeck.exe');
+      }
+      fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
+      const verifyOutput = run('upgrade-verify', [node, 'desktop/platform/journey.mjs', 'upgrade-verify'],
+        { ...process.env, PACKDECK_DESKTOP_EXE: candidate.exe });
+      assert.ok(verifyOutput.split(/\r?\n/).includes('CHECK upgraded'));
+      console.log('CHECK upgraded');
+    } else {
+      candidate = await install(input, run);
+    }
+    if (!win && (mode !== 'installed' || input.kind === 'deb')) {
       const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
       console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
       console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);
@@ -202,6 +232,22 @@ async function main() {
     journey(candidate);
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
     verify(candidate.file, candidate.sha256);
+    if (win && input.kind === 'exe') {
+      phase = 'uninstall';
+      const userData = defaultUserData('Packdeck');
+      const protectedDirs = [path.join(home, 'library', 'installed')];
+      if (upgradeState) protectedDirs.push(path.join(home, 'upgrade-data'));
+      const snapshots = protectedDirs.map(dir => ({ dir, exists: fs.existsSync(dir), files: fs.existsSync(dir) ? snapshotFiles(dir) : null }));
+      const userDataExists = fs.existsSync(userData);
+      const userDataFiles = userDataExists ? snapshotFiles(userData) : null;
+      uninstallExe(candidate, run);
+      for (const entry of snapshots) {
+        assert.equal(fs.existsSync(entry.dir), entry.exists, `uninstall changed ${entry.dir}`);
+        if (entry.exists) assertFilesIntact(entry.dir, entry.files);
+      }
+      assert.equal(fs.existsSync(userData), userDataExists, `uninstall changed ${userData}`);
+      if (userDataExists) assertFilesIntact(userData, userDataFiles);
+    }
   }
   await finish();
 }
