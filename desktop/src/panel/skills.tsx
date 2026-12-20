@@ -4,6 +4,7 @@ import * as React from "react"
 import { HarnessIcon } from "@/components/harness-icons"
 import {
   BotIcon,
+  CommandIcon,
   FileIcon,
   LayoutGridIcon,
   LibraryIcon,
@@ -12,6 +13,7 @@ import {
   PlusIcon,
   PuzzleIcon,
   SearchIcon,
+  ServerIcon,
   TagIcon,
   TerminalIcon,
   TriangleAlertIcon,
@@ -29,10 +31,12 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Toggle } from "@/components/ui/toggle"
 
 import { AgentsView } from "./agents-view"
+import { CommandsView } from "./commands-view"
 import { DedupeBanner } from "./dedupe-banner"
 import { HooksView } from "./hooks-view"
 import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
+import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import {
   agentList,
@@ -108,7 +112,7 @@ const QuickProfileBar = React.memo(function QuickProfileBar() {
 })
 
 export function Skills() {
-  const { state, set, packs, installed, hooks, subagents, enabled, actions, installedSearch } = usePanel()
+  const { state, set, packs, installed, hooks, subagents, mcpServers, commands, enabled, actions, installedSearch } = usePanel()
   const [search, updateSearch] = React.useState(() => installedSearch.current)
   const setSearch = React.useCallback((value: string) => {
     installedSearch.current = value
@@ -124,12 +128,22 @@ export function Skills() {
     () => hooks.filter((h) => h.sourceKind === "library" && (h.approvalStatus === "needs-yes" || h.approvalStatus === "changed")).length,
     [hooks],
   )
-  const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, boolean]> = [
-    ["skills", "Skills", LibraryIcon, totalSkills, false],
-    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0],
-    ["agents", "Agents", BotIcon, subagents.length, false],
-    ["native-plugins", "Third-party plugins", PuzzleIcon, null, false],
-    ["instructions", "Instructions", FileIcon, null, false],
+  const pendingMcpApprovals = React.useMemo(
+    () => mcpServers.filter((m) => m.sourceKind === "library" && (m.approvalStatus === "needs-yes" || m.approvalStatus === "changed")).length,
+    [mcpServers],
+  )
+  const commandIssues = React.useMemo(
+    () => commands.filter((c) => c.duplicateStatus.status !== "unique" || Boolean(c.skillCollision)).length,
+    [commands],
+  )
+  const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, string]> = [
+    ["skills", "Skills", LibraryIcon, totalSkills, ""],
+    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : ""],
+    ["agents", "Agents", BotIcon, subagents.length, ""],
+    ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : ""],
+    ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : ""],
+    ["native-plugins", "Third-party plugins", PuzzleIcon, null, ""],
+    ["instructions", "Instructions", FileIcon, null, ""],
   ]
 
   const isReadOnlyTab = hubTab === "native-plugins" || hubTab === "instructions"
@@ -137,13 +151,17 @@ export function Skills() {
     ? "Search hooks, events, commands, harnesses or tags"
     : hubTab === "agents"
       ? "Search agents, models, tools, harnesses or tags"
-      : hubTab === "native-plugins"
-        ? "Search third-party plugins, agents, skills, MCP servers or profiles"
-        : hubTab === "instructions"
-          ? "Search instruction files, rules or coding tools"
-          : all
-            ? "Search skills, agents, packs or tags"
-            : "Search packs and skills"
+      : hubTab === "mcp"
+        ? "Search MCP servers, hosts, transports, harnesses or tags"
+        : hubTab === "commands"
+          ? "Search slash commands, prompts, collisions, harnesses or tags"
+          : hubTab === "native-plugins"
+            ? "Search third-party plugins, agents, skills, MCP servers or profiles"
+            : hubTab === "instructions"
+              ? "Search instruction files, rules or coding tools"
+              : all
+                ? "Search skills, agents, packs or tags"
+                : "Search packs and skills"
 
   const emptySkills = hubTab === "skills" && !packs.length && !installed.length
 
@@ -172,7 +190,7 @@ export function Skills() {
               <Icon className="size-3.5" />
               <span>{label}</span>
               {n !== null ? <span className="rounded-full bg-background/70 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums">{n}</span> : null}
-              {attention ? <i aria-label={`${pendingHookApprovals} hooks need approval`} className="size-1.5 rounded-full bg-warning" /> : null}
+              {attention ? <i aria-label={attention} className="size-1.5 rounded-full bg-warning" /> : null}
             </Button>
           )
         })}
@@ -231,7 +249,7 @@ export function Skills() {
                 type="search"
                 className="text-[13px]"
                 placeholder={searchPlaceholder}
-                aria-label={hubTab === "hooks" ? "Search hooks" : hubTab === "agents" ? "Search agents" : hubTab === "native-plugins" ? "Search third-party plugins" : hubTab === "instructions" ? "Search instructions and rules" : all ? "Search skills" : "Search packs and skills"}
+                aria-label={hubTab === "hooks" ? "Search hooks" : hubTab === "agents" ? "Search agents" : hubTab === "mcp" ? "Search MCP servers" : hubTab === "commands" ? "Search commands" : hubTab === "native-plugins" ? "Search third-party plugins" : hubTab === "instructions" ? "Search instructions and rules" : all ? "Search skills" : "Search packs and skills"}
                 value={all ? search : state.search}
                 aria-busy={all && search !== deferred}
                 onChange={(e) => all ? setSearch(e.target.value) : set({ search: e.target.value })}
@@ -254,6 +272,10 @@ export function Skills() {
             <HooksView search={deferred} setSearch={setSearch} />
           ) : hubTab === "agents" ? (
             <AgentsView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "mcp" ? (
+            <McpView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "commands" ? (
+            <CommandsView search={deferred} setSearch={setSearch} />
           ) : hubTab === "native-plugins" ? (
             <ThirdPartyPluginsView search={deferred} setSearch={setSearch} />
           ) : hubTab === "instructions" ? (

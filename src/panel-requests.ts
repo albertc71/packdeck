@@ -290,6 +290,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         installed,
         hooks: engine.hooks(),
         subagents: engine.agents(),
+        mcpServers: engine.mcpServers(),
+        commands: engine.commands(),
         dedupe: engine.dedupe(),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
@@ -463,6 +465,20 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
+    "packdeck.mcp.list": ({ harness, sourceKind, transport }: { harness?: HarnessId; sourceKind?: "installed" | "library"; transport?: "stdio" | "http" | "sse" | "unknown" } = {}) =>
+      engine.mcpServers({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(transport ? { transport } : {}) }),
+    "packdeck.mcp.read": ({ id }: { id: string }) => engine.readMcpServer(id),
+    "packdeck.mcp.toggle": ({ id, enabled, harness, approvalHash }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }) =>
+      engine.toggleMcpServer(id, enabled, harness, approvalHash),
+    "packdeck.mcp.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
+      engine.toggleMcpServersMany(items),
+    "packdeck.commands.list": ({ harness, sourceKind }: { harness?: HarnessId; sourceKind?: "installed" | "library" } = {}) =>
+      engine.commands({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) }),
+    "packdeck.commands.read": ({ id }: { id: string }) => engine.readCommand(id),
+    "packdeck.commands.toggle": ({ id, enabled }: { id: string; enabled: boolean }) =>
+      engine.toggleCommand(id, enabled),
+    "packdeck.commands.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean }> }) =>
+      engine.toggleCommandsMany(items),
     "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
     "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
       if (typeof input?.previewHash !== "string" || !PREVIEW_HASH_RE.test(input.previewHash)) {

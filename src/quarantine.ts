@@ -343,7 +343,7 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
 }
 
 export interface QuarantineEntityInput {
-  entityKind: "hook" | "agent";
+  entityKind: "hook" | "agent" | "command";
   id: string;
   rootId: string;
   packId: string;
@@ -391,7 +391,7 @@ export function quarantineEntity(
     }
   };
 
-  const bucket = input.entityKind === "hook" ? "hooks" : "agents";
+  const bucket = input.entityKind === "hook" ? "hooks" : input.entityKind === "command" ? "commands" : "agents";
   const safeRel = input.relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
   if (!safeRel) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
   const quarantinePath = path.join(home, "disabled", bucket, input.rootId, safeRel);

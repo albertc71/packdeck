@@ -59,7 +59,7 @@ export interface PackRecord {
   provenance?: string;
 }
 
-export type ProfileMemberKind = "skill" | "hook" | "agent";
+export type ProfileMemberKind = "skill" | "hook" | "agent" | "mcp" | "command";
 
 export interface ProfileMember {
   packId: string;
@@ -233,7 +233,7 @@ export interface AgentRecord {
 }
 
 export interface EntityQuarantineEntry {
-  entityKind: "hook" | "agent";
+  entityKind: "hook" | "agent" | "command";
   harness?: HarnessId;
   harnesses?: HarnessId[];
   id: string;
@@ -262,6 +262,118 @@ export interface EntityQuarantineEntry {
     model?: string;
     tools?: string[];
   };
+}
+
+export type McpTransportKind = "stdio" | "http" | "sse" | "unknown";
+export type McpStorageKind = "json-mcp-servers" | "json-opencode" | "toml-mcp-servers" | "library-part";
+export type McpToggleAction = "stash" | "set-enabled";
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  transport: McpTransportKind;
+  storage: McpStorageKind;
+  sourceKind: "installed" | "library";
+  rootId: string;
+  packId: string;
+  partId?: string;
+  config?: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  host?: string | null;
+  envKeys?: string[];
+  headerKeys?: string[];
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  writes?: Record<string, Record<string, unknown>>;
+  files?: string[];
+  nativePlugins?: Array<{ agent: string; pluginId: string }>;
+  activeIn?: string[];
+  declaredIn?: string;
+  loadedBy?: string[];
+  sourceFile: string;
+  relativePath: string;
+  harnesses: HarnessId[];
+  states: HarnessEntityState[];
+  enabled?: boolean;
+  stashed?: boolean;
+  approvalHash?: string;
+  approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  refused?: string | null;
+  sha256: string;
+  duplicateStatus: DuplicateStatus;
+  readOnlyReason?: string;
+}
+
+export interface StashedMcpEntry {
+  id: string;
+  harness: HarnessId;
+  harnesses?: HarnessId[];
+  rootId: string;
+  sourceFile: string;
+  format: "json" | "toml";
+  containerPath: string[];
+  serverKey: string;
+  action: McpToggleAction;
+  // Minimal byte delta for exact-byte restore without copying unrelated config keys (such as credentials in ~/.claude.json).
+  delta?: {
+    start: number;
+    removed: string;
+    replaced: string;
+  };
+  // Semantic fallback when unrelated parts of the file changed after Packdeck edited it.
+  entryValue?: unknown;
+  tomlBlock?: string;
+  previousEnabled?: { existed: boolean; value: boolean | null };
+  beforeFileSha256: string;
+  afterFileSha256: string;
+  stashedAt: string;
+  // Redacted metadata only — never secret env/header values.
+  serverSnapshot: {
+    name: string;
+    transport: McpTransportKind;
+    command?: string;
+    args?: string[];
+    url?: string;
+    host?: string | null;
+    envKeys?: string[];
+    headerKeys?: string[];
+  };
+}
+
+export type CommandStorageKind = "standalone-md" | "library-part";
+
+export interface CommandSkillCollision {
+  skillName: string;
+  packId: string;
+  harnesses: HarnessId[];
+  detail: string;
+}
+
+export interface SlashCommandRecord {
+  id: string;
+  name: string;
+  slashName: string;
+  description?: string;
+  storage: CommandStorageKind;
+  sourceKind: "installed" | "library";
+  rootId: string;
+  packId: string;
+  relativePath: string;
+  sourceFile: string;
+  isSymlink?: boolean;
+  symlinkTarget?: string;
+  deprecated?: boolean;
+  harnesses: HarnessId[];
+  states: HarnessEntityState[];
+  quarantined: boolean;
+  sha256: string;
+  duplicateStatus: DuplicateStatus;
+  skillCollision?: CommandSkillCollision;
+  loadedBy?: string[];
+  notWritten?: string;
+  leftOut?: string[];
 }
 
 export interface QuarantineEntry {

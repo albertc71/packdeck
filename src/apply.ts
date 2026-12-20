@@ -6,7 +6,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -60,7 +60,7 @@ export interface ApplyOptions {
 // once the source is repaired the saved profile must still name the same members.
 function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
   const members = profile.members.filter((member) => {
-    if (member.kind === "hook" || member.kind === "agent") {
+    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
       if (member.packId.startsWith("installed:")) return true;
       const pack = packs.find((item) => item.id === member.packId);
       return !pack?.manifestHome || !pack.libraryOnly;
@@ -80,6 +80,8 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
   const names = new Map<string, string[]>();
   const hookHolders = new Map<string, { name: string; profiles: string[] }>();
   const agentHolders = new Map<string, { name: string; profiles: string[] }>();
+  const mcpHolders = new Map<string, { name: string; profiles: string[] }>();
+  const commandHolders = new Map<string, { name: string; profiles: string[] }>();
   const recordHolder = (map: Map<string, { name: string; profiles: string[] }>, key: string, displayName: string, profileName: string) => {
     const entry = map.get(key) ?? { name: displayName, profiles: [] };
     if (!entry.profiles.includes(profileName)) entry.profiles.push(profileName);
@@ -101,10 +103,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     );
     const hookMembers = avail.members.filter((member) => member.kind === "hook");
     const agentMembers = avail.members.filter((member) => member.kind === "agent");
+    const mcpMembers = avail.members.filter((member) => member.kind === "mcp");
+    const commandMembers = avail.members.filter((member) => member.kind === "command");
     const candidatePackIds = [
       ...new Set([
         ...wholePackIds,
-        ...[...hookMembers, ...agentMembers]
+        ...[...hookMembers, ...agentMembers, ...mcpMembers, ...commandMembers]
           .filter((member) => !member.packId.startsWith("installed:"))
           .map((member) => member.packId),
       ]),
@@ -137,6 +141,25 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
           if (!isWhole && !explicitlyPicked) continue;
           recordHolder(agentHolders, agentName.toLowerCase(), agentName, profile.name);
         }
+        for (const server of parts.servers) {
+          if (server.inText) continue;
+          const explicitlyPicked = mcpMembers.some((member) => member.packId === packId && member.memberId === server.id);
+          if (!isWhole && !explicitlyPicked) continue;
+          if (!explicitlyPicked && !approvedNow(approvals, server)) continue;
+          recordHolder(mcpHolders, server.key.toLowerCase(), server.key, profile.name);
+        }
+        for (const command of parts.commands) {
+          const cmdName = command.name.replace(/\.md$/i, "");
+          const explicitlyPicked = commandMembers.some(
+            (member) =>
+              member.packId === packId &&
+              (member.memberId === `library:${packId}:command:${command.name}` ||
+                member.memberId === command.name ||
+                member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+          );
+          if (!isWhole && !explicitlyPicked) continue;
+          recordHolder(commandHolders, cmdName.toLowerCase(), cmdName, profile.name);
+        }
       }
     }
     for (const member of hookMembers) {
@@ -150,6 +173,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
       const displayName = member.memberName ?? fallback;
       recordHolder(agentHolders, displayName.toLowerCase(), displayName, profile.name);
     }
+    for (const member of commandMembers) {
+      if (!member.packId.startsWith("installed:")) continue;
+      const fallback = path.basename(member.relativePath ?? member.memberId ?? member.packId).replace(/\.md$/i, "");
+      const displayName = member.memberName ?? fallback;
+      recordHolder(commandHolders, displayName.toLowerCase(), displayName, profile.name);
+    }
   }
   return [
     ...[...names.entries()]
@@ -161,6 +190,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     ...[...agentHolders.values()]
       .filter(({ profiles: holders }) => holders.length > 1)
       .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "agent" as const })),
+    ...[...mcpHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "mcp" as const })),
+    ...[...commandHolders.values()]
+      .filter(({ profiles: holders }) => holders.length > 1)
+      .map(({ name, profiles: holders }) => ({ name, profiles: holders, kind: "command" as const })),
   ];
 }
 
@@ -1249,12 +1284,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const selectedHookIds = new Set(
       profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!),
     );
+    const selectedMcpIds = new Set(
+      profile.members.filter((member) => member.kind === "mcp" && member.memberId).map((member) => member.memberId!),
+    );
     const selectedAgentMembers = profile.members.filter((member) => member.kind === "agent");
+    const selectedCommandMembers = profile.members.filter((member) => member.kind === "command");
     const candidatePackIds = [
       ...new Set([
         ...wholePackIds,
         ...profile.members
-          .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+          .filter((member) => (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") && !member.packId.startsWith("installed:"))
           .map((member) => member.packId),
       ]),
     ];
@@ -1267,7 +1306,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
           if (!isWhole) {
-            if (part.kind !== "hook" || !selectedHookIds.has(part.id)) continue;
+            const picked = (part.kind === "hook" && selectedHookIds.has(part.id)) || (part.kind === "server" && selectedMcpIds.has(part.id));
+            if (!picked) continue;
             if (!approvedNow(approvals, part)) {
               notices.push(`${profile.name}: left out the ${part.label} from ${pack.id}; approve its current hash before it can run`);
               continue;
@@ -1443,7 +1483,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
-        if (isWhole) for (const found of parts.commands) {
+        for (const found of parts.commands) {
+          const cmdName = found.name.replace(/\.md$/i, "");
+          const cmdSelected = isWhole || selectedCommandMembers.some(
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId === `library:${pack.id}:command:${found.name}` ||
+                member.memberId === found.name ||
+                member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+          );
+          if (!cmdSelected) continue;
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
           if (!bytes) continue;
           const published = claim("command", found.name, `the command ${found.name}`);
@@ -1536,6 +1585,37 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (!forGrok) grokOmitFiles.add(`agents/${partName}`);
       } else if (forGrok) {
         grokExtraFiles.set(`agents/${partName}`, rendered);
+      }
+    }
+    for (const member of selectedCommandMembers) {
+      if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
+      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots) : null;
+      if (!resolved) {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
+        continue;
+      }
+      const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });
+      if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
+        continue;
+      }
+      const rawBytes = fs.readFileSync(resolved.file);
+      const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
+      const cmdName = subRel.replace(/\.md$/i, "");
+      const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+      const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false);
+      if (!bytes) continue;
+      if (taken.command.has(partName.toLowerCase())) {
+        notices.push(`${profile.name}: left out the command ${cmdName} from ${member.packId}; ${taken.command.get(partName.toLowerCase())} already has that name`);
+        continue;
+      }
+      taken.command.set(partName.toLowerCase(), member.packId);
+      write(`commands/${partName}`, bytes);
+      const offered = commandSkill({ file: `commands/${partName}`, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
+      if (offered && !skillNames.get("codex")!.has(offered.name) && !skillNames.get("antigravity")!.has(offered.name) && !taken.commandSkill.has(offered.name.toLowerCase())) {
+        taken.commandSkill.set(offered.name.toLowerCase(), member.packId);
+        sharedCommandSkills = true;
+        write(`command-skills/${offered.name}/SKILL.md`, offered.text);
       }
     }
     if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");

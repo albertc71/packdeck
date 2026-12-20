@@ -13,7 +13,7 @@ import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-r
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
@@ -26,6 +26,8 @@ import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
+import { readMcpServerSource, restoreAllStashedMcpServers, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -83,7 +85,7 @@ import {
   StopNotConfirmed,
   type PackdeckSettings,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, HookRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
 import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -638,7 +640,7 @@ export function openEngine(options: EngineOptions) {
       const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
       const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored.keys()]);
       for (const profile of staying) {
-        const missing = profile.members.find((member) => !(member.kind === "agent" && member.packId.startsWith("installed:")) && !present.has(member.packId));
+        const missing = profile.members.find((member) => !((member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:")) && !present.has(member.packId));
         if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
       }
       return null;
@@ -1495,7 +1497,7 @@ export function openEngine(options: EngineOptions) {
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       const index = profile.members.findIndex((item) => {
-        if (member?.kind === "hook" || member?.kind === "agent") {
+        if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
           if (item.kind !== member.kind) return false;
           if (packId && item.packId !== packId) return false;
           if (member.memberId && item.memberId === member.memberId) return true;
@@ -2255,6 +2257,50 @@ export function openEngine(options: EngineOptions) {
     instructions(): InstructionsDriftReport {
       return scanInstructionsAndRules(options.homes);
     },
+    mcpServers(filters?: { harness?: HarnessId; sourceKind?: McpServerRecord["sourceKind"]; transport?: McpServerRecord["transport"] }): McpServerRecord[] {
+      const all = scanMcpServers(options.homes, options.home);
+      if (!filters) return all;
+      return all.filter((item) => {
+        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+        if (filters.transport && item.transport !== filters.transport) return false;
+        return true;
+      });
+    },
+    readMcpServer(id: string): McpSourceRead {
+      return readMcpServerSource(options.homes, options.home, id);
+    },
+    toggleMcpServer(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): McpToggleResult {
+      return toggleMcpServer(options.home, options, id, enabled, harness, {
+        allowPart: (partId, hash) => engine.allowPart(partId, hash),
+        denyPart: (partId) => engine.denyPart(partId),
+        ...(approvalHash ? { approvalHash } : {}),
+      });
+    },
+    toggleMcpServersMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
+      return toggleMcpServersMany(options.home, options, items, {
+        allowPart: (partId, hash) => engine.allowPart(partId, hash),
+        denyPart: (partId) => engine.denyPart(partId),
+      });
+    },
+    commands(filters?: { harness?: HarnessId; sourceKind?: SlashCommandRecord["sourceKind"] }): SlashCommandRecord[] {
+      const all = scanCommands(options.homes, options.home);
+      if (!filters) return all;
+      return all.filter((item) => {
+        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+        return true;
+      });
+    },
+    readCommand(id: string): CommandSourceRead {
+      return readCommandSource(options.homes, options.home, id);
+    },
+    toggleCommand(id: string, enabled: boolean): CommandToggleResult {
+      return toggleCommand(options.home, options, id, enabled);
+    },
+    toggleCommandsMany(items: Array<{ id: string; enabled: boolean }>) {
+      return toggleCommandsMany(options.home, options, items);
+    },
     terminalEnvironment(detectOpts: TerminalDetectOptions = {}): TerminalEnvironment {
       return getTerminalEnvironment({ env: crewEnv, ...detectOpts });
     },
@@ -2300,21 +2346,29 @@ export function openEngine(options: EngineOptions) {
     parts(profileName?: string) {
       const packs = loadPacks(options.home);
       let chosen = packs;
-      let profileFilter: { wholePackIds: Set<string>; selectedHookIds: Set<string>; selectedAgents: ProfileMember[] } | null = null;
+      let profileFilter: {
+        wholePackIds: Set<string>;
+        selectedHookIds: Set<string>;
+        selectedMcpIds: Set<string>;
+        selectedAgents: ProfileMember[];
+        selectedCommands: ProfileMember[];
+      } | null = null;
       if (profileName !== undefined) {
         const profile = loadProfiles(options.home).find((item) => item.name === profileName);
         if (!profile) throw new PackdeckError(`no profile ${profileName}`);
         const wholePackIds = new Set(profile.members.filter(isWholePackMember).map((member) => member.packId));
         const selectedHookIds = new Set(profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!));
+        const selectedMcpIds = new Set(profile.members.filter((member) => member.kind === "mcp" && member.memberId).map((member) => member.memberId!));
         const selectedAgents = profile.members.filter((member) => member.kind === "agent");
+        const selectedCommands = profile.members.filter((member) => member.kind === "command");
         const candidatePackIds = new Set([
           ...wholePackIds,
           ...profile.members
-            .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+            .filter((member) => (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") && !member.packId.startsWith("installed:"))
             .map((member) => member.packId),
         ]);
         chosen = packs.filter((pack) => candidatePackIds.has(pack.id));
-        profileFilter = { wholePackIds, selectedHookIds, selectedAgents };
+        profileFilter = { wholePackIds, selectedHookIds, selectedMcpIds, selectedAgents, selectedCommands };
       }
       const approvals = loadApprovals(options.home);
       const inventory: Inventory = new Map();
@@ -2331,8 +2385,19 @@ export function openEngine(options: EngineOptions) {
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
-          const servers = isWhole ? parts.servers : [];
-          const commands = isWhole ? parts.commands : [];
+          const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
+          const commands = isWhole
+            ? parts.commands
+            : parts.commands.filter((part) => {
+                const cmdName = part.name.replace(/\.md$/i, "");
+                return profileFilter!.selectedCommands.some(
+                  (member) =>
+                    member.packId === pack.id &&
+                    (member.memberId === `library:${pack.id}:command:${part.name}` ||
+                      member.memberId === part.name ||
+                      member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+                );
+              });
           const agents = isWhole
             ? parts.agents
             : parts.agents.filter((part) => {
@@ -2501,6 +2566,9 @@ export function openEngine(options: EngineOptions) {
         const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite);
         notices.push(...stashedResult.notices);
         if (includeReloads && stashedResult.effects.length > 0) reloads.push(...stashedResult.effects);
+        const stashedMcpResult = restoreAllStashedMcpServers(options.home, current.homes, current.allowRoots, options.beforeWrite);
+        notices.push(...stashedMcpResult.notices);
+        if (includeReloads && stashedMcpResult.effects.length > 0) reloads.push(...stashedMcpResult.effects);
         const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
@@ -2601,6 +2669,10 @@ export function openEngine(options: EngineOptions) {
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => engine.toggleHooksMany(...args)),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => engine.toggleAgent(...args)),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => engine.toggleAgentsMany(...args)),
+    toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => engine.toggleMcpServer(...args)),
+    toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => engine.toggleMcpServersMany(...args)),
+    toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => engine.toggleCommand(...args)),
+    toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => engine.toggleCommandsMany(...args)),
   };
 }
 
@@ -3245,7 +3317,7 @@ function findPart(home: string, id: string): ExecPart {
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const previous = loadApprovals(options.home);
-  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook")));
+  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -3386,6 +3458,68 @@ function resolveProfileMemberInput(
       memberName: found.name,
     };
   }
+  if (item.kind === "mcp") {
+    const query = item.memberId ?? item.memberName ?? item.packId;
+    const servers = scanMcpServers(options.homes, options.home);
+    let found = servers.find((srv) => item.memberId && srv.id === item.memberId && (!item.packId || srv.packId === item.packId));
+    if (!found && item.packId && item.memberName) {
+      const matches = servers.filter((srv) => srv.packId === item.packId && srv.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple MCP servers match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact server id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.packId && item.memberName) {
+      const matches = servers.filter((srv) => srv.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple MCP servers match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact server id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.memberId && !item.memberName && item.packId) {
+      found = servers.find((srv) => srv.id === item.packId);
+    }
+    if (!found) throw new PackdeckError(`no MCP server found: ${query}`);
+    if (found.sourceKind !== "library") {
+      throw new PackdeckError(`only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly`);
+    }
+    return { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name };
+  }
+  if (item.kind === "command") {
+    const query = item.memberId ?? item.memberName ?? item.packId;
+    const commands = scanCommands(options.homes, options.home);
+    let found = commands.find((cmd) => item.memberId && cmd.id === item.memberId && (!item.packId || cmd.packId === item.packId));
+    if (!found && item.packId && item.memberName) {
+      const matches = commands.filter((cmd) => cmd.packId === item.packId && cmd.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple commands match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact command id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.packId && item.memberName) {
+      const matches = commands.filter((cmd) => cmd.name.toLowerCase() === item.memberName!.toLowerCase());
+      if (matches.length > 1) {
+        throw new PackdeckError(`multiple commands match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact command id`);
+      }
+      found = matches[0];
+    }
+    if (!found && !item.memberId && !item.memberName && item.packId) {
+      found = commands.find((cmd) => cmd.id === item.packId);
+    }
+    if (!found) throw new PackdeckError(`no slash command found: ${query}`);
+    if (found.sourceKind === "installed") {
+      if (found.quarantined) {
+        throw new PackdeckError(`command ${found.id} is quarantined; re-enable it before adding it to a profile`);
+      }
+      const harnessRoot = harnessRootForInstalledPack(options.homes, found.packId);
+      const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
+      if (!resolveInstalledCommandFile(options.homes, found.packId, relPath, options.allowRoots)) {
+        throw new PackdeckError(`command ${found.id} is outside allowed command folders, linked, or not a plain markdown file`);
+      }
+      return { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name, relativePath: relPath };
+    }
+    return { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name };
+  }
   return item.skillName === undefined
     ? { packId: item.packId }
     : item.relativePath === undefined
@@ -3394,7 +3528,7 @@ function resolveProfileMemberInput(
 }
 
 function hasProfileMember(profile: Profile, item: ProfileMember): boolean {
-  if (item.kind === "hook" || item.kind === "agent") {
+  if (item.kind === "hook" || item.kind === "agent" || item.kind === "mcp" || item.kind === "command") {
     return profile.members.some(
       (m) =>
         m.kind === item.kind &&
@@ -3416,7 +3550,7 @@ function hasProfileMember(profile: Profile, item: ProfileMember): boolean {
 }
 
 function appendProfileMember(profile: Profile, item: ProfileMember): void {
-  if (item.kind === "hook" || item.kind === "agent") {
+  if (item.kind === "hook" || item.kind === "agent" || item.kind === "mcp" || item.kind === "command") {
     profile.members.push({
       packId: item.packId,
       kind: item.kind,
