@@ -641,7 +641,7 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
 });
 
 test("portablePartDigest ignores local program paths while remaining sensitive to pack content bytes", () => {
-  // Intent: F3 review finding - identical pack bytes across computers with different node/python paths must not report as changed.
+  // Intent: identical pack bytes across computers with different node or python paths must not report as changed.
   const basePart = {
     id: "hook-1",
     packId: "acme/tools",
@@ -758,7 +758,7 @@ test("exportPortableProfiles works cleanly with empty home", () => {
 });
 
 test("after importing a profile with missing packs or skills, other profiles still switch and turning it on names the missing pack", () => {
-  // Intent: PACK-410 F1 captain choice (keep-whole) - off imported profiles skip unresolvable members during switching.
+  // Intent: an off profile naming a pack or skill this computer lacks must not block other profiles' switches, while turning it on names what is missing.
   const env = makeTempEnv("packdeck-switch-");
   try {
     fs.mkdirSync(env.homes.claude, { recursive: true });
@@ -827,6 +827,119 @@ test("after importing a profile with missing packs or skills, other profiles sti
     env.engine.on("Synced");
     assert.equal(loadProfiles(env.packdeckHome).find((p) => p.name === "Synced")?.on, true);
     env.engine.off("Synced");
+
+    // Hook and agent members from a missing pack must also fail when turning the profile on.
+    saveProfiles(env.packdeckHome, [
+      ...loadProfiles(env.packdeckHome),
+      {
+        name: "HookSynced",
+        on: false,
+        members: [{ packId: "acme/hook-missing", kind: "hook", memberId: "hook-1", memberName: "hook-1" }],
+      },
+      {
+        name: "AgentSynced",
+        on: false,
+        members: [{ packId: "acme/agent-missing", kind: "agent", memberId: "agent-1", memberName: "agent-1" }],
+      },
+    ]);
+    env.engine.on("Existing");
+    env.engine.off("Existing");
+    assert.throws(() => env.engine.on("HookSynced"), /unknown pack acme\/hook-missing/);
+    assert.throws(() => env.engine.on("AgentSynced"), /unknown pack acme\/agent-missing/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("updating an existing pack skips unresolvable members of off imported profiles, and adding a missing pack refuses skill name clashes", async () => {
+  // Intent: an imported off profile referencing missing packs must not block updating other packs, and adding the missing pack later must not create a duplicate-skill clash.
+  const env = makeTempEnv("packdeck-add-update-");
+  try {
+    const updateDir = path.join(env.root, "update-pack");
+    fs.mkdirSync(path.join(updateDir, "shared"), { recursive: true });
+    fs.writeFileSync(path.join(updateDir, "shared", "SKILL.md"), "---\nname: shared\ndescription: v1\n---\n# shared\n");
+    env.engine.add(updateDir);
+    saveProfiles(env.packdeckHome, [{
+      name: "Imported",
+      on: false,
+      members: [
+        { packId: "update-pack", skillName: "shared" },
+        { packId: "acme/not-yet-added" },
+      ],
+    }]);
+
+    // Update update-pack while the off imported profile still references acme/not-yet-added.
+    env.engine.setPackUpdates(true);
+    fs.writeFileSync(path.join(updateDir, "shared", "SKILL.md"), "---\nname: shared\ndescription: v2\n---\n# shared\n");
+    fs.mkdirSync(path.join(updateDir, "brought-by-update"), { recursive: true });
+    fs.writeFileSync(path.join(updateDir, "brought-by-update", "SKILL.md"), "---\nname: brought-by-update\ndescription: new\n---\n# new\n");
+    const updated = await env.engine.update("update-pack");
+    assert.equal(updated.changed, true);
+
+    // Pre-create a pack whose id matches the imported profile's missing pack reference and verify addPack refuses the clash.
+    const repoDir = path.join(env.root, "clash-pack");
+    fs.mkdirSync(path.join(repoDir, "shared"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "shared", "SKILL.md"), "---\nname: shared\ndescription: clashes\n---\n# shared\n");
+    saveProfiles(env.packdeckHome, [{
+      name: "ImportedClash",
+      on: false,
+      members: [
+        { packId: "update-pack", skillName: "shared" },
+        { packId: "clash-pack" },
+      ],
+    }]);
+    assert.throws(() => env.engine.add(repoDir), /ImportedClash already holds a skill named shared/);
+    assert.equal(fs.existsSync(packDir(env.packdeckHome, "clash-pack")), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("preview preserves separate plugin-id and clash block reasons without text matching", () => {
+  // Intent: a profile whose plugin id collides must still show its reason when another profile has a skill clash.
+  const env = makeTempEnv("packdeck-reasons-");
+  try {
+    writeHookPack(env.packdeckHome, {
+      id: "acme/a",
+      source: "https://github.com/acme/a",
+      commit: "1111111111111111111111111111111111111111",
+      skills: ["dup"],
+    });
+    writeHookPack(env.packdeckHome, {
+      id: "acme/b",
+      source: "https://github.com/acme/b",
+      commit: "2222222222222222222222222222222222222222",
+      skills: ["dup"],
+    });
+    saveProfiles(env.packdeckHome, [{ name: "My Work", on: false, members: [] }]);
+    const bundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [],
+      profiles: [
+        { name: "my-work", members: [] },
+        {
+          name: "my-work two",
+          members: [
+            { packId: "acme/a", kind: "skill", skillName: "dup" },
+            { packId: "acme/b", kind: "skill", skillName: "dup" },
+          ],
+        },
+      ],
+      tags: {},
+    });
+    const preview = env.engine.previewProfileImport(bundle);
+    assert.equal(preview.canApply, false);
+    const slugEntry = preview.profiles.find((p) => p.name === "my-work");
+    const clashEntry = preview.profiles.find((p) => p.name === "my-work two");
+    assert.equal(slugEntry?.blockedByActive, false);
+    assert.equal(slugEntry?.blockReason, "plugin-id");
+    assert.match(slugEntry?.blockDetail ?? "", /same plugin as My Work/);
+    assert.equal(clashEntry?.blockedByActive, false);
+    assert.equal(clashEntry?.blockReason, "clash");
+    assert.match(clashEntry?.blockDetail ?? "", /already holds a skill named dup/);
+    assert.match(preview.warnings.join("\n"), /plugin id: my-work\b/i);
+    assert.match(preview.warnings.join("\n"), /my-work two already holds a skill named dup/);
   } finally {
     env.cleanup();
   }

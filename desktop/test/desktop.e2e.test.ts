@@ -3687,6 +3687,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   assert.match(previewText, /gamma/);
   assert.match(previewText, /fedcba9/);
   assert.match(previewText, /fresh local exact-byte approval/i);
+  await applyBtn.waitFor({ timeout: 10_000 });
   assert.equal(await applyBtn.isEnabled(), true);
   await shot(page, "after-import-preview");
 
@@ -3700,6 +3701,29 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
     await delay(250);
   }
 
+  // Adverse case 1: editing JSON after preview disables Import profiles again until re-previewed.
+  await importBox.fill(`${importBundle}\n`);
+  assert.equal(await applyBtn.isDisabled(), true);
+  await importBox.fill(importBundle);
+  await page.getByRole("button", { name: "Preview import" }).click();
+  await preview.waitFor({ timeout: 10_000 });
+  assert.equal(await applyBtn.isEnabled(), true);
+
+  // Adverse case 2: if apply fails (e.g. an active profile with the same name appears), the refusal shows inside the open dialog.
+  const profilesFile = path.join(packdeckHome, "profiles.json");
+  const originalProfilesText = fs.readFileSync(profilesFile, "utf8");
+  fs.writeFileSync(
+    profilesFile,
+    JSON.stringify([
+      ...JSON.parse(originalProfilesText),
+      { name: "Synced Review", on: true, members: [] },
+    ], null, 2) + "\n",
+  );
+  await applyBtn.click();
+  await page.getByRole("dialog").getByRole("alert").filter({ hasText: /turn off active profile/i }).waitFor({ timeout: 10_000 });
+  assert.equal(await page.getByRole("dialog").isVisible(), true);
+
+  fs.writeFileSync(profilesFile, originalProfilesText);
   await applyBtn.click();
   await page.waitForFunction(() => document.body.innerText.includes("Synced Review"), { timeout: 10_000 });
 

@@ -229,7 +229,6 @@ function ImportPane({ onClose }: { onClose: () => void }) {
     setImporting(true)
     setError("")
     let started = false
-    let failed = ""
     try {
       await run(async () => {
         started = true
@@ -247,8 +246,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
           })
           onClose()
         } catch (err) {
-          failed = err instanceof Error ? err.message : String(err)
-          setError(failed)
+          setError(err instanceof Error ? err.message : String(err))
           throw err
         }
       }, "Importing profiles")
@@ -343,15 +341,20 @@ function ImportPane({ onClose }: { onClose: () => void }) {
               <Cap>Profiles ({preview.profiles.length}) · Tags ({preview.tags.keysToAdd} new, {preview.tags.keysToUpdate} updated)</Cap>
               {preview.profiles.length ? (
                 <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-                  {preview.profiles.map((entry) => (
+                  {preview.profiles.map((entry) => {
+                    const blocked = Boolean(entry.blockReason) || entry.blockedByActive
+                    return (
                     <li key={entry.name} className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-2.5 py-1.5">
                       <span className="font-semibold [overflow-wrap:anywhere]">{entry.name}</span>
-                      <Badge variant={entry.blockedByActive ? "destructive" : entry.action === "unchanged" ? "secondary" : "brand"}>
-                        {entry.blockedByActive ? "Blocked" : entry.action === "create" ? "Create (off)" : entry.action === "update" ? "Update" : "Unchanged"}
+                      <Badge variant={blocked ? "destructive" : entry.action === "unchanged" ? "secondary" : "brand"}>
+                        {blocked ? "Blocked" : entry.action === "create" ? "Create (off)" : entry.action === "update" ? "Update" : "Unchanged"}
                       </Badge>
                       <span className="text-muted-foreground">
                         +{entry.membersAdded}{entry.membersRemoved ? ` / -${entry.membersRemoved}` : ""}
                       </span>
+                      {entry.blockDetail ? (
+                        <span className="text-destructive-foreground">{entry.blockDetail}</span>
+                      ) : null}
                       {entry.missingPackRefs.length ? (
                         <span className="text-warning-foreground">Missing pack: {entry.missingPackRefs.join(", ")}</span>
                       ) : null}
@@ -359,7 +362,8 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                         <span className="text-warning-foreground">Missing skill: {entry.missingSkillRefs.join(", ")}</span>
                       ) : null}
                     </li>
-                  ))}
+                    )
+                  })}
                 </ul>
               ) : (
                 <p className="text-muted-foreground">No profiles in this export.</p>
