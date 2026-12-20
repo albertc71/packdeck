@@ -20,7 +20,7 @@ import { loadProfiles, loadState, saveState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload, type Inventory } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
-import { standInPath, useStandInPath } from "./agent-env.ts";
+import { installStandIns, standInPath, useStandInPath } from "./agent-env.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -40,15 +40,8 @@ const nodeWord = pathWord(nodePath);
 // line, and an agent's POSIX shell there would find that program itself, so Packdeck writes the sh it finds on PATH
 // before the file, read back as <sh>. On Windows the tests put a stand-in sh.exe first on PATH, so which sh is found
 // does not depend on what this computer has installed; nothing here starts it.
-const shPath = process.platform === "win32" ? standInSh() : null;
-function standInSh(): string {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-sh-"));
-  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
-  const sh = path.join(folder, "sh.exe");
-  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), sh);
-  process.env.PATH = `${folder}${path.delimiter}${process.env.PATH}`;
-  return sh;
-}
+const standIns = installStandIns("sh");
+const shPath = standIns ? path.join(standIns, "sh.exe") : null;
 const shWord = shPath ? pathWord(shPath) : null;
 // Decide from the path before replacing it with a placeholder: a space in Program Files needs POSIX quotes
 // and rules the hook out for Antigravity. PowerShell always quotes the program; server commands are not shell text.

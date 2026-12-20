@@ -242,10 +242,10 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
       allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
       registerWithCli: false,
     });
-    engine.add(makePack("lib-needs-yes", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-allowed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-changed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-refused", `env ${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-needs-yes", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-allowed", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-changed", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-refused", `env "${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
 
     // Approve lib-allowed and lib-changed so approvals.json exists with real bytes, then mutate lib-changed's script
     // so it enters approvalStatus === "changed".
