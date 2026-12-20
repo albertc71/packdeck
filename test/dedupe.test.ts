@@ -10,6 +10,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import {
   canonicalHookIdentity,
   canonicalSkillIdentity,
+  comparableHookIdentity,
   harnessReads,
   normalizeHookEvent,
   readGrokCompatState,
@@ -157,24 +158,36 @@ test("canonicalHookIdentity normalizes event casing across Claude and Grok and d
 });
 
 // Packdeck writes a program path it found with forward slashes on Windows, and a person may spell the same path with
-// backslashes; Windows reads either separator, so a duplicate hook is recognized whichever spelling each side uses.
-// Bounded check: every mix of the two separators in each path below, double- or single-quoted.
-test("canonicalHookIdentity on Windows gives one hook for every separator spelling of a program path", { skip: process.platform !== "win32" && "only Windows reads a program path with either separator" }, () => {
+// backslashes; Windows reads either separator, so a duplicate hook is recognized whichever spelling each side uses. A
+// backslash a POSIX shell reads as an escape names another program, and installed hook ids keep the spelling as
+// written, since saved tags and CLI references name them.
+// Bounded check: every mix of the two separators in each path below, single-quoted, and double-quoted where a shell
+// reads it as written.
+test("comparableHookIdentity on Windows gives one hook for every separator spelling a shell reads as written", { skip: process.platform !== "win32" && "only Windows reads a program path with either separator" }, () => {
   const programs = ["C:\\Program Files\\nodejs\\node.exe", "\\\\server\\share\\tools\\guard.exe", "D:\\hooks\\bin\\check.exe"];
   const spellings = (program: string): string[] => {
     const pieces = program.split("\\");
     return Array.from({ length: 2 ** (pieces.length - 1) }, (_, mask) =>
       pieces.reduce((spelled, piece, at) => (at === 0 ? piece : spelled + ((mask >> (at - 1)) & 1 ? "/" : "\\") + piece), ""));
   };
+  const compared = (word: string) => comparableHookIdentity("PreToolUse", "Bash", "command", `${word} --strict`).sha256;
   const identities = programs.map((program) => {
     const seen = new Set<string>();
     for (const spelled of spellings(program)) {
-      for (const word of [`"${spelled}"`, `'${spelled}'`]) seen.add(canonicalHookIdentity("PreToolUse", "Bash", "command", `${word} --strict`).sha256);
+      seen.add(compared(`'${spelled}'`));
+      // Inside double quotes a shell keeps a backslash before a letter but reads two in a row as one.
+      if (!spelled.includes("\\\\")) seen.add(compared(`"${spelled}"`));
     }
     assert.equal(seen.size, 1, `${program} has more than one identity`);
     return [...seen][0];
   });
   assert.equal(new Set(identities).size, programs.length, "different programs share an identity");
+  // A shell reads D:hooksbincheck.exe and \server\share\tools\guard.exe from these.
+  for (const [program, written] of [[programs[2], programs[2]], [programs[1], `"${programs[1]}"`]]) {
+    assert.notEqual(compared(written), compared(`'${program}'`), `${written} names another program`);
+  }
+  const id = (word: string) => canonicalHookIdentity("PreToolUse", "Bash", "command", `${word} --strict`).sha256;
+  assert.notEqual(id(`'${programs[2]}'`), id(`'${programs[2].replaceAll("\\", "/")}'`), "an installed hook id changed with its spelling");
 });
 
 test("harnessReads models exact per-harness reader precedence for all Infinitary harnesses and Cursor", () => {
