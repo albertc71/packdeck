@@ -60,7 +60,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it.
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it. Use **Export** and **Import** (or `packdeck profile export` and `packdeck profile import`) to move deterministic portable JSON profiles—pack sources with pinned commits, memberships, and tags—between computers without syncing `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths, or accounts. Imports preview missing packs, skill or part differences, a profile's hooks, subagents, MCP servers, and slash commands that this computer's copy of their pack does not hold, parts whose pack files could not be read for comparison or that sit in a pack folder one computer could not list (export, preview and Apply each name such a folder), and executable parts that need fresh local exact-byte approval, and never auto-fetch or auto-approve. Where two packs of an imported profile bring a slash command, subagent, or MCP server by the same name, the preview asks which pack goes first, since a profile uses the one from the pack it reads first; pick it in the dialog, or with `--use <choice>=<pack>` beside `--apply`. A pack whose MCP server has no yes on this computer yet, or that this computer lacks, can still be picked: the preview marks it. Apply then names the pack that loads the part until the server has a yes, or says the profile cannot be turned on until each pack and skill it names is on this computer. A merge keeps the pack that loads each part the preview does not ask about, and Apply refuses picks that would change one or that predate a change to the packs on this computer.
 
   <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -268,6 +268,8 @@ packdeck profile add <name> --pack <pack> [--skill <skill>]
 packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
 packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
+packdeck profile export [--profile <name>]... [--out <file>]
+packdeck profile import <file|-> [--preview|--apply] [--mode merge|replace] [--digest <sha256>] [--use <choice>=<pack>]...
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 ```
 

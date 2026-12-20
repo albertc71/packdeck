@@ -1473,6 +1473,33 @@ test("the offline audit is returned when every skill is left out of the request"
   assert.ok(sendable.sha256 !== request.sha256 && sendable.snapshot !== request.snapshot);
 });
 
+// Intent: a Studio copy and an Ask attachment share only the skill's own files, so which files belong to it is decided
+// from every declaration of its plugin; a folder of the plugin that refuses listing could hold one, and stops both.
+test("a Studio copy and an Ask attachment are made while every folder of the skill's plugin can be listed, and refused once one cannot", { skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions") }, async (t) => {
+  const { root, engine, addPack } = workspace(t);
+  const plugin = path.join(root, "notes-plugin");
+  fs.mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "notes-plugin" }) + "\n");
+  fs.mkdirSync(path.join(plugin, "skills", "notes"), { recursive: true });
+  fs.writeFileSync(path.join(plugin, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n");
+  fs.mkdirSync(path.join(plugin, "commands", "locked"), { recursive: true });
+  fs.writeFileSync(path.join(plugin, "commands", "ok.md"), "---\ndescription: ok\n---\nOk.\n");
+  fs.writeFileSync(path.join(plugin, "commands", "locked", "deep.md"), "---\ndescription: deep\n---\nDeep.\n");
+  const pack = addPack(plugin);
+  const skill = skillDir(engine, pack, "notes");
+  const ask = { conversation: null, text: "Explain notes.", library: false, attachment: `${pack}:${skill.relativePath ?? skill.name}` };
+  assert.equal(engine.stageImprove({ pack, skill: "notes", relativePath: skill.relativePath, mode: "fork", name: "notes-open" }).kind, "build");
+  assert.match((await engine.converseRequest(ask)).prompt.text, /Body\./);
+  const locked = path.join(path.dirname(path.dirname(skill.directory)), "commands", "locked");
+  fs.chmodSync(locked, 0o000);
+  try {
+    assert.throws(() => engine.stageImprove({ pack, skill: "notes", relativePath: skill.relativePath, mode: "fork", name: "notes-locked" }), /a copy must carry every file of the skill/);
+    await assert.rejects(engine.converseRequest(ask), { code: "EACCES" });
+  } finally {
+    fs.chmodSync(locked, 0o755);
+  }
+});
+
 // The Inspector copies only a plain, registered skill, never the target of a replaced ancestor.
 test("Studio copies refuse linked roots and ancestors before opening skill files", (t) => {
   const { root, engine, installed, addPack } = workspace(t, "claude");

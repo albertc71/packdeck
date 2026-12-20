@@ -734,6 +734,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
     const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     if (parsed.local) pack.source = fs.realpathSync(parsed.local);
     pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders };
+    assertProfilesCompatibleWithPack(home, pack);
     savePack(home, pack);
     return pack;
   } catch (error) {
@@ -770,6 +771,7 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
     atomicWrite(path.join(from, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     // Last before the rename, so a library that became a link while the record was staged cannot receive the pack.
     checkPackSlot(home, candidate.id);
+    assertProfilesCompatibleWithPack(home, pack);
     fs.renameSync(from, to);
     return pack;
   } finally {
@@ -884,6 +886,40 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
   // Every snapshot scans, so an unchanged record is left as it is.
   if (!alreadySaved(home, pack)) savePack(home, pack);
   return skills;
+}
+
+// Missing Agent files must block publication, not deactivation. Only filter the working copy:
+// once the source is repaired the saved profile must still name the same members.
+// When skipMissing is true (off profiles only), members whose pack or skill is absent on this computer
+// are also skipped so an imported profile never blocks switching other profiles or updating other packs;
+// turning it on still fails naming the missing pack or skill.
+export function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
+  const members = profile.members.filter((member) => {
+    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
+      if (member.packId.startsWith("installed:")) return true;
+      const pack = packs.find((item) => item.id === member.packId);
+      if (!pack) return !skipMissing;
+      return !pack.manifestHome || !pack.libraryOnly;
+    }
+    const pack = packs.find((item) => item.id === member.packId);
+    if (!pack) return !skipMissing;
+    if (skipMissing) {
+      return !pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+        skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath)));
+    }
+    return !pack.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
+  });
+  return { ...profile, members };
+}
+
+export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord): void {
+  const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
+  for (const profile of loadProfiles(home)) {
+    if (!profile.members.some((member) => member.packId === pack.id)) continue;
+    const checked = profile.on ? profile : availableMembers(profile, packs, true);
+    assertUniqueNames(profileSkills(checked, packs), profile.name);
+  }
 }
 
 export function isSkillMember(member: Profile["members"][number]): boolean {
