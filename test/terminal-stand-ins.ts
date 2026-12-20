@@ -3,9 +3,20 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 export const windows = process.platform === "win32";
+
+// A folder for what a stand-in terminal launch touches: the programs on its PATH, the folder it starts in and its log.
+// On Windows the program a launch ran and the folder it started in can stay in use for a moment after the launch ends,
+// even when no process of the test holds them, and nothing tells the test when that ends. fs.promises.rm retries with a
+// longer wait each time, about 5.5 s in all, where fs.rmSync's retries barely wait.
+export function launchFolder(t: TestContext, prefix: string): string {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 10 }));
+  return folder;
+}
 
 export function makeExecutable(dir: string, name: string, body = "#!/bin/sh\nexit 0\n"): string {
   fs.mkdirSync(dir, { recursive: true });
@@ -63,8 +74,8 @@ function running(pid: number): boolean {
 
 // Waits for the terminal Packdeck reported starting, process pid, to exit, then checks that it is the one start the
 // stand-in recorded, in cwd, to run command. On Linux that process is the recorder; on Windows the stand-in wt.exe waits
-// for the recorder it starts. So its start is recorded by then, and the test's folder is free to remove. That a launch
-// spawns one terminal is the executeTerminalLaunch test's; this sees a second start only if it recorded first.
+// for the recorder it starts. So its start is recorded by then. That a launch spawns one terminal is the
+// executeTerminalLaunch test's; this sees a second start only if it recorded first.
 // On Windows, Windows Terminal is told to open cwd and run Windows PowerShell with a script that moves to cwd and runs
 // command. On Linux the configured terminal runs a shell given "_", cwd and command as its arguments.
 export async function assertLaunch(log: string, pid: number | null | undefined, cwd: string, command: string): Promise<void> {
