@@ -22,7 +22,7 @@ export const viewOn = (data: { pluginsOff?: string[] } | null | undefined, name:
 // can be switched on; Restore's confirmation still opens Settings, so switching Settings off never takes Restore away.
 export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[] } | null }): View =>
   viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore) ? state.view : "plugins"
-export type HubTab = "skills" | "hooks" | "agents"
+export type HubTab = "skills" | "hooks" | "agents" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"

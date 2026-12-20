@@ -23,6 +23,8 @@ import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restore
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
+import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -2226,6 +2228,12 @@ export function openEngine(options: EngineOptions) {
     },
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
+    },
+    nativePlugins(): NativePluginReport {
+      return scanNativePlugins(options.homes, options.home);
+    },
+    instructions(): InstructionsDriftReport {
+      return scanInstructionsAndRules(options.homes);
     },
     terminalEnvironment(detectOpts: TerminalDetectOptions = {}): TerminalEnvironment {
       return getTerminalEnvironment({ env: crewEnv, ...detectOpts });

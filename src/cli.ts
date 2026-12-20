@@ -766,7 +766,53 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     else printTerminalLaunchPreview(preview);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  if (command === "native-plugins") {
+    const report = engine.nativePlugins();
+    if (asJson) {
+      emit(report);
+      return;
+    }
+    console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated)`);
+    if (report.plugins.length === 0) {
+      console.log("No installed native agent plugins found.");
+    } else {
+      for (const p of report.plugins) {
+        const parts = [
+          p.parts.skills.length ? `${p.parts.skills.length} skill${p.parts.skills.length === 1 ? "" : "s"}` : "",
+          p.parts.hooks.count ? `${p.parts.hooks.count} hook${p.parts.hooks.count === 1 ? "" : "s"}` : "",
+          p.parts.agents.length ? `${p.parts.agents.length} agent${p.parts.agents.length === 1 ? "" : "s"}` : "",
+          p.parts.commands.length ? `${p.parts.commands.length} command${p.parts.commands.length === 1 ? "" : "s"}` : "",
+          p.parts.mcpServers.length ? `${p.parts.mcpServers.length} MCP (${p.parts.mcpServers.join(", ")})` : "",
+        ].filter(Boolean).join(", ");
+        const overlap = p.overlaps.length ? ` · overlaps: ${[...new Set(p.overlaps.map((o) => o.profile))].join(", ")}` : "";
+        const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : "";
+        console.log(`${p.agentLabel} · ${p.pluginId}${origin} · ${p.state}${parts ? ` · ${parts}` : ""}${overlap}`);
+        for (const w of p.warnings) console.log(`  warning: ${w}`);
+      }
+    }
+    for (const w of report.warnings) console.log(`warning: ${w}`);
+    return;
+  }
+  if (command === "instructions") {
+    const report = engine.instructions();
+    if (asJson) {
+      emit(report);
+      return;
+    }
+    console.log(`Read-only global instructions and modular rules (${report.summary.globalFound}/${report.summary.globalExpected} global, ${report.summary.rulesFound} rules, ${report.summary.totalBytes} bytes, ~${report.summary.totalEstimatedTokens} tokens)`);
+    for (const f of report.files) {
+      const status = !f.exists ? "missing" : !f.readable ? "unreadable" : `${f.bytes} B · ~${f.estimatedTokens} tok`;
+      const tools = f.loadedBy.map((t) => t.label).join(", ");
+      console.log(`${f.category === "global-instruction" ? "global" : "rule"} · ${f.displayPath} · ${tools} · ${status}`);
+      for (const w of f.warnings) console.log(`  warning: ${w}`);
+    }
+    for (const d of report.drifts) {
+      console.log(`drift [${d.scope}] · ${d.leftPath} vs ${d.rightPath} · ${d.status} (${d.similarity}% similar)`);
+    }
+    for (const w of report.warnings) console.log(`warning: ${w}`);
+    return;
+  }
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
