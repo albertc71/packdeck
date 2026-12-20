@@ -879,8 +879,16 @@ test("shared badge helpers match palette words", () => {
 });
 
 test("unparseable library httpUrl fails closed and package-runner opt-in matches engine policy", () => {
-  const { homes, binDir, cleanup } = makeTempHomes();
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  const prevPath = process.env.PATH;
+  const npxBin = path.join(root, "npx-bin");
   try {
+    const fakeNpx = path.join(npxBin, "npx");
+    writeFile(fakeNpx, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(fakeNpx, 0o755);
+    // packParts resolves opt-in package runners against process.env.PATH, which lacks npx in isolated CI sandboxes.
+    process.env.PATH = `${npxBin}${path.delimiter}${prevPath ?? ""}`;
+
     const secret = "SECRET_HTTPURL_TOKEN_99";
     const packRoot = path.join(homes.packdeck, "library", "runner-pack");
     const filesRoot = path.join(packRoot, "files");
@@ -938,6 +946,8 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
     );
     assert.equal(rmRes.status, 0, rmRes.stderr);
   } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
     cleanup();
   }
 });
@@ -1032,11 +1042,15 @@ test("round-5: invalid stash journal entries fail closed and mark installed swit
 });
 
 test("round-5: package-runner withdrawal refreshes an enabled profile with an individually selected MCP member", () => {
-  const { homes, binDir, cleanup } = makeTempHomes();
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  const prevPath = process.env.PATH;
+  const npxBin = path.join(root, "npx-bin");
   try {
-    const fakeNpx = path.join(binDir, "npx");
+    const fakeNpx = path.join(npxBin, "npx");
     writeFile(fakeNpx, "#!/bin/sh\nexit 0\n");
     fs.chmodSync(fakeNpx, 0o755);
+    // packParts resolves opt-in package runners against process.env.PATH rather than crewEnv.PATH.
+    process.env.PATH = `${npxBin}${path.delimiter}${prevPath ?? ""}`;
 
     const packRoot = path.join(homes.packdeck, "library", "solo-mcp-pack");
     const filesRoot = path.join(packRoot, "files");
@@ -1063,6 +1077,8 @@ test("round-5: package-runner withdrawal refreshes an enabled profile with an in
     assert.equal(fs.existsSync(generatedMcp), false, "generated .mcp.json must be removed when package runners turn off");
     assert.equal(engine.mcpServers().find((s) => s.id === gh.id)!.approvalStatus, "refused");
   } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
     cleanup();
   }
 });
