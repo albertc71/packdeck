@@ -520,7 +520,7 @@ test("installed agent profile packaging rejects non-markdown/inline/linked agent
       { env, encoding: "utf8" },
     );
     assert.notEqual(cliBadKind.status, 0);
-    assert.match(cliBadKind.stderr, /--kind must be skill, hook, or agent/i);
+    assert.match(cliBadKind.stderr, /--kind must be skill, hook, agent, mcp, or command/i);
 
     // Tampering profiles.json with an absolute or traversal path must be ignored with notice and never leak content
     const tampered = loadProfiles(homes.packdeck);

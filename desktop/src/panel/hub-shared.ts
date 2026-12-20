@@ -5,8 +5,8 @@
 import type { AgentIdentity } from "@/components/harness-icons"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
-import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord } from "../../../src/types"
-import type { CatalogSkill, Member, Profile } from "./model"
+import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
+import type { CatalogSkill, Member, PartItem, Profile } from "./model"
 
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
@@ -53,9 +53,11 @@ export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profil
   }
 }
 
-// Prefix entity tag keys so hook and agent ids never collide with skill keys in tags.json.
+// Prefix entity tag keys so hook, agent, MCP, and command ids never collide with skill keys in tags.json.
 export const hookTagKey = (id: string) => `hook:${id}`
 export const agentTagKey = (id: string) => `agent:${id}`
+export const mcpTagKey = (id: string) => `mcp:${id}`
+export const commandTagKey = (id: string) => `command:${id}`
 
 export function hookIsOn(hook: HookRecord): boolean {
   if (hook.enforced) return true
@@ -417,4 +419,160 @@ export const DIALECT_LABELS: Record<HookDialect, string> = {
   codex: "Codex",
   cursor: "Cursor",
   copilot: "GitHub Copilot CLI",
+}
+
+export function mcpIsOn(mcp: McpServerRecord): boolean {
+  if (mcp.sourceKind === "library") {
+    return mcp.approvalStatus === "allowed" || mcp.approvalStatus === "still-active"
+  }
+  return Boolean(mcp.enabled) && !mcp.stashed
+}
+
+export function mcpCanDirectToggle(mcp: McpServerRecord): boolean {
+  if (mcp.sourceKind === "library") return false
+  if (mcp.readOnlyReason) return false
+  return mcp.states.some((s) => s.canToggle)
+}
+
+export function mcpStatusLabel(mcp: McpServerRecord): string {
+  if (mcp.sourceKind === "library") {
+    if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
+    if (mcp.approvalStatus === "allowed") return "Approved"
+    if (mcp.approvalStatus === "changed") return "Changed"
+    if (mcp.approvalStatus === "still-active") return "Still active"
+    return "Needs approval"
+  }
+  if (mcp.stashed) return "Stashed"
+  if (mcp.readOnlyReason) return mcp.enabled ? "On (read-only)" : "Off (read-only)"
+  return mcp.enabled ? "On" : "Off"
+}
+
+export function canApproveMcp(mcp: McpServerRecord, busy: boolean): boolean {
+  if (busy) return false
+  if (mcp.sourceKind !== "library") return false
+  if (mcp.refused || mcp.approvalStatus === "refused") return false
+  if (!mcp.approvalHash || !/^[0-9a-f]{64}$/.test(mcp.approvalHash)) return false
+  return mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed"
+}
+
+export function canDenyMcp(mcp: McpServerRecord, busy: boolean): boolean {
+  if (busy) return false
+  if (mcp.sourceKind !== "library") return false
+  return mcp.approvalStatus === "allowed" || mcp.approvalStatus === "changed" || mcp.approvalStatus === "still-active"
+}
+
+export function canAddMcpToProfile(mcp: McpServerRecord, profile: Profile | undefined): boolean {
+  if (!profile || mcp.sourceKind !== "library" || mcp.declaredIn) return false
+  return !profile.members.some((m) => m.kind === "mcp" && (m.memberId ? m.memberId === mcp.id : m.packId === mcp.packId && m.memberName === mcp.name))
+}
+
+export function commandIsOn(cmd: SlashCommandRecord): boolean {
+  if (cmd.sourceKind === "library") return true
+  return !cmd.quarantined
+}
+
+export function commandCanDirectToggle(cmd: SlashCommandRecord): boolean {
+  if (cmd.sourceKind !== "installed") return false
+  return cmd.states.some((s) => s.canToggle)
+}
+
+export function commandStatusLabel(cmd: SlashCommandRecord): string {
+  if (cmd.sourceKind === "library") return "Pack"
+  return cmd.quarantined ? "Quarantined" : "On"
+}
+
+export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
+  if (cmd.sourceKind === "library") return "Pack"
+  if (cmd.states.some((s) => s.detail?.startsWith("Conflict:"))) return "Conflict"
+  if (cmd.states.some((s) => s.detail?.startsWith("Cannot verify restore route:"))) return "Unverified"
+  return "Read-only"
+}
+
+export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
+  if (mcp.sourceKind !== "library") {
+    if (mcp.stashed) return "Stashed"
+    if (mcp.readOnlyReason) return "Read-only"
+    return null
+  }
+  if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
+  if (mcp.approvalStatus === "allowed") {
+    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
+  }
+  if (mcp.approvalStatus === "changed") return "Changed · re-approve"
+  if (mcp.approvalStatus === "still-active") return "Still active"
+  return "Needs approval"
+}
+
+export function commandStateBadgeTexts(cmd: SlashCommandRecord): string[] {
+  const badges: string[] = []
+  if (cmd.quarantined) badges.push("Quarantined")
+  if (cmd.quarantined && cmd.activeInProfiles?.length) badges.push("In profile")
+  if (cmd.deprecated) badges.push("Deprecated")
+  if (cmd.duplicateStatus.status === "active-duplicate") badges.push("Duplicate")
+  else if (cmd.duplicateStatus.status === "shadowed") badges.push("Duplicate name")
+  else if (cmd.duplicateStatus.status === "symlink-alias") badges.push("Symlink alias")
+  if (cmd.skillCollision) badges.push("Collides with skill")
+  return badges
+}
+
+export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile | undefined): boolean {
+  if (!profile) return false
+  if (cmd.sourceKind === "installed" && cmd.quarantined) return false
+  return !profile.members.some((m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
+}
+
+export type ContentsCounts = {
+  skills: number
+  hooks: number
+  agents: number
+  mcp: number
+  commands: number
+  needsApproval: number
+  refused: number
+  total: number
+}
+
+// Counts pack or profile contents without double-counting items present in both packdeck.parts and snapshot arrays.
+export function summarizeContents(input: {
+  skills: number
+  hooks: Array<Pick<HookRecord, "id" | "sourceKind" | "approvalStatus" | "refused">>
+  agents: number
+  mcpServers: Array<Pick<McpServerRecord, "id" | "sourceKind" | "approvalStatus" | "refused">>
+  commands: number
+  parts?: PartItem[]
+}): ContentsCounts {
+  const needsIds = new Set<string>()
+  const refusedIds = new Set<string>()
+
+  const track = (id: string | undefined, status: string | undefined, refused: string | null | undefined) => {
+    if (!id) return
+    if (refused || status === "refused") {
+      refusedIds.add(id)
+    } else if (status === "needs-yes" || status === "changed") {
+      needsIds.add(id)
+    }
+  }
+
+  for (const h of input.hooks) {
+    if (h.sourceKind === "library") track(h.id, h.approvalStatus, h.refused)
+  }
+  for (const m of input.mcpServers) {
+    if (m.sourceKind === "library") track(m.id, m.approvalStatus, m.refused)
+  }
+  for (const p of input.parts ?? []) {
+    if (p.kind === "hook" || p.kind === "server") track(p.id, p.status, p.refused)
+  }
+
+  const hooksCount = input.hooks.length
+  const mcpCount = input.mcpServers.length
+  return {
+    skills: input.skills,
+    hooks: hooksCount,
+    agents: input.agents,
+    mcp: mcpCount,
+    commands: input.commands,
+    needsApproval: needsIds.size,
+    refused: refusedIds.size,
+    total: input.skills + hooksCount + input.agents + mcpCount + input.commands,
+  }
 }
