@@ -281,14 +281,16 @@ export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env): Win
     };
   }
   const readScript = [
+    "$ErrorActionPreference = 'Stop'",
     "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)",
     "if ($null -eq $key) { exit 0 }",
     "try { $val = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -ne $val) { [Console]::Out.Write([string]$val) } } finally { $key.Close() }",
   ].join("; ");
   const writeScript = [
+    "$ErrorActionPreference = 'Stop'",
     "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)",
     "if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }",
-    "try { $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }; $key.SetValue('Path', $env:PACKDECK_NEXT_USER_PATH, $kind) } finally { $key.Close() }",
+    "try { $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }; $key.SetValue('Path', [string]$env:PACKDECK_NEXT_USER_PATH, $kind) } finally { $key.Close() }",
     "try { Add-Type -Namespace Packdeck -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction Stop; $result = [UIntPtr]::Zero; [void][Packdeck.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result) } catch {}",
   ].join("; ");
   return {
