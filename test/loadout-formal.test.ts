@@ -117,7 +117,7 @@ test("bounded check: all 24 permutations follow Claude Code skill precedence (in
   }
 });
 
-test("property check: prompt vs config totals stay separated, hooks combine, different-content profile skills duplicate, and order never changes results (200 seeded cases)", () => {
+test("property check: prompt vs config totals stay separated, hooks never shadow, and order never changes results (200 seeded cases)", () => {
   const rand = rng(0x5041434b); // "PACK"
   for (let trial = 0; trial < 200; trial++) {
     const count = 1 + Math.floor(rand() * 12);
@@ -166,33 +166,158 @@ test("property check: prompt vs config totals stay separated, hooks combine, dif
   }
 });
 
-test("property check: computeProfileImpact matches brute-force projected minus baseline deltas (100 seeded cases)", () => {
+test("property check: profile flip matches independent recomputation, shared same-content profile skill stays loaded when one profile flips off, and hooks combine (100 seeded cases)", () => {
   const rand = rng(0x4c4f4144); // "LOAD"
   for (let trial = 0; trial < 100; trial++) {
     const base: RawLoadoutEntry[] = [];
     const baseCount = Math.floor(rand() * 4);
     for (let i = 0; i < baseCount; i++) base.push(makeEntry(rand, i, "base"));
 
-    const prof: RawLoadoutEntry[] = [];
-    const profCount = 1 + Math.floor(rand() * 5);
-    for (let i = 0; i < profCount; i++) {
-      prof.push({ ...makeEntry(rand, i, "prof"), scope: "profile", precedenceRank: 40 });
-    }
+    // Guarantee a realistic shared skill across profile A and profile B, a unique skill in A, and an approved hook in A.
+    const sharedSkill = (profile: string, contentHash: string): RawLoadoutEntry => ({
+      id: `${profile}:shared`,
+      identityKey: "skill:shared-across-profiles",
+      kind: "skill",
+      name: "shared-across-profiles",
+      scope: "profile",
+      sourceLabel: `profile:${profile}`,
+      sourcePath: `/lib/${profile}/shared`,
+      rootId: `profile:${profile}`,
+      precedenceRank: 40,
+      eligible: true,
+      contentHash,
+      costKind: "prompt-description",
+      descriptionBytes: 60,
+      descriptionTokens: estimateTokens(60),
+      totalFileBytes: 120,
+      totalFileTokens: estimateTokens(120),
+      costSource: "name + description",
+      reloadStatus: "Current",
+    });
+    const uniqueSkillA: RawLoadoutEntry = {
+      id: "A:unique",
+      identityKey: "skill:unique-a",
+      kind: "skill",
+      name: "unique-a",
+      scope: "profile",
+      sourceLabel: "profile:A",
+      sourcePath: "/lib/A/unique",
+      rootId: "profile:A",
+      precedenceRank: 40,
+      eligible: true,
+      contentHash: "unique-a-hash",
+      costKind: "prompt-description",
+      descriptionBytes: 80,
+      descriptionTokens: estimateTokens(80),
+      totalFileBytes: 160,
+      totalFileTokens: estimateTokens(160),
+      costSource: "name + description",
+      reloadStatus: "Current",
+    };
+    const hookA: RawLoadoutEntry = {
+      id: "A:hook",
+      identityKey: "hook:posttooluse:write:command:node",
+      kind: "hook",
+      name: "PostToolUse (Write) · node",
+      scope: "profile",
+      sourceLabel: "profile:A",
+      sourcePath: "/lib/A/hooks.json",
+      rootId: "profile:A",
+      precedenceRank: 40,
+      eligible: true,
+      contentHash: "hook-hash",
+      costKind: "config-metadata",
+      descriptionBytes: 24,
+      descriptionTokens: estimateTokens(24),
+      totalFileBytes: 24,
+      totalFileTokens: estimateTokens(24),
+      costSource: "config-only",
+      reloadStatus: "Current",
+    };
+    const baseHook: RawLoadoutEntry = {
+      ...hookA,
+      id: "base:hook",
+      scope: "installed",
+      sourceLabel: "claude/settings.json",
+      rootId: "claude",
+      precedenceRank: 20,
+    };
 
-    const withEntries = resolveLoadoutEntries([...base, ...prof]);
-    const withoutEntries = resolveLoadoutEntries(base);
+    const sameHash = rand() > 0.5;
+    const profA = [sharedSkill("A", "shared-hash"), uniqueSkillA, hookA];
+    const profB = [sharedSkill("B", sameHash ? "shared-hash" : "other-shared-hash")];
+    const baseWithHook = rand() > 0.5 ? [...base, baseHook] : base;
+
+    const withEntries = resolveLoadoutEntries([...baseWithHook, ...profB, ...profA]);
+    const withoutEntries = resolveLoadoutEntries([...baseWithHook, ...profB]);
     const withTotals = summarizeLoadoutEntries(withEntries);
     const withoutTotals = summarizeLoadoutEntries(withoutEntries);
 
-    const turnOff = computeProfileImpact("P", true, withEntries, withTotals, withoutEntries, withoutTotals);
-    const turnOn = computeProfileImpact("P", false, withoutEntries, withoutTotals, withEntries, withTotals);
+    const turnOffA = computeProfileImpact("A", true, withEntries, withTotals, withoutEntries, withoutTotals);
 
-    assert.equal(turnOff.deltaLoadedCount, withoutTotals.loaded - withTotals.loaded);
-    assert.equal(turnOff.deltaDescriptionBytes, withoutTotals.descriptionBytes - withTotals.descriptionBytes);
-    assert.equal(turnOff.deltaDescriptionTokens, withoutTotals.descriptionTokens - withTotals.descriptionTokens);
-    assert.equal(turnOff.projectedLoadedCount, withoutTotals.loaded);
-    assert.equal(turnOn.deltaLoadedCount, -turnOff.deltaLoadedCount || 0);
-    assert.equal(turnOn.deltaDescriptionBytes, -turnOff.deltaDescriptionBytes || 0);
-    assert.equal(turnOn.addedItems - turnOn.removedItems, turnOn.deltaLoadedCount - (turnOn.unshadowed - turnOn.newlyShadowed));
+    // Turning A off must keep profile B's shared skill loaded on session.
+    const survivingShared = withoutEntries.find((e) => e.id === "B:shared");
+    assert.ok(survivingShared && survivingShared.activeOnSession, "Profile B shared skill must remain active after A turns off");
+
+    // Unique skill A (80 B / 20 tok) and hook A (config-only, 0 prompt tok) both leave; hook never shadows base hook.
+    assert.equal(withoutEntries.some((e) => e.id === "A:unique"), false);
+    assert.equal(withoutEntries.some((e) => e.id === "A:hook"), false);
+    assert.equal(withEntries.find((e) => e.id === "A:hook")?.activeOnSession, true);
+
+    // Independent expected active count from entry list (never repeating computeProfileImpact's subtraction).
+    const activeBefore = withEntries.filter((e) => e.activeOnSession).length;
+    const activeAfter = withoutEntries.filter((e) => e.activeOnSession).length;
+    assert.equal(turnOffA.projectedLoadedCount, activeAfter);
+    assert.equal(turnOffA.deltaLoadedCount, activeAfter - activeBefore);
+
+    // Both profiles sit at rank 40 (separate staged plugins), so both count as loaded duplicates until one turns off;
+    // when a lower-precedence root holds the same hash, A's copy is shadowed so turning A off removes only unique-a + hook-a.
+    const lowerShared = baseWithHook.find((e) => e.identityKey === "skill:shared-across-profiles" && e.eligible && e.precedenceRank < 40);
+    if (!lowerShared) {
+      assert.equal(turnOffA.deltaDescriptionBytes, -140);
+      assert.equal(turnOffA.deltaLoadedCount, -3);
+      assert.equal(survivingShared?.resolution, "active");
+    } else if (lowerShared.contentHash === "shared-hash") {
+      assert.equal(turnOffA.deltaDescriptionBytes, -80);
+      assert.equal(turnOffA.deltaLoadedCount, -2);
+    }
   }
+});
+
+test("different-content profile skill sharing a name with an installed skill stays duplicate and active", () => {
+  const installed: RawLoadoutEntry = {
+    id: "inst:diff",
+    identityKey: "skill:diff-skill",
+    kind: "skill",
+    name: "diff-skill",
+    scope: "installed",
+    sourceLabel: "claude/diff-skill",
+    sourcePath: "/home/.claude/skills/diff-skill",
+    rootId: "claude",
+    precedenceRank: 15,
+    eligible: true,
+    contentHash: "installed-hash",
+    costKind: "prompt-description",
+    descriptionBytes: 40,
+    descriptionTokens: 10,
+    totalFileBytes: 100,
+    totalFileTokens: 25,
+    costSource: "name + description",
+    reloadStatus: "Current",
+  };
+  const profileCopy: RawLoadoutEntry = {
+    ...installed,
+    id: "prof:diff",
+    scope: "profile",
+    sourceLabel: "profile:P1",
+    sourcePath: "/lib/p1/diff-skill",
+    rootId: "profile:P1",
+    precedenceRank: 40,
+    contentHash: "different-profile-hash",
+  };
+  const resolved = resolveLoadoutEntries([installed, profileCopy]);
+  assert.equal(resolved.find((e) => e.id === "inst:diff")?.resolution, "active");
+  assert.equal(resolved.find((e) => e.id === "prof:diff")?.resolution, "duplicate");
+  assert.equal(resolved.find((e) => e.id === "prof:diff")?.activeOnSession, true);
+  assert.equal(summarizeLoadoutEntries(resolved).loaded, 2);
 });

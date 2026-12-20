@@ -687,14 +687,31 @@ function redactMcpMetadata(
   };
 }
 
+const ENV_ASSIGN_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'[^']*'|\S*)(?:\s+|$)/;
+
+function extractHookCommandTarget(command: string): string {
+  let rest = command.trim();
+  while (ENV_ASSIGN_PREFIX.test(rest)) {
+    rest = rest.replace(ENV_ASSIGN_PREFIX, "");
+  }
+  if (!rest) return "env";
+  const match = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  const token = match?.[1] ?? match?.[2] ?? match?.[3] ?? rest;
+  return path.basename(token);
+}
+
 function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[] }): { name: string; summary: string } {
-  const target = hook.kind === "http"
-    ? hook.host || (hook.url ? redactUrlOrigin(hook.url) : "http")
-    : hook.command
-      ? path.basename(hook.command.split(/\s+/)[0] ?? hook.command)
-      : hook.argv?.[0]
-        ? path.basename(hook.argv[0])
-        : hook.kind;
+  let target: string;
+  if (hook.kind === "http") {
+    target = hook.host || (hook.url ? redactUrlOrigin(hook.url) : "http");
+  } else if (hook.command) {
+    target = extractHookCommandTarget(hook.command);
+  } else if (hook.argv?.length) {
+    const firstProgram = hook.argv.find((tok) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+    target = firstProgram ? path.basename(firstProgram) : "env";
+  } else {
+    target = hook.kind;
+  }
   const name = `${hook.event}${hook.matcher ? ` (${hook.matcher})` : ""} · ${target}`;
   const summary = hook.kind === "http"
     ? `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} http -> ${target}`
@@ -1193,7 +1210,11 @@ function buildProfileEntriesForHarness(
       }
     }
     const profileSkillNames = new Set<string>();
+    const listedSkillDirs = new Set<string>();
     for (const skill of skills) {
+      const dirKey = path.resolve(skill.directory);
+      if (listedSkillDirs.has(dirKey)) continue;
+      listedSkillDirs.add(dirKey);
       const rel = skill.relativePath ?? path.basename(skill.directory);
       const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "library");
       profileSkillNames.add(costs.name.toLowerCase());
@@ -1223,7 +1244,12 @@ function buildProfileEntriesForHarness(
       });
     }
 
-    // 2. Parts contributed by whole-pack members or explicit kind:"hook"/kind:"agent" members, filtered by target agent.
+    // 2. Parts contributed by whole-pack members or explicit kind:"hook"/kind:"agent" members,
+    // filtered by target agent and deduplicated by apply.ts's per-profile name claims.
+    const takenServer = new Set<string>();
+    const takenCommand = new Set<string>();
+    const takenCommandSkill = new Set<string>();
+    const takenAgent = new Set<string>();
     const sel = profilePartSelection(profile);
     for (const packId of sel.candidatePackIds) {
       const isWhole = sel.wholePackIds.has(packId);
@@ -1232,6 +1258,12 @@ function buildProfileEntriesForHarness(
         for (const server of group.servers) {
           if (!isWhole) continue;
           if (!partTargetsHarness(server, harness)) continue;
+          const approved = approvedNow(approvals, server);
+          if (approved && !server.inText) {
+            const key = server.key.toLowerCase();
+            if (takenServer.has(key)) continue;
+            takenServer.add(key);
+          }
           claimedPartIds.add(server.id);
           out.push(execPartToMcpEntry(server, harness, profile.name, packId, approvals, reloadText));
         }
@@ -1243,9 +1275,17 @@ function buildProfileEntriesForHarness(
         }
         if (isWhole && (harness === "claude" || harness === "codex" || harness === "antigravity")) {
           for (const cmd of group.commands) {
-            if (harness === "codex" || harness === "antigravity") {
+            const cmdKey = cmd.name.toLowerCase();
+            const published = !takenCommand.has(cmdKey);
+            if (published) takenCommand.add(cmdKey);
+            if (harness === "claude") {
+              if (!published) continue;
+            } else {
               const offered = cmd.written ? commandSkill({ ...cmd, bytes: cmd.written }) : null;
               if (!offered || profileSkillNames.has(offered.name.toLowerCase())) continue;
+              const skillKey = offered.name.toLowerCase();
+              if (takenCommandSkill.has(skillKey)) continue;
+              takenCommandSkill.add(skillKey);
             }
             out.push(textPartToCommandEntry(cmd, harness, profile.name, packId, reloadText));
           }
@@ -1263,6 +1303,9 @@ function buildProfileEntriesForHarness(
                   member.memberName?.toLowerCase() === costs.name.toLowerCase()),
             );
             if (!selected) continue;
+            const agentKey = agentPart.name.toLowerCase();
+            if (takenAgent.has(agentKey)) continue;
+            takenAgent.add(agentKey);
             out.push({
               id: `profile:${profile.name}:agent:${packId}:${group.root}:${agentPart.name}`,
               identityKey: `agent:${costs.name.toLowerCase()}`,

@@ -63,7 +63,7 @@ function makeFixture(t: test.TestContext) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  // Installed skills, hook with secret arg, subagent
+  // Installed skills, hook with inline env + secret arg, subagent
   writeSkill(path.join(claude, "skills", "shared-skill"), "shared-skill", "User-level shared skill wins in Claude Code");
   writeSkill(path.join(claude, "skills", "disabled-skill"), "disabled-skill", "Should not count when disabled");
   writeSkill(path.join(claude, "skills", "diff-overlap"), "diff-overlap", "Installed version of diff-overlap");
@@ -71,7 +71,7 @@ function makeFixture(t: test.TestContext) {
     skillOverrides: { "disabled-skill": "off" },
     hooks: {
       PreToolUse: [
-        { matcher: "Bash", hooks: [{ type: "command", command: "echo SECRET_HOOK_ARG_VALUE" }] },
+        { matcher: "Bash", hooks: [{ type: "command", command: "API_KEY=SECRET_INLINE_ENV_VAL TOKEN=\"SECRET_QUOTED_ENV\" echo SECRET_HOOK_ARG_VALUE" }] },
       ],
     },
   }, null, 2));
@@ -252,7 +252,7 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(claude.folderFound, true);
   assert.equal(claude.reloadStatus, "pending");
 
-  // Complete secret redaction including URL path and hook arguments
+  // Complete secret redaction including URL path, hook inline env vars, and hook arguments
   const rawJson = JSON.stringify(report);
   const formatted = formatLoadoutText(report);
   for (const secret of [
@@ -261,12 +261,14 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
     "SUPER_SECRET_HEADER",
     "SUPER_SECRET_WS_ENV",
     "SECRET_HOOK_ARG_VALUE",
+    "SECRET_INLINE_ENV_VAL",
+    "SECRET_QUOTED_ENV",
   ]) {
     assert.ok(!rawJson.includes(secret), `JSON report must redact ${secret}`);
     assert.ok(!formatted.includes(secret), `Formatted text must redact ${secret}`);
   }
 
-  // Claude Code personal ~/.claude/skills outranks project .claude/skills (F3)
+  // Claude Code personal ~/.claude/skills outranks project .claude/skills
   const sharedEntries = claude.entries.filter((e) => e.kind === "skill" && e.name === "shared-skill");
   assert.equal(sharedEntries.length, 2);
   const sharedWinner = sharedEntries.find((e) => e.resolution === "active")!;
@@ -275,22 +277,22 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(sharedShadowed.scope, "workspace");
   assert.equal(sharedShadowed.winnerId, sharedWinner.id);
 
-  // Claude Code reads root .mcp.json and ignores .claude/mcp.json (F3)
+  // Claude Code reads root .mcp.json and ignores .claude/mcp.json
   assert.ok(claude.entries.some((e) => e.kind === "mcp" && e.name === "ws-root-mcp" && e.resolution === "active"));
   assert.ok(!claude.entries.some((e) => e.kind === "mcp" && e.name === "ignored-claude-subdir-mcp"));
 
-  // Single-skill member brings its skill ONLY — never pack MCP server or command (F1)
+  // Single-skill member brings its skill ONLY — never pack MCP server or command
   assert.ok(claude.entries.some((e) => e.kind === "skill" && e.name === "single-skill" && e.resolution === "active"));
   assert.ok(!claude.entries.some((e) => e.kind === "mcp" && e.name === "single-pack-mcp"));
   assert.ok(!claude.entries.some((e) => e.kind === "command" && e.name === "hidden-cmd"));
 
-  // Grok Build does not get plugin MCP servers (target agents from apply.ts, F1)
+  // Grok Build does not get plugin MCP servers (matches apply.ts target agents)
   const grok = report.agents.find((a) => a.harness === "grok")!;
   assert.ok(!grok.entries.some((e) => e.kind === "mcp" && e.name === "approved-mcp"));
   assert.ok(grok.workspaceDirsRead.includes(".cursor"));
   assert.ok(grok.entries.some((e) => e.kind === "skill" && e.name === "repo-cursor-skill" && e.resolution === "active"));
 
-  // Different-content profile skill vs installed skill stays duplicate (both load, F4)
+  // Different-content profile skill vs installed skill stays duplicate (both load)
   const diffEntries = claude.entries.filter((e) => e.kind === "skill" && e.name === "diff-overlap");
   assert.equal(diffEntries.length, 2);
   assert.ok(diffEntries.some((e) => e.scope === "installed" && e.resolution === "active"));
@@ -301,7 +303,7 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(disabled.resolution, "disabled");
   assert.equal(disabled.activeOnSession, false);
 
-  // Managed MCP servers: approved active, pending needs-approval, refused refused (all config-metadata, F7)
+  // Managed MCP servers: approved active, pending needs-approval, refused refused (all config-metadata)
   const approvedMcp = claude.entries.find((e) => e.kind === "mcp" && e.name === "approved-mcp")!;
   const pendingMcp = claude.entries.find((e) => e.kind === "mcp" && e.name === "pending-mcp")!;
   const refusedMcp = claude.entries.find((e) => e.kind === "mcp" && e.name === "refused-mcp")!;
@@ -310,21 +312,38 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(pendingMcp.resolution, "needs-approval");
   assert.equal(refusedMcp.resolution, "refused");
 
-  // Prompt description totals exclude config-only MCP/hook entries (F7)
+  // Prompt description totals exclude config-only MCP/hook entries
   const promptBytes = claude.entries.filter((e) => e.activeOnSession && e.costKind === "prompt-description").reduce((s, e) => s + e.descriptionBytes, 0);
   const configBytes = claude.entries.filter((e) => e.activeOnSession && e.costKind === "config-metadata").reduce((s, e) => s + e.descriptionBytes, 0);
   assert.equal(claude.totals.descriptionBytes, promptBytes);
   assert.equal(claude.totals.configOnlyBytes, configBytes);
   assert.ok(configBytes > 0);
 
-  // Flipping HookOnly (explicit kind:"hook" member) ON moves the hook count delta (F2)
+  // Commands, subagents, active hooks, and Copilot / OpenCode workspace readers
+  assert.ok(claude.entries.some((e) => e.kind === "command" && e.name === "deploy-check" && e.resolution === "active"));
+  assert.ok(claude.entries.some((e) => e.kind === "command" && e.name === "ws-cmd" && e.resolution === "active"));
+  assert.ok(claude.entries.some((e) => e.kind === "agent" && e.name === "reviewer" && e.resolution === "active"));
+  assert.ok(claude.entries.some((e) => e.kind === "agent" && e.name === "ws-agent" && e.resolution === "active"));
+  assert.ok(claude.entries.some((e) => e.kind === "hook" && e.event === "PreToolUse" && e.name.includes("echo") && e.resolution === "active"));
+  assert.ok(claude.entries.some((e) => e.kind === "hook" && e.event === "PostToolUse" && e.resolution === "active"));
+
+  const copilot = report.agents.find((a) => a.harness === "copilot")!;
+  assert.ok(copilot.workspaceDirsRead.includes(".github/skills"));
+  assert.ok(copilot.entries.some((e) => e.kind === "skill" && e.name === "repo-copilot-skill" && e.resolution === "active"));
+
+  const opencode = report.agents.find((a) => a.harness === "opencode")!;
+  assert.ok(opencode.workspaceDirsRead.includes(".opencode"));
+  assert.ok(opencode.entries.some((e) => e.kind === "skill" && e.name === "repo-opencode-skill" && e.resolution === "active"));
+
+  // Flipping HookOnly (explicit kind:"hook" member) ON moves the hook count delta
   const hookOnlyImpact = claude.profileImpacts.find((p) => p.name === "HookOnly")!;
   assert.equal(hookOnlyImpact.currentlyOn, false);
   assert.equal(hookOnlyImpact.deltaLoadedCount, 1);
   assert.equal(hookOnlyImpact.addedItems, 1);
-  // Flipping Alpha (whole pack with approved hook) OFF removes its hook as well as skills/cmd/MCP (F2)
+  // Flipping Alpha (whole pack with approved hook) OFF removes all 5 parts: 2 skills + 1 command + 1 MCP server + 1 hook
   const alphaImpact = claude.profileImpacts.find((p) => p.name === "Alpha")!;
-  assert.ok(alphaImpact.removedItems >= 4, "Alpha off removes skill, command, MCP server, and hook");
+  assert.equal(alphaImpact.removedItems, 5, "Alpha off must remove alpha-skill, overlap-skill, deploy-check, approved-mcp, and PostToolUse hook");
+  assert.equal(alphaImpact.deltaLoadedCount, -5);
 
   // IPC handler parity and read-only check
   const requests = createPanelRequests(engine);
@@ -391,4 +410,53 @@ test("loadout reports malformed workspace config warnings, handles missing path,
   assert.equal(estimateTokens(1), 1);
   assert.equal(estimateTokens(4), 1);
   assert.equal(estimateTokens(5), 2);
+});
+
+test("loadout deduplicates duplicate skill folders, servers, commands, and subagents within a single profile", (t) => {
+  const { tmp, packdeck, homes, engine } = makeFixture(t);
+  const packOne = path.join(tmp, "dup-one");
+  writeFile(path.join(packOne, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "dup-one", version: "1.0.0" }));
+  writeSkill(path.join(packOne, "skills", "dup-skill"), "dup-skill", "Skill listed twice in one profile");
+  writeFile(path.join(packOne, "commands", "shared-cmd.md"), "---\ndescription: First command\n---\n\nOne.\n");
+  writeFile(path.join(packOne, "agents", "shared-agent.md"), "---\nname: shared-agent\ndescription: First agent\n---\n\nOne.\n");
+  writeFile(path.join(packOne, ".mcp.json"), JSON.stringify({
+    mcpServers: { "shared-srv": { type: "http", url: "https://one.example.test/mcp" } },
+  }, null, 2));
+
+  const packTwo = path.join(tmp, "dup-two");
+  writeFile(path.join(packTwo, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "dup-two", version: "1.0.0" }));
+  writeFile(path.join(packTwo, "commands", "shared-cmd.md"), "---\ndescription: Second command\n---\n\nTwo.\n");
+  writeFile(path.join(packTwo, "agents", "shared-agent.md"), "---\nname: shared-agent\ndescription: Second agent\n---\n\nTwo.\n");
+  writeFile(path.join(packTwo, ".mcp.json"), JSON.stringify({
+    mcpServers: { "shared-srv": { type: "http", url: "https://two.example.test/mcp" } },
+  }, null, 2));
+
+  const addedOne = engine.add(packOne, []);
+  const addedTwo = engine.add(packTwo, []);
+  const packs = loadPacks(packdeck);
+  const srvOne = packParts(packFilesRoot(packdeck, addedOne.id), packs.find((p) => p.id === addedOne.id)!)
+    .flatMap((g) => g.servers).find((s) => s.key === "shared-srv")!;
+  const srvTwo = packParts(packFilesRoot(packdeck, addedTwo.id), packs.find((p) => p.id === addedTwo.id)!)
+    .flatMap((g) => g.servers).find((s) => s.key === "shared-srv")!;
+  saveApprovals(packdeck, [
+    { id: srvOne.id, packId: addedOne.id, kind: "server", config: srvOne.config, key: srvOne.key, hash: srvOne.hash, command: srvOne.command, at: new Date().toISOString() },
+    { id: srvTwo.id, packId: addedTwo.id, kind: "server", config: srvTwo.config, key: srvTwo.key, hash: srvTwo.hash, command: srvTwo.command, at: new Date().toISOString() },
+  ]);
+
+  engine.createProfile("DupCheck");
+  const profilesPath = path.join(packdeck, "profiles.json");
+  const profiles = JSON.parse(fs.readFileSync(profilesPath, "utf8")) as Array<{ name: string; on: boolean; members: unknown[] }>;
+  const target = profiles.find((p) => p.name === "DupCheck")!;
+  target.on = true;
+  target.members = [{ packId: addedOne.id }, { packId: addedOne.id }, { packId: addedTwo.id }];
+  for (const p of profiles) p.on = p.name === "DupCheck";
+  fs.writeFileSync(profilesPath, JSON.stringify(profiles, null, 2) + "\n", "utf8");
+
+  const report = computeLoadout(homes, packdeck);
+  const claude = report.agents.find((a) => a.harness === "claude")!;
+  const profileEntries = claude.entries.filter((e) => e.profileName === "DupCheck");
+  assert.equal(profileEntries.filter((e) => e.kind === "skill" && e.name === "dup-skill").length, 1);
+  assert.equal(profileEntries.filter((e) => e.kind === "mcp" && e.name === "shared-srv").length, 1);
+  assert.equal(profileEntries.filter((e) => e.kind === "command" && e.name === "shared-cmd").length, 1);
+  assert.equal(profileEntries.filter((e) => e.kind === "agent" && e.name === "shared-agent").length, 1);
 });
