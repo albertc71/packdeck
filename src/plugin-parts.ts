@@ -43,7 +43,7 @@ const EMBEDDED_KEYS = ["hooks", "mcpServers"];
 // pack, since then the code is part of what the person agrees to; an option or inline code first is refused.
 const INTERPRETERS = new Set(["node", "nodejs", "bun", "python", "python3", "py", "pythonw", "ruby", "perl", "php", "sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "tsx", "ts-node", "lua", "rscript", "osascript", "cscript", "wscript"]);
 // Programs that download and run packages, images or modules through their own subcommands, whatever words follow.
-const FETCHERS = new Set(["npm", "pnpm", "yarn", "uv", "pip", "pip3", "pipx", "poetry", "cargo", "go", "deno", "gem", "bundle", "bundler", "dotnet", "docker", "podman", "nix", "brew", "conda", "mamba", "mvn", "gradle", "curl", "wget"]);
+const FETCHERS = new Set(["npm", "pnpm", "yarn", "uv", "pip", "pip3", "pipx", "poetry", "cargo", "go", "deno", "gem", "bundle", "bundler", "dotnet", "docker", "podman", "nix", "brew", "conda", "mamba", "mvn", "gradle"]);
 // Programs that start another program named later in their words, whose own options Packdeck does not read.
 const WRAPPERS = new Set(["env", "exec", "command", "nohup", "time", "nice", "sudo", "doas", "call", "start", "xargs", "cmd", "fish"]);
 // Claude Code hook event names are plain words; anything else is not written, so it cannot reach an object's
@@ -529,7 +529,7 @@ function judgeLaunch(tokens: string[], context: RootContext, serverEnv?: unknown
   const packageRunner = directOptIn?.runner ?? undefined;
   const refuseRunner = (refused: string): Judged => ({ refused, named, entryPoints: [], program: null, ...(packageRunner ? { packageRunner } : {}) });
   if (launch.runner) {
-    if (!context.allowPackageRunners || !OPT_IN_RUNNERS.has(launch.runner) || !directOptIn || directOptIn.runner === null) {
+    if (!context.allowPackageRunners || !directOptIn || directOptIn.runner === null) {
       return refuseRunner(`it starts through the package runner ${launch.runner}, which downloads code each time`);
     }
     if (!directOptIn.allowed) {

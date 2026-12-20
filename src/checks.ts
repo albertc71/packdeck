@@ -138,6 +138,20 @@ export function isPinnedPythonSpec(spec: string): boolean {
   return EXACT_PEP440_RE.test(version);
 }
 
+// uvx's positional tool syntax accepts both exact PEP 440 `name==version` and uv's documented `name@version`
+// shorthand (still rejecting URLs, tags, ranges, and wildcards).
+export function isPinnedUvxSpec(spec: string): boolean {
+  if (spec.includes("==")) return isPinnedPythonSpec(spec);
+  if (!spec || /[\s\\/]/.test(spec)) return false;
+  const at = spec.indexOf("@");
+  if (at <= 0 || spec.indexOf("@", at + 1) !== -1) return false;
+  const name = spec.slice(0, at);
+  const version = spec.slice(at + 1);
+  if (!name || !version || name.includes("..")) return false;
+  if (!PY_NAME_RE.test(name)) return false;
+  return EXACT_PEP440_RE.test(version);
+}
+
 export type OptInRunnerCheck =
   | { allowed: true; runner: string; packageSpec: string }
   | { allowed: false; runner: string | null; reason: string };
@@ -234,8 +248,10 @@ export function checkOptInRunner(tokens: string[]): OptInRunnerCheck {
     }
     return { allowed: true, runner, packageSpec: fromSpec };
   }
-  if (!isPinnedPythonSpec(target)) {
-    return { allowed: false, runner, reason: `it starts through ${runner} with unpinned package ${target}; pin an exact version such as name==1.2.3` };
+  const pinnedTarget = runner === "uvx" ? isPinnedUvxSpec(target) : isPinnedPythonSpec(target);
+  if (!pinnedTarget) {
+    const example = runner === "uvx" ? "name@1.2.3 or name==1.2.3" : "name==1.2.3";
+    return { allowed: false, runner, reason: `it starts through ${runner} with unpinned package ${target}; pin an exact version such as ${example}` };
   }
   return { allowed: true, runner, packageSpec: target };
 }
@@ -534,8 +550,9 @@ export function hookWords(command: string, root: string): string[] | null {
   return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;
 }
 
-// Environment variables that redirect package runners (registry, index, config file, or cache/home overrides).
-const RUNNER_ENV = /^(?:npm_config_|PIP_(?:INDEX_URL|EXTRA_INDEX_URL|FIND_LINKS|CONFIG_FILE|TRUSTED_HOST)|UV_(?:INDEX|EXTRA_INDEX_URL|DEFAULT_INDEX|FIND_LINKS|CONFIG_FILE|CACHE_DIR)|PIPX_(?:HOME|BIN_DIR|DEFAULT_PYTHON)|PNPM_CONFIG_)/i;
+// Environment variables that redirect package runners (registry, index, config, home, store, cache, TLS, proxy, or
+// Git config overrides) so an approved runner cannot be pointed at a different package source.
+const RUNNER_ENV = /^(?:npm_config_|BUN_CONFIG_|BUN_INSTALL|PNPM_CONFIG_|PNPM_(?:HOME|STORE_DIR|CACHE_DIR)|COREPACK_|PIP_|PIPX_|UV_(?!THREADPOOL_SIZE$)|XDG_(?:CACHE_HOME|DATA_HOME|STATE_HOME)$|APPDATA$|LOCALAPPDATA$|NETRC$|SSL_CERT_(?:FILE|DIR)$|REQUESTS_CA_BUNDLE$|CURL_CA_BUNDLE$|NODE_EXTRA_CA_CERTS$|NODE_TLS_REJECT_UNAUTHORIZED$|HTTPS?_PROXY$|ALL_PROXY$|GIT_(?:CONFIG_GLOBAL|CONFIG_SYSTEM|CONFIG_NOSYSTEM|CONFIG_COUNT|ASKPASS|SSH_COMMAND)$)/i;
 
 export function setsRunnerEnv(env: unknown): boolean {
   return env !== undefined && (!env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).some((key) => RUNNER_ENV.test(key)));

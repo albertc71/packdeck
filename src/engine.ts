@@ -2086,7 +2086,7 @@ export function openEngine(options: EngineOptions) {
       saveSettings(options.home, { ...loadSettings(options.home), withdrawBeforeRemoval: next });
       return { withdrawBeforeRemoval: next };
     },
-    setPackageRunners(enabled: boolean): { packageRunners: "on" | "off"; effects: string[] } {
+    setPackageRunners(enabled: boolean): (ApplyReport | { effects: string[] }) & { packageRunners: "on" | "off" } {
       const next = enabled === true ? "on" : "off";
       saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
       if (next === "on") return { packageRunners: next, effects: [] };
@@ -2104,7 +2104,6 @@ export function openEngine(options: EngineOptions) {
       const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
       const removedPackIds = new Set(removed.map((approval) => approval.packId));
       const removedIds = new Set(removed.map((approval) => approval.id));
-      saveApprovals(options.home, kept);
       const holds = loadProfiles(options.home).some((profile) =>
         profile.on &&
         profile.members.some((member) =>
@@ -2112,22 +2111,13 @@ export function openEngine(options: EngineOptions) {
           (member.kind === "hook" && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      const inventory: Inventory = new Map();
-      let effects: string[] = [];
-      try {
-        effects = writeProfilePlugins(options.home, kept, inventory, undefined, undefined, options.homes);
-        if (holds) {
-          const applied = apply(options.home, options, { approvals: kept });
-          return { packageRunners: next, effects: [...new Set([...effects, ...applied.effects])] };
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-          packageRunners: next,
-          effects: [...effects, `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies: ${message}`, ...stillActive(options.home, options.homes, kept)],
-        };
-      }
-      return { packageRunners: next, effects: [...effects, ...stillActive(options.home, options.homes, kept, inventory)] };
+      const refreshed = refreshWithdrawnApprovals(
+        options,
+        kept,
+        holds,
+        `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
+      );
+      return { packageRunners: next, ...refreshed };
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
@@ -2305,12 +2295,13 @@ export function openEngine(options: EngineOptions) {
       // Pausing Packdeck’s editor does not turn off a separately installed native plugin.
       const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
       const listed = new Set<string>();
+      const allowPackageRunners = packageRunnersAllowed(options.home);
       const rows = chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
-        return packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) }).flatMap((parts) => {
+        return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : [];
           const commands = isWhole ? parts.commands : [];
@@ -3260,13 +3251,24 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       throw error;
     }
   }
+  return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+}
+
+function refreshWithdrawnApprovals(
+  options: EngineOptions,
+  approvals: Approval[],
+  holds: boolean,
+  failPrefix: string,
+  inventory: Inventory = new Map(),
+): ApplyReport | { effects: string[] } {
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
     effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
     if (holds) return apply(options.home, options, { approvals });
   } catch (error) {
-    return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }
   return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
 }
