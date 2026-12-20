@@ -14,6 +14,8 @@ export type Reached = SkillAgents & { copies: string[] }
 
 export type SwitchIndex = {
   agents: HarnessId[]
+  // The library agents not switched off in Plugins, found or not: a library switch is saved for each of them.
+  active: HarnessId[]
   (pack: string, name: string, harness?: HarnessId, relativePath?: string): boolean
   // Agents a library switch asked to switch this skill off for that the engine kept on, and whose settings leave it on.
   kept: (pack: string, name: string) => HarnessId[]
@@ -82,8 +84,15 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
   const shown = found.length ? found : active
   const copiesOff = new Set(data?.packs?.flatMap((p) => (p.disabledOnSave ?? []).map((name) => identity(p.id, name))))
   const installed = new Map<string, Map<string, boolean>>()
+  // A folder no found agent reads is on unless Packdeck moved it, whatever other folders of its name hold, since no
+  // agent switches it by name.
+  const readerless = new Map<string, boolean>()
   for (const item of data?.installed ?? []) {
     if (!item.packId.startsWith("installed:")) continue
+    if (!item.states.length) {
+      readerless.set(identity(item.packId, item.relativePath), !item.quarantined)
+      continue
+    }
     let values = installed.get(item.packId)
     if (!values) installed.set(item.packId, (values = new Map()))
     const off = item.quarantined || item.states.some((s) => s.status === "off-packdeck" || s.status === "quarantined")
@@ -174,6 +183,8 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
+    const alone = readerless.get(identity(pack, relativePath ?? name))
+    if (alone !== undefined) return alone
     if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : shown).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
@@ -211,5 +222,5 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     return bySkill(reached).map((where) => ({ ...where, pack: packs?.get(where.packId) }))
   }
 
-  return Object.assign(lookup, { agents: found, kept, grokSettingsOff, offElsewhere, reach })
+  return Object.assign(lookup, { agents: found, active, kept, grokSettingsOff, offElsewhere, reach })
 }
