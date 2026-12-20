@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { classify, createSigner, verifyPreparedApp } = require('../desktop/scripts/signpath-hook.cjs');
+const { classify, createSigner, prepareAppVersion, verifyPreparedApp } = require('../desktop/scripts/signpath-hook.cjs');
 
 async function preparedServices() {
   const header = await readFile(new URL('../desktop/package.json', import.meta.url), 'utf8');
@@ -104,6 +104,33 @@ test('PACK-391 batches only explicitly allowlisted owned DLLs after fuse and ASA
   assert.deepEqual(events, ['fuses-and-asar', 'app']);
   assert.deepEqual(await readFile(dll), signed);
   assert.throws(() => createSigner({ root, version: '0.2.0', output, ownedDlls: ['ffmpeg.dll'] }), /Electron DLLs/);
+});
+
+test('PACK-391 release version matches the installer without losing application resources', async t => {
+  if (process.platform !== 'win32') return t.skip('Requires the packaged Windows Electron executable');
+  const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
+  const builderRequire = createRequire(desktopRequire.resolve('electron-builder'));
+  const { NtExecutable, NtExecutableResource, Resource } = builderRequire('resedit');
+  const directory = await mkdtemp(path.join(tmpdir(), 'packdeck-version-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'Packdeck.exe');
+  await writeFile(file, await readFile(desktopRequire('electron')));
+  const entries = bytes => NtExecutableResource.from(NtExecutable.from(bytes)).entries;
+  const before = entries(await readFile(file));
+  const preserved = before.filter(item => item.type !== 16);
+  assert.ok(preserved.length > 0, 'The real Electron executable has non-version resources');
+  await prepareAppVersion(file, '0.2.0');
+  const after = entries(await readFile(file));
+  const versions = Resource.VersionInfo.fromEntries(after);
+  assert.equal(versions.length, 1);
+  const languages = versions[0].getAllLanguagesForStringValues();
+  assert.ok(languages.length > 0);
+  for (const language of languages) assert.equal(versions[0].getStringValues(language).ProductVersion, '0.2.0');
+  for (const item of preserved) {
+    const match = after.find(candidate => candidate.type === item.type && candidate.id === item.id && candidate.lang === item.lang);
+    assert.ok(match, `Resource ${item.type}/${item.id}/${item.lang} is preserved`);
+    assert.deepEqual(Buffer.from(match.bin), Buffer.from(item.bin));
+  }
 });
 
 test('PACK-391 pre-sign checks reject any incorrect fuse or ASAR resource', async () => {

@@ -138,4 +138,4 @@ async function sign(task) {
   return signer(task);
 }
 
-module.exports = { sign, classify, createSigner, verifyPreparedApp };
+module.exports = { sign, classify, createSigner, prepareAppVersion, verifyPreparedApp };
