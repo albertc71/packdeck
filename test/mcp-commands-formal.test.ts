@@ -194,7 +194,7 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
     assert.equal(canApproveMcp(bad, false), false);
     assert.equal(canDenyMcp(good, false), false);
 
-    // Exhaustive invalid hash inputs
+    // Bounded invalid hash inputs (named examples only, not exhaustive over all 2^256 strings)
     const badHashes = ["", "short", "A".repeat(64), "0".repeat(64), good.approvalHash!.slice(0, 63) + (good.approvalHash!.endsWith("0") ? "1" : "0")];
     for (const h of badHashes) {
       assert.throws(() => handlers["packdeck.part.allow"]({ id: good.id, hash: h }));
@@ -232,7 +232,8 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
     assert.equal(canDenyMcp(afterAllow, false), true);
     assert.equal(loadApprovals(homes.packdeck)[0]?.hash, good.approvalHash);
 
-    // IPC packdeck.parts ALWAYS redacts (even when caller omits summary flag)
+    // Real library inspector projection (readMcpServer) AND IPC packdeck.parts must both redact secrets.
+    assert.equal(JSON.stringify(engine.readMcpServer(good.id)).includes("TOP_SECRET_PACK"), false);
     assert.equal(JSON.stringify(handlers["packdeck.parts"]()).includes("TOP_SECRET_PACK"), false);
     const ipcParts = handlers["packdeck.parts"]() as Array<Record<string, unknown>>;
     for (const p of ipcParts) {
@@ -656,14 +657,114 @@ test("concurrent modification before write aborts toggle without clobbering user
   }
 });
 
-test("corrupt disabled-mcp.json refuses writes instead of treating stash as empty", () => {
+test("corrupt disabled-mcp.json refuses writes without breaking snapshot or non-MCP global Restore", () => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
   try {
     writeFile(path.join(root, ".claude.json"), JSON.stringify({ mcpServers: { s1: { command: "echo" } } }, null, 2) + "\n");
-    writeFile(path.join(homes.packdeck, "disabled-mcp.json"), "{corrupt");
+    const cmdPath = path.join(homes.claude, "commands", "kept.md");
+    writeFile(cmdPath, "---\ndescription: Kept\n---\nHello.\n");
     const engine = openTestEngine(homes, binDir);
+    engine.toggleCommand("claude:command:kept.md", false);
+    assert.equal(fs.existsSync(cmdPath), false);
+
+    writeFile(path.join(homes.packdeck, "disabled-mcp.json"), "{corrupt");
     assert.throws(() => loadStashedMcp(homes.packdeck), /corrupt/i);
     assert.throws(() => engine.toggleMcpServer("claude-json:mcp:s1", false), /corrupt/i);
+
+    const handlers = createPanelRequests(engine);
+    const snap = handlers["packdeck.snapshot"]() as { mcpStashError?: string };
+    assert.match(snap.mcpStashError ?? "", /corrupt/i);
+
+    const notices = engine.restore(false);
+    assert.ok(notices.some((n) => n.includes("corrupt") || n.includes("MCP")));
+    assert.equal(fs.existsSync(cmdPath), true, "quarantined command must still restore despite corrupt MCP stash");
+  } finally {
+    cleanup();
+  }
+});
+
+test("TOML comment-bearing enabled=false restores on unrelated drift; changed env refuses via definitionHash; externally disabled is read-only", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    writeFile(codexToml, `[mcp_servers.c1]\ncommand = "echo"\nargs = ["orig"]\nenv = { A = "1" }\n`);
+    writeFile(path.join(homes.grok, "config.toml"), `[mcp_servers.ext]\ncommand = "echo"\nenabled = false # user disabled\n`);
+    const engine = openTestEngine(homes, binDir);
+
+    const ext = engine.mcpServers().find((s) => s.id === "grok:mcp:ext")!;
+    assert.match(ext.readOnlyReason ?? "", /externally/i);
+
+    engine.toggleMcpServer("codex:mcp:c1", false);
+    // Unrelated edit + inline comment on enabled = false -> MUST succeed and preserve comment
+    writeFile(codexToml, `# unrelated edit\n[mcp_servers.c1]\ncommand = "echo"\nargs = ["orig"]\nenv = { A = "1" }\nenabled = false # keep\n`);
+    const restored = engine.toggleMcpServer("codex:mcp:c1", true);
+    assert.equal(restored.changed, true);
+    assert.equal(parseTomlMcpServers(fs.readFileSync(codexToml, "utf8")).find((s) => s.name === "c1")?.enabled, undefined);
+
+    // Disable again, then change ONLY env value while keeping enabled = false -> MUST refuse via definitionHash
+    engine.toggleMcpServer("codex:mcp:c1", false);
+    writeFile(codexToml, `[mcp_servers.c1]\ncommand = "echo"\nargs = ["orig"]\nenv = { A = "2" }\nenabled = false\n`);
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:c1", true), /replaced|settings changed/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("JSONC last-property removal with quoted comment restores cleanly after unrelated drift", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const cursorJson = path.join(homes.cursor!, "mcp.json");
+    writeFile(
+      cursorJson,
+      `{\n  "theme": "a",\n  "mcpServers": {\n    "first": { "command": "echo" }, // "fake": { "command": "wrong" }\n    "last": { "command": "echo", "args": ["ok"] }\n  }\n}\n`,
+    );
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:last", false);
+    const stash = loadStashedMcp(homes.packdeck).find((s) => s.id === "cursor:mcp:last")!;
+    assert.equal(typeof stash.delta?.valueOffset, "number");
+    // Unrelated edit forces drift fallback through extractEntryValueFromStash
+    const afterOff = fs.readFileSync(cursorJson, "utf8").replace('"theme": "a"', '"theme": "b"');
+    writeFile(cursorJson, afterOff);
+    engine.toggleMcpServer("cursor:mcp:last", true);
+    const reparsed = parseJsonOrJsonc(fs.readFileSync(cursorJson, "utf8"))?.value as { mcpServers: Record<string, { command?: string; args?: string[] }> };
+    assert.deepEqual(reparsed.mcpServers.last, { command: "echo", args: ["ok"] });
+  } finally {
+    cleanup();
+  }
+});
+
+test("recreated command while quarantined surfaces conflict and refuses another Off; ambiguous name-only remove refuses", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const cmdPath = path.join(homes.claude, "commands", "dup.md");
+    writeFile(cmdPath, "---\ndescription: First\n---\nFIRST_VERSION\n");
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleCommand("claude:command:dup.md", false);
+    assert.equal(fs.existsSync(cmdPath), false);
+
+    // Recreate live file at original path while first copy is quarantined
+    writeFile(cmdPath, "---\ndescription: Second\n---\nSECOND_VERSION\n");
+    const list = engine.commands().filter((c) => c.name === "dup");
+    assert.equal(list.length, 2, "both live and quarantined conflict entries must be visible");
+    assert.ok(list.some((c) => c.id === "claude:command:dup.md#quarantined"));
+    assert.throws(() => engine.toggleCommand("claude:command:dup.md", false), /quarantined backup already exists/i);
+    assert.ok(fs.readFileSync(cmdPath, "utf8").includes("SECOND_VERSION"), "live file must remain untouched");
+
+    // Ambiguous name-only profile removal refuses for commands
+    const p1 = path.join(homes.packdeck, "library", "p1");
+    const p2 = path.join(homes.packdeck, "library", "p2");
+    writeFile(path.join(p1, "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "p1" }));
+    writeFile(path.join(p1, "files", "commands", "same.md"), "---\ndescription: p1\n---\np1\n");
+    writeFile(path.join(p1, "pack.json"), JSON.stringify({ id: "p1", source: path.join(p1, "files"), author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+    writeFile(path.join(p2, "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "p2" }));
+    writeFile(path.join(p2, "files", "commands", "same.md"), "---\ndescription: p2\n---\np2\n");
+    writeFile(path.join(p2, "pack.json"), JSON.stringify({ id: "p2", source: path.join(p2, "files"), author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+
+    engine.createProfile("Amb");
+    engine.addToProfile("Amb", "p1", undefined, undefined, { kind: "command", memberId: "library:p1:.:commands/same.md", memberName: "same" });
+    engine.addToProfile("Amb", "p2", undefined, undefined, { kind: "command", memberId: "library:p2:.:commands/same.md", memberName: "same" });
+    assert.throws(() => engine.removeFromProfile("Amb", "", undefined, { kind: "command", memberName: "same" }), /multiple command members/i);
   } finally {
     cleanup();
   }

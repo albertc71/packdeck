@@ -323,6 +323,8 @@ export interface StashedMcpEntry {
     start: number;
     removed: string;
     replaced: string;
+    valueOffset?: number;
+    valueLength?: number;
   };
   // Semantic fallback when unrelated parts of the file changed after Packdeck edited it.
   entryValue?: unknown;
@@ -341,6 +343,8 @@ export interface StashedMcpEntry {
     host?: string | null;
     envKeys?: string[];
     headerKeys?: string[];
+    // Secret-free SHA-256 of the full server entry with Packdeck's owned `enabled` flag omitted.
+    definitionHash?: string;
   };
 }
 
