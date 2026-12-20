@@ -26,7 +26,7 @@ import { normalizePath } from "./harness-state.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadState, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -1420,9 +1420,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
   const inventory: Inventory = new Map();
   const audited = activeCopies(home, homes, approvals, inventory).filter((item) => !item.kept);
 
+  const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of packs) {
     const filesRoot = packFilesRoot(home, pack.id);
-    for (const parts of packParts(filesRoot, pack, inventory)) {
+    for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
       for (const hook of parts.hooks) {
         const prior = approvals.find((item) => item.id === hook.id);
         const on = Boolean(prior && prior.hash === hook.hash && !hook.refused);

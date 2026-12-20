@@ -15,7 +15,7 @@ import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { MANIFESTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
-import { loadEntityQuarantine, loadPacks, PackdeckError, StopNotConfirmed } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks } from "./toml-edit.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
 
@@ -1070,7 +1070,8 @@ function findLibraryPart(home: string, hook: HookRecord): { part: ExecPart; root
   if (!pack) return null;
   const filesRoot = packFilesRoot(home, pack.id);
   const inventory: Inventory = new Map();
-  for (const parts of packParts(filesRoot, pack, inventory)) {
+  const allowPackageRunners = packageRunnersAllowed(home);
+  for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
     const found = parts.hooks.find((item) => item.id === (hook.partId ?? hook.id));
     if (found) return { part: found, root: parts.root };
   }

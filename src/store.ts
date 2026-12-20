@@ -303,6 +303,9 @@ export interface PackdeckSettings {
   // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
   // the Live tab.
   liveReply?: "thread" | "tab";
+  // Whether a person has opted in to reviewing direct, version-pinned package runner invocations
+  // (npx, uvx, bunx, pnpm dlx, pipx run) for pack parts. Off by default and not written when off.
+  packageRunners?: "off" | "on";
   // How Packdeck prevents Grok Build from duplicating Claude Code and Cursor folders: "smart-omission" (the default,
   // not written) omits duplicates per harness while keeping compatibility on; "disable-compat" sets Grok's
   // [compat.claude] and [compat.cursor] skills, agents and hooks flags to false.
@@ -323,8 +326,13 @@ export function loadSettings(home: string): PackdeckSettings {
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
     askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
     liveReply: saved?.liveReply === "tab" ? "tab" : "thread",
+    ...(saved?.packageRunners === "on" ? { packageRunners: "on" as const } : {}),
     grokDedupeMode: saved?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission",
   };
+}
+
+export function packageRunnersAllowed(home: string): boolean {
+  return loadSettings(home).packageRunners === "on";
 }
 
 export function saveSettings(home: string, settings: PackdeckSettings): void {
@@ -337,6 +345,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
     ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
     ...(settings.liveReply === "tab" ? { liveReply: "tab" } : {}),
+    ...(settings.packageRunners === "on" ? { packageRunners: "on" as const } : {}),
     ...(settings.grokDedupeMode === "disable-compat" ? { grokDedupeMode: "disable-compat" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");
