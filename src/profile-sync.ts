@@ -10,6 +10,7 @@ import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
   assertUniqueNames,
+  availableMembers,
   loadPacks,
   loadProfiles,
   loadTags,
@@ -39,8 +40,8 @@ export interface PortablePartSummary {
   hash: string | null;
   unreadable?: string;
   refused: boolean;
-  // A server declared in the front matter of a slash command, subagent or skill file rather than in a config file of
-  // its own; such a server never takes a name another pack's server has.
+  // A hook or server declared in the front matter of a slash command, subagent or skill file rather than in a config
+  // file of its own; such a server never takes a name another pack's server has.
   embedded?: true;
 }
 
@@ -220,8 +221,8 @@ export interface PackChoice {
   // What the packs bring by the same name, such as "slash command review" or "MCP server issues".
   names: string[];
   // The packs whose part for some of these names cannot load on this computer yet: an MCP server waits for a yes here,
-  // and a pack this computer lacks waits to be added. A pick still puts such a pack first, and until its part can load,
-  // the next pack whose part loads keeps the name.
+  // and a pack this computer lacks waits to be added. A pick still puts such a pack first. Until its server has a yes,
+  // the next pack whose part loads keeps the name; a profile naming a pack this computer lacks cannot be turned on.
   waiting: Array<{ pack: string; names: string[]; until: "yes" | "pack" }>;
 }
 
@@ -660,11 +661,12 @@ function nameHolders(
 // The pack choices a profile saved with these members needs on this computer, and the pairs of packs whose order it
 // keeps. Member order cannot put a pack a profile picks single parts from before a whole pack, so packs compete only
 // with packs of their own kind, and packs it picks single parts from compete only while no whole pack's part loads. A
-// set is asked about where the bundle names one of its packs. In any other set the pack that loads the name now, or
-// else the first, keeps its place against each other pack of the set, so an import never changes which pack loads a
-// part it did not ask about, while the packs behind it stay free to move for a pick. Names one set of packs brings
-// share a choice, since one order of those packs decides them all, and a choice's id covers its names, so a pick made
-// for some names is never taken for a name the preview did not show.
+// set is asked about where the bundle names one of its packs. In any other set the pack that loads the name now stays
+// ahead of each other pack of the set whose part could load in its place, so an import never changes which pack loads a
+// part it did not ask about, while packs whose part cannot load now stay free to move for a pick: the import keeps what
+// loads now, and a server that later gets a yes here loads in the order the profile then has. Names one set of packs
+// brings share a choice, since one order of those packs decides them all, and a choice's id covers its names, so a pick
+// made for some names is never taken for a name the preview did not show.
 function packChoicesFor(
   profile: string,
   members: readonly ProfileMember[],
@@ -673,28 +675,28 @@ function packChoicesFor(
   readLocal: (pack: PackRecord) => PackPartsRead,
   approvals: ReturnType<typeof loadApprovals>,
   exportedPackMap: ReadonlyMap<string, PortablePackSource>,
-): { choices: PackChoice[]; keep: Array<[string, string]> } {
+): { choices: PackChoice[]; keep: Array<[string, string]>; keys: Map<string, string> } {
   const asked = new Map<string, { packs: string[]; names: string[]; waiting: Map<string, string[]> }>();
   const keep: Array<[string, string]> = [];
-  for (const { name, holders } of nameHolders(members, packMap, readLocal, approvals, exportedPackMap).values()) {
+  // Each name a choice shows, with the key nameHolders keeps it under, which the pack order does not change.
+  const keys = new Map<string, string>();
+  for (const [key, { name, holders }] of nameHolders(members, packMap, readLocal, approvals, exportedPackMap)) {
     const wholeHolders = holders.filter((holder) => holder.whole);
     const sets = [wholeHolders, wholeHolders.some((holder) => holder.loadsNow) ? [] : holders.filter((holder) => !holder.whole)];
     for (const set of sets) {
       if (set.length < 2) continue;
       const packs = set.map((holder) => holder.packId);
       if (!packs.some((packId) => bundlePackIds.has(packId))) {
-        const winner = Math.max(0, set.findIndex((holder) => holder.loadsNow));
-        for (const [index, packId] of packs.entries()) {
-          if (index < winner) keep.push([packId, packs[winner]]);
-          if (index > winner) keep.push([packs[winner], packId]);
-        }
+        const winner = set.find((holder) => holder.loadsNow);
+        if (winner) for (const holder of set) if (holder !== winner && holder.loadsNow) keep.push([winner.packId, holder.packId]);
         continue;
       }
-      const key = JSON.stringify([...packs].sort(compareText));
-      const choice = asked.get(key) ?? { packs, names: [], waiting: new Map<string, string[]>() };
+      const packSet = JSON.stringify([...packs].sort(compareText));
+      const choice = asked.get(packSet) ?? { packs, names: [], waiting: new Map<string, string[]>() };
       if (!choice.names.includes(name)) choice.names.push(name);
       for (const holder of set) if (!holder.loadsNow) choice.waiting.set(holder.packId, [...(choice.waiting.get(holder.packId) ?? []), name]);
-      asked.set(key, choice);
+      asked.set(packSet, choice);
+      keys.set(name, key);
     }
   }
   const choices = [...asked.values()].map(({ packs, names, waiting }) => {
@@ -711,7 +713,7 @@ function packChoicesFor(
       })),
     };
   });
-  return { choices: choices.sort((a, b) => compareText(a.names[0], b.names[0])), keep };
+  return { choices: choices.sort((a, b) => compareText(a.names[0], b.names[0])), keep, keys };
 }
 
 // Puts each picked pack before the other packs of its choice, and the first of each kept pair before the second, moving
@@ -1273,8 +1275,8 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       if (typeof part.refused !== "boolean") {
         throw new PackdeckError(`packs[${idx}].parts[${pIdx}].refused must be a boolean`);
       }
-      if (part.embedded !== undefined && (part.embedded !== true || kind !== "server")) {
-        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].embedded may only be true, on a server`);
+      if (part.embedded !== undefined && part.embedded !== true) {
+        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].embedded may only be true`);
       }
       for (const [field, val] of [["id", partId], ["root", root], ["config", config], ["key", key], ["label", label]] as const) {
         assertPortableText(val, `packs[${idx}].parts[${pIdx}].${field}`);
@@ -1482,10 +1484,22 @@ function mergeMembers(existing: ProfileMember[], incoming: PortableProfileMember
   return { next: merged, added, removed: 0 };
 }
 
+// What a saved profile names that this computer lacks. Switching skips these members only while the profile is off, so
+// turning it on here fails naming them until they are added.
+function lackedHere(profile: Profile, packs: PackRecord[]): string[] {
+  const skipped = new Set(availableMembers(profile, packs, true).members);
+  const lacked = availableMembers(profile, packs).members.filter((member) => !skipped.has(member));
+  return [...new Set(lacked.map((member) =>
+    member.skillName !== undefined && packs.some((pack) => pack.id === member.packId) ? `${member.packId} skill ${member.skillName}` : member.packId))].sort(compareText);
+}
+
 // What Apply reads from the preview's reading of this computer: for each profile the pairs of packs whose order it
-// keeps, and which pack loads each name a pack choice covers, or null for none, once a profile's members are saved.
+// keeps and the key of each name its pack choices show, and which pack loads the name under each key, or null for none,
+// once a profile's members are saved. A name shows one pack's spelling, which a new pack order can change, so Apply
+// finds what loads by key.
 interface ImportReading {
   kept: Map<string, Array<[string, string]>>;
+  keys: Map<string, Map<string, string>>;
   loading?: (members: readonly ProfileMember[]) => Map<string, string | null>;
 }
 
@@ -1523,8 +1537,8 @@ function computeImportPreview(
   };
   const exportedPackMap = new Map(bundle.packs.map((pack) => [pack.id, pack]));
   if (reading) {
-    reading.loading = (members) => new Map([...nameHolders(members, localPackMap, readLocal, localApprovals, exportedPackMap).values()]
-      .map(({ name, holders }) => [name, holders.find((holder) => holder.loadsNow)?.packId ?? null]));
+    reading.loading = (members) => new Map([...nameHolders(members, localPackMap, readLocal, localApprovals, exportedPackMap)]
+      .map(([key, { holders }]) => [key, holders.find((holder) => holder.loadsNow)?.packId ?? null]));
   }
 
   const missingPacks: MissingPackPreview[] = [];
@@ -1770,6 +1784,7 @@ function computeImportPreview(
       const asked = packChoicesFor(incoming.name, created, bundlePackIds, localPackMap, readLocal, localApprovals, exportedPackMap);
       packChoices.push(...asked.choices);
       reading?.kept.set(incoming.name, asked.keep);
+      reading?.keys.set(incoming.name, asked.keys);
       const clash = resolvableSkillClashError(incoming.name, created, localPackMap);
       const blockReason: ProfileImportEntryPreview["blockReason"] = slugOwner ? "plugin-id" : clash ? "clash" : undefined;
       const blockDetail = slugOwner
@@ -1798,6 +1813,7 @@ function computeImportPreview(
       const asked = packChoicesFor(incoming.name, merged.next, bundlePackIds, localPackMap, readLocal, localApprovals, exportedPackMap);
       packChoices.push(...asked.choices);
       reading?.kept.set(incoming.name, asked.keep);
+      reading?.keys.set(incoming.name, asked.keys);
     }
     const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
     const isActiveUpdate = existing.on && action === "update";
@@ -1903,7 +1919,7 @@ export function applyPortableProfileImport(
 ): ImportProfilesResult {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
-  const reading: ImportReading = { kept: new Map() };
+  const reading: ImportReading = { kept: new Map(), keys: new Map() };
   const preview = computeImportPreview(home, bundle, mode, reading);
 
   if (options.digest !== undefined && options.digest !== preview.digest) {
@@ -1936,6 +1952,7 @@ export function applyPortableProfileImport(
     })), reading.kept.get(name));
 
   const profiles = loadProfiles(home);
+  const packs = loadPacks(home);
   const createdProfiles: string[] = [];
   const updatedProfiles: string[] = [];
   const unchangedProfiles: string[] = [];
@@ -1997,11 +2014,22 @@ export function applyPortableProfileImport(
       effects.push(`${choice.profile} ${already}uses ${picked} first for ${choice.names.join(", ")}`);
       continue;
     }
-    // The saved order puts the pick first, but its part cannot load yet, so the line names the pack that loads instead.
-    const loads = reading.loading!(profiles.find((profile) => profile.name === choice.profile)!.members);
-    const until = waits.until === "yes" ? "it has a yes on this computer" : `${picked} is on this computer`;
-    const meanwhile = waits.names.map((name) => `${loads.get(name) ?? "no pack"} loads ${name}`).join(", ");
-    effects.push(`${choice.profile} ${already}reads ${picked} first for ${choice.names.join(", ")}: its ${waits.names.join(", ")} loads once ${until}, and until then ${meanwhile}`);
+    // The saved order puts the pick first, but its part cannot load yet. A profile naming a pack or skill this computer
+    // lacks, the picked pack among them when it waits for the pack, cannot be turned on at all until it is added, so only
+    // a profile that can be turned on has a pack that loads the part meanwhile.
+    const saved = profiles.find((profile) => profile.name === choice.profile)!;
+    const lacked = lackedHere(saved, packs);
+    const reads = `${choice.profile} ${already}reads ${picked} first for ${choice.names.join(", ")}`;
+    if (lacked.length > 0) {
+      const servers = waits.names.filter((name) => name.startsWith(`${MEMBER_KIND_WORDS.mcp} `));
+      const yes = servers.length > 0 ? `, and then ${picked}'s ${servers.join(", ")} loads once it has a yes on this computer` : "";
+      effects.push(`${reads}: ${choice.profile} cannot be turned on until ${lacked.join(", ")} ${lacked.length === 1 ? "is" : "are"} on this computer${yes}`);
+      continue;
+    }
+    const loads = reading.loading!(saved.members);
+    const keys = reading.keys.get(choice.profile)!;
+    const meanwhile = waits.names.map((name) => `${loads.get(keys.get(name)!) ?? "no pack"} loads ${name}`).join(", ");
+    effects.push(`${reads}: its ${waits.names.join(", ")} loads once it has a yes on this computer, and until then ${meanwhile}`);
   }
   if (preview.missingPacks.length > 0) effects.push(`Not fetched (${preview.missingPacks.length} missing pack(s)): ${preview.missingPacks.map((p) => p.id).join(", ")}`);
   const freshNeeded = preview.executablePartsNeedingApproval.filter((part) => part.requiresFreshApproval).length;

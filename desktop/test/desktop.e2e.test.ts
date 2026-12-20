@@ -3805,7 +3805,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
 
   // Importing again: Synced Writing's members are unchanged while its pack choice still decides the order, and a pack
-  // this computer lacks is offered as waiting to be added, with the pack that loads the part meanwhile named on Apply.
+  // this computer lacks is offered as waiting to be added; Apply says the profile cannot be turned on until it is.
   const againBundle = JSON.parse(importBundle);
   againBundle.profiles.push({
     name: "Synced Later",
@@ -3832,7 +3832,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await page.waitForFunction(() => document.querySelector("#messages")?.textContent?.includes("Synced Later reads acme/missing-pack first"), { timeout: 10_000 });
   const notice = await page.locator("#messages").innerText();
   assert.match(notice, /Synced Writing already uses acme\/starter first for slash command review/);
-  assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: its slash command review loads once acme\/missing-pack is on this computer, and until then acme\/helper loads slash command review/);
+  assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: Synced Later cannot be turned on until acme\/missing-pack is on this computer/);
 });
 
 test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {

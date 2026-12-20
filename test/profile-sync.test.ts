@@ -2126,6 +2126,41 @@ test("a pack choice names the pack whose MCP server waits for a yes here, Apply 
   }
 });
 
+test("Apply names the pack that loads an MCP server meanwhile whichever spelling of its name the picked pack uses", () => {
+  // Intent: the person importing picks the pack that goes first, and an MCP server loads only with a yes on this
+  // computer (task goal: never auto-approve), so the line for a pick whose server waits for a yes names the pack the
+  // profile loads the server from meanwhile; switching treats names that differ only in case as one server.
+  const source = makeTempEnv("packdeck-casing-src-");
+  const target = makeTempEnv("packdeck-casing-dst-");
+  const writePacks = (home: string) => {
+    writeNamedPartsPack(home, "acme/a", { servers: ["Issues"] });
+    writeNamedPartsPack(home, "acme/b", { servers: ["issues"] });
+  };
+  try {
+    writePacks(source.packdeckHome);
+    source.engine.createProfile("Work");
+    for (const packId of ["acme/a", "acme/b"]) source.engine.addToProfile("Work", packId);
+    const json = source.engine.exportProfiles().json;
+
+    writePacks(target.packdeckHome);
+    approveServers(target, ["acme/a"], "Issues");
+    const preview = target.engine.previewProfileImport(json);
+    assert.deepEqual(preview.packChoices.map(({ packs, names, waiting }) => ({ packs, names, waiting })), [
+      { packs: ["acme/a", "acme/b"], names: ["MCP server Issues"], waiting: [{ pack: "acme/b", names: ["MCP server Issues"], until: "yes" }] },
+    ]);
+    const applied = target.engine.importProfiles(json, { digest: preview.digest, picks: { [preview.packChoices[0].id]: "acme/b" } });
+    assert.ok(applied.effects.includes("Work reads acme/b first for MCP server Issues: its MCP server Issues loads once it has a yes on this computer, and until then acme/a loads MCP server Issues"), applied.effects.join("\n"));
+    target.engine.on("Work");
+    const generated = JSON.parse(generatedFiles(target.packdeckHome, "Work").get(".mcp.json")!) as { mcpServers: Record<string, unknown> };
+    assert.deepEqual(Object.keys(generated.mcpServers), ["Issues"]);
+    assert.equal(serverFrom(target.packdeckHome, "Work", "Issues"), "a");
+    target.engine.off("Work");
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
 test("the import preview asks only between packs whose part would load, and after the pick the profile loads the picked pack's subagent and approved MCP server", () => {
   // Intent: the person importing picks the pack that goes first where packs of one profile bring a part by the same
   // name, so the preview asks only where the order decides what loads: an MCP server needs a yes on this computer
@@ -2230,12 +2265,12 @@ test("merging into a profile keeps which pack loads each part the import does no
   }
 });
 
-test("merging keeps only the pack that loads each part the import does not ask about ahead of the packs that share it, so a pick may reorder the packs behind it", () => {
+test("merging keeps the pack that loads each part the import does not ask about ahead of the other packs whose part would load, so a pick may move the rest", () => {
   // Intent: the person importing picks the pack that goes first where the bundle's packs bring a part by the same name,
   // and a merge never changes which pack loads a part only the profile's own packs share; the packs that do not load
   // that part are free to move for a pick.
   const source = makeTempEnv("packdeck-winner-src-");
-  const targets = [makeTempEnv("packdeck-winner-dst-"), makeTempEnv("packdeck-winner-srv-")];
+  const targets = [makeTempEnv("packdeck-winner-dst-"), makeTempEnv("packdeck-winner-srv-"), makeTempEnv("packdeck-winner-ahead-")];
   const orderOf = (env: ReturnType<typeof makeTempEnv>) => [...new Set(loadProfiles(env.packdeckHome).find((profile) => profile.name === "Work")!.members.map((member) => member.packId))];
   const loaded = (env: ReturnType<typeof makeTempEnv>) => {
     env.engine.on("Work");
@@ -2252,7 +2287,7 @@ test("merging keeps only the pack that loads each part the import does not ask a
     const json = source.engine.exportProfiles().json;
 
     // acme/a, acme/b and acme/c all bring tidy, and acme/a loads it; acme/c may go before acme/b for review.
-    const [commands, servers] = targets;
+    const [commands, servers, ahead] = targets;
     writeNamedPartsPack(commands.packdeckHome, "acme/a", { commands: ["tidy"] });
     writeNamedPartsPack(commands.packdeckHome, "acme/b", { commands: ["tidy", "review"] });
     writeNamedPartsPack(commands.packdeckHome, "acme/c", { commands: ["tidy", "review"] });
@@ -2283,6 +2318,20 @@ test("merging keeps only the pack that loads each part the import does not ask a
     servers.engine.importProfiles(json, { digest: asked.digest, picks: { [asked.packChoices[0].id]: "acme/d" } });
     assert.deepEqual(orderOf(servers), ["acme/a", "acme/d", "acme/b", "acme/c"]);
     assert.deepEqual(loaded(servers), { review: "acme/d", tidy: undefined, issues: "b" });
+
+    // Work reads acme/a then acme/b, both bringing review and issues, and only acme/b's server has a yes: acme/a cannot
+    // load issues, so picking acme/b for review may put it first, and acme/b still loads issues.
+    writeNamedPartsPack(ahead.packdeckHome, "acme/a", { commands: ["review"], servers: ["issues"] });
+    writeNamedPartsPack(ahead.packdeckHome, "acme/b", { commands: ["review"], servers: ["issues"] });
+    writeNamedPartsPack(ahead.packdeckHome, "acme/d", { commands: ["review"] });
+    approveServers(ahead, ["acme/b"], "issues");
+    saveProfiles(ahead.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/a" }, { packId: "acme/b" }] }]);
+    assert.deepEqual(loaded(ahead), { review: "acme/a", tidy: undefined, issues: "b" });
+    const first = ahead.engine.previewProfileImport(json);
+    assert.deepEqual(first.packChoices.map(({ packs, names }) => ({ packs, names })), [{ packs: ["acme/a", "acme/b", "acme/d"], names: ["slash command review"] }]);
+    ahead.engine.importProfiles(json, { digest: first.digest, picks: { [first.packChoices[0].id]: "acme/b" } });
+    assert.deepEqual(orderOf(ahead), ["acme/b", "acme/a", "acme/d"]);
+    assert.deepEqual(loaded(ahead), { review: "acme/b", tidy: undefined, issues: "b" });
   } finally {
     source.cleanup();
     for (const target of targets) target.cleanup();
@@ -2365,10 +2414,12 @@ test("the import preview asks which pack goes first where a pack this computer l
     assert.equal(lines[lines.indexOf("  [unchanged] Work (+0)") + 1], "      members unchanged; the pack you pick can change which part loads", printed.stdout);
     const again = target.engine.importProfiles(json, { digest: preview.digest, picks: { [issues]: "acme/away", [triage]: "acme/far" } });
     assert.deepEqual(again.unchangedProfiles, ["Work"]);
+    // A profile naming a pack this computer lacks cannot be turned on, so no other pack loads the part meanwhile.
     assert.deepEqual(again.effects.filter((line) => line.startsWith("Work ")), [
-      "Work already reads acme/away first for MCP server issues: its MCP server issues loads once acme/away is on this computer, and until then no pack loads MCP server issues",
-      "Work already reads acme/far first for slash command triage: its slash command triage loads once acme/far is on this computer, and until then acme/near loads slash command triage",
+      "Work already reads acme/away first for MCP server issues: Work cannot be turned on until acme/away, acme/far are on this computer, and then acme/away's MCP server issues loads once it has a yes on this computer",
+      "Work already reads acme/far first for slash command triage: Work cannot be turned on until acme/away, acme/far are on this computer",
     ]);
+    assert.throws(() => target.engine.on("Work"), /unknown pack acme\/(away|far)/);
 
     writeNamedPartsPack(target.packdeckHome, "acme/away", { commands: ["review"], servers: ["issues"] });
     writeNamedPartsPack(target.packdeckHome, "acme/here", { commands: ["review"], servers: ["issues"] });
@@ -2380,6 +2431,7 @@ test("the import preview asks which pack goes first where a pack this computer l
     assert.notEqual(later.packChoices[0].id, issues);
     const result = target.engine.importProfiles(json, { digest: later.digest, picks: { [later.packChoices[0].id]: "acme/here", [triage]: "acme/far" } });
     assert.deepEqual(result.updatedProfiles, ["Work"]);
+    assert.ok(result.effects.includes("Work reads acme/here first for MCP server issues, slash command review: Work cannot be turned on until acme/far is on this computer, and then acme/here's MCP server issues loads once it has a yes on this computer"), result.effects.join("\n"));
     assert.deepEqual(orderOf(), ["acme/here", "acme/away", "acme/far", "acme/near"]);
   } finally {
     source.cleanup();
@@ -2427,6 +2479,44 @@ test("the import preview tells an absent pack's MCP server in a config file of i
         { pack: "acme/here", names: ["MCP server issues"], until: "yes" },
       ] },
     ]);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("an export whose pack declares a hook in a skill's front matter and an MCP server in a slash command's front matter reads back in the import preview and Apply", () => {
+  // Intent: export carries a profile's packs with their executable parts and import previews and applies that JSON
+  // (task goal), so every part Packdeck lists, wherever the pack declares it, must read back on the other computer.
+  const source = makeTempEnv("packdeck-front-matter-src-");
+  const target = makeTempEnv("packdeck-front-matter-dst-");
+  const writePack = (home: string) => {
+    writeNamedPartsPack(home, "acme/fm", {});
+    const files = packFilesRoot(home, "acme/fm");
+    fs.writeFileSync(path.join(files, "fm-notes", "SKILL.md"), "---\nname: fm-notes\ndescription: Notes.\nhooks:\n  PostToolUse:\n    - matcher: Edit\n      hooks:\n        - type: command\n          command: node ${CLAUDE_PLUGIN_ROOT}/check.js\n---\n# fm-notes\n");
+    fs.writeFileSync(path.join(files, "check.js"), "console.log(1);\n");
+    fs.mkdirSync(path.join(files, "commands"));
+    fs.writeFileSync(path.join(files, "commands", "review.md"), "---\ndescription: review\nmcpServers:\n  issues:\n    command: node\n    args: [\"${CLAUDE_PLUGIN_ROOT}/check.js\"]\n---\nReview.\n");
+  };
+  try {
+    writePack(source.packdeckHome);
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/fm");
+    const json = source.engine.exportProfiles().json;
+    const parts = (JSON.parse(json) as { packs: Array<{ parts: Array<{ kind: string; config: string; embedded?: true }> }> }).packs[0].parts;
+    assert.deepEqual(parts.map(({ kind, config, embedded }) => ({ kind, config, embedded })), [
+      { kind: "hook", config: "fm-notes/SKILL.md", embedded: true },
+      { kind: "server", config: "commands/review.md", embedded: true },
+    ]);
+
+    writePack(target.packdeckHome);
+    const preview = target.engine.previewProfileImport(json);
+    assert.equal(preview.canApply, true);
+    assert.deepEqual(preview.partDifferences, []);
+    const printed = runCli(["profile", "import", "-", "--preview"], target, json);
+    assert.equal(printed.status, 0, printed.stderr);
+    const applied = target.engine.importProfiles(json, { digest: preview.digest });
+    assert.deepEqual(applied.createdProfiles, ["Work"]);
   } finally {
     source.cleanup();
     target.cleanup();
