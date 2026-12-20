@@ -23,7 +23,7 @@ import {
   type CliShimRecord,
   type WinUserPathAdapter,
 } from "../desktop/src/cli-shim.ts";
-import { standaloneJsRuntime } from "../src/hook-runner.ts";
+import { resolveStandaloneScriptArgv, standaloneJsRuntime } from "../src/hook-runner.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 function fakeWinPath(initial: string, options: { failWrite?: boolean } = {}): WinUserPathAdapter & { value: string; writes: number } {
@@ -48,6 +48,34 @@ test("standaloneJsRuntime uses node under Electron and execPath under Node", () 
   delete nodeVersions.electron;
   assert.equal(standaloneJsRuntime(electronVersions, "/opt/Packdeck/packdeck"), "node");
   assert.equal(standaloneJsRuntime(nodeVersions, "/usr/bin/node"), "/usr/bin/node");
+});
+
+test("resolveStandaloneScriptArgv routes .js, .mjs, and .cjs scripts to node under Electron on both POSIX and Windows", (t) => {
+  const origVersions = process.versions;
+  const nonExecScript = path.join(scratchFolder(t, "packdeck-hook-argv-"), "check.js");
+  fs.writeFileSync(nonExecScript, "console.log('{}');\n", { mode: 0o644 });
+  try {
+    Object.defineProperty(process, "versions", { value: { ...origVersions, electron: "45.6.1" }, configurable: true });
+    for (const ext of [".js", ".mjs", ".cjs"]) {
+      const posixPath = nonExecScript.replace(/\.js$/, ext);
+      if (posixPath !== nonExecScript) fs.writeFileSync(posixPath, "console.log('{}');\n", { mode: 0o644 });
+      assert.deepEqual(resolveStandaloneScriptArgv(posixPath, "linux"), ["node", posixPath]);
+      assert.deepEqual(resolveStandaloneScriptArgv(`C:\\Users\\demo\\.copilot\\hooks\\check${ext}`, "win32"), [
+        "node",
+        `C:\\Users\\demo\\.copilot\\hooks\\check${ext}`,
+      ]);
+    }
+    const nodeVersions = { ...origVersions };
+    delete nodeVersions.electron;
+    Object.defineProperty(process, "versions", { value: nodeVersions, configurable: true });
+    assert.deepEqual(resolveStandaloneScriptArgv(nonExecScript, "linux"), [process.execPath, nonExecScript]);
+    assert.deepEqual(resolveStandaloneScriptArgv("C:\\Users\\demo\\.copilot\\hooks\\check.js", "win32"), [
+      process.execPath,
+      "C:\\Users\\demo\\.copilot\\hooks\\check.js",
+    ]);
+  } finally {
+    Object.defineProperty(process, "versions", { value: origVersions, configurable: true });
+  }
 });
 
 test("desktop/package.json keeps all six security fuses intact with runAsNode disabled", () => {

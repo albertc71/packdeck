@@ -3500,6 +3500,21 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   assert.equal(changeStage.status, 0, changeStage.stderr);
   assert.equal((JSON.parse(changeStage.stdout) as { changed: boolean }).changed, false);
 
+  // Standalone .js hook preview through the shim must resolve node, not the Electron/Packdeck binary.
+  const copilotHome = path.join(root, "copilot-hook-home");
+  const hookScript = path.join(copilotHome, "hooks", "check.js");
+  fs.mkdirSync(path.dirname(hookScript), { recursive: true });
+  fs.writeFileSync(hookScript, "console.log(JSON.stringify({ permissionDecision: 'allow' }));\n", { mode: 0o644 });
+  const hookList = runShim(["hooks", "list", "--harness", "copilot", "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  assert.equal(hookList.status, 0, hookList.stderr);
+  const hooks = JSON.parse(hookList.stdout) as Array<{ id: string }>;
+  assert.equal(hooks.length, 1);
+  const hookPreview = runShim(["hooks", "test", hooks[0].id, "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  assert.equal(hookPreview.status, 0, hookPreview.stderr);
+  const preview = JSON.parse(hookPreview.stdout) as { runnable: boolean; argv: string[] };
+  assert.equal(preview.runnable, true);
+  assert.equal(preview.argv[0], "node");
+
   // Hand-edited shim must be left untouched and flagged as Blocked in Settings.
   const edited = Buffer.concat([ownedBytes, Buffer.from(windows ? "rem user edit\r\n" : "# user edit\n")]);
   fs.writeFileSync(shimPath, edited);
