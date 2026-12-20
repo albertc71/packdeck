@@ -237,8 +237,9 @@ def windows_names(root):
 
 
 def stage(work, archive):
+    names = ('repo', 'cache') + (('candidate',) if (work / 'candidate').is_dir() else ())
     with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT) as tar:
-        for name in ('repo', 'cache'):
+        for name in names:
             windows_names(work / name)
             tar.add(work / name, name, filter=lambda info: info if info.isfile() or info.isdir() else None)
 
@@ -648,7 +649,7 @@ class Guest:
             self.agent.write(CONTROL + '\\stage.tar', stream)
         archive.unlink()
         self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar',
-                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full') else '')
+                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full', 'installed', 'broad') else '')
         self.agent.write(CONTROL + '\\launch.mjs', io.BytesIO(LAUNCHER.lstrip().encode()))
         # Process starts and ends, every socket call a program makes, every name lookup, and Task Scheduler's
         # record of the process it started for the trial.

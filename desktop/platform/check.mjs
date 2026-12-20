@@ -1,6 +1,6 @@
 import { report } from './suites.mjs';
 import { verify } from './evidence.mjs';
-import { built, staged, install, digest } from './packages.mjs';
+import { assertFilesIntact, built, install, installExe, installedUninstallInfo, nsisState, snapshotFiles, staged, uninstallExe, digest } from './packages.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -176,17 +176,47 @@ async function main() {
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
-      for (const tool of ['rustc', 'cargo']) {
-        const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
-        console.log(`CHECK ${tool} ${version}`);
+      if (linux) {
+        for (const tool of ['rustc', 'cargo']) {
+          const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
+          console.log(`CHECK ${tool} ${version}`);
+        }
+        console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       }
-      console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       run('dist', npm('run', 'dist'));
     }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
-    const candidate = await install(input, run);
-    if (mode !== 'installed' || input.kind === 'deb') {
+    let candidate;
+    let upgradeState;
+    if (win && input.kind === 'exe' && input.upgradeFrom) {
+      const target = path.join(root, 'installed');
+      const before = nsisState(target);
+      console.log(`CHECK upgrade-from ${verify(input.upgradeFrom, input.upgradeFromHash)}`);
+      const prevExe = installExe(input.upgradeFrom, target, run, 'install-previous');
+      const prevInfo = installedUninstallInfo(target, before);
+      const prevBinaryHash = digest(prevExe);
+      fs.writeFileSync(path.join(home, 'upgrade-previous.json'), JSON.stringify({ exe: prevExe, binaryHash: prevBinaryHash }));
+      const seedOutput = run('upgrade-seed', [node, 'desktop/platform/journey.mjs', 'upgrade-seed'],
+        { ...process.env, PACKDECK_DESKTOP_EXE: prevExe });
+      assert.ok(seedOutput.split(/\r?\n/).includes('CHECK upgrade-seed'));
+      upgradeState = JSON.parse(fs.readFileSync(path.join(home, 'upgrade-manifest.json'), 'utf8'));
+      candidate = await install(input, run, { target, reuseTarget: true, before, label: 'upgrade' });
+      candidate.uninstallKeys = [...new Set([...prevInfo.keys, ...(candidate.uninstallKeys || [])])];
+      candidate.createdShortcuts = [...new Set([...prevInfo.shortcuts, ...(candidate.createdShortcuts || [])])];
+      if (input.sha256 !== input.upgradeFromHash) {
+        assert.notEqual(candidate.binaryHash, prevBinaryHash, 'upgrade did not replace Packdeck.exe');
+      }
+      fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
+      const verifyOutput = run('upgrade-verify', [node, 'desktop/platform/journey.mjs', 'upgrade-verify'],
+        { ...process.env, PACKDECK_DESKTOP_EXE: candidate.exe });
+      assert.ok(verifyOutput.split(/\r?\n/).includes('CHECK upgraded'));
+      console.log('CHECK upgraded');
+    } else {
+      candidate = await install(input, run);
+      fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
+    }
+    if (linux && (mode !== 'installed' || input.kind === 'deb')) {
       const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
       console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
       console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);
@@ -197,11 +227,24 @@ async function main() {
       candidate.exe = input.unpacked;
       console.log('CHECK unpacked-only');
     }
-    fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
     verify(candidate.file, candidate.sha256);
     journey(candidate);
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
     verify(candidate.file, candidate.sha256);
+    if (win && input.kind === 'exe') {
+      phase = 'uninstall';
+      const beforeUninstall = upgradeState ? {
+        library: path.join(home, 'upgrade-data'),
+        files: snapshotFiles(path.join(home, 'upgrade-data')),
+        uiPrefs: path.join(home, 'upgrade-electron', 'ui-prefs.json'),
+        uiPrefsHash: digest(path.join(home, 'upgrade-electron', 'ui-prefs.json')),
+      } : null;
+      uninstallExe(candidate, run);
+      if (beforeUninstall) {
+        assertFilesIntact(beforeUninstall.library, beforeUninstall.files);
+        verify(beforeUninstall.uiPrefs, beforeUninstall.uiPrefsHash);
+      }
+    }
   }
   await finish();
 }

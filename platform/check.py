@@ -50,8 +50,8 @@ def main():
         parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
-    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full'):
-        parser.error('The Windows guest runs guards, cli, smoke and full')
+    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full', 'installed', 'broad'):
+        parser.error('The Windows guest runs guards, cli, smoke, full, installed and broad')
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
@@ -91,7 +91,7 @@ def main():
         kind = None
         if options.manifest:
             from candidate import stage
-            kind = stage(options.manifest, work, revision)
+            kind = stage(options.manifest, work, revision, 'win32' if guest else sys.platform)
         outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
         port = outside.getsockname()[1]
         with socket.create_connection(('127.0.0.1', port), 2):
