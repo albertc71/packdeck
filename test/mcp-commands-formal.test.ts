@@ -2,6 +2,7 @@
 // Covers redaction & zero execution, hash-bound approvals, exact-byte toggle & Restore,
 // duplicate & skill-collision flags, Contents non-double-counting, and d:d-xr0rjz boundary.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1359,23 +1360,39 @@ test("round-7: exact stash source path, JSON delta property key, invalid TOML sc
   }
 });
 
-test("round-8: aliased home stash restore, JSONC comments beside separator on drift, unavailable publication record notice, and unverified ancestor route", () => {
+test("round-8: aliased home stash restore, JSONC comments beside separator and mismatch refusal on drift, unavailable publication record notice, and unverified ancestor route", () => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
   try {
-    // 1. Directory alias for cursor home: Off records checked destination; On and Restore both succeed.
+    // 1. Directory alias for cursor home: Off records checked destination; On and Restore restore exact bytes.
     const realCursor = path.join(root, "real-cursor");
     const aliasCursor = path.join(root, "alias-cursor");
-    writeFile(path.join(realCursor, "mcp.json"), JSON.stringify({ mcpServers: { aliased: { command: "echo" } } }, null, 2) + "\n");
+    const aliasedFile = path.join(realCursor, "mcp.json");
+    const aliasedOrig = JSON.stringify({ mcpServers: { aliased: { command: "echo", args: ["keep-me"] } } }, null, 2) + "\n";
+    writeFile(aliasedFile, aliasedOrig);
     fs.symlinkSync(realCursor, aliasCursor);
     const aliasHomes: Homes = { ...homes, cursor: aliasCursor };
     const aliasEngine = openTestEngine(aliasHomes, binDir);
     aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
     assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    assert.ok(!fs.readFileSync(aliasedFile, "utf8").includes("aliased"));
     aliasEngine.toggleMcpServer("cursor:mcp:aliased", true);
     assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+    assert.equal(fs.readFileSync(aliasedFile, "utf8"), aliasedOrig);
     aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
     aliasEngine.restore(false);
     assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+    assert.equal(fs.readFileSync(aliasedFile, "utf8"), aliasedOrig);
+
+    // Wrong destination inside allowRoots still refuses even for an aliased home.
+    const decoyFile = path.join(homes.pi!, "mcp.json");
+    writeFile(decoyFile, JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+    aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
+    const tamperedDest = loadStashedMcp(homes.packdeck).map((e) => ({ ...e, sourceFile: decoyFile }));
+    saveStashedMcp(homes.packdeck, tamperedDest);
+    assert.throws(() => aliasEngine.toggleMcpServer("cursor:mcp:aliased", true), /points to .* instead of configured source/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    saveStashedMcp(homes.packdeck, []);
+    writeFile(aliasedFile, aliasedOrig);
 
     // 2. JSONC comments before and after `:` succeed on real Off-then-drift Restore.
     const cursorFile = path.join(homes.cursor!, "mcp.json");
@@ -1391,7 +1408,55 @@ test("round-8: aliased home stash restore, JSONC comments beside separator on dr
     const finalParsed = parseJsonOrJsonc(fs.readFileSync(cursorFile, "utf8"))!.value as { mcpServers: Record<string, unknown> };
     assert.deepEqual(finalParsed.mcpServers.csep, { command: "echo", args: ["ok"] });
 
-    // 3. Corrupt publication record on an enabled profile surfaces "Publication status unverified" on quarantined command member.
+    // 2b. Drift Restore refuses tampered valueLength (end mismatch), tampered definition, and missing definitionHash on both On and global Restore.
+    writeFile(cursorFile, jsoncOrig);
+    engine.toggleMcpServer("cursor:mcp:csep", false);
+    const afterOff2 = fs.readFileSync(cursorFile, "utf8");
+    const drifted2 = afterOff2.replace('"command": "true"', '"command": "true", "note": "unrelated"');
+    writeFile(cursorFile, drifted2);
+    const validStash = loadStashedMcp(homes.packdeck);
+    const badEnd = validStash.map((e) => {
+      const removed = e.delta!.removed + " ";
+      return { ...e, delta: { ...e.delta!, removed, valueLength: e.delta!.valueLength! + 1 } };
+    });
+    saveStashedMcp(homes.packdeck, badEnd);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:csep", true), /property name or value span/i);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const restoreBadEnd = engine.restore(false);
+    assert.ok(restoreBadEnd.some((n) => /property name or value span/i.test(n)));
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+
+    const badDef = validStash.map((e) => {
+      const removed = e.delta!.removed.replace('"ok"', '"TAMPERED"');
+      return { ...e, delta: { ...e.delta!, removed, valueLength: e.delta!.valueLength! + 6 } };
+    });
+    saveStashedMcp(homes.packdeck, badDef);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:csep", true), /does not match its recorded definition/i);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const restoreBadDef = engine.restore(false);
+    assert.ok(restoreBadDef.some((n) => /does not match its recorded definition/i.test(n)));
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+
+    const missingHash = validStash.map((e) => {
+      const snap = { ...e.serverSnapshot };
+      delete snap.definitionHash;
+      return { ...e, serverSnapshot: snap };
+    });
+    saveStashedMcp(homes.packdeck, missingHash);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:csep", true), /lacks a full definition hash/i);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const restoreMissingHash = engine.restore(false);
+    assert.ok(restoreMissingHash.some((n) => /lacks a full definition hash/i.test(n)));
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted2);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    saveStashedMcp(homes.packdeck, []);
+
+    // 3. Publication record errors, absent pre-upgrade record, and malformed row beside valid row.
     const claudeCmd = path.join(homes.claude, "commands", "pub-warn.md");
     writeFile(claudeCmd, "---\ndescription: pw\n---\nbody\n");
     engine.createProfile("PubWarn");
@@ -1399,11 +1464,38 @@ test("round-8: aliased home stash restore, JSONC comments beside separator on dr
     engine.on("PubWarn");
     engine.toggleCommand("claude:command:pub-warn.md", false);
     const recPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubWarn"), ".packdeck-commands.json");
+
+    // 3a. Corrupt record warns on quarantined backup AND stays visible when a conflict exists.
     writeFile(recPath, "{corrupt");
     const qRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.match(qRec.states[0].detail ?? "", /Publication status unverified/i);
+    writeFile(claudeCmd, "---\ndescription: recreated\n---\nnew body\n");
+    const conflictRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md#quarantined")!;
+    assert.match(conflictRec.states[0].detail ?? "", /Conflict:/i);
+    assert.match(conflictRec.states[0].detail ?? "", /Publication status unverified/i);
+    fs.unlinkSync(claudeCmd);
 
-    // 4. Linked parent folder after quarantine marks backup read-only with unverified route (never offers On).
+    // 3b. Absent record on enabled command-bearing profile still warns (never looks like verified absence).
+    fs.unlinkSync(recPath);
+    const absentRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
+    assert.match(absentRec.states[0].detail ?? "", /Publication status unverified/i);
+
+    // 3c. Malformed row beside a valid row preserves the valid copy AND keeps the warning visible.
+    const emittedCmdFile = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubWarn"), "commands", "pub-warn.md");
+    const emittedBytes = fs.readFileSync(emittedCmdFile);
+    const emittedSha = crypto.createHash("sha256").update(emittedBytes).digest("hex");
+    writeFile(recPath, JSON.stringify({
+      commands: [
+        { id: "claude:command:pub-warn.md", file: "commands/pub-warn.md", sha256: emittedSha },
+        { id: "broken-row", file: "../escape", sha256: "not-a-sha" },
+      ],
+    }));
+    const mixedRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
+    assert.deepEqual(mixedRec.activeInProfiles, ["PubWarn"]);
+    assert.match(mixedRec.states[0].detail ?? "", /Publication status unverified/i);
+
+    // 4. Linked parent folder after quarantine marks backup read-only with unverified route (never offers On),
+    // and keeps the publication warning alongside the route warning.
     const commandsDir = path.join(homes.claude, "commands");
     const movedDir = path.join(root, "real-commands");
     fs.renameSync(commandsDir, movedDir);
@@ -1411,9 +1503,11 @@ test("round-8: aliased home stash restore, JSONC comments beside separator on dr
     const unvScan = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.equal(unvScan.states[0].canToggle, false);
     assert.match(unvScan.states[0].detail ?? "", /Cannot verify restore route/i);
+    assert.match(unvScan.states[0].detail ?? "", /Publication status unverified/i);
     const unvRead = engine.readCommand("claude:command:pub-warn.md").command;
     assert.equal(unvRead.states[0].canToggle, false);
     assert.match(unvRead.states[0].detail ?? "", /Cannot verify restore route/i);
+    assert.match(unvRead.states[0].detail ?? "", /Publication status unverified/i);
     assert.throws(() => engine.toggleCommand("claude:command:pub-warn.md", true), /cannot verify restore route/i);
   } finally {
     cleanup();

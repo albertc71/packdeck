@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { commandCanDirectToggle, commandIsOn, commandStateBadgeTexts, commandStatusLabel, commandTagKey } from "./hub-shared"
+import { commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey } from "./hub-shared"
 import { count, tagBadgeClass, type SlashCommandRecord } from "./model"
 import { usePanel, type CommandSourceFilter, type CommandStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -294,7 +294,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
                         />
                       </div>
                     ) : (
-                      <Badge variant="secondary" className="text-[10.5px]">Pack</Badge>
+                      <Badge variant="secondary" className="text-[10.5px]">{commandReadOnlyLabel(cmd)}</Badge>
                     )}
                   </div>
                   {cmd.description ? (
@@ -367,7 +367,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
                             disabled={state.busy}
                             onChange={() => actions.toggleCommand(cmd.id, !on)}
                           />
-                        ) : <Badge variant="secondary">Pack</Badge>}
+                        ) : <Badge variant="secondary">{commandReadOnlyLabel(cmd)}</Badge>}
                       </TableCell>
                     </TableRow>
                   )

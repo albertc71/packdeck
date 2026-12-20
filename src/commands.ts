@@ -91,7 +91,12 @@ function canonicalCollisionKeys(commandName: string): string[] {
 }
 
 function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }>): void {
-  const dirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  let dirStat: fs.Stats | undefined;
+  try {
+    dirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  } catch {
+    return;
+  }
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
   let entries: fs.Dirent[];
   try {
@@ -101,7 +106,12 @@ function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; 
   }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    } catch {
+      continue;
+    }
     if (!stat) continue;
     if (stat.isSymbolicLink()) {
       let target: string | undefined;
@@ -250,6 +260,28 @@ function isSafeRelativeCommandPath(rel: unknown): rel is string {
   return !rel.split(/[\\/]/).some((seg) => seg === "" || seg === "." || seg === "..");
 }
 
+function hasCommandOutputDir(pluginDir: string): boolean {
+  for (const sub of ["commands", "command-skills", "codex-skills", "antigravity-skills"]) {
+    try {
+      if (fs.lstatSync(path.join(pluginDir, sub), { throwIfNoEntry: false })) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function publicationUnknownNote(unavailableProfiles: string[]): string | undefined {
+  return unavailableProfiles.length > 0
+    ? `Publication status unverified for profile(s): ${unavailableProfiles.join(", ")}; a generated copy may still be active`
+    : undefined;
+}
+
+function joinDetails(...parts: Array<string | undefined>): string | undefined {
+  const kept = parts.filter((part): part is string => Boolean(part));
+  return kept.length > 0 ? kept.join(" ") : undefined;
+}
+
 function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loadProfiles>): EmittedCommandsIndex {
   const byProfile = new Map<string, EmittedCommandRecord[]>();
   const unavailable = new Set<string>();
@@ -257,10 +289,15 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
   for (const p of profiles) {
     if (!p.on) continue;
     try {
-      const recPath = path.join(generatedRoot, "marketplace", "plugins", pluginSlug(p.name), COMMANDS_RECORD);
+      const pluginDir = path.join(generatedRoot, "marketplace", "plugins", pluginSlug(p.name));
+      const recPath = path.join(pluginDir, COMMANDS_RECORD);
       const stat = fs.lstatSync(recPath, { throwIfNoEntry: false });
       if (!stat) {
-        byProfile.set(p.name, []);
+        if (p.members.some((m) => m.kind === "command") || hasCommandOutputDir(pluginDir)) {
+          unavailable.add(p.name);
+        } else {
+          byProfile.set(p.name, []);
+        }
         continue;
       }
       if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_COMMANDS_RECORD_BYTES) {
@@ -278,10 +315,15 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
         continue;
       }
       const valid: EmittedCommandRecord[] = [];
+      let hadInvalidRow = false;
       for (const item of parsed.commands) {
-        if (!item || typeof item !== "object") continue;
+        if (!item || typeof item !== "object") {
+          hadInvalidRow = true;
+          continue;
+        }
         const rec = item as Partial<EmittedCommandRecord>;
         if (typeof rec.id !== "string" || !rec.id || !isSafeRelativeCommandPath(rec.file) || typeof rec.sha256 !== "string" || !SHA256_HEX_RE.test(rec.sha256)) {
+          hadInvalidRow = true;
           continue;
         }
         const hasSkillFile = rec.skillFile !== undefined;
@@ -289,6 +331,9 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
         const skillValid =
           (!hasSkillFile && !hasSkillSha) ||
           (isSafeRelativeCommandPath(rec.skillFile) && typeof rec.skillSha256 === "string" && SHA256_HEX_RE.test(rec.skillSha256));
+        if (!skillValid) {
+          hadInvalidRow = true;
+        }
         valid.push({
           id: rec.id,
           file: rec.file,
@@ -296,6 +341,7 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
           ...(skillValid && hasSkillFile && hasSkillSha ? { skillFile: rec.skillFile, skillSha256: rec.skillSha256 } : {}),
         });
       }
+      if (hadInvalidRow) unavailable.add(p.name);
       byProfile.set(p.name, valid);
     } catch {
       unavailable.add(p.name);
@@ -319,7 +365,6 @@ function emittedProfilesForCommand(
     if (!p.on || !matchMember(p)) continue;
     if (index.unavailable.has(p.name)) {
       unavailableProfiles.push(p.name);
-      continue;
     }
     const rows = index.byProfile.get(p.name);
     if (!rows) continue;
@@ -432,10 +477,16 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
 
   for (const spec of roots) {
     // Anchor safety checks at the harness home so a symlinked harness home itself is never walked.
-    const homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
-    if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) continue;
-    const rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
-    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+    let homeStat: fs.Stats | undefined;
+    let rootStat: fs.Stats | undefined;
+    try {
+      homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
+      if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) continue;
+      rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
+      if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+    } catch {
+      continue;
+    }
 
     const found: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }> = [];
     walkCommandFiles(spec.folder, spec.folder, found);
@@ -461,21 +512,24 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         (p) => p.members.some((m) => m.kind === "command" && m.memberId === id),
       );
       const activeInProfiles = emitted.activeProfiles;
+      const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
+      const primaryDetail = file.isSymlink
+        ? "Symbolic link metadata only; Packdeck does not read its target"
+        : hasQuarantineConflict
+          ? QUARANTINE_CONFLICT_LIVE_DETAIL
+          : readError
+            ? readError
+            : spec.deprecated
+              ? "Codex deprecated custom prompts; consider using a skill"
+              : undefined;
+      const detail = joinDetails(primaryDetail, pubUnknownNote);
       const states: HarnessEntityState[] = [
         {
           harness: spec.harness,
           status: "on",
           canToggle: !file.isSymlink && !hasQuarantineConflict,
           mode: file.isSymlink ? "read-only" : "quarantine",
-          ...(file.isSymlink
-            ? { detail: "Symbolic link metadata only; Packdeck does not read its target" }
-            : hasQuarantineConflict
-              ? { detail: QUARANTINE_CONFLICT_LIVE_DETAIL }
-              : readError
-                ? { detail: readError }
-                : spec.deprecated
-                  ? { detail: "Codex deprecated custom prompts; consider using a skill" }
-                  : {}),
+          ...(detail ? { detail } : {}),
         },
       ];
       records.push({
@@ -518,9 +572,16 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
     const hasLiveConflict = liveIds.has(entry.id) || destState.status === "occupied";
     const isRouteUnverified = !hasLiveConflict && destState.status === "unverified";
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
-    const pubUnknownNote = emitted.unavailableProfiles.length > 0
-      ? `Publication status unverified for profile(s): ${emitted.unavailableProfiles.join(", ")}; a generated copy may still be active`
-      : undefined;
+    const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
+    const primaryDetail = hasLiveConflict
+      ? QUARANTINE_CONFLICT_BACKUP_DETAIL
+      : isRouteUnverified
+        ? `Cannot verify restore route: ${destState.reason ?? "ancestor is linked or unreadable"}`
+        : activeInProfiles.length > 0
+          ? `Standalone file quarantined; generated copy remains active in profile(s): ${activeInProfiles.join(", ")}`
+          : undefined;
+    const backupDetail = joinDetails(primaryDetail, pubUnknownNote)
+      ?? "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes";
     records.push({
       id: recordId,
       name,
@@ -541,13 +602,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         status: "quarantined",
         canToggle: !hasLiveConflict && !isRouteUnverified,
         mode: "quarantine",
-        detail: hasLiveConflict
-          ? QUARANTINE_CONFLICT_BACKUP_DETAIL
-          : isRouteUnverified
-            ? `Cannot verify restore route: ${destState.reason ?? "ancestor is linked or unreadable"}`
-            : activeInProfiles.length > 0
-              ? `Standalone file quarantined; generated copy remains active in profile(s): ${activeInProfiles.join(", ")}`
-              : pubUnknownNote ?? "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes",
+        detail: backupDetail,
       })),
       quarantined: true,
       sha256: entry.sha256,
@@ -733,9 +788,15 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const readProfiles = loadProfiles(home);
     const emitted = emittedProfilesForCommand(home, readProfiles, buildEmittedCommandsIndex(home, readProfiles), lookupQuarantineId, (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId));
     const activeInProfiles = emitted.activeProfiles;
-    const pubUnknownNote = emitted.unavailableProfiles.length > 0
-      ? `Publication status unverified for profile(s): ${emitted.unavailableProfiles.join(", ")}; a generated copy may still be active`
-      : undefined;
+    const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
+    const primaryDetail = isConflict
+      ? QUARANTINE_CONFLICT_BACKUP_DETAIL
+      : isRouteUnverified
+        ? `Cannot verify restore route: ${destState.reason ?? "ancestor is linked or unreadable"}`
+        : activeInProfiles.length > 0
+          ? `Standalone file quarantined; generated copy remains active in profile(s): ${activeInProfiles.join(", ")}`
+          : undefined;
+    const backupDetail = joinDetails(primaryDetail, pubUnknownNote);
     return {
       command: {
         id,
@@ -755,13 +816,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
           status: "quarantined",
           canToggle: !isConflict && !isRouteUnverified,
           mode: "quarantine",
-          ...(isConflict
-            ? { detail: QUARANTINE_CONFLICT_BACKUP_DETAIL }
-            : isRouteUnverified
-              ? { detail: `Cannot verify restore route: ${destState.reason ?? "ancestor is linked or unreadable"}` }
-              : pubUnknownNote
-                ? { detail: pubUnknownNote }
-                : {}),
+          ...(backupDetail ? { detail: backupDetail } : {}),
         })),
         quarantined: true,
         sha256: quarantinedEntry.sha256,
@@ -792,6 +847,10 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const readProfiles = loadProfiles(home);
     const emitted = emittedProfilesForCommand(home, readProfiles, buildEmittedCommandsIndex(home, readProfiles), id, (p) => p.members.some((m) => m.kind === "command" && m.memberId === id));
     const activeInProfiles = emitted.activeProfiles;
+    const liveDetail = joinDetails(
+      isQuarantineConflict ? QUARANTINE_CONFLICT_LIVE_DETAIL : undefined,
+      publicationUnknownNote(emitted.unavailableProfiles),
+    );
     return {
       command: {
         id,
@@ -812,7 +871,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
           status: "on",
           canToggle: !isQuarantineConflict,
           mode: "quarantine",
-          ...(isQuarantineConflict ? { detail: QUARANTINE_CONFLICT_LIVE_DETAIL } : {}),
+          ...(liveDetail ? { detail: liveDetail } : {}),
         }],
         quarantined: false,
         sha256: sha256Buffer(bytes),

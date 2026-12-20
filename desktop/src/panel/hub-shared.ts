@@ -481,6 +481,13 @@ export function commandStatusLabel(cmd: SlashCommandRecord): string {
   return cmd.quarantined ? "Quarantined" : "On"
 }
 
+export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
+  if (cmd.sourceKind === "library") return "Pack"
+  if (cmd.states.some((s) => s.detail?.startsWith("Conflict:"))) return "Conflict"
+  if (cmd.states.some((s) => s.detail?.startsWith("Cannot verify restore route:"))) return "Unverified"
+  return "Read-only"
+}
+
 export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
   if (mcp.sourceKind !== "library") {
     if (mcp.stashed) return "Stashed"

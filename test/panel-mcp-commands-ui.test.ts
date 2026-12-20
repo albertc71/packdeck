@@ -304,3 +304,53 @@ test("batch toggle report surfaces per-item errors in the desktop UI notice", as
   await waitForDom(doc, "batch error notice", () => Boolean(doc.body.textContent?.includes("duplicate keys; left read-only")));
   assert.ok(doc.body.textContent?.includes("opencode:mcp:opencode-srv"));
 });
+
+test("commands view labels unverified installed backups Unverified and inspector shows route and publication warnings", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const env = seedFullEnv(dir);
+  const engine = openEngine({
+    home: env.packdeck,
+    homes: env.homes,
+    allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
+    registerWithCli: false,
+    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+  });
+  engine.createProfile("PubCheck");
+  engine.addToProfile("PubCheck", "installed:claude", undefined, undefined, {
+    kind: "command",
+    memberId: "claude:command:review.md",
+    memberName: "review",
+  });
+  engine.on("PubCheck");
+  engine.toggleCommand("claude:command:review.md", false);
+  const recPath = path.join(env.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubCheck"), ".packdeck-commands.json");
+  fs.unlinkSync(recPath);
+  const commandsDir = path.join(env.claude, "commands");
+  const realCommands = path.join(dir, "real-commands");
+  fs.renameSync(commandsDir, realCommands);
+  fs.symlinkSync(realCommands, commandsDir);
+
+  const handlers = createPanelRequests(engine);
+  mount(async (name, input) => {
+    const fn = handlers[name as keyof typeof handlers];
+    if (!fn) return {};
+    return await fn(input as never);
+  });
+
+  const doc = dom.window.document;
+  await waitForDom(doc, "skills nav", () => Boolean(doc.querySelector('[data-focus-key="nav:skills"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "Commands tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:commands"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
+  await waitForDom(doc, "review command row", () => Boolean(doc.querySelector('[data-command-row="claude:command:review.md"]')));
+
+  const rowText = doc.querySelector('[data-command-row="claude:command:review.md"]')!.textContent ?? "";
+  assert.match(rowText, /Unverified/);
+  assert.doesNotMatch(rowText, /\bPack\b/);
+
+  doc.querySelector<HTMLElement>('[data-command-row="claude:command:review.md"]')!.click();
+  await waitForDom(doc, "command overview", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
+  const overviewText = doc.querySelector('[data-testid="command-overview"]')!.textContent ?? "";
+  assert.match(overviewText, /Cannot verify restore route/i);
+  assert.match(overviewText, /Publication status unverified/i);
+});
