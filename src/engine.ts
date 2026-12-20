@@ -2011,6 +2011,7 @@ export function openEngine(options: EngineOptions) {
         withdrawBeforeRemoval: settings.withdrawBeforeRemoval ?? "on",
         askPanel: settings.askPanel ?? "dock",
         liveReply: settings.liveReply ?? "thread",
+        loadoutView: settings.loadoutView ?? "off",
         grokDedupeMode: settings.grokDedupeMode ?? "smart-omission",
       };
     },
@@ -2068,6 +2069,11 @@ export function openEngine(options: EngineOptions) {
       if (place !== "thread" && place !== "tab") throw new PackdeckError("the live reply place needs thread or tab");
       saveSettings(options.home, { ...loadSettings(options.home), liveReply: place });
       return { liveReply: place };
+    },
+    setLoadoutView(enabled: boolean): { loadoutView: "on" | "off" } {
+      const loadoutView = enabled ? "on" : "off";
+      saveSettings(options.home, { ...loadSettings(options.home), loadoutView });
+      return { loadoutView };
     },
     setPackUpdates(enabled: boolean) {
       return locked(() => {

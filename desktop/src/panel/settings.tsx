@@ -178,6 +178,7 @@ export function Settings() {
   const withdrawFirst = state.data?.withdrawBeforeRemoval !== "off"
   const askPanel = state.data?.askPanel === "studio" ? "studio" : "dock"
   const livePlace = state.data?.liveReply === "tab" ? "tab" : "thread"
+  const loadoutView = state.data?.loadoutView === "on"
   const grokDedupeMode = state.data?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission"
   const customRoots = state.data?.customSkillRoots ?? []
   const crew = state.data?.crew
@@ -216,6 +217,9 @@ export function Settings() {
                 <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
                 <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
               </NativeSelect>
+            </Setting>
+            <Setting title="Loadout view" detail="Show the read-only Loadout tab in the sidebar and command palette to inspect active items, overlap winners and context cost.">
+              <PanelSwitch checked={loadoutView} label="Loadout view" disabled={busy} onChange={() => void run(() => request("packdeck.setting.loadoutView", { enabled: !loadoutView }), "Saving setting")} />
             </Setting>
             <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
               <Button variant="outline" size="sm" aria-label="Zoom out" disabled={!window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>

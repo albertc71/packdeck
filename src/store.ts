@@ -303,6 +303,8 @@ export interface PackdeckSettings {
   // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
   // the Live tab.
   liveReply?: "thread" | "tab";
+  // Whether the read-only Loadout view is shown in the sidebar and command palette. "off", the default, is not written.
+  loadoutView?: "off" | "on";
   // How Packdeck prevents Grok Build from duplicating Claude Code and Cursor folders: "smart-omission" (the default,
   // not written) omits duplicates per harness while keeping compatibility on; "disable-compat" sets Grok's
   // [compat.claude] and [compat.cursor] skills, agents and hooks flags to false.
@@ -323,6 +325,7 @@ export function loadSettings(home: string): PackdeckSettings {
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
     askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
     liveReply: saved?.liveReply === "tab" ? "tab" : "thread",
+    loadoutView: saved?.loadoutView === "on" ? "on" : "off",
     grokDedupeMode: saved?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission",
   };
 }
@@ -337,6 +340,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
     ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
     ...(settings.liveReply === "tab" ? { liveReply: "tab" } : {}),
+    ...(settings.loadoutView === "on" ? { loadoutView: "on" } : {}),
     ...(settings.grokDedupeMode === "disable-compat" ? { grokDedupeMode: "disable-compat" } : {}),
   };
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n");

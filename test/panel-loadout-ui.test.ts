@@ -4,8 +4,8 @@ import path from "node:path";
 import test from "node:test";
 import { setup, waitForDom } from "./panel-setup.ts";
 
-test("Loadout view renders per-agent cost, profile deltas, and accurate workspace detection badges", async (t) => {
-  const { dir, doc, dom, nav } = await setup(t);
+test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
+  const { dir, doc, dom, nav, requests } = await setup(t);
   const fullWorkspace = path.join(dir, "repo-full");
   for (const rel of [".claude/skills/repo-skill", ".agents/skills/shared-ws", ".cursor/skills/cursor-ws", ".github/skills/gh-ws", ".opencode/skills/oc-ws"]) {
     const folder = path.join(fullWorkspace, ...rel.split("/"));
@@ -28,6 +28,47 @@ test("Loadout view renders per-agent cost, profile deltas, and accurate workspac
     return nextWorkspace;
   };
 
+  // Default state: Loadout is hidden from the sidebar and command palette.
+  assert.equal(requests["packdeck.snapshot"]().loadoutView, "off");
+  assert.equal(Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')), false, "Loadout nav must be hidden by default");
+  const openPalette = doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]')!;
+  assert.ok(openPalette);
+  openPalette.click();
+  await waitForDom(doc, "Palette opens", () => doc.querySelector('[aria-label="Command palette search"]'));
+  const paletteInput = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  const setInputValue = (el: HTMLInputElement, value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+    setter.call(el, value);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  };
+  setInputValue(paletteInput, "Loadout");
+  await waitForDom(doc, "Palette filters", () => doc.querySelector(".command-palette [role=listbox]")?.getAttribute("aria-busy") === "false");
+  assert.ok(![...doc.querySelectorAll(".command-palette [role=option]")].some((el) => el.textContent?.includes("Go to Loadout")));
+  paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await waitForDom(doc, "Palette closes", () => !doc.querySelector(".command-palette"));
+
+  // Turn Loadout view on in Settings -> Display.
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  const toggleOn = doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!;
+  assert.equal(toggleOn.getAttribute("aria-checked"), "false");
+  toggleOn.click();
+  await waitForDom(doc, "Loadout nav appears after enabling switch", () =>
+    Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')) && requests["packdeck.snapshot"]().loadoutView === "on",
+  );
+
+  // Command palette now offers Go to Loadout.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]')!.click();
+  await waitForDom(doc, "Palette opens while Loadout enabled", () => doc.querySelector('[aria-label="Command palette search"]'));
+  const paletteInputOn = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
+  setInputValue(paletteInputOn, "Loadout");
+  await waitForDom(doc, "Palette shows Go to Loadout", () =>
+    [...doc.querySelectorAll(".command-palette [role=option]")].some((el) => el.textContent?.includes("Go to Loadout")),
+  );
+  paletteInputOn.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await waitForDom(doc, "Palette closes after enabling", () => !doc.querySelector(".command-palette"));
+
+  // Open Loadout and check metrics and workspace picker badges.
   nav("loadout");
   await waitForDom(doc, "Loadout view loads", () => doc.querySelector('[data-testid="loadout-view"] [data-testid="loadout-summary-tokens"]'));
 
@@ -58,4 +99,12 @@ test("Loadout view renders per-agent cost, profile deltas, and accurate workspac
   assert.ok(clearBtn);
   clearBtn.click();
   await waitForDom(doc, "Workspace status clears", () => !doc.querySelector('[data-testid="loadout-workspace-status"]'));
+
+  // Turn Loadout view back off and confirm sidebar hides it again.
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch visible", () => doc.querySelector('[aria-label="Loadout view"]')?.getAttribute("aria-checked") === "true");
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav hides after disabling switch", () =>
+    !doc.querySelector('[data-focus-key="nav:loadout"]') && requests["packdeck.snapshot"]().loadoutView === "off",
+  );
 });
