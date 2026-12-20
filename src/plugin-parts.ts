@@ -223,6 +223,21 @@ export class PackReader {
     return this.bytes.get(full)!;
   }
 
+  // The length read would give, found without reading the file, or null where read would give null.
+  size(file: string): number | null {
+    const full = path.resolve(file);
+    const known = this.bytes.get(full);
+    if (known !== undefined) return known?.length ?? null;
+    this.step();
+    if (!this.exact(full)) return null;
+    try {
+      const stat = fs.lstatSync(full);
+      return stat.isFile() && stat.size <= LIMITS.fileBytes ? stat.size : null;
+    } catch {
+      return null;
+    }
+  }
+
   folder(target: string): boolean {
     if (!this.exact(target)) return false;
     try {
@@ -582,17 +597,25 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
   return result;
 }
 
+const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
+const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes;
+
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
   const files = new Map<string, Buffer>();
+  // A file is counted by its size before it is read, so the file that would cross the root's limit, and every file
+  // after it, is refused unread; each answer stays the one reading first and counting after would give.
   const add = (relative: string): string | null => {
     if (files.has(relative) || !context.keeps.takes(relative)) return null;
-    const read = context.reader.read(path.join(context.root, relative));
-    if (!read) return `${relative} is not a regular file in the pack`;
+    const full = path.join(context.root, relative);
+    const size = context.reader.size(full);
+    if (size === null) return `${relative} is not a regular file in the pack`;
     if (!context.seen.has(relative)) {
       context.seen.add(relative);
-      context.bytes += read.length;
+      context.bytes += size;
     }
-    if (context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes) return "the files its plugin's hooks and tool servers bring are too many or too large";
+    if (spent(context)) return TOO_MANY;
+    const read = context.reader.read(full);
+    if (!read) return `${relative} is not a regular file in the pack`;
     files.set(relative, read);
     return null;
   };
@@ -608,9 +631,12 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
         if (entry.isDirectory()) {
           const problem = visit(relativeEntry);
           if (problem) return problem;
-        } else if (entry.isFile()) found.push(relativeEntry);
-        else return `${relativeEntry} is not a regular file`;
-        if (found.length > SUPPORT_LIMITS.files) return "the files its plugin's hooks and tool servers bring are too many or too large";
+        } else if (entry.isFile()) {
+          // Once the root's limit is spent, any file this folder brings is refused, so its listing stops at the first.
+          if (spent(context)) return TOO_MANY;
+          found.push(relativeEntry);
+        } else return `${relativeEntry} is not a regular file`;
+        if (found.length > SUPPORT_LIMITS.files) return TOO_MANY;
       }
       return null;
     };
@@ -649,8 +675,7 @@ export type NamedFilesReading = { digest: string } | { unreadable: string };
 // apart from an edited one. One reader serves the pack and each plugin root spends one budget, as the parts reader
 // does, taking parts in id order so two computers holding the same parts spend it alike. Keyed by part id. A file or
 // folder that cannot be taken gives the reason in place of a digest.
-export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[]): Map<string, NamedFilesReading> {
-  const reader = new PackReader(filesRoot);
+export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[], reader = new PackReader(filesRoot)): Map<string, NamedFilesReading> {
   const roots = new Map<string, RootContext>();
   const readings = new Map<string, NamedFilesReading>();
   for (const part of [...parts].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {

@@ -9,7 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { confirmImport, stageFolder, validateImport } from "../src/import-draft.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
-import { packParts } from "../src/plugin-parts.ts";
+import { namedFilesDigests, PackReader, packParts, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
 import {
   PORTABLE_PROFILE_FORMAT,
   PORTABLE_PROFILE_VERSION,
@@ -810,6 +810,59 @@ test("one plugin's parts share one bounded file budget in the content comparison
   } finally {
     sourceEnv.cleanup();
     targetEnv.cleanup();
+  }
+});
+
+test("the content comparison reads no more of a plugin's files than its budget allows, however many parts name more", () => {
+  // Intent: the comparison works within the bound the parts reader keeps per plugin (SUPPORT_LIMITS): the file that
+  // would cross it, and every file a later part names, is refused without being read.
+  const env = makeTempEnv("packdeck-budget-");
+  class RecordingReader extends PackReader {
+    readonly reads: string[] = [];
+    readonly listed: string[] = [];
+    read(file: string): Buffer | null {
+      this.reads.push(path.resolve(file));
+      return super.read(file);
+    }
+    list(folder: string): fs.Dirent[] {
+      this.listed.push(path.resolve(folder));
+      return super.list(folder);
+    }
+  }
+  const hookPack = (id: string, folders: Record<string, { count: number; bytes: number }>) => {
+    const pack = writeHookPack(env.packdeckHome, { id, source: `https://github.com/${id}`, commit: "8888888888888888888888888888888888888888", skills: [`${id.split("/")[1]}-helper`] });
+    const filesRoot = packFilesRoot(env.packdeckHome, id);
+    const hooks = [];
+    for (const [folder, { count, bytes }] of Object.entries(folders)) {
+      // An empty folder sorted after the files, which a listing reaches only by going past them.
+      fs.mkdirSync(path.join(filesRoot, folder, "zz-empty"), { recursive: true });
+      for (let index = 0; index < count; index += 1) fs.writeFileSync(path.join(filesRoot, folder, `part-${index}.js`), Buffer.alloc(bytes, 97));
+      hooks.push({ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${folder}/part-0.js` });
+    }
+    fs.mkdirSync(path.join(filesRoot, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(filesRoot, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks }] } }, null, 2) + "\n");
+    const parts = packParts(filesRoot, pack).flatMap((group) => group.hooks);
+    assert.equal(parts.length, Object.keys(folders).length);
+    const reader = new RecordingReader(filesRoot);
+    const outcomes = [...namedFilesDigests(filesRoot, parts, reader).values()].map((reading) => ("unreadable" in reading ? reading.unreadable : "compared"));
+    return { reads: reader.reads, listed: reader.listed.length, outcomes };
+  };
+  const tooMany = "the files its plugin's hooks and tool servers bring are too many or too large";
+  try {
+    // Four folders of 400 small files: the 1000-file limit holds the first two and half of the third, in part id order.
+    const byCount = hookPack("acme/wide", { lint: { count: 400, bytes: 16 }, format: { count: 400, bytes: 16 }, audit: { count: 400, bytes: 16 }, types: { count: 400, bytes: 16 } });
+    assert.equal(byCount.reads.length, SUPPORT_LIMITS.files);
+    assert.equal(new Set(byCount.reads).size, SUPPORT_LIMITS.files);
+    assert.deepEqual(byCount.outcomes, ["compared", "compared", tooMany, tooMany]);
+    // The first three folders are listed with their empty folder before the limit is spent; the fourth stops at its first file.
+    assert.equal(byCount.listed, 7);
+
+    // Five 4.5 MiB files in one folder: the 20 MiB limit holds four of them.
+    const bySize = hookPack("acme/models", { models: { count: 5, bytes: 4.5 * 1024 * 1024 } });
+    assert.equal(bySize.reads.length, 4);
+    assert.deepEqual(bySize.outcomes, [tooMany]);
+  } finally {
+    env.cleanup();
   }
 });
 
