@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { packParts, type ExecPart } from "./plugin-parts.ts";
+import { canonical, packParts, type ExecPart } from "./plugin-parts.ts";
 import {
   PackdeckError,
   assertUniqueNames,
@@ -171,6 +171,8 @@ export interface ProfileImportEntryPreview {
   action: "create" | "update" | "unchanged";
   existingOn: boolean;
   blockedByActive: boolean;
+  blockReason?: "active" | "plugin-id" | "clash";
+  blockDetail?: string;
   membersAdded: number;
   membersRemoved: number;
   missingPackRefs: string[];
@@ -425,14 +427,6 @@ function safePackParts(home: string, pack: PackRecord): ExecPart[] {
   }
 }
 
-function canonicalValue(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort(compareText).map((key) => `${JSON.stringify(key)}:${canonicalValue((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
 // Machine-independent digest of an executable part's pack content, omitting local program paths so
 // identical pack bytes match across computers even when node or python lives elsewhere. Local approval
 // checks still bind strictly to ExecPart.hash.
@@ -440,7 +434,7 @@ export function portablePartDigest(part: ExecPart): string {
   const hash = createHash("sha256");
   const root = part.root.replace(/\\/g, "/");
   const config = part.config.replace(/\\/g, "/");
-  for (const item of [part.packId, root, part.kind, config, part.key, canonicalValue(part.entry)]) {
+  for (const item of [part.packId, root, part.kind, config, part.key, canonical(part.entry)]) {
     hash.update(`${item}\0`);
   }
   for (const file of [...part.support.keys()].sort(compareText)) {
@@ -1295,7 +1289,6 @@ function computeImportPreview(
 
   const profiles: ProfileImportEntryPreview[] = [];
   const blockedProfiles: string[] = [];
-  const clashWarnings: string[] = [];
   for (const incoming of bundle.profiles) {
     const existing = localProfileMap.get(incoming.name);
     const missingPackRefs = [...new Set(incoming.members.map((m) => m.packId).filter((id) => !localPackMap.has(id)))].sort(compareText);
@@ -1314,16 +1307,19 @@ function computeImportPreview(
     )].sort(compareText);
 
     if (!existing) {
-      const slugTaken = localProfiles.some((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
+      const slugOwner = localProfiles.find((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
       const clash = resolvableSkillClashError(incoming.name, sortMembers(incoming.members).map(portableMemberToLocal), localPackMap);
-      if (clash) clashWarnings.push(clash);
-      const blocked = slugTaken || clash !== null;
-      if (blocked) blockedProfiles.push(incoming.name);
+      const blockReason: ProfileImportEntryPreview["blockReason"] = slugOwner ? "plugin-id" : clash ? "clash" : undefined;
+      const blockDetail = slugOwner
+        ? `${incoming.name} uses the same plugin as ${slugOwner.name}`
+        : clash ?? undefined;
+      if (blockReason) blockedProfiles.push(incoming.name);
       profiles.push({
         name: incoming.name,
         action: "create",
         existingOn: false,
-        blockedByActive: blocked,
+        blockedByActive: false,
+        ...(blockReason ? { blockReason, blockDetail } : {}),
         membersAdded: incoming.members.length,
         membersRemoved: 0,
         missingPackRefs,
@@ -1335,14 +1331,18 @@ function computeImportPreview(
     const merged = mergeMembers(existing.members, incoming.members, mode);
     const action = merged.added === 0 && merged.removed === 0 ? "unchanged" : "update";
     const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
-    if (clash) clashWarnings.push(clash);
-    const blockedByActive = (existing.on && action === "update") || clash !== null;
-    if (blockedByActive) blockedProfiles.push(incoming.name);
+    const blockedByActive = existing.on && action === "update";
+    const blockReason: ProfileImportEntryPreview["blockReason"] = blockedByActive ? "active" : clash ? "clash" : undefined;
+    const blockDetail = blockedByActive
+      ? `turn off active profile ${incoming.name} before importing changes`
+      : clash ?? undefined;
+    if (blockReason) blockedProfiles.push(incoming.name);
     profiles.push({
       name: incoming.name,
       action,
       existingOn: existing.on,
       blockedByActive,
+      ...(blockReason ? { blockReason, blockDetail } : {}),
       membersAdded: merged.added,
       membersRemoved: merged.removed,
       missingPackRefs,
@@ -1378,18 +1378,16 @@ function computeImportPreview(
   if (freshNeeded > 0) {
     warnings.push(`${freshNeeded} executable part(s) require fresh local exact-byte approval on this computer before they can run.`);
   }
-  for (const clash of clashWarnings) {
-    warnings.push(clash);
+  for (const entry of profiles) {
+    if (entry.blockReason === "clash" && entry.blockDetail) warnings.push(entry.blockDetail);
   }
-  if (blockedProfiles.length > 0) {
-    const activeBlocked = profiles.filter((p) => p.existingOn && p.blockedByActive).map((p) => p.name);
-    const slugBlocked = profiles.filter((p) => p.action === "create" && p.blockedByActive && !clashWarnings.some((w) => w.startsWith(`${p.name} `))).map((p) => p.name);
-    if (activeBlocked.length > 0) {
-      warnings.push(`Turn off active profile(s) before importing changes into them: ${activeBlocked.join(", ")}.`);
-    }
-    if (slugBlocked.length > 0) {
-      warnings.push(`Profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}.`);
-    }
+  const activeBlocked = profiles.filter((p) => p.blockReason === "active").map((p) => p.name);
+  const slugBlocked = profiles.filter((p) => p.blockReason === "plugin-id").map((p) => p.name);
+  if (activeBlocked.length > 0) {
+    warnings.push(`Turn off active profile(s) before importing changes into them: ${activeBlocked.join(", ")}.`);
+  }
+  if (slugBlocked.length > 0) {
+    warnings.push(`Profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}.`);
   }
 
   return {
@@ -1436,13 +1434,14 @@ export function applyPortableProfileImport(
     throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");
   }
   if (!preview.canApply) {
-    const clash = preview.warnings.find((w) => w.includes("already holds"));
-    if (clash) throw new PackdeckError(clash);
-    const activeBlocked = preview.profiles.filter((p) => p.existingOn && p.blockedByActive).map((p) => p.name);
+    const clash = preview.profiles.find((p) => p.blockReason === "clash" && p.blockDetail);
+    if (clash) throw new PackdeckError(clash.blockDetail!);
+    const activeBlocked = preview.profiles.filter((p) => p.blockReason === "active").map((p) => p.name);
     if (activeBlocked.length > 0) {
       throw new PackdeckError(`turn off active profile(s) before importing changes: ${activeBlocked.join(", ")}`);
     }
-    throw new PackdeckError(`profile name(s) conflict with an existing profile's plugin id: ${preview.blockedProfiles.join(", ")}`);
+    const slugBlocked = preview.profiles.filter((p) => p.blockReason === "plugin-id").map((p) => p.name);
+    throw new PackdeckError(`profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}`);
   }
 
   const profiles = loadProfiles(home);

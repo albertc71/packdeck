@@ -13,7 +13,7 @@ import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -55,31 +55,6 @@ export interface ApplyOptions {
   beforeWrite?: (file: string) => void;
   registerWithCli?: boolean;
   runner?: CommandRunner;
-}
-
-// Missing Agent files must block publication, not deactivation. Only filter the working copy:
-// once the source is repaired the saved profile must still name the same members.
-// When skipMissing is true (off profiles only), members whose pack or skill is absent on this computer
-// are also skipped so an imported profile never blocks switching other profiles; turning it on still
-// fails naming the missing pack or skill.
-function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
-  const members = profile.members.filter((member) => {
-    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
-      if (member.packId.startsWith("installed:")) return true;
-      const pack = packs.find((item) => item.id === member.packId);
-      if (!pack) return !skipMissing;
-      return !pack.manifestHome || !pack.libraryOnly;
-    }
-    const pack = packs.find((item) => item.id === member.packId);
-    if (!pack) return !skipMissing;
-    if (skipMissing) {
-      return !pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
-        skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath)));
-    }
-    return !pack.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
-      skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
-  });
-  return { ...profile, members };
 }
 
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
@@ -1311,7 +1286,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       ]),
     ];
     const partSources = candidatePackIds
-      .map((packId) => packs.find((pack) => pack.id === packId))
+      .map((packId) => {
+        const pack = packs.find((item) => item.id === packId);
+        if (!pack && profile.on) throw new PackdeckError(`unknown pack ${packId}`);
+        return pack;
+      })
       .filter((pack): pack is PackRecord => Boolean(pack))
       .map((pack) => {
         const filesRoot = packFilesRoot(home, pack.id);
