@@ -3744,3 +3744,99 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await idle(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
 });
+
+test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {
+  timeout: 180_000 + QUIT_ROOM_MS,
+  skip: (windows && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+}, async (t) => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so." A pack with no skills is searched for plugin manifests, so a folder that cannot be listed may hide a plugin:
+  // Export warns that the plugin may be left out, and the import preview sets aside only the part that folder could
+  // hide, naming the folder, while a part removed from a readable plugin of the same pack still shows as missing.
+  const root = scratchRoot(t, "packdeck-sync-unlisted-e2e-");
+  const env = scratch(root);
+  const packdeckHome = env.PACKDECK_HOME!;
+  const files = path.join(packdeckHome, "library", "acme__suite", "files");
+  // Each plugin's hooks all run its one script, one hook for each matcher.
+  const writeHooks = (name: string, matchers: string[], script: string) => {
+    const hooks = matchers.map((matcher) => ({ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}` }] }));
+    fs.writeFileSync(path.join(files, "plugins", name, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: hooks } }, null, 2) + "\n");
+  };
+  for (const [name, matchers, script] of [["open", ["Write", "Read"], "lint.js"], ["locked", ["Edit"], "guard.js"]] as const) {
+    const plugin = path.join(files, "plugins", name);
+    fs.mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(plugin, "hooks"));
+    fs.writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name, author: { name: "acme" } }, null, 2) + "\n");
+    fs.writeFileSync(path.join(plugin, script), `console.log(${JSON.stringify(name)});\n`);
+    writeHooks(name, [...matchers], script);
+  }
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__suite", "pack.json"), JSON.stringify({
+    id: "acme/suite",
+    source: "https://github.com/acme/suite",
+    author: "acme",
+    commit: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    branch: "main",
+    defaultBranch: "main",
+    skills: [],
+    installedPluginNames: ["open", "locked"],
+  }, null, 2) + "\n");
+  fs.writeFileSync(path.join(packdeckHome, "profiles.json"), JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "acme/suite" }] }], null, 2) + "\n");
+
+  const { page } = await launch(root, env);
+  await page.waitForSelector(".detail-head", { timeout: 30_000 });
+  await idle(page);
+  const dialog = page.getByRole("dialog");
+  const exportJson = async () => {
+    await page.getByRole("button", { name: "Export" }).click();
+    await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
+    return page.locator("#profile-export-json").inputValue();
+  };
+
+  // The bundle another computer, which lists every folder of the pack and whose open plugin also hooks Read, would export.
+  const whole = await exportJson();
+  assert.equal(await page.getByTestId("profile-export-warnings").count(), 0);
+  await dialog.getByRole("button", { name: "Close" }).first().click();
+
+  writeHooks("open", ["Write"], "lint.js");
+  const locked = path.join(files, "plugins", "locked");
+  fs.chmodSync(locked, 0o000);
+  try {
+    await exportJson();
+    assert.equal(
+      (await page.getByTestId("profile-export-warnings").innerText()).trim(),
+      "A plugin in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins.",
+    );
+    await shot(page, "after-export-warning");
+    await dialog.getByRole("button", { name: "Close" }).first().click();
+
+    await page.getByRole("button", { name: "Import" }).click();
+    await page.locator("#profile-import-json").fill(whole);
+    await page.getByRole("button", { name: "Preview import" }).click();
+    const preview = page.getByTestId("profile-import-preview");
+    await preview.waitFor({ timeout: 10_000 });
+    const previewText = await preview.innerText();
+    assert.match(previewText, /A plugin in acme\/suite may not have been compared; this computer could not list plugins\/locked while looking for plugins\./);
+    assert.match(previewText, /Not compared hook on PostToolUse matching Edit: this computer could not list plugins\/locked while looking for plugins/);
+    assert.match(previewText, /Missing parts locally: hook on PostToolUse matching Read/);
+    assert.doesNotMatch(previewText, /Not compared hook on PostToolUse matching (Write|Read)/);
+    const badgeOf = async (label: string) => (await preview.getByRole("listitem").filter({ hasText: `acme/suite · ${label}` }).innerText()).includes("Folder not listed");
+    assert.equal(await badgeOf("hook on PostToolUse matching Edit"), true);
+    assert.equal(await badgeOf("hook on PostToolUse matching Write"), false);
+    await preview.scrollIntoViewIfNeeded();
+    await shot(page, "after-import-preview-unlisted");
+
+    if (shots) {
+      await page.setViewportSize({ width: 760, height: 560 });
+      await page.emulateMedia({ colorScheme: "dark" });
+      await preview.scrollIntoViewIfNeeded();
+      await settled(page);
+      await shot(page, "after-import-preview-unlisted-compact-dark");
+      await page.setViewportSize({ width: 1180, height: 760 });
+      await page.emulateMedia({ colorScheme: "light" });
+    }
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+  } finally {
+    // The scratch folder's cleanup cannot remove a folder it cannot list.
+    fs.chmodSync(locked, 0o755);
+  }
+});
