@@ -373,6 +373,48 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
   assert.throws(() => requests["packdeck.part.allow"]({ id: afterCmdEdit.id, hash: afterCmdEdit.hash }), /cannot be switched on/);
 });
 
+test("importing a pack while package runners are off still retains files referenced by pinned runner parts", { skip: process.platform === "win32" }, (t) => {
+  const { packSrc, homes, standInPaths, open } = makeWorkspace(t);
+  writeFiles(packSrc, {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "import-runner-pack", description: "Import retention test.", version: "1.0.0" }),
+    "skills/s/SKILL.md": "---\nname: s\ndescription: Skill.\n---\nBody.\n",
+    "config/server.json": '{"retained":true}\n',
+    ".mcp.json": JSON.stringify({
+      mcpServers: {
+        gh: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8", "${CLAUDE_PLUGIN_ROOT}/config/server.json"] },
+      },
+    }),
+  });
+
+  const engine = open();
+  assert.equal(engine.status().packageRunners, "off");
+
+  // Stage, validate, and confirm while the switch is OFF (the normal Add from link / folder import path).
+  const draft = engine.stageFolder(packSrc);
+  assert.equal(draft.checks?.blocked, false);
+  assert.equal(draft.checks?.switchOnBlocked.some((b) => b.server === "gh"), true);
+  engine.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
+  const saved = engine.confirmDraft(draft.id) as { id: string };
+  assert.ok(saved.id);
+
+  // Referenced file outside the skill folder must be retained even though the switch was off during import.
+  const retainedConfig = path.join(homes.packdeck, "library", saved.id, "files", "config", "server.json");
+  assert.equal(fs.existsSync(retainedConfig), true);
+
+  // While off, the part stays refused; once turned on, it becomes reviewable (needs-yes) with its retained file.
+  const getGh = () =>
+    engine
+      .parts()
+      .filter((item): item is Extract<(typeof item), { id: string }> => "id" in item && item.packId === saved.id)
+      .find((item) => item.label === "tool server gh")!;
+  assert.equal(getGh().status, "refused");
+  engine.setPackageRunners(true);
+  const afterOn = getGh();
+  assert.equal(afterOn.status, "needs-yes");
+  assert.equal(afterOn.program, standInPaths.npx);
+  assert.deepEqual(afterOn.files, ["config/server.json"]);
+});
+
 test("CLI setting package-runners toggles the setting cleanly", { skip: process.platform === "win32" }, (t) => {
   const { root, homes } = makeWorkspace(t);
   const env = {
