@@ -111,11 +111,16 @@ function seedAllAgents(root: string) {
     },
   });
 
-  // Codex: config.toml + plugins/cache
-  const codexCache = path.join(homes.codex, "plugins", "cache", "community", "codex-lint", "0.9.0");
-  writeJson(path.join(codexCache, ".codex-plugin", "plugin.json"), {
+  // Codex: config.toml + plugins/cache with both 0.9.0 and 0.10.0 so numeric sorting picks 0.10.0
+  const codexCacheOld = path.join(homes.codex, "plugins", "cache", "community", "codex-lint", "0.9.0");
+  writeJson(path.join(codexCacheOld, ".codex-plugin", "plugin.json"), {
     name: "codex-lint",
     version: "0.9.0",
+  });
+  const codexCache = path.join(homes.codex, "plugins", "cache", "community", "codex-lint", "0.10.0");
+  writeJson(path.join(codexCache, ".codex-plugin", "plugin.json"), {
+    name: "codex-lint",
+    version: "0.10.0",
   });
   writeText(path.join(codexCache, "skills", "lint-check", "SKILL.md"), "---\nname: lint-check\n---\n");
   writeText(
@@ -133,7 +138,7 @@ function seedAllAgents(root: string) {
     ].join("\n"),
   );
 
-  // Grok Build: $GROK_HOME/plugins + config.toml
+  // Grok Build: $GROK_HOME/plugins + real [plugins] enabled/disabled arrays in config.toml
   const grokPlugin = path.join(homes.grok, "plugins", "grok-helper");
   writeJson(path.join(grokPlugin, ".grok-plugin", "plugin.json"), {
     name: "grok-helper",
@@ -142,7 +147,7 @@ function seedAllAgents(root: string) {
   writeText(path.join(grokPlugin, "skills", "fast-search", "SKILL.md"), "---\nname: fast-search\n---\n");
   const grokOffPlugin = path.join(homes.grok, "plugins", "grok-muted");
   writeJson(path.join(grokOffPlugin, "plugin.json"), { name: "grok-muted" });
-  writeText(path.join(homes.grok, "config.toml"), 'disabled_plugins = ["grok-muted"]\n');
+  writeText(path.join(homes.grok, "config.toml"), '[plugins]\nenabled = ["grok-helper"]\ndisabled = ["grok-muted"]\n');
 
   // Antigravity: config.json + plugins/
   const agyPlugin = path.join(homes.gemini, "plugins", "agy-companion");
@@ -232,7 +237,7 @@ test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins
   const codexLint = report.plugins.find((p) => p.id === "codex:codex-lint@community");
   assert.ok(codexLint);
   assert.equal(codexLint.state, "on");
-  assert.equal(codexLint.version, "0.9.0");
+  assert.equal(codexLint.version, "0.10.0");
   assert.deepEqual(codexLint.parts.skills, ["lint-check"]);
 
   const codexOff = report.plugins.find((p) => p.id === "codex:codex-off@community");
@@ -264,6 +269,25 @@ test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins
   assert.equal(report.summary.packdeckGenerated, 2);
   assert.equal(report.summary.thirdParty, report.plugins.length - 2);
   assert.equal(report.summary.overlapping, 1);
+});
+
+test("scanNativePlugins follows settings symlink into dotfiles inside userHome", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const dotfiles = path.join(root, "dotfiles");
+  writeJson(path.join(dotfiles, "claude-settings.json"), {
+    enabledPlugins: { "dot@mkt": false },
+  });
+  writeText(path.join(dotfiles, "grok-config.toml"), '[plugins]\ndisabled = ["muted"]\n');
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.symlinkSync(path.join(dotfiles, "claude-settings.json"), path.join(homes.claude, "settings.json"));
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.symlinkSync(path.join(dotfiles, "grok-config.toml"), path.join(homes.grok, "config.toml"));
+  writeJson(path.join(homes.grok, "plugins", "muted", "plugin.json"), { name: "muted" });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(report.plugins.find((p) => p.id === "claude:dot@mkt")?.state, "off");
+  assert.equal(report.plugins.find((p) => p.id === "grok:muted")?.state, "off");
 });
 
 test("scanNativePlugins warns on malformed JSON and refuses symlinks escaping plugin root", (t) => {

@@ -16,15 +16,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 
 import type { DriftStatus, InstructionDriftPair, InstructionFileRecord, InstructionsDriftReport } from "../../../src/instructions-drift"
-import { splitLines } from "../../../src/line-diff"
+import { SideBySideTable, SideBySideWhole } from "./diff-view"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
-
-const DIFF_SIDE_CLASS = {
-  removed: "bg-warning-soft text-warning-foreground",
-  added: "bg-success-soft text-success-foreground",
-  same: "",
-} as const
 
 const DRIFT_BADGE: Record<DriftStatus, { label: string; variant: "warning" | "brand" | "success" | "secondary" }> = {
   drifted: { label: "Drifted", variant: "warning" },
@@ -33,50 +27,10 @@ const DRIFT_BADGE: Record<DriftStatus, { label: string; variant: "warning" | "br
   "shared-symlink": { label: "Shared symlink", variant: "secondary" },
 }
 
-const WHOLE_PAGE_LINES = 500
-
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
-
-function EndingMark({ end }: { end: string }) {
-  return <span data-ending={end} className="ml-1 rounded border px-1 text-[10px] text-muted-foreground">{end}</span>
-}
-
-function WholePairSides({ pair }: { pair: InstructionDriftPair }) {
-  const [at, setAt] = React.useState({ left: 0, right: 0 })
-  const sides = ([["left", pair.leftPath, pair.leftText ?? ""], ["right", pair.rightPath, pair.rightText ?? ""]] as const).map(
-    ([side, label, text]) => ({ side, label, lines: splitLines(text) }),
-  )
-  return (
-    <div className="flex flex-col gap-2 px-3 py-2 text-xs text-muted-foreground">
-      <div>Too long to align line by line; showing both files in {WHOLE_PAGE_LINES}-line pages.</div>
-      <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
-        {sides.map(({ side, label, lines }) => {
-          const page = at[side]
-          const pages = Math.max(1, Math.ceil(lines.length / WHOLE_PAGE_LINES))
-          return (
-            <div key={side} className="min-w-0 rounded border bg-surface p-2">
-              <div className="mb-1 flex flex-wrap items-center gap-1 font-sans text-xs">
-                <span className="truncate font-mono text-[11px] font-semibold text-foreground">{label}</span>
-                <Button size="xs" variant="outline" disabled={page === 0} onClick={() => setAt((now) => ({ ...now, [side]: now[side] - 1 }))}>Prev</Button>
-                <Button size="xs" variant="outline" disabled={page >= pages - 1} onClick={() => setAt((now) => ({ ...now, [side]: now[side] + 1 }))}>Next</Button>
-                <span>{`${page + 1}/${pages}`}</span>
-              </div>
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
-                {lines.slice(page * WHOLE_PAGE_LINES, (page + 1) * WHOLE_PAGE_LINES).map((line, idx) => {
-                  const end = line.endsWith("\r\n") ? "CRLF" : line.endsWith("\r") ? "CR" : undefined
-                  return end ? <React.Fragment key={idx}>{line.slice(0, end === "CRLF" ? -2 : -1)}<EndingMark end={end} />{"\n"}</React.Fragment> : line
-                })}
-              </pre>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
 }
 
 function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
@@ -118,33 +72,20 @@ function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
             </div>
           ) : null}
           {pair.rows ? (
-            <div role="table" aria-label={`Side by side: ${pair.leftPath} vs ${pair.rightPath}`} className="max-h-80 overflow-auto font-mono text-[11px]">
-              <div role="row" className="sticky top-0 grid grid-cols-2 border-b bg-muted/60 px-2 py-1 font-sans text-[11px] font-medium text-muted-foreground">
-                <div role="columnheader" className="truncate">{pair.leftPath}</div>
-                <div role="columnheader" className="truncate border-l pl-2">{pair.rightPath}</div>
-              </div>
-              {pair.rows.map((row, idx) => (
-                <div role="row" key={idx} className="grid grid-cols-2 border-t">
-                  {(["left", "right"] as const).map((side) => {
-                    const line = row[side]
-                    const ending = line ? line.end ?? (row.kind === "same" && row.left?.end !== row.right?.end ? "LF" : undefined) : undefined
-                    const highlight = line && row.kind !== "same" && (side === "left") === (row.kind === "removed")
-                    return (
-                      <div
-                        role="cell"
-                        key={side}
-                        className={`flex min-w-0 gap-2 px-2 py-px whitespace-pre-wrap [overflow-wrap:anywhere] ${side === "right" ? "border-l" : ""} ${highlight ? DIFF_SIDE_CLASS[row.kind] : ""}`}
-                      >
-                        <span className="w-7 shrink-0 text-right text-muted-foreground tabular-nums">{line?.n ?? ""}</span>
-                        <span className="min-w-0 flex-1">{line?.text ?? ""}{ending ? <EndingMark end={ending} /> : null}</span>
-                      </div>
-                    )
-                  })}
-                </div>
-              ))}
-            </div>
+            <SideBySideTable
+              rows={pair.rows}
+              ariaLabel={`Side by side: ${pair.leftPath} vs ${pair.rightPath}`}
+              leftHeader={pair.leftPath}
+              rightHeader={pair.rightPath}
+              maxHeightClass="max-h-80"
+            />
           ) : (
-            <WholePairSides pair={pair} />
+            <SideBySideWhole
+              leftLabel={pair.leftPath}
+              rightLabel={pair.rightPath}
+              leftText={pair.leftText ?? ""}
+              rightText={pair.rightText ?? ""}
+            />
           )}
         </>
       )}

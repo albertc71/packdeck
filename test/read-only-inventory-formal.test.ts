@@ -119,23 +119,40 @@ test("formal property: scanners are strictly read-only and never leak MCP secret
 });
 
 // Rule 2: Comparing any two instruction files is symmetric and order-independent,
-// identical canonical paths yield shared-symlink (100%), and identical content yields identical (100%).
-test("formal property: compareInstructionPair is symmetric across 200 seeded pairs (seed 0x401b)", () => {
+// identical canonical paths yield shared-symlink (100%), identical content yields identical (100%),
+// and differing only in line endings or final line break yields endings-only (100%).
+test("formal property: compareInstructionPair is symmetric and detects endings-only incl. final newline (seed 0x401b, 200 pairs)", () => {
   const rand = mulberry32(0x401b);
   const vocab = ["alpha", "beta", "gamma", "café", "# Heading", "Rule: always verify.", ""];
   const eols = ["\n", "\r\n", "\r"];
   const makeText = () => {
-    const count = Math.floor(rand() * 8);
+    const count = 1 + Math.floor(rand() * 7);
     const parts: string[] = [];
     for (let i = 0; i < count; i += 1) {
       parts.push(vocab[Math.floor(rand() * vocab.length)] + eols[Math.floor(rand() * eols.length)]);
     }
     return parts.join("");
   };
+  // A single final terminator closes the last line without adding a blank line; an extra terminator adds a real blank line.
+  const linesOnly = (text: string) =>
+    text === "" ? [] : text.replace(/(?:\r\n|\r|\n)$/, "").split(/\r\n|\r|\n/);
 
+  let sawFinalNewlineDiff = false;
   for (let i = 0; i < 200; i += 1) {
     const textA = makeText();
-    const textB = rand() < 0.25 ? textA : rand() < 0.5 ? textA.replace(/\r\n|\r|\n/g, "\r\n") : makeText();
+    const pick = rand();
+    let textB: string;
+    if (pick < 0.2) {
+      textB = textA;
+    } else if (pick < 0.4) {
+      // Explicit final-line-break-only difference (strip trailing EOL).
+      textB = textA.replace(/(?:\r\n|\r|\n)$/, "");
+      if (textB !== textA) sawFinalNewlineDiff = true;
+    } else if (pick < 0.6) {
+      textB = textA.replace(/\r\n|\r|\n/g, "\r\n");
+    } else {
+      textB = makeText();
+    }
     const sameCanonical = rand() < 0.15;
     const scope = rand() < 0.5 ? "global" : "rule-stem";
     const left = {
@@ -163,17 +180,26 @@ test("formal property: compareInstructionPair is symmetric across 200 seeded pai
     } else if (textA === textB) {
       assert.equal(ab.status, "identical");
       assert.equal(ab.similarity, 100);
-    } else if (textA.replace(/\r\n|\r/g, "\n") === textB.replace(/\r\n|\r/g, "\n")) {
-      assert.equal(ab.status, "endings-only");
-      assert.equal(ab.endingsOnly, true);
-      assert.equal(ab.similarity, 100);
+    } else {
+      const aLines = linesOnly(textA);
+      const bLines = linesOnly(textB);
+      const sameTextLines = aLines.length === bLines.length && aLines.every((line, idx) => line === bLines[idx]);
+      if (sameTextLines) {
+        assert.equal(ab.status, "endings-only", `pair ${i}: line texts match so must be endings-only`);
+        assert.equal(ab.endingsOnly, true);
+        assert.equal(ab.removedLines, 0);
+        assert.equal(ab.addedLines, 0);
+        assert.equal(ab.similarity, 100);
+      }
     }
     assert.ok(ab.similarity >= 0 && ab.similarity <= 100);
   }
+  assert.ok(sawFinalNewlineDiff, "generator must exercise final-newline-only cases");
 });
 
-// Rule 3: Overlap detection with Packdeck profiles is identical regardless of input order.
-test("formal bounded+property: computePluginProfileOverlaps is invariant to profile, pack, and takeover order", () => {
+// Rule 3: Every Packdeck profile (on or off) holding a member matching a plugin's skill, agent,
+// pack id, or takeover is listed in overlaps, and the output is identical regardless of input order.
+test("formal bounded+property: every matching profile (on or off) is reported in overlaps, order-independently", () => {
   const rand = mulberry32(0x401c);
   const packs: PackRecord[] = [
     { id: "pack-a", source: "local", author: "a", commit: null, branch: null, defaultBranch: null, installedPluginNames: ["alpha"], skills: [{ packId: "pack-a", name: "s1", author: "a", directory: "/a" }] },
@@ -205,7 +231,13 @@ test("formal bounded+property: computePluginProfileOverlaps is invariant to prof
   };
 
   const baseline = computePluginProfileOverlaps(plugin, profiles, packs, takeovers);
-  assert.ok(baseline.overlaps.length >= 3);
+  const matchedProfiles = new Set(baseline.overlaps.map((o) => o.profile));
+  assert.deepEqual([...matchedProfiles].sort(), ["Personal", "Work"]);
+  assert.ok(baseline.overlaps.some((o) => o.profile === "Work" && o.profileOn && o.kind === "takeover"));
+  assert.ok(baseline.overlaps.some((o) => o.profile === "Work" && o.profileOn && o.kind === "plugin-id"));
+  assert.ok(baseline.overlaps.some((o) => o.profile === "Work" && o.profileOn && o.kind === "skill" && o.name === "s1"));
+  assert.ok(baseline.overlaps.some((o) => o.profile === "Personal" && !o.profileOn && o.kind === "skill" && o.name === "s2"));
+  assert.ok(baseline.overlaps.some((o) => o.profile === "Personal" && !o.profileOn && o.kind === "agent" && o.name === "helper"));
 
   // Bounded check over all 3! = 6 permutations of profiles x 6 permutations of packs = 36 combinations.
   for (const pPerm of permutations(profiles)) {
@@ -215,22 +247,29 @@ test("formal bounded+property: computePluginProfileOverlaps is invariant to prof
     }
   }
 
-  // Property check over 100 shuffled inputs with randomized skill/agent order.
+  // Property check: across 100 random on/off profile assignments and skill/agent subsets,
+  // every profile holding a matching member appears in overlaps with its exact profileOn flag.
   for (let i = 0; i < 100; i += 1) {
-    const shuffledPlugin = {
+    const pSkills = shuffle(["s1", "s2", "s3"], rand).slice(0, Math.floor(rand() * 4));
+    const pAgents = rand() > 0.5 ? ["helper"] : [];
+    const dynProfiles: Profile[] = profiles.map((p) => ({ ...p, on: rand() > 0.5 }));
+    const dynPlugin = {
       ...plugin,
-      parts: {
-        ...plugin.parts,
-        skills: shuffle(plugin.parts.skills, rand),
-        agents: shuffle(plugin.parts.agents, rand),
-      },
+      parts: { ...plugin.parts, skills: pSkills, agents: pAgents },
     };
-    const actual = computePluginProfileOverlaps(
-      shuffledPlugin,
-      shuffle(profiles, rand),
-      shuffle(packs, rand),
-      shuffle(takeovers, rand),
-    );
-    assert.deepEqual(actual, baseline);
+    const res = computePluginProfileOverlaps(dynPlugin, shuffle(dynProfiles, rand), shuffle(packs, rand), shuffle(takeovers, rand));
+    for (const prof of dynProfiles) {
+      const shouldMatch =
+        prof.name === "Work" ||
+        (prof.name === "Personal" && (pSkills.includes("s2") || pAgents.includes("helper"))) ||
+        (prof.name === "Minimal" && pSkills.includes("s3"));
+      const hits = res.overlaps.filter((o) => o.profile === prof.name);
+      if (shouldMatch) {
+        assert.ok(hits.length > 0, `case ${i}: expected profile ${prof.name} (on=${prof.on}) to overlap`);
+        assert.ok(hits.every((h) => h.profileOn === prof.on), `case ${i}: profileOn mismatch for ${prof.name}`);
+      } else {
+        assert.equal(hits.length, 0, `case ${i}: unexpected overlap for ${prof.name}`);
+      }
+    }
   }
 });
