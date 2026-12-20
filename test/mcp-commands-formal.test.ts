@@ -8,8 +8,8 @@ import path from "node:path";
 import test from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
-import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl } from "../src/mcp.ts";
-import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl, redactShownEntry, toggleMcpServer } from "../src/mcp.ts";
+import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import type { Homes } from "../src/types.ts";
 import { canApproveMcp, canDenyMcp, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
@@ -112,12 +112,26 @@ test("formal rule 1: MCP scan and read always redact secrets and never execute s
       assert.equal(redactMcpArg(secret, "--token"), HIDDEN_VALUE);
       assert.equal(redactMcpArg(`--api-key=${secret}`), `--api-key=${HIDDEN_VALUE}`);
       assert.equal(redactMcpUrl(`https://u:${secret}@example.com/mcp?${queryKey}=${secret}`).url.includes(secret), false);
+      assert.equal(
+        JSON.stringify(
+          redactShownEntry({
+            command: [`https://u:${secret}@example.com/bin`, "--token", secret],
+            env: { [envKey]: secret },
+            headers: { [headerKey]: secret },
+          }),
+        ).includes(secret),
+        false,
+        `case ${i}: redactShownEntry leaked secret`,
+      );
 
       const engine = openTestEngine(homes, binDir);
+      const handlers = createPanelRequests(engine);
       const list = engine.mcpServers();
       assert.equal(list.length, 2);
       const serializedList = JSON.stringify(list);
       assert.equal(serializedList.includes(secret), false, `case ${i}: secret leaked in mcpServers()`);
+      const snap = handlers["packdeck.snapshot"]();
+      assert.equal(JSON.stringify(snap).includes(secret), false, `case ${i}: secret leaked in snapshot`);
       for (const srv of list) {
         const read = engine.readMcpServer(srv.id);
         assert.equal(JSON.stringify(read).includes(secret), false, `case ${i}: secret leaked in readMcpServer(${srv.id})`);
@@ -195,9 +209,25 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
     assert.equal(canDenyMcp(afterAllow, false), true);
     assert.equal(loadApprovals(homes.packdeck)[0]?.hash, good.approvalHash);
 
-    // Secret in library pack never leaks via read or snapshot
+    // Secret in library pack never leaks via read, snapshot, or parts summary
     assert.equal(JSON.stringify(engine.readMcpServer(good.id)).includes("TOP_SECRET_PACK"), false);
     assert.equal(JSON.stringify(handlers["packdeck.parts"]()).includes("TOP_SECRET_PACK"), false);
+    const summaryParts = handlers["packdeck.parts"]({ summary: true }) as Array<Record<string, unknown>>;
+    for (const p of summaryParts) {
+      assert.equal("command" in p, false, "summary must not expose command");
+      assert.equal("launch" in p, false, "summary must not expose launch");
+      assert.equal("writes" in p, false, "summary must not expose writes");
+    }
+
+    // Changing the server's script after inspection marks it changed and rejects the old hash
+    const srvScript = path.join(filesRoot, "scripts", "srv.mjs");
+    writeFile(srvScript, "export const ok = false;\n");
+    const changed = engine.mcpServers().find((s) => s.id === good.id)!;
+    assert.equal(changed.approvalStatus, "changed");
+    assert.notEqual(changed.approvalHash, good.approvalHash);
+    assert.throws(() => handlers["packdeck.part.allow"]({ id: good.id, hash: good.approvalHash! }), /changed/i);
+    assert.equal(loadApprovals(homes.packdeck)[0]?.hash, good.approvalHash);
+    writeFile(srvScript, "export const ok = true;\n");
 
     // Deny withdraws approval
     handlers["packdeck.part.deny"]({ id: good.id });
@@ -217,6 +247,9 @@ test("formal rule 3: toggling and Restore restore exact bytes across random orde
     const { root, homes, agyLog, binDir, cleanup } = makeTempHomes();
     try {
       const cred = `OAUTH_SECRET_${i}_${Math.floor(rng() * 1e8)}`;
+      const settingsSecret = `SETTINGS_TOKEN_${i}_${Math.floor(rng() * 1e8)}`;
+      const tomlSecret = `TOML_SECRET_${i}_${Math.floor(rng() * 1e8)}`;
+      const opencodeSecret = `OPENCODE_SECRET_${i}_${Math.floor(rng() * 1e8)}`;
       const claudeJson = path.join(root, ".claude.json");
       const claudeJsonOrig = JSON.stringify({
         oauthAccount: { email: "a@b.test", accessToken: cred },
@@ -228,21 +261,20 @@ test("formal rule 3: toggling and Restore restore exact bytes across random orde
       const claudeSettings = path.join(homes.claude, "settings.json");
       const claudeSettingsOrig = JSON.stringify({
         model: "claude-opus-4-6",
+        apiKeyHelper: `echo ${settingsSecret}`,
         permissions: { allow: ["Read"] },
         mcpServers: { s3: { command: "echo", args: ["3"] } },
       }, null, 2) + "\n";
+      // Intentionally NO trailing newline on TOML to verify surgical delta keeps unrelated settings untouched.
       const codexToml = path.join(homes.codex, "config.toml");
-      const codexTomlOrig = `# keep comment\nmodel = "gpt-5"\n\n[mcp_servers.c1]\ncommand = "echo"\nargs = ["c1"]\n\n[mcp_servers.c2]\nurl = "https://c2.example/mcp"\n`;
-      const opencodeJson = path.join(homes.opencode!, "opencode.json");
-      const opencodeJsonOrig = JSON.stringify({
-        theme: "dark",
-        mcp: { o1: { type: "local", command: ["echo", "o1"], enabled: true } },
-      }, null, 2) + "\n";
+      const codexTomlOrig = `# keep comment\nmodel = "gpt-5"\nauth_token = "${tomlSecret}"\n\n[mcp_servers.c1]\ncommand = "echo"\nargs = ["c1"]\n\n[mcp_servers.c2]\nurl = "https://c2.example/mcp"`;
+      const opencodeJsonc = path.join(homes.opencode!, "opencode.jsonc");
+      const opencodeJsoncOrig = `{\n  // keep comment and unrelated secret\n  "theme": "dark",\n  "secretNote": "${opencodeSecret}",\n  "mcp": {\n    "o1": {\n      "type": "local",\n      "command": ["echo", "o1"],\n      "enabled": true,\n    },\n  },\n}\n`;
 
       writeFile(claudeJson, claudeJsonOrig);
       writeFile(claudeSettings, claudeSettingsOrig);
       writeFile(codexToml, codexTomlOrig);
-      writeFile(opencodeJson, opencodeJsonOrig);
+      writeFile(opencodeJsonc, opencodeJsoncOrig);
 
       const engine = openTestEngine(homes, binDir);
       const ids = engine.mcpServers().filter((s) => s.sourceKind === "installed").map((s) => s.id);
@@ -258,18 +290,23 @@ test("formal rule 3: toggling and Restore restore exact bytes across random orde
         assert.equal(res.changed, true);
       }
 
-      // Unrelated credentials/oauthAccount MUST NEVER appear in disabled-mcp.json!
-      const stashRaw = fs.readFileSync(path.join(homes.packdeck, "disabled-mcp.json"), "utf8");
+      // Unrelated credentials/secrets MUST NEVER appear in disabled-mcp.json, and file mode must be 0o600!
+      const stashPath = path.join(homes.packdeck, "disabled-mcp.json");
+      assert.equal(fs.statSync(stashPath).mode & 0o777, 0o600, `case ${i}: disabled-mcp.json must be mode 0600`);
+      const stashRaw = fs.readFileSync(stashPath, "utf8");
       assert.equal(stashRaw.includes("oauthAccount"), false);
       assert.equal(stashRaw.includes("accessToken"), false);
       assert.equal(stashRaw.includes("permissions"), false);
+      assert.equal(stashRaw.includes(settingsSecret), false, `case ${i}: unrelated settings secret leaked into stash`);
+      assert.equal(stashRaw.includes(tomlSecret), false, `case ${i}: unrelated TOML secret leaked into stash`);
+      assert.equal(stashRaw.includes(opencodeSecret), false, `case ${i}: unrelated OpenCode JSONC secret leaked into stash`);
 
       // Restore puts back exact bytes for every single file.
       engine.restore(false);
       assert.equal(fs.readFileSync(claudeJson, "utf8"), claudeJsonOrig, `case ${i}: .claude.json byte mismatch`);
       assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeSettingsOrig, `case ${i}: settings.json byte mismatch`);
       assert.equal(fs.readFileSync(codexToml, "utf8"), codexTomlOrig, `case ${i}: codex config.toml byte mismatch`);
-      assert.equal(fs.readFileSync(opencodeJson, "utf8"), opencodeJsonOrig, `case ${i}: opencode.json byte mismatch`);
+      assert.equal(fs.readFileSync(opencodeJsonc, "utf8"), opencodeJsoncOrig, `case ${i}: opencode.jsonc byte mismatch`);
       assert.equal(loadStashedMcp(homes.packdeck).length, 0);
       assert.equal(fs.existsSync(agyLog), false);
     } finally {
@@ -355,4 +392,222 @@ test("formal rule 5: summarizeContents deduplicates needs-approval and refused a
   assert.equal(counts.commands, 1);
   assert.equal(counts.needsApproval, 3); // h1, m1, m4 (deduplicated)
   assert.equal(counts.refused, 2); // h2, m2 (deduplicated)
+});
+
+test("TOML and OpenCode drift/ownership refusal keeps stash on both single re-enable and global Restore", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    writeFile(codexToml, `[mcp_servers.c1]\ncommand = "echo"\nargs = ["c1"]\n`);
+    const opencodeJsonc = path.join(homes.opencode!, "opencode.jsonc");
+    writeFile(opencodeJsonc, `{\n  // comment\n  "mcp": {\n    "o1": { "type": "local", "command": ["echo", "o1"], "enabled": true, },\n  },\n}\n`);
+
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("codex:mcp:c1", false);
+    engine.toggleMcpServer("opencode-jsonc:mcp:o1", false);
+
+    // User hand-edits both files after Packdeck wrote enabled=false (and adds an unrelated line so delta drifts).
+    writeFile(codexToml, `# edited\n[mcp_servers.c1]\ncommand = "echo"\nargs = ["c1"]\nenabled = true\n`);
+    writeFile(opencodeJsonc, `{\n  // edited\n  "mcp": {\n    "o1": { "type": "local", "command": ["echo", "o1"], "enabled": true },\n  },\n}\n`);
+
+    // Individual re-enable must refuse and keep stash
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:c1", true));
+    assert.throws(() => engine.toggleMcpServer("opencode-jsonc:mcp:o1", true));
+    assert.equal(loadStashedMcp(homes.packdeck).length, 2);
+
+    // Global Restore must refuse both, keep both stashes, and preserve user edits
+    const notices = engine.restore(false);
+    assert.ok(notices.some((n) => n.includes("c1")));
+    assert.ok(notices.some((n) => n.includes("o1")));
+    assert.equal(loadStashedMcp(homes.packdeck).length, 2);
+    assert.ok(fs.readFileSync(codexToml, "utf8").includes("enabled = true"));
+    assert.ok(fs.readFileSync(opencodeJsonc, "utf8").includes('"enabled": true'));
+  } finally {
+    cleanup();
+  }
+});
+
+test("symlinked command root and leaf are never followed or read", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const outsideDir = path.join(root, "outside");
+    writeFile(path.join(outsideDir, "secret.md"), "TOP_SECRET_SYMLINK_FILE");
+    // Symlinked leaf inside normal commands root
+    fs.mkdirSync(path.join(homes.claude, "commands"), { recursive: true });
+    fs.symlinkSync(path.join(outsideDir, "secret.md"), path.join(homes.claude, "commands", "linked.md"));
+    // Symlinked command root for grok
+    fs.symlinkSync(outsideDir, path.join(homes.grok, "commands"));
+
+    const engine = openTestEngine(homes, binDir);
+    const cmds = engine.commands();
+    assert.equal(cmds.some((c) => c.sourceFile.includes("secret.md")), false);
+    assert.equal(JSON.stringify(cmds).includes("TOP_SECRET_SYMLINK_FILE"), false);
+    const linked = cmds.find((c) => c.id === "claude:command:linked.md");
+    if (linked) {
+      assert.throws(() => engine.readCommand(linked.id));
+    }
+    // Grok symlinked root should yield zero commands
+    assert.equal(cmds.some((c) => c.packId === "installed:grok"), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("multi-root same-name library commands have distinct IDs and emit strictly by memberId", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const packRoot = path.join(homes.packdeck, "library", "multi-root");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "multi-root" }));
+    writeFile(path.join(filesRoot, "commands", "deploy.md"), "---\ndescription: Root deploy\n---\nROOT_DEPLOY\n");
+    writeFile(path.join(filesRoot, "sub", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "sub-plugin" }));
+    writeFile(path.join(filesRoot, "sub", "commands", "deploy.md"), "---\ndescription: Sub deploy\n---\nSUB_DEPLOY\n");
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+      id: "multi-root",
+      source: filesRoot,
+      author: "test",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      skills: [],
+      installedPluginNames: [],
+    }));
+
+    const engine = openTestEngine(homes, binDir);
+    const deploys = engine.commands().filter((c) => c.packId === "multi-root" && c.name === "deploy");
+    assert.equal(deploys.length, 2, "must list both plugin roots separately");
+    assert.notEqual(deploys[0].id, deploys[1].id, "command IDs must include plugin root");
+    const subCmd = deploys.find((c) => c.id.includes(":sub:"))!;
+    assert.ok(subCmd);
+
+    engine.createProfile("OnlySub");
+    engine.addToProfile("OnlySub", "multi-root", undefined, undefined, { kind: "command", memberId: subCmd.id, memberName: subCmd.name });
+    engine.on("OnlySub");
+    const pluginCmd = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("OnlySub"), "commands", "deploy.md");
+    const emitted = fs.readFileSync(pluginCmd, "utf8");
+    assert.ok(emitted.includes("SUB_DEPLOY"), "must emit the selected sub-root command");
+    assert.equal(emitted.includes("ROOT_DEPLOY"), false, "must not emit the unselected root command");
+  } finally {
+    cleanup();
+  }
+});
+
+test("embedded MCP server cannot be added alone and pre-existing profile member is omitted", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const packRoot = path.join(homes.packdeck, "library", "emb-pack");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "emb-pack" }));
+    writeFile(
+      path.join(filesRoot, "skills", "inline", "SKILL.md"),
+      `---\nname: inline\ndescription: Inline skill\nmcpServers:\n  emb-srv:\n    command: echo\n    args:\n      - hello\n---\n# inline\n`,
+    );
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+      id: "emb-pack",
+      source: filesRoot,
+      author: "test",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      skills: [{ packId: "emb-pack", name: "inline", author: "test", directory: path.join(filesRoot, "skills", "inline"), relativePath: "skills/inline" }],
+      installedPluginNames: [],
+    }));
+
+    const engine = openTestEngine(homes, binDir);
+    const emb = engine.mcpServers().find((s) => s.name === "emb-srv");
+    assert.ok(emb && emb.declaredIn);
+    engine.createProfile("EmbProfile");
+    assert.throws(
+      () => engine.addToProfile("EmbProfile", "emb-pack", undefined, undefined, { kind: "mcp", memberId: emb.id, memberName: emb.name }),
+      /embedded/i,
+    );
+
+    // Simulate a pre-existing profile record holding the embedded MCP server alone
+    const profilesPath = path.join(homes.packdeck, "profiles.json");
+    const profiles = JSON.parse(fs.readFileSync(profilesPath, "utf8"));
+    profiles[0].members.push({ packId: "emb-pack", kind: "mcp", memberId: emb.id, memberName: emb.name });
+    writeFile(profilesPath, JSON.stringify(profiles, null, 2) + "\n");
+    const res = engine.on("EmbProfile");
+    assert.ok(res.effects.some((e) => e.includes("embedded") || e.includes("declaring file")));
+  } finally {
+    cleanup();
+  }
+});
+
+test("approved-but-inactive library MCP server is not marked active-duplicate against an installed server", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    writeFile(path.join(root, ".claude.json"), JSON.stringify({
+      mcpServers: { shared: { command: "echo", args: ["installed"] } },
+    }, null, 2) + "\n");
+    const packRoot = path.join(homes.packdeck, "library", "lib-dup");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lib-dup" }));
+    writeFile(path.join(filesRoot, "scripts", "srv.mjs"), "export const ok = true;\n");
+    writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({
+      mcpServers: { shared: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] } },
+    }, null, 2) + "\n");
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+      id: "lib-dup",
+      source: filesRoot,
+      author: "test",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      skills: [],
+      installedPluginNames: [],
+    }));
+
+    const engine = openTestEngine(homes, binDir);
+    const lib = engine.mcpServers().find((s) => s.sourceKind === "library" && s.name === "shared")!;
+    engine.allowPart(lib.id, lib.approvalHash!);
+
+    // Approved, NOT in any enabled profile -> NOT effectiveActive -> NOT active-duplicate
+    const afterAllow = engine.mcpServers().filter((s) => s.name === "shared");
+    const libAfter = afterAllow.find((s) => s.sourceKind === "library")!;
+    const instAfter = afterAllow.find((s) => s.sourceKind === "installed")!;
+    assert.equal(libAfter.effectiveActive, false);
+    assert.notEqual(libAfter.duplicateStatus.status, "active-duplicate");
+    assert.notEqual(instAfter.duplicateStatus.status, "active-duplicate");
+
+    // Once added to an enabled profile -> effectiveActive -> active-duplicate
+    engine.createProfile("ActiveDup");
+    engine.addToProfile("ActiveDup", "lib-dup", undefined, undefined, { kind: "mcp", memberId: lib.id, memberName: lib.name });
+    engine.on("ActiveDup");
+    const activeBoth = engine.mcpServers().filter((s) => s.name === "shared");
+    assert.equal(activeBoth.find((s) => s.sourceKind === "library")!.effectiveActive, true);
+    assert.equal(activeBoth.find((s) => s.sourceKind === "library")!.duplicateStatus.status, "active-duplicate");
+    assert.equal(activeBoth.find((s) => s.sourceKind === "installed")!.duplicateStatus.status, "active-duplicate");
+  } finally {
+    cleanup();
+  }
+});
+
+test("concurrent modification before write aborts toggle without clobbering user edit or keeping stale stash", () => {
+  const { root, homes, cleanup } = makeTempHomes();
+  try {
+    const claudeJson = path.join(root, ".claude.json");
+    writeFile(claudeJson, JSON.stringify({ mcpServers: { s1: { command: "echo", args: ["1"] } } }, null, 2) + "\n");
+    const allowRoots = [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])];
+    const concurrentText = JSON.stringify({ mcpServers: { s1: { command: "echo", args: ["concurrent"] } } }, null, 2) + "\n";
+
+    assert.throws(() => {
+      toggleMcpServer(
+        homes.packdeck,
+        {
+          homes,
+          allowRoots,
+          beforeWrite: () => {
+            writeFile(claudeJson, concurrentText);
+          },
+        },
+        "claude-json:mcp:s1",
+        false,
+      );
+    }, /changed while Packdeck/i);
+    assert.equal(fs.readFileSync(claudeJson, "utf8"), concurrentText, "concurrent user edit must be preserved");
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0, "stash must roll back on concurrent write failure");
+  } finally {
+    cleanup();
+  }
 });

@@ -6,10 +6,10 @@ import { PACKDECK_WRITES } from "./compatibility.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
-import { entityAllowRoots, harnessesForRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, harnessesForRoot, packFilesRoot, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
 import type {
   CommandSkillCollision,
   HarnessEntityState,
@@ -35,6 +35,12 @@ function safeRealPath(target: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function libraryCommandId(packId: string, root: string, fileName: string): string {
+  const cleanRoot = root.replaceAll("\\", "/") || ".";
+  const cleanFile = fileName.replaceAll("\\", "/");
+  return `library:${packId}:${cleanRoot}:${cleanFile}`;
 }
 
 interface CommandRootSpec {
@@ -85,6 +91,8 @@ function canonicalCollisionKeys(commandName: string): string[] {
 }
 
 function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }>): void {
+  const dirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -142,7 +150,6 @@ function collectSkillsForCollisions(homes: Homes, home: string): Array<{ name: s
 }
 
 function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], homes: Homes, home: string): void {
-  // 1. Command duplicates by canonical name.
   const byName = new Map<string, SlashCommandRecord[]>();
   for (const cmd of commands) {
     const key = cmd.name.toLowerCase();
@@ -152,16 +159,16 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
   }
   for (const group of byName.values()) {
     if (group.length < 2) continue;
-    const realPaths = group.map((item) => (item.sourceKind === "installed" ? safeRealPath(item.sourceFile) : null));
+    const realPaths = group.map((item) => (item.sourceKind === "installed" && !item.isSymlink ? safeRealPath(item.sourceFile) : null));
     for (let i = 0; i < group.length; i++) {
       const current = group[i];
       const others = group.filter((_, idx) => idx !== i);
       const sameReal =
         realPaths[i] !== null &&
-        others.some((other) => other.sourceKind === "installed" && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
+        others.some((other) => other.sourceKind === "installed" && !other.isSymlink && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
       const overlapping = [...new Set(others.flatMap((o) => o.harnesses.filter((h) => current.harnesses.includes(h))))];
       const activeBoth = !current.quarantined && others.some((o) => !o.quarantined);
-      if (sameReal) {
+      if (sameReal || current.isSymlink) {
         current.duplicateStatus = {
           status: "symlink-alias",
           harnesses: overlapping,
@@ -183,7 +190,6 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
     }
   }
 
-  // 2. Command-vs-skill name collisions.
   const skills = collectSkillsForCollisions(homes, home);
   const skillsByKey = new Map<string, Array<{ name: string; packId: string; harnesses: HarnessId[] }>>();
   for (const skill of skills) {
@@ -218,9 +224,12 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
 export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   const records: SlashCommandRecord[] = [];
   const quarantined = loadEntityQuarantine(home).filter((item) => item.entityKind === "command");
+  const profiles = loadProfiles(home);
 
-  // 1. Installed slash command & prompt folders.
   for (const spec of commandRoots(homes)) {
+    const rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
+    if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+
     const found: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }> = [];
     walkCommandFiles(spec.folder, spec.folder, found);
     for (const file of found) {
@@ -229,22 +238,27 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       const relFromHome = path.relative(spec.relativeBase, file.full).split(path.sep).join("/");
       let bytes = Buffer.alloc(0);
       let description: string | undefined;
-      try {
-        const stat = fs.statSync(file.full);
-        if (stat.isFile() && stat.size <= MAX_COMMAND_BYTES) {
+      if (!file.isSymlink) {
+        const leaf = routeLeaf(file.full, spec.folder);
+        if (leaf && leaf.isFile() && leaf.size <= BigInt(MAX_COMMAND_BYTES)) {
           bytes = fs.readFileSync(file.full);
           description = extractDescription(bytes.toString("utf8"));
         }
-      } catch {
-        // Broken symlink or unreadable file stays visible with empty description.
       }
+      const activeInProfiles = profiles
+        .filter((p) => p.on && p.members.some((m) => m.kind === "command" && m.memberId === id))
+        .map((p) => p.name);
       const states: HarnessEntityState[] = [
         {
           harness: spec.harness,
           status: "on",
-          canToggle: true,
-          mode: "quarantine",
-          ...(spec.deprecated ? { detail: "Codex deprecated custom prompts; consider using a skill" } : {}),
+          canToggle: !file.isSymlink,
+          mode: file.isSymlink ? "read-only" : "quarantine",
+          ...(file.isSymlink
+            ? { detail: "Symbolic link metadata only; Packdeck does not read its target" }
+            : spec.deprecated
+              ? { detail: "Codex deprecated custom prompts; consider using a skill" }
+              : {}),
         },
       ];
       records.push({
@@ -260,21 +274,24 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         sourceFile: file.full,
         ...(file.isSymlink ? { isSymlink: true, symlinkTarget: file.symlinkTarget } : {}),
         ...(spec.deprecated ? { deprecated: true } : {}),
+        ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
         harnesses: [spec.harness],
         states,
         quarantined: false,
-        sha256: sha256Buffer(bytes),
+        sha256: file.isSymlink ? "" : sha256Buffer(bytes),
         duplicateStatus: { status: "unique" },
       });
     }
   }
 
-  // 2. Quarantined commands (kept visible so they can be re-enabled or restored).
   for (const entry of quarantined) {
     const spec = commandRoots(homes).find((s) => s.rootId === entry.rootId);
     const subRel = entry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = entry.harnesses?.length ? entry.harnesses : entry.harness ? [entry.harness] : spec ? [spec.harness] : ["claude"];
+    const activeInProfiles = profiles
+      .filter((p) => p.on && p.members.some((m) => m.kind === "command" && m.memberId === entry.id))
+      .map((p) => p.name);
     records.push({
       id: entry.id,
       name,
@@ -288,13 +305,16 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       sourceFile: entry.originalPath,
       ...(entry.isSymlink ? { isSymlink: true, symlinkTarget: entry.symlinkTarget } : {}),
       ...(spec?.deprecated ? { deprecated: true } : {}),
+      ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
       harnesses,
       states: harnesses.map((harness) => ({
         harness,
         status: "quarantined",
         canToggle: true,
         mode: "quarantine",
-        detail: "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes",
+        detail: activeInProfiles.length > 0
+          ? `Standalone file quarantined; still copied into active profile(s): ${activeInProfiles.join(", ")}`
+          : "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes",
       })),
       quarantined: true,
       sha256: entry.sha256,
@@ -302,7 +322,6 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
     });
   }
 
-  // 3. Library pack commands (from packParts).
   const packs = loadPacks(home);
   const inventory: Inventory = new Map();
   for (const pack of packs) {
@@ -312,7 +331,18 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       for (const cmd of parts.commands) {
         const { name, slashName } = commandDisplayName(cmd.name);
         const description = extractDescription(cmd.bytes.toString("utf8"));
-        const id = `library:${pack.id}:command:${cmd.name}`;
+        const id = libraryCommandId(pack.id, root, cmd.name);
+        const activeInProfiles = profiles
+          .filter(
+            (p) =>
+              p.on &&
+              p.members.some(
+                (m) =>
+                  (isWholePackMember(m) && m.packId === pack.id) ||
+                  (m.kind === "command" && m.memberId === id),
+              ),
+          )
+          .map((p) => p.name);
         records.push({
           id,
           name,
@@ -333,6 +363,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
           sha256: sha256Buffer(cmd.bytes),
           duplicateStatus: { status: "unique" },
           loadedBy: PACKDECK_WRITES.command,
+          ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
           ...(cmd.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : {}),
           ...(cmd.unreadable.length > 0 ? { leftOut: cmd.unreadable } : {}),
         });
@@ -367,6 +398,9 @@ export function toggleCommand(
   if (target.sourceKind !== "installed") {
     throw new PackdeckError(`library command ${target.slashName} is managed through profiles, not direct toggling`);
   }
+  if (target.isSymlink && !target.quarantined) {
+    throw new PackdeckError(`cannot toggle linked command ${target.slashName}: Packdeck leaves symbolic links untouched`);
+  }
 
   const allowRoots = [...new Set([...options.allowRoots, ...entityAllowRoots(options.homes)])];
   if (!enabled) {
@@ -398,7 +432,11 @@ export function toggleCommand(
 
   const updated = scanCommands(options.homes, home).find((item) => item.id === id) ?? target;
   const reload = target.harnesses.map(harnessReloadLine).filter((line): line is string => Boolean(line));
-  return { command: updated, changed: true, effects: [...new Set(reload)] };
+  const profileNote =
+    !enabled && target.activeInProfiles?.length
+      ? [`Standalone file quarantined; generated copy remains active in profile(s): ${target.activeInProfiles.join(", ")}`]
+      : [];
+  return { command: updated, changed: true, effects: [...new Set([...reload, ...profileNote])] };
 }
 
 export function toggleCommandsMany(
@@ -427,11 +465,31 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   if (cmd.quarantined) {
     const entry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === cmd.id);
     if (!entry) throw new PackdeckError(`quarantined copy missing for ${cmd.slashName}`);
-    const content = fs.readFileSync(entry.quarantinePath, "utf8");
-    return { command: cmd, content };
+    const leaf = routeLeaf(entry.quarantinePath, path.join(home, "disabled"));
+    if (!leaf || !leaf.isFile() || leaf.size > BigInt(MAX_COMMAND_BYTES)) {
+      throw new PackdeckError(`quarantined command ${cmd.slashName} is missing, linked, or too large to read`);
+    }
+    return { command: cmd, content: fs.readFileSync(entry.quarantinePath, "utf8") };
   }
-  if (!fs.existsSync(cmd.sourceFile)) throw new PackdeckError(`${cmd.sourceFile} no longer exists`);
-  const stat = fs.statSync(cmd.sourceFile);
-  if (stat.size > MAX_COMMAND_BYTES) throw new PackdeckError(`${cmd.slashName} is too large to preview`);
+  if (cmd.isSymlink) {
+    throw new PackdeckError(`command ${cmd.slashName} is a symbolic link; Packdeck does not read its target`);
+  }
+  if (cmd.sourceKind === "installed") {
+    const resolved = resolveInstalledCommandFile(homes, cmd.packId, cmd.relativePath, entityAllowRoots(homes));
+    if (!resolved) {
+      throw new PackdeckError(`command ${cmd.slashName} is outside allowed command folders, linked, or not a plain markdown file`);
+    }
+    const leaf = routeLeaf(resolved.file, resolved.root);
+    if (!leaf || !leaf.isFile() || leaf.size > BigInt(MAX_COMMAND_BYTES)) {
+      throw new PackdeckError(`${cmd.slashName} is missing, linked, or too large to preview`);
+    }
+    return { command: cmd, content: fs.readFileSync(resolved.file, "utf8") };
+  }
+  // Library command: verify plain file strictly inside its pack's files root.
+  const filesRoot = packFilesRoot(home, cmd.packId);
+  const leaf = routeLeaf(cmd.sourceFile, filesRoot);
+  if (!leaf || !leaf.isFile() || leaf.size > BigInt(MAX_COMMAND_BYTES)) {
+    throw new PackdeckError(`library command ${cmd.slashName} is missing, linked, or too large to preview`);
+  }
   return { command: cmd, content: fs.readFileSync(cmd.sourceFile, "utf8") };
 }

@@ -87,6 +87,7 @@ export type State = {
   commandStatus: CommandStatusFilter
   commandTag: string
   parts: PartItem[]
+  partsError: string
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
@@ -193,6 +194,7 @@ const initial: State = {
   mcpHarness: "all", mcpSource: "all", mcpTransport: "all", mcpStatus: "all", mcpTag: "all",
   commandHarness: "all", commandSource: "all", commandStatus: "all", commandTag: "all",
   parts: [],
+  partsError: "",
   selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
@@ -321,7 +323,18 @@ function usePanelState() {
       done.notice = result.notice
       done.reload = result.reload
       done.data = await request("packdeck.snapshot")
-      done.parts = await request("packdeck.parts").catch(() => []) as PartItem[]
+      if (done.data?.partSummaries) {
+        done.parts = done.data.partSummaries
+        done.partsError = ""
+      } else {
+        try {
+          done.parts = await request("packdeck.parts", { summary: true }) as PartItem[]
+          done.partsError = ""
+        } catch (err) {
+          done.parts = []
+          done.partsError = (err as Error)?.message || String(err)
+        }
+      }
       done.drafts = await request("packdeck.draft.list")
       // Keep an open hook, agent, MCP, or command inspector's source/config view aligned with in-drawer writes or Refresh.
       const open = currentReader.current
@@ -448,7 +461,7 @@ function usePanelState() {
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           const drafts = await request("packdeck.draft.list")
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
-          set({ data, drafts, readerRefreshing: false })
+          set({ data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}), drafts, readerRefreshing: false })
         } catch (error) {
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           set({ error: (error as Error)?.message || String(error), readerRefreshing: false })
@@ -581,6 +594,7 @@ function usePanelState() {
   const mcpServers = React.useMemo(() => state.data?.mcpServers ?? [], [state.data])
   const commands = React.useMemo(() => state.data?.commands ?? [], [state.data])
   const parts = state.parts
+  const partsError = state.partsError
   const dedupe = state.data?.dedupe
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
@@ -1210,7 +1224,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

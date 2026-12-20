@@ -87,7 +87,7 @@ function FirstProfile() {
 }
 
 export function Profiles() {
-  const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const busy = state.busy
   const summary = (p: Profile) => {
     const wholeCount = p.members.filter(isWholePackMember).length
@@ -134,7 +134,7 @@ export function Profiles() {
   const profileHooks = hooks.filter((h) => wholePackIds.has(h.packId) || hookMembers.some((m) => m.memberId === h.id))
   const profileAgents = subagents.filter((a) => wholePackIds.has(a.packId) || agentMembers.some((m) => m.memberId === a.id || (m.packId === a.packId && m.memberName?.toLowerCase() === a.name.toLowerCase())))
   const profileMcp = mcpServers.filter((srv) => wholePackIds.has(srv.packId) || mcpMembers.some((m) => m.memberId === srv.id))
-  const profileCommands = commands.filter((cmd) => wholePackIds.has(cmd.packId) || commandMembers.some((m) => m.memberId === cmd.id || (m.packId === cmd.packId && m.memberName?.toLowerCase() === cmd.name.toLowerCase())))
+  const profileCommands = commands.filter((cmd) => wholePackIds.has(cmd.packId) || commandMembers.some((m) => (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName?.toLowerCase() === cmd.name.toLowerCase())))
   const profileParts = parts.filter((part) => (part.packId && wholePackIds.has(part.packId)) || hookMembers.some((m) => m.memberId === part.id) || mcpMembers.some((m) => m.memberId === part.id))
   const addSkills = (
     <Button
@@ -196,6 +196,7 @@ export function Profiles() {
           mcpServers={profileMcp}
           commands={profileCommands}
           parts={profileParts}
+          partsError={partsError}
         />
         {whole.length ? (
           <section className="flex flex-col gap-2">

@@ -32,7 +32,8 @@ function matchesCommandStatus(cmd: SlashCommandRecord, status: CommandStatusFilt
 function CommandBadges({ cmd }: { cmd: SlashCommandRecord }) {
   return (
     <>
-      {cmd.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
+      {cmd.quarantined ? <Badge variant="warning" title={cmd.activeInProfiles?.length ? `Still copied into active profile(s): ${cmd.activeInProfiles.join(", ")}` : undefined}>Quarantined</Badge> : null}
+      {cmd.quarantined && cmd.activeInProfiles?.length ? <Badge variant="secondary" title={`Active profile copy in: ${cmd.activeInProfiles.join(", ")}`}>In profile</Badge> : null}
       {cmd.deprecated ? <Badge variant="secondary" title="Codex deprecated custom prompts">Deprecated</Badge> : null}
       {cmd.duplicateStatus.status === "active-duplicate" ? (
         <Badge variant="destructive" title={cmd.duplicateStatus.detail}>Duplicate</Badge>

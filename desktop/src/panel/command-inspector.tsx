@@ -124,6 +124,16 @@ export function CommandInspector({ commandId }: { commandId: string }) {
           <div data-testid="command-overview" className="flex flex-col gap-4">
             {cmd.description ? <p className="m-0 text-sm text-foreground">{cmd.description}</p> : null}
 
+            {cmd.activeInProfiles?.length ? (
+              <Alert className="py-2">
+                <AlertDescription className="text-xs">
+                  {cmd.quarantined
+                    ? `Standalone file is quarantined, but generated profile copy remains active in: ${cmd.activeInProfiles.join(", ")}.`
+                    : `Active in profile(s): ${cmd.activeInProfiles.join(", ")}.`}
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
             {cmd.skillCollision ? (
               <Alert className="border-warning-border bg-warning-soft/60 py-2">
                 <TriangleAlertIcon className="size-3.5 text-warning-foreground" />

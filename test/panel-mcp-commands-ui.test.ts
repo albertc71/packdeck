@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { homesFromEnv } from "../src/paths.ts";
+import { homesFromEnv, pluginSlug } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
@@ -99,7 +100,7 @@ function seedFullEnv(dir: string) {
     PACKDECK_AGENTS_HOME: path.join(dir, ".agents"),
   }, dir);
 
-  return { homes, packdeck, claude, agyLog, secretVal };
+  return { homes, packdeck, claude, binDir, agyLog, secretVal };
 }
 
 test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard, and UI flows", async (t) => {
@@ -121,6 +122,7 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
       env.homes.agents!,
     ],
     registerWithCli: false,
+    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
   });
 
   // Verify all 9 installed MCP sources + 2 library MCP servers
@@ -156,9 +158,13 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
   engine.addToProfile("Work", "demo-pack", undefined, undefined, { kind: "mcp", memberId: safeEcho.id, memberName: safeEcho.name });
   engine.addToProfile("Work", "installed:claude", undefined, undefined, { kind: "command", memberId: "claude:command:review.md", memberName: "review" });
 
-  // Unapproved library MCP is omitted when profile switches on
+  // Unapproved library MCP is omitted when profile switches on; selected command IS emitted.
   const onRes = engine.on("Work");
   assert.ok(onRes.effects.some((e) => e.includes("safe-echo") && e.includes("approve")));
+  const workPluginDir = path.join(env.packdeck, "generated", "marketplace", "plugins", pluginSlug("Work"));
+  assert.ok(fs.existsSync(path.join(workPluginDir, "commands", "review.md")), "selected command must be emitted");
+  assert.equal(fs.existsSync(path.join(workPluginDir, "commands", "ship.md")), false, "unselected command must not be emitted");
+  assert.equal(fs.existsSync(path.join(workPluginDir, ".mcp.json")), false, "unapproved MCP must not be emitted");
 
   // Hand-edit guard: after disabling claude-json-srv, adding a same-named entry by hand stops overwrite on Restore
   engine.toggleMcpServer("claude-json:mcp:claude-json-srv", false);
@@ -181,17 +187,18 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
   });
 
   const doc = dom.window.document;
-  await waitForDom(doc, "profiles nav", () => Boolean(doc.querySelector('[data-focus-key="nav:profiles"]') && called.includes("packdeck.parts")));
-  assert.ok(called.includes("packdeck.parts"), "desktop UI must call packdeck.parts");
+  await waitForDom(doc, "profiles nav", () => Boolean(doc.querySelector('[data-focus-key="nav:profiles"]') && called.includes("packdeck.snapshot")));
+  assert.equal(called.includes("packdeck.parts"), false, "startup should reuse snapshot partSummaries instead of a second full audit");
 
-  // Check expandable Contents on Profile
+  // Check expandable Contents on Profile (scoped strictly to the Contents section)
   doc.querySelector<HTMLElement>('[data-focus-key="nav:profiles"]')!.click();
   await waitForDom(doc, "profile contents toggle", () => Boolean(doc.querySelector('[data-focus-key="profile-contents-toggle:Work"]')));
-  const profileContentsBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-contents-toggle:Work"]')!;
+  const contentsSection = doc.querySelector<HTMLElement>('[data-testid="contents:profile-contents-toggle:Work"]')!;
+  const profileContentsBtn = contentsSection.querySelector<HTMLButtonElement>('[data-focus-key="profile-contents-toggle:Work"]')!;
   assert.ok(profileContentsBtn.textContent?.includes("1 needs approval"));
   profileContentsBtn.click();
   await tick();
-  assert.ok(doc.body.textContent?.includes("safe-echo"));
+  assert.ok(contentsSection.textContent?.includes("safe-echo"));
 
   // Navigate to MCP tab & open safe-echo inspector
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
@@ -205,35 +212,58 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
   assert.equal(doc.body.textContent?.includes(env.secretVal), false, "secret value must never appear in UI");
   assert.equal(doc.querySelector('[data-testid="mcp-approval-hash"]')?.textContent?.trim(), safeEcho.approvalHash);
 
-  // Approve -> calls packdeck.part.allow
+  // Approve -> calls packdeck.part.allow, writes approvals.json, and emits safe-echo into generated plugin
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')!.click();
   await waitForDom(doc, "approve settles", () => called.includes("packdeck.part.allow") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')?.disabled);
+  assert.equal(loadApprovals(env.packdeck).some((a) => a.id === safeEcho.id && a.hash === safeEcho.approvalHash), true);
+  const mcpOut = JSON.parse(fs.readFileSync(path.join(workPluginDir, ".mcp.json"), "utf8"));
+  assert.ok(mcpOut.mcpServers["safe-echo"], "approved MCP must be emitted into generated plugin");
+  assert.equal(Boolean(mcpOut.mcpServers["refused-npx"]), false, "refused MCP must never be emitted");
 
-  // Deny -> calls packdeck.part.deny
+  // Deny -> calls packdeck.part.deny and removes approval from approvals.json
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')!.click();
   await waitForDom(doc, "deny settles", () => called.includes("packdeck.part.deny") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')?.disabled);
+  assert.equal(loadApprovals(env.packdeck).length, 0);
 
-  // Close inspector and check Commands tab collision badge
+  // Close inspector and check Commands tab collision badge + quarantine one command for status search
   doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
   await tick();
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
   await waitForDom(doc, "command review row", () => Boolean(doc.querySelector('[data-command-id="claude:command:review.md"]')));
   assert.ok(doc.body.textContent?.includes("Collides with skill"));
+  engine.toggleCommand("grok:command:deploy.md", false);
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:profiles"]')!.click();
+  await tick();
+  // Trigger a refresh via clicking Scan/Refresh so snapshot picks up quarantined command
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="refresh"]')?.click();
+  await tick();
 
-  // Check Ctrl+K search finds MCP server and opens its inspector
+  // Check Ctrl+K search by status ("needs approval") finds MCP server and opens its inspector via keyboard Enter
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
   await waitForDom(doc, "palette search", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
   const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
   const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
-  setter.call(paletteInput, "safe-echo");
+  setter.call(paletteInput, "safe-echo needs approval");
   paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
   await waitForDom(doc, "safe-echo palette result", () =>
     [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("safe-echo")),
   );
-  const option = [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].find((b) => b.textContent?.includes("safe-echo"));
-  assert.ok(option, "Ctrl+K must show safe-echo MCP server");
-  option.click();
-  await waitForDom(doc, "MCP inspector from Ctrl+K", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
+  paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitForDom(doc, "MCP inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
+
+  // Close inspector and check Ctrl+K search by status ("quarantined") opens Command inspector via keyboard Enter
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
+  await tick();
+  doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
+  await waitForDom(doc, "palette search for command", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
+  const cmdPaletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  setter.call(cmdPaletteInput, "deploy quarantined");
+  cmdPaletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForDom(doc, "deploy quarantined palette result", () =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("/deploy")),
+  );
+  cmdPaletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitForDom(doc, "Command inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
 
   // Verify agy was never executed
   assert.equal(fs.existsSync(env.agyLog), false);

@@ -290,6 +290,8 @@ export interface McpServerRecord {
   files?: string[];
   nativePlugins?: Array<{ agent: string; pluginId: string }>;
   activeIn?: string[];
+  activeInProfiles?: string[];
+  effectiveActive?: boolean;
   declaredIn?: string;
   loadedBy?: string[];
   sourceFile: string;
@@ -372,6 +374,7 @@ export interface SlashCommandRecord {
   duplicateStatus: DuplicateStatus;
   skillCollision?: CommandSkillCollision;
   loadedBy?: string[];
+  activeInProfiles?: string[];
   notWritten?: string;
   leftOut?: string[];
 }

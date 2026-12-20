@@ -166,7 +166,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
-- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks and agents) and re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`;
+- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks, agents and commands), re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`, and restores stashed or disabled installed MCP server entries recorded in `~/.packdeck/disabled-mcp.json`; if a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash in place;
 - turns saved profiles off;
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
@@ -201,7 +201,7 @@ Because of that, a library skill's switch can also reach other skills: Claude Co
 
 Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. Grok Build's own settings then decide that name. While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for. While they switch it off, the skill shows Grok off: switching it on takes out an entry Packdeck wrote there, and leaves one it did not write.
 
-The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
+The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, manage installed and library MCP servers (`packdeck mcp`) and slash commands/prompts (`packdeck commands`), add or remove individual hooks, agents, MCP servers, or commands in profiles (`packdeck profile add/remove --hook|--agent|--mcp|--command`), and restore Packdeck's settings changes.
 
 Before removing a pack:
 

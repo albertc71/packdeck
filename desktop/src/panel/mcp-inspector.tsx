@@ -154,6 +154,8 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
               >
                 <PlusIcon data-icon="inline-start" />Add to {target.name}
               </Button>
+            ) : mcp.sourceKind === "library" && mcp.declaredIn ? (
+              <Badge variant="secondary" className="text-[10.5px]" title={`Declared inside ${mcp.declaredIn}`}>Embedded</Badge>
             ) : null}
             {mcp.sourceKind === "installed" ? (
               <div className="flex items-center gap-1.5">
@@ -251,6 +253,18 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                   {mcp.nativePlugins?.length ? (
                     <div className="text-[11px] text-warning-foreground">
                       Also installed as its own plugin ({mcp.nativePlugins.map((n) => `${n.agent}: ${n.pluginId}`).join(", ")}), which runs without this approval.
+                    </div>
+                  ) : null}
+                  {mcp.declaredIn ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      Declared inside <span className="font-mono">{mcp.declaredIn}</span>. Add the whole pack or that declaring item to include it in a profile.
+                    </div>
+                  ) : null}
+                  {mcp.sourceKind === "library" && mcp.approvalStatus === "allowed" ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      {mcp.activeInProfiles?.length
+                        ? `Active in profile(s): ${mcp.activeInProfiles.join(", ")}.`
+                        : "Approved, but not active in any enabled profile."}
                     </div>
                   ) : null}
                   {mcp.activeIn?.length ? (
