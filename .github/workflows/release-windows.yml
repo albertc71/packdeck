@@ -35,7 +35,6 @@ jobs:
     timeout-minutes: 240
     env:
       RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
-      PACKDECK_SIGNING_ROOT: ${{ runner.temp }}\packdeck-sign-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -65,6 +64,7 @@ jobs:
           $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
           if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Tag and desktop version differ' }
           "PACKDECK_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "PACKDECK_SIGNING_ROOT=$(Join-Path $env:RUNNER_TEMP "packdeck-sign-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")" >> $env:GITHUB_ENV
           $tools = @(Get-ChildItem -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -File | Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } | Sort-Object FullName -Descending)
           if ($tools.Count -eq 0) { throw 'Windows SDK signtool is missing' }
           "PACKDECK_SIGNTOOL=$($tools[0].FullName)" >> $env:GITHUB_ENV
@@ -95,6 +95,7 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
           github-artifact-id: ${{ steps.app-input.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
@@ -125,6 +126,7 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
           github-artifact-id: ${{ steps.uninstaller-input.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
@@ -155,6 +157,7 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
           github-artifact-id: ${{ steps.installer-input.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
@@ -184,4 +187,8 @@ jobs:
       - name: Stop unfinished builder
         if: always()
         working-directory: desktop
-        run: node scripts/signpath-runner.cjs cleanup
+        run: |
+          if ($env:PACKDECK_SIGNING_ROOT) {
+            node scripts/signpath-runner.cjs cleanup
+            if ($LASTEXITCODE -ne 0) { throw 'Could not stop release builder' }
+          }

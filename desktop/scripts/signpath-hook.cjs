@@ -11,6 +11,21 @@ const phases = ['app', 'uninstaller', 'installer'];
 const electronDlls = new Set(['chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll', 'ffmpeg.dll', 'libegl.dll', 'libglesv2.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']);
 let signer;
 
+async function prepareAppVersion(file, version) {
+  const requireBuilder = createRequire(require.resolve('electron-builder'));
+  const { NtExecutable, NtExecutableResource, Resource } = requireBuilder('resedit');
+  const executable = NtExecutable.from(await fs.readFile(file));
+  const resources = NtExecutableResource.from(executable);
+  const versions = Resource.VersionInfo.fromEntries(resources.entries);
+  if (versions.length !== 1) throw new Error('Missing or ambiguous application version resource');
+  const languages = versions[0].getAllLanguagesForStringValues();
+  if (languages.length === 0) throw new Error('Application version resource has no language');
+  for (const language of languages) versions[0].setStringValues(language, { ProductVersion: version });
+  versions[0].outputToResourceEntries(resources.entries);
+  resources.outputResource(executable);
+  await fs.writeFile(file, Buffer.from(executable.generate()));
+}
+
 async function verifyPreparedApp(file, services) {
   const desktop = path.resolve(__dirname, '..');
   if (!services) {
@@ -58,7 +73,7 @@ function classify(file, output, version, index, ownedDlls = []) {
   return phases[index];
 }
 
-function createSigner({ root, version, output, ownedDlls = [], verifyApp = verifyPreparedApp, onRequest = async () => {}, pollMs = 500, timeoutMs = 90 * 60_000 }) {
+function createSigner({ root, version, output, ownedDlls = [], prepareVersion = prepareAppVersion, verifyApp = verifyPreparedApp, onRequest = async () => {}, pollMs = 500, timeoutMs = 90 * 60_000 }) {
   if (!Array.isArray(ownedDlls) || ownedDlls.some(relative => typeof relative !== 'string' || !/^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$/i.test(relative) || relative.split('/').some(part => part === '.' || part === '..')) || new Set(ownedDlls.map(relative => relative.toLowerCase())).size !== ownedDlls.length) throw new Error('Invalid owned DLL allowlist');
   if (ownedDlls.some(relative => electronDlls.has(path.posix.basename(relative).toLowerCase()))) throw new Error('Electron DLLs cannot be allowlisted');
   let next = 0;
@@ -67,7 +82,10 @@ function createSigner({ root, version, output, ownedDlls = [], verifyApp = verif
     const file = path.resolve(task.path);
     const role = classify(file, output, version, next, ownedDlls);
     if (role === 'skip') return;
-    if (role === 'app') await verifyApp(file);
+    if (role === 'app') {
+      await prepareVersion(file, version);
+      await verifyApp(file);
+    }
     const directory = path.join(root, role);
     await fs.mkdir(directory, { recursive: false });
     const before = await fs.readFile(file);

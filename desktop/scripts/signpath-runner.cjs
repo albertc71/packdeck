@@ -12,6 +12,12 @@ async function optional(file) {
   try { return JSON.parse(await fs.readFile(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+async function requireBuilder() {
+  const state = await optional(path.join(root, 'pid.json'));
+  if (!Number.isSafeInteger(state?.pid) || state.pid <= 0) throw new Error('Missing builder process identity');
+  try { process.kill(state.pid, 0); }
+  catch (error) { if (error.code === 'ESRCH') throw new Error('Release builder exited unexpectedly'); else throw error; }
+}
 async function main(command, role) {
   if (!root || process.env.RUNNER_OS !== 'Windows' || process.env.GITHUB_ACTIONS !== 'true') throw new Error('Signing runner requires a Windows Actions job');
   if (command === 'start') {
@@ -43,13 +49,14 @@ async function main(command, role) {
     if (!roles.includes(role)) throw new Error('Unknown signing phase');
     const deadline = Date.now() + 30 * 60_000;
     while (Date.now() < deadline) {
+      const result = await optional(path.join(root, 'result.json'));
+      if (result) throw new Error(`Builder finished before ${role}: ${result.error || 'missing phase'}`);
+      await requireBuilder();
       const request = await optional(path.join(root, role, 'request.json'));
       if (request) {
         if (request.role !== role || !/^[0-9a-f-]{36}$/.test(request.nonce) || !/^[0-9a-f]{64}$/.test(request.unsignedHash)) throw new Error('Invalid signing request');
         return;
       }
-      const result = await optional(path.join(root, 'result.json'));
-      if (result) throw new Error(`Builder finished before ${role}: ${result.error || 'missing phase'}`);
       await pause(500);
     }
     throw new Error(`Timed out waiting for ${role}`);
@@ -59,14 +66,20 @@ async function main(command, role) {
     while (Date.now() < deadline) {
       const result = await optional(path.join(root, 'result.json'));
       if (result) { if (!result.success) throw new Error(result.error); return; }
+      await requireBuilder();
       await pause(500);
     }
     throw new Error('Builder did not finish');
   }
   if (command === 'cleanup') {
-    const pid = await optional(path.join(root, 'pid.json'));
-    if (pid?.pid && !await optional(path.join(root, 'result.json'))) {
-      try { execFileSync('taskkill', ['/PID', String(pid.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (error) { if (error.status !== 128) throw error; }
+    try {
+      const pid = await optional(path.join(root, 'pid.json'));
+      if (pid?.pid && !await optional(path.join(root, 'result.json'))) {
+        try { execFileSync('taskkill', ['/PID', String(pid.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (error) { if (error.status !== 128) throw error; }
+      }
+    } finally {
+      try { console.log(await fs.readFile(path.join(root, 'builder.log'), 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     return;
   }
