@@ -3556,7 +3556,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
 test("Profiles UI exports deterministic JSON and imports after preview without auto-fetching or auto-approving", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   // Intent: goal Profiles UI export and import with preview of missing packs, differences, and fresh approval requirements.
   // Where two whole packs of an imported profile bring a slash command by the same name, the import preview asks which
-  // pack goes first and Import waits for the pick (the choice made when this was reviewed).
+  // pack goes first and Import waits for the pick.
   const root = scratchRoot(t, "packdeck-sync-e2e-");
   const env = scratch(root);
   const packdeckHome = env.PACKDECK_HOME!;
@@ -3869,7 +3869,7 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     assert.notEqual(bundledGlob, localGlob);
     assert.equal(
       (await page.getByTestId("profile-export-warnings").innerText()).trim(),
-      "A plugin in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins.",
+      "A plugin or part in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins and their parts.",
     );
     await shot(page, "after-export-warning");
     await dialog.getByRole("button", { name: "Close" }).first().click();
@@ -3880,8 +3880,8 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     const preview = page.getByTestId("profile-import-preview");
     await preview.waitFor({ timeout: 10_000 });
     const previewText = await preview.innerText();
-    assert.match(previewText, /A plugin in acme\/suite may not have been compared; this computer could not list plugins\/locked while looking for plugins\./);
-    assert.match(previewText, /Not compared hook on PostToolUse matching Edit: this computer could not list plugins\/locked while looking for plugins/);
+    assert.match(previewText, /A plugin or part in acme\/suite may not have been compared; this computer could not list plugins\/locked while looking for plugins and their parts\./);
+    assert.match(previewText, /Not compared hook on PostToolUse matching Edit: this computer could not list plugins\/locked while looking for plugins and their parts/);
     const line = (start: string) => previewText.split("\n").find((text) => text.startsWith(start));
     assert.deepEqual(line("Missing parts locally: ")?.slice("Missing parts locally: ".length).split(", ").sort(), [`hook on PostToolUse matching Glob (${bundledGlob})`, "hook on PostToolUse matching Read"]);
     assert.equal(line("Extra parts locally: "), `Extra parts locally: hook on PostToolUse matching Glob (${localGlob})`);

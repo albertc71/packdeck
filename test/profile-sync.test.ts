@@ -1127,13 +1127,13 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
       kind: "unsearched",
       packId: "acme/suite",
       folder: "plugins/locked",
-      reason: "plugins/locked is a folder in the pack that could not be listed, so a plugin in it cannot be shown",
+      reason: "plugins/locked is a folder in the pack that could not be listed, so what it holds cannot be shown",
     }]);
 
     const write = rows().find((row) => row.kind === "hook")!;
     sourceEnv.engine.allowPart(write.id!, write.hash!);
     const switched = sourceEnv.engine.on("Work");
-    assert.ok(switched.effects.includes("Work: a plugin in acme/suite may be left out; Packdeck could not list plugins/locked while looking for plugins"), switched.effects.join("\n"));
+    assert.ok(switched.effects.includes("Work: a plugin or part in acme/suite may be left out; Packdeck could not list plugins/locked while looking for plugins and their parts"), switched.effects.join("\n"));
     const generated = path.join(sourceEnv.packdeckHome, "generated", "marketplace", "plugins", pluginSlug("Work"));
     const written = (fs.readdirSync(generated, { recursive: true, withFileTypes: true }) as fs.Dirent[])
       .filter((entry) => entry.isFile())
@@ -1144,12 +1144,12 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
 
     const comparison = (json: string) => suiteComparison(targetEnv.engine, json);
     const statusOf = (json: string, label: string) => targetEnv.engine.previewProfileImport(json).executablePartsNeedingApproval.find((part) => part.label === label)?.localStatus;
-    const fromSource = "A plugin in acme/suite may be missing from this bundle; the exporting computer could not list plugins/locked while looking for plugins";
-    const here = "A plugin in acme/suite may not have been compared; this computer could not list plugins/locked while looking for plugins";
+    const fromSource = "A plugin or part in acme/suite may be missing from this bundle; the exporting computer could not list plugins/locked while looking for plugins and their parts";
+    const here = "A plugin or part in acme/suite may not have been compared; this computer could not list plugins/locked while looking for plugins and their parts";
 
     const exported = sourceEnv.engine.exportProfiles();
     const partial = exported.json;
-    assert.deepEqual(exported.warnings, ["A plugin in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins."]);
+    assert.deepEqual(exported.warnings, ["A plugin or part in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins and their parts."]);
     locks.unlock();
     assert.deepEqual(suiteOf(partial).parts.map((part) => part.label), ["hook on PostToolUse matching Write"]);
     assert.deepEqual(suiteOf(partial).unsearched, ["plugins/locked"]);
@@ -1157,7 +1157,7 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
       packId: "acme/suite",
       missing: [],
       extra: [],
-      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list plugins/locked while looking for plugins"]],
+      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list plugins/locked while looking for plugins and their parts"]],
     }]);
     assert.deepEqual(targetEnv.engine.previewProfileImport(partial).incompleteSearches, [fromSource]);
 
@@ -1170,7 +1170,7 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
       packId: "acme/suite",
       missing: [],
       extra: [],
-      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins"]],
+      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins and their parts"]],
     }]);
     assert.equal(statusOf(whole.json, "hook on PostToolUse matching Edit"), "not-searched");
 
@@ -1193,7 +1193,7 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
 
     const applied = targetEnv.engine.importProfiles(partial, { digest: bothHidden.digest });
     assert.deepEqual(applied.createdProfiles, ["Work"]);
-    assert.deepEqual(applied.effects.filter((line) => line.startsWith("A plugin in")), [fromSource, here]);
+    assert.deepEqual(applied.effects.filter((line) => line.startsWith("A plugin or part in")), [fromSource, here]);
   } finally {
     locks.unlock();
     sourceEnv.cleanup();
@@ -1231,7 +1231,7 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
         packId: "acme/suite",
         missing: [glob],
         extra: [read],
-        notCompared: [["hook on PostToolUse matching Edit", `the exporting computer could not list ${folder} while looking for plugins`]],
+        notCompared: [["hook on PostToolUse matching Edit", `the exporting computer could not list ${folder} while looking for plugins and their parts`]],
       }], folder);
     }
     const partial = partials.get("plugins/locked")!;
@@ -1245,7 +1245,7 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
     locks.lock(sourceFiles);
     const unlisted = sourceEnv.engine.exportProfiles().json;
     locks.unlock();
-    const top = "the exporting computer could not list . while looking for plugins";
+    const top = "the exporting computer could not list . while looking for plugins and their parts";
     assert.deepEqual(comparison(unlisted).map((diff) => ({ ...diff, notCompared: [...diff.notCompared].sort() })), [{
       packId: "acme/suite",
       missing: [],
@@ -1260,7 +1260,7 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
       packId: "acme/suite",
       missing: [glob],
       extra: [read],
-      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins"]],
+      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins and their parts"]],
     }]);
     locks.unlock();
 
@@ -1268,7 +1268,7 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
     // computer holds is called extra, and the notice names what is known.
     const unshared = JSON.parse(partial) as { packs: SuitePack[] };
     unshared.packs.find((pack) => pack.id === "acme/suite")!.unsearched = ["a folder whose name is not shared"];
-    const reason = "the exporting computer could not list a folder whose name is not shared while looking for plugins";
+    const reason = "the exporting computer could not list a folder whose name is not shared while looking for plugins and their parts";
     const preview = targetEnv.engine.previewProfileImport(JSON.stringify(unshared));
     assert.deepEqual(suiteComparison(targetEnv.engine, JSON.stringify(unshared)), [{
       packId: "acme/suite",
@@ -1276,7 +1276,7 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
       extra: [],
       notCompared: [["hook on PostToolUse matching Read", reason], ["hook on PostToolUse matching Edit", reason]],
     }]);
-    assert.deepEqual(preview.incompleteSearches, [`A plugin in acme/suite may be missing from this bundle; ${reason}`]);
+    assert.deepEqual(preview.incompleteSearches, [`A plugin or part in acme/suite may be missing from this bundle; ${reason}`]);
   } finally {
     locks.unlock();
     sourceEnv.cleanup();
@@ -1387,7 +1387,7 @@ test("a pack folder Packdeck cannot list is written so that import reads it back
       packId: "acme/suite",
       missing: [],
       extra: [],
-      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list    while looking for plugins"]],
+      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list    while looking for plugins and their parts"]],
     }]);
     assert.deepEqual(targetEnv.engine.importProfiles(exported.json, { digest: preview.digest }).createdProfiles, ["Work"]);
 
@@ -1827,7 +1827,8 @@ function writeNamedPartsPack(home: string, id: string, parts: { commands?: strin
     for (const name of names) fs.writeFileSync(path.join(files, folder, `${name}.md`), `---\nname: ${name}\ndescription: ${name} from ${id}\n---\nFrom ${id}.\n`);
   }
   if (parts.servers?.length) {
-    fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries(parts.servers.map((name) => [name, { command: "node", args: [`${short}-${name}.js`] }])) }, null, 2) + "\n");
+    fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries(parts.servers.map((name) => [name, { command: "node", args: [`\${CLAUDE_PLUGIN_ROOT}/${short}-${name}.js`] }])) }, null, 2) + "\n");
+    for (const name of parts.servers) fs.writeFileSync(path.join(files, `${short}-${name}.js`), `console.log(${JSON.stringify(`${id} ${name}`)});\n`);
   }
 }
 
@@ -1950,6 +1951,344 @@ test("bounded check: after an import with a pick for each pack choice, turning t
     // Five of the 12 can be met: the pack picked for z goes before both others, so x and y go to it wherever it is one
     // of their packs.
     assert.equal(met, 5);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+// The files turning a profile on generated for it, by their path inside its plugin.
+function generatedFiles(home: string, profile: string): Map<string, string> {
+  const root = path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile));
+  const files = new Map<string, string>();
+  for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true }) as fs.Dirent[]) {
+    if (entry.isFile()) files.set(path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"), fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8"));
+  }
+  return files;
+}
+
+// The pack a generated slash command or subagent came from, as writeNamedPartsPack writes it.
+const fromPack = (text: string | undefined) => /From (acme\/[\w-]+)\./.exec(text ?? "")?.[1];
+
+// The pack the generated MCP server of this name came from, by the script writeNamedPartsPack names for it.
+const serverFrom = (home: string, profile: string, name: string) => {
+  const config = generatedFiles(home, profile).get(".mcp.json");
+  const args = config === undefined ? undefined : (JSON.parse(config) as { mcpServers: Record<string, { args: string[] }> }).mcpServers[name]?.args;
+  return args === undefined ? undefined : new RegExp(`([\\w-]+)-${name}\\.js$`).exec(args[0])?.[1];
+};
+
+// Approves each MCP server of this name in these packs on this computer, as a person does from the parts list.
+function approveServers(env: ReturnType<typeof makeTempEnv>, packIds: string[], name: string): void {
+  for (const packId of packIds) {
+    const row = (env.engine.parts() as Array<{ id?: string; hash?: string; packId?: string; label?: string }>).find((item) => item.packId === packId && item.label === `tool server ${name}` && item.hash);
+    assert.ok(row?.id && row.hash, `the MCP server ${name} of ${packId} is listed`);
+    env.engine.allowPart(row.id, row.hash);
+  }
+}
+
+test("a commands folder Packdeck cannot list inside a plugin it found leaves out only what that folder holds: switching, export and the import preview keep the readable commands and name the folder", { skip: UNLISTABLE_SKIP }, () => {
+  // Intent: the import preview names part differences (task goal) and a folder that cannot be listed is named rather
+  // than taken for an absence (VISION.md), so the commands beside such a folder still load, export and compare.
+  const source = makeTempEnv("packdeck-unlisted-src-");
+  const target = makeTempEnv("packdeck-unlisted-dst-");
+  const locks = folderLocks();
+  const writePack = (home: string) => {
+    writeNamedPartsPack(home, "acme/notes", { commands: ["ok"] });
+    const nested = path.join(packFilesRoot(home, "acme/notes"), "commands", "locked");
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, "deep.md"), "---\ndescription: deep\n---\nFrom acme/notes.\n");
+    return nested;
+  };
+  try {
+    writePack(source.packdeckHome);
+    source.engine.createProfile("Work");
+    const commands = source.engine.commands().filter((item) => item.packId === "acme/notes");
+    assert.deepEqual(commands.map((item) => item.name).sort(), ["locked/deep", "ok"]);
+    for (const command of commands) source.engine.addToProfile("Work", "acme/notes", undefined, undefined, { kind: "command", memberId: command.id, memberName: command.name });
+    const json = source.engine.exportProfiles().json;
+    locks.lock(writePack(target.packdeckHome));
+    const unlisted = "could not list commands/locked while looking for plugins and their parts";
+
+    const preview = target.engine.previewProfileImport(json);
+    const entry = preview.profiles.find((item) => item.name === "Work")!;
+    assert.deepEqual({ missing: entry.missingPartRefs, unchecked: entry.uncheckedPartRefs }, { missing: [], unchecked: ["acme/notes slash command locked/deep"] });
+    assert.deepEqual(preview.incompleteSearches, [`A plugin or part in acme/notes may not have been compared; this computer ${unlisted}`]);
+    const printed = runCli(["profile", "import", "-", "--preview"], target, json);
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.ok(printed.stdout.split("\n").includes("      not looked for, a folder could not be listed: acme/notes slash command locked/deep"), printed.stdout);
+
+    target.engine.importProfiles(json, { digest: preview.digest });
+    const switched = target.engine.on("Work");
+    assert.ok(switched.effects.includes(`Work: a plugin or part in acme/notes may be left out; Packdeck ${unlisted}`), switched.effects.join("\n"));
+    assert.deepEqual([...generatedFiles(target.packdeckHome, "Work").keys()].filter((file) => file.startsWith("commands/")), ["commands/ok.md"]);
+    const rows = target.engine.parts() as Array<{ kind?: string; packId?: string; folder?: string; reason?: string }>;
+    assert.deepEqual(rows.filter((row) => row.kind === "unsearched").map(({ packId, folder, reason }) => ({ packId, folder, reason })), [
+      { packId: "acme/notes", folder: "commands/locked", reason: "commands/locked is a folder in the pack that could not be listed, so what it holds cannot be shown" },
+    ]);
+    target.engine.off("Work");
+
+    const exported = target.engine.exportProfiles();
+    assert.deepEqual(exported.warnings, [`A plugin or part in acme/notes may be left out of this export; this computer ${unlisted}.`]);
+    const notes = (JSON.parse(exported.json) as { packs: Array<{ id: string; unsearched?: string[] }> }).packs.find((pack) => pack.id === "acme/notes")!;
+    assert.deepEqual(notes.unsearched, ["commands/locked"]);
+  } finally {
+    locks.unlock();
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("the import preview asks only between packs whose part would load, and after the pick the profile loads the picked pack's subagent and approved MCP server", () => {
+  // Intent: the person importing picks the pack that goes first where packs of one profile bring a part by the same
+  // name, so the preview asks only where the order decides what loads: an MCP server needs a yes on this computer
+  // before it loads, and a slash command or subagent whose front matter Packdeck does not read never loads.
+  const source = makeTempEnv("packdeck-eligible-src-");
+  const target = makeTempEnv("packdeck-eligible-dst-");
+  const writePacks = (home: string) => {
+    writeNamedPartsPack(home, "acme/one", { commands: ["review"], agents: ["helper"], servers: ["issues"] });
+    writeNamedPartsPack(home, "acme/two", { agents: ["helper"] });
+    fs.mkdirSync(path.join(packFilesRoot(home, "acme/two"), "commands"));
+    fs.writeFileSync(path.join(packFilesRoot(home, "acme/two"), "commands", "review.md"), "\n---\ndescription: review\n---\nFrom acme/two.\n");
+    writeNamedPartsPack(home, "acme/srv-p", { servers: ["issues"] });
+    writeNamedPartsPack(home, "acme/srv-q", { servers: ["issues"] });
+  };
+  try {
+    writePacks(source.packdeckHome);
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/one");
+    source.engine.addToProfile("Work", "acme/two");
+    for (const server of source.engine.mcpServers().filter((item) => item.packId.startsWith("acme/srv-"))) {
+      source.engine.addToProfile("Work", server.packId, undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
+    }
+    const json = source.engine.exportProfiles().json;
+
+    writePacks(target.packdeckHome);
+    approveServers(target, ["acme/srv-p", "acme/srv-q"], "issues");
+    const preview = target.engine.previewProfileImport(json);
+    // acme/one's MCP server has no yes here, so the picked servers decide which loads; acme/two's review does not load.
+    assert.deepEqual(preview.packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/srv-p", "acme/srv-q"], names: ["MCP server issues"] },
+      { packs: ["acme/one", "acme/two"], names: ["subagent helper"] },
+    ]);
+    const [server, helper] = preview.packChoices.map((choice) => choice.id);
+    target.engine.importProfiles(json, { digest: preview.digest, picks: { [server]: "acme/srv-q", [helper]: "acme/two" } });
+    target.engine.on("Work");
+    const files = generatedFiles(target.packdeckHome, "Work");
+    assert.deepEqual({ helper: fromPack(files.get("agents/helper.md")), review: fromPack(files.get("commands/review.md")), issues: serverFrom(target.packdeckHome, "Work", "issues") }, { helper: "acme/two", review: "acme/one", issues: "srv-q" });
+    target.engine.off("Work");
+
+    // With acme/one's MCP server approved too, only the whole packs compete for the name.
+    saveProfiles(target.packdeckHome, []);
+    writeNamedPartsPack(target.packdeckHome, "acme/two", { agents: ["helper"], servers: ["issues"] });
+    approveServers(target, ["acme/one"], "issues");
+    assert.deepEqual(target.engine.previewProfileImport(json).packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/one", "acme/two"], names: ["MCP server issues", "subagent helper"] },
+    ]);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("merging into a profile keeps which pack loads each part the import does not ask about, and refuses a pick that would change one", () => {
+  // Intent: the person importing picks the pack that goes first where the bundle's packs bring a part by the same name,
+  // and a merge adds to a profile this computer holds, so a part only the profile's own packs share keeps its pack.
+  const source = makeTempEnv("packdeck-keep-src-");
+  const target = makeTempEnv("packdeck-keep-dst-");
+  const commandsOf = (env: ReturnType<typeof makeTempEnv>) => {
+    env.engine.on("Work");
+    const files = generatedFiles(env.packdeckHome, "Work");
+    env.engine.off("Work");
+    return { review: fromPack(files.get("commands/review.md")), tidy: fromPack(files.get("commands/tidy.md")) };
+  };
+  const orderOf = () => [...new Set(loadProfiles(target.packdeckHome).find((profile) => profile.name === "Work")!.members.map((member) => member.packId))];
+  try {
+    writeNamedPartsPack(source.packdeckHome, "acme/a", { commands: ["review"] });
+    writeNamedPartsPack(source.packdeckHome, "acme/d", {});
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/a");
+    source.engine.addToProfile("Work", "acme/d");
+    const json = source.engine.exportProfiles().json;
+
+    writeNamedPartsPack(target.packdeckHome, "acme/a", { commands: ["review"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/b", { commands: ["tidy"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/c", { commands: ["review", "tidy"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/d", {});
+    saveProfiles(target.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/a" }, { packId: "acme/b" }, { packId: "acme/c" }] }]);
+    assert.deepEqual(commandsOf(target), { review: "acme/a", tidy: "acme/b" });
+    const preview = target.engine.previewProfileImport(json);
+    assert.deepEqual(preview.packChoices.map(({ packs, names }) => ({ packs, names })), [{ packs: ["acme/a", "acme/c"], names: ["slash command review"] }]);
+    const result = target.engine.importProfiles(json, { digest: preview.digest, picks: { [preview.packChoices[0].id]: "acme/c" } });
+    assert.deepEqual(result.updatedProfiles, ["Work"]);
+    assert.deepEqual(orderOf(), ["acme/b", "acme/c", "acme/a", "acme/d"]);
+    assert.deepEqual(commandsOf(target), { review: "acme/c", tidy: "acme/b" });
+
+    // When acme/b brings review too, acme/c cannot go before acme/a and acme/b while acme/b keeps tidy.
+    writeNamedPartsPack(target.packdeckHome, "acme/b", { commands: ["review", "tidy"] });
+    saveProfiles(target.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/a" }, { packId: "acme/b" }, { packId: "acme/c" }] }]);
+    const refusing = target.engine.previewProfileImport(json);
+    assert.deepEqual(refusing.packChoices.map(({ packs, names }) => ({ packs, names })), [{ packs: ["acme/a", "acme/b", "acme/c"], names: ["slash command review"] }]);
+    assert.throws(
+      () => target.engine.importProfiles(json, { digest: refusing.digest, picks: { [refusing.packChoices[0].id]: "acme/c" } }),
+      /the packs picked for Work cannot all go first: a profile reads each pack once, and the picks, with the order Work already reads packs in for parts this import does not ask about, put acme\/c before acme\/b before acme\/c/,
+    );
+    assert.deepEqual(orderOf(), ["acme/a", "acme/b", "acme/c"]);
+    target.engine.importProfiles(json, { digest: refusing.digest, picks: { [refusing.packChoices[0].id]: "acme/b" } });
+    assert.deepEqual(orderOf(), ["acme/b", "acme/a", "acme/c", "acme/d"]);
+    assert.deepEqual(commandsOf(target), { review: "acme/b", tidy: "acme/b" });
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("Apply refuses a pick made before this computer's packs came to share another part by that name, and writes nothing", () => {
+  // Intent: the person importing picks the pack that goes first for the parts the preview names, so a pick is never
+  // taken for a part the preview did not name, even when only this computer's packs changed after the preview.
+  const source = makeTempEnv("packdeck-stale-src-");
+  const target = makeTempEnv("packdeck-stale-dst-");
+  try {
+    for (const home of [source.packdeckHome, target.packdeckHome]) {
+      writeNamedPartsPack(home, "acme/code", { commands: ["review"] });
+      writeNamedPartsPack(home, "acme/writing", { commands: ["review"] });
+    }
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/writing");
+    source.engine.addToProfile("Work", "acme/code");
+    const json = source.engine.exportProfiles().json;
+
+    const preview = target.engine.previewProfileImport(json);
+    assert.deepEqual(preview.packChoices.map((choice) => choice.names), [["slash command review"]]);
+    for (const packId of ["acme/code", "acme/writing"]) {
+      fs.writeFileSync(path.join(packFilesRoot(target.packdeckHome, packId), "commands", "tidy.md"), `---\ndescription: tidy\n---\nFrom ${packId}.\n`);
+    }
+    const stale = { [preview.packChoices[0].id]: "acme/code" };
+    assert.throws(() => target.engine.importProfiles(json, { digest: preview.digest, picks: stale }), new RegExp(`this import has no pack choice ${preview.packChoices[0].id}`));
+    const applied = runCli(["profile", "import", "-", "--apply", "--digest", preview.digest, "--use", `${preview.packChoices[0].id}=acme/code`], target, json);
+    assert.notEqual(applied.status, 0, applied.stdout);
+    assert.equal(loadProfiles(target.packdeckHome).length, 0);
+
+    const again = target.engine.previewProfileImport(json);
+    assert.deepEqual(again.packChoices.map((choice) => choice.names), [["slash command review", "slash command tidy"]]);
+    assert.equal(again.digest, preview.digest);
+    target.engine.importProfiles(json, { digest: again.digest, picks: { [again.packChoices[0].id]: "acme/code" } });
+    assert.deepEqual([...new Set(loadProfiles(target.packdeckHome)[0].members.map((member) => member.packId))], ["acme/code", "acme/writing"]);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("the import preview asks which pack goes first where a pack this computer lacks brings a part by a name the bundle shows, and asks again once that pack is here", () => {
+  // Intent: the import preview names missing packs and never fetches them (task goal), and the person importing picks
+  // the pack that goes first where packs of one profile bring a part by the same name, so a name the bundle shows a
+  // missing pack bringing is asked about, and a name only the pack itself shows is asked about once it is added.
+  const source = makeTempEnv("packdeck-absent-src-");
+  const target = makeTempEnv("packdeck-absent-dst-");
+  try {
+    writeNamedPartsPack(source.packdeckHome, "acme/here", { servers: ["issues"] });
+    writeNamedPartsPack(source.packdeckHome, "acme/away", { servers: ["issues"] });
+    writeNamedPartsPack(source.packdeckHome, "acme/near", { commands: ["triage"] });
+    writeNamedPartsPack(source.packdeckHome, "acme/far", { commands: ["triage"] });
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/here");
+    source.engine.addToProfile("Work", "acme/away");
+    for (const command of source.engine.commands().filter((item) => item.name === "triage")) {
+      source.engine.addToProfile("Work", command.packId, undefined, undefined, { kind: "command", memberId: command.id, memberName: command.name });
+    }
+    const json = source.engine.exportProfiles().json;
+
+    writeNamedPartsPack(target.packdeckHome, "acme/here", { servers: ["issues"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/near", { commands: ["triage"] });
+    const preview = target.engine.previewProfileImport(json);
+    assert.deepEqual(preview.profiles.find((item) => item.name === "Work")!.missingPackRefs, ["acme/away", "acme/far"]);
+    assert.deepEqual(preview.packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/away", "acme/here"], names: ["MCP server issues"] },
+      { packs: ["acme/far", "acme/near"], names: ["slash command triage"] },
+    ]);
+    const [issues, triage] = preview.packChoices.map((choice) => choice.id);
+    target.engine.importProfiles(json, { digest: preview.digest, picks: { [issues]: "acme/away", [triage]: "acme/far" } });
+    const orderOf = () => [...new Set(loadProfiles(target.packdeckHome).find((profile) => profile.name === "Work")!.members.map((member) => member.packId))];
+    assert.deepEqual(orderOf(), ["acme/away", "acme/far", "acme/here", "acme/near"]);
+    assert.deepEqual(target.engine.importProfiles(json, { digest: preview.digest, picks: { [issues]: "acme/away", [triage]: "acme/far" } }).unchangedProfiles, ["Work"]);
+
+    writeNamedPartsPack(target.packdeckHome, "acme/away", { commands: ["review"], servers: ["issues"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/here", { commands: ["review"], servers: ["issues"] });
+    const later = target.engine.previewProfileImport(json);
+    assert.deepEqual(later.packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/away", "acme/here"], names: ["MCP server issues", "slash command review"] },
+      { packs: ["acme/far", "acme/near"], names: ["slash command triage"] },
+    ]);
+    assert.notEqual(later.packChoices[0].id, issues);
+    const result = target.engine.importProfiles(json, { digest: later.digest, picks: { [later.packChoices[0].id]: "acme/here", [triage]: "acme/far" } });
+    assert.deepEqual(result.updatedProfiles, ["Work"]);
+    assert.deepEqual(orderOf(), ["acme/here", "acme/away", "acme/far", "acme/near"]);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("bounded check: after merging a bundle into a profile this computer holds, turning it on loads each shared subagent and approved MCP server from the pack picked for it, keeps the pack of each part the import does not ask about, and Apply refuses picks no pack order can meet", () => {
+  // Rule: after an import that merges into a profile with a pick for every pack choice, turning the profile on loads
+  // each subagent and approved MCP server several of its packs share from the pack picked for it, and each part only
+  // the profile's own packs share from the pack that loaded it before; Apply refuses picks no order can meet, writing
+  // nothing.
+  // Bound: an existing profile of three whole packs, a subagent shared by the first two, an approved MCP server by the
+  // first and third and a slash command by the last two, merged with a bundle that names the first and a fourth pack:
+  // every one of the 4 sets of picks.
+  const source = makeTempEnv("packdeck-merge-src-");
+  const target = makeTempEnv("packdeck-merge-dst-");
+  try {
+    writeNamedPartsPack(source.packdeckHome, "acme/a", { agents: ["helper"], servers: ["issues"] });
+    writeNamedPartsPack(source.packdeckHome, "acme/d", {});
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/a");
+    source.engine.addToProfile("Work", "acme/d");
+    const json = source.engine.exportProfiles().json;
+
+    writeNamedPartsPack(target.packdeckHome, "acme/a", { agents: ["helper"], servers: ["issues"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/b", { commands: ["tidy"], agents: ["helper"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/c", { commands: ["tidy"], servers: ["issues"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/d", {});
+    approveServers(target, ["acme/a", "acme/c"], "issues");
+    const existing = [{ packId: "acme/a" }, { packId: "acme/b" }, { packId: "acme/c" }];
+    saveProfiles(target.packdeckHome, [{ name: "Work", on: false, members: existing }]);
+    const preview = target.engine.previewProfileImport(json);
+    const choiceFor = (name: string) => preview.packChoices.find((choice) => choice.names.includes(name))!;
+    assert.deepEqual(preview.packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/a", "acme/c"], names: ["MCP server issues"] },
+      { packs: ["acme/a", "acme/b"], names: ["subagent helper"] },
+    ]);
+
+    const orders = [["acme/a", "acme/b", "acme/c"], ["acme/a", "acme/c", "acme/b"], ["acme/b", "acme/a", "acme/c"], ["acme/b", "acme/c", "acme/a"], ["acme/c", "acme/a", "acme/b"], ["acme/c", "acme/b", "acme/a"]];
+    const sets = { helper: ["acme/a", "acme/b"], issues: ["acme/a", "acme/c"] };
+    let met = 0;
+    for (const helper of sets.helper) for (const issues of sets.issues) {
+      const picked = { helper, issues };
+      // The order the profile read the packs in before decides tidy: acme/b stays before acme/c.
+      const meetable = orders.some((order) => order.indexOf("acme/b") < order.indexOf("acme/c") && (Object.keys(sets) as Array<keyof typeof sets>).every((name) => sets[name].every((packId) => order.indexOf(picked[name]) <= order.indexOf(packId))));
+      const picks = { [choiceFor("subagent helper").id]: helper, [choiceFor("MCP server issues").id]: issues };
+      if (!meetable) {
+        assert.throws(() => target.engine.importProfiles(json, { digest: preview.digest, picks }), /the packs picked for Work cannot all go first: a profile reads each pack once, and the picks, with the order Work already reads packs in for parts this import does not ask about, put acme\/[a-c] before acme\/[a-c] before acme\/[a-c] before acme\/[a-c]/, JSON.stringify(picked));
+        assert.deepEqual(loadProfiles(target.packdeckHome)[0].members, existing);
+        continue;
+      }
+      met += 1;
+      target.engine.importProfiles(json, { digest: preview.digest, picks });
+      target.engine.on("Work");
+      const files = generatedFiles(target.packdeckHome, "Work");
+      assert.deepEqual(
+        { helper: fromPack(files.get("agents/helper.md")), issues: `acme/${serverFrom(target.packdeckHome, "Work", "issues")}`, tidy: fromPack(files.get("commands/tidy.md")) },
+        { ...picked, tidy: "acme/b" },
+        JSON.stringify(picked),
+      );
+      target.engine.off("Work");
+      saveProfiles(target.packdeckHome, [{ name: "Work", on: false, members: existing }]);
+    }
+    // Three of the four can be met: acme/a first for helper and acme/c first for issues would need acme/a before
+    // acme/b, acme/c before acme/a and acme/b before acme/c.
+    assert.equal(met, 3);
   } finally {
     source.cleanup();
     target.cleanup();
