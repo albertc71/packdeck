@@ -494,10 +494,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.packageRunners": ({ enabled }: { enabled: boolean }) => engine.setPackageRunners(enabled === true),
     "packdeck.setting.liveReply": ({ place }: { place: "thread" | "tab" }) => engine.setLiveReply(place),
+    "packdeck.setting.loadoutView": ({ enabled }: { enabled: boolean }) => engine.setLoadoutView(Boolean(enabled)),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
     "packdeck.setting.grokDedupe": ({ mode }: { mode: "smart-omission" | "disable-compat" }) => engine.setGrokDedupeMode(mode),
     "packdeck.dedupe": ({ fix, verifyGrok }: { fix?: boolean; verifyGrok?: boolean } = {}) => engine.dedupe({ fix, verifyGrok }),
+    "packdeck.loadout": ({ workspaceDir, pendingReloads }: { workspaceDir?: string; pendingReloads?: string[] } = {}) =>
+      engine.loadout({
+        ...(typeof workspaceDir === "string" && workspaceDir.trim() ? { workspaceDir } : {}),
+        ...(Array.isArray(pendingReloads) ? { pendingReloads: pendingReloads.filter((item): item is string => typeof item === "string") } : {}),
+      }),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       engine.read(pack, skill, file, relativePath, studioKey),
     "packdeck.restore": () => ({ restored: true, effects: engine.restore(true) }),

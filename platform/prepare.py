@@ -22,8 +22,9 @@ RUST_ARCHIVES = {
 }
 
 
-# Microsoft's Visual C++ x64 runtime installer, which a Windows guest round installs before smoke and full: Electron's
-# installer loads a module built against that runtime, and Windows does not ship it. The address names its SHA-256.
+# Microsoft's Visual C++ x64 runtime installer, which a Windows guest round installs before smoke, full, installed
+# and broad: Electron's installer loads a module built against that runtime, and Windows does not ship it. The address
+# names its SHA-256.
 VC_RUNTIME = ('https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/'
               'CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe')
 

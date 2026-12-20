@@ -8,20 +8,23 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { requireDenied } from './boundary.mjs';
 import { complete, restore, verify } from './evidence.mjs';
+import { assertFilesIntact, defaultUserData, digest, snapshotFiles } from './packages.mjs';
 
 const win = process.platform === 'win32';
 const mac = process.platform === 'darwin';
 const home = process.env.HOME;
 const repo = path.resolve(import.meta.dirname, '../..');
+const actionMode = process.argv[2];
+const upgradeStep = actionMode === 'upgrade-seed' || actionMode === 'upgrade-verify';
 const scope = process.env.PACKDECK_DESKTOP_EXE ? 'package' : 'source';
-const outside = path.join(home, scope + ' café');
+const outside = path.join(home, (upgradeStep ? 'upgrade' : scope) + ' café');
 const profile = 'Daily';
 const results = {};
 const record = key => { results[key] = true; console.log(`CHECK ${key}`); };
 
-function link() {
+function link(prefixName = 'prefix') {
   fs.mkdirSync(outside);
-  const prefix = path.join(home, 'prefix');
+  const prefix = path.join(home, prefixName);
   process.env.npm_config_prefix = prefix;
   const launch = (file, args, cwd) => execFileSync(win ? 'cmd.exe' : file,
     win ? ['/d', '/c', file, ...args] : args, { cwd, encoding: 'utf8', timeout: 60000 });
@@ -38,10 +41,10 @@ function link() {
   record('linked');
 }
 
-async function windowCheck(action) {
+async function windowCheck(action, dataName = scope + '-electron') {
   const { chromium } = await import('playwright-core');
   const exe = process.env.PACKDECK_DESKTOP_EXE;
-  const data = path.join(home, scope + '-electron');
+  const data = path.isAbsolute(dataName) ? dataName : path.join(home, dataName);
   const portFile = path.join(data, 'DevToolsActivePort');
   fs.rmSync(portFile, { force: true });
   const { runElectronProof, watchElectron } = await import('../test/electron-cleanup.ts');
@@ -114,6 +117,54 @@ async function run() {
   assert.equal(boundary.contained, true);
   await requireDenied(boundary.port);
   results.contained = boundary.contained;
+  if (upgradeStep) {
+    const upgradeRoot = path.join(home, 'upgrade-data');
+    const upgradeElectron = defaultUserData('Packdeck');
+    const upgradeManifest = path.join(home, 'upgrade-manifest.json');
+    const uiPrefs = path.join(upgradeElectron, 'ui-prefs.json');
+    const settings = path.join(upgradeRoot, 'claude', 'settings.json');
+    const codex = path.join(upgradeRoot, 'codex', 'config.toml');
+    process.env.PACKDECK_HOME = path.join(upgradeRoot, 'library');
+    process.env.PACKDECK_CLAUDE_HOME = path.join(upgradeRoot, 'claude');
+    process.env.PACKDECK_CODEX_HOME = path.join(upgradeRoot, 'codex');
+    for (const key of Object.keys(process.env)) {
+      if (/^PACKDECK_.*(HOME|SKILLS)$/.test(key) && !['PACKDECK_HOME', 'PACKDECK_CLAUDE_HOME', 'PACKDECK_CODEX_HOME'].includes(key)) {
+        process.env[key] = path.join(upgradeRoot, 'agents', key);
+        fs.mkdirSync(process.env[key], { recursive: true });
+      }
+    }
+    if (actionMode === 'upgrade-seed') {
+      const previous = JSON.parse(fs.readFileSync(path.join(home, 'upgrade-previous.json'), 'utf8'));
+      results.binaryHash = previous.binaryHash;
+      verify(process.env.PACKDECK_DESKTOP_EXE, results.binaryHash);
+      assert.equal(process.env.PACKDECK_DESKTOP_EXE, previous.exe);
+      for (const dir of [upgradeRoot, upgradeElectron, path.dirname(settings), path.dirname(codex)]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(settings, Buffer.from('{\r\n  "theme": "dark", "note": "upgrade café 茶"\r\n}\r\n'), { mode: 0o600 });
+      fs.copyFileSync(path.join(repo, 'test/fixtures/settings/codex-config.toml'), codex);
+      fs.writeFileSync(uiPrefs, JSON.stringify({ theme: 'dark', zoom: 1.1 }) + '\n');
+      link('upgrade-prefix');
+      await windowCheck(async () => {}, upgradeElectron);
+      const saved = {
+        files: snapshotFiles(upgradeRoot),
+        uiPrefsHash: digest(uiPrefs),
+      };
+      fs.writeFileSync(upgradeManifest, JSON.stringify(saved));
+      record('upgrade-seed');
+      return;
+    }
+    const metadata = JSON.parse(fs.readFileSync(path.join(home, 'candidate.json'), 'utf8'));
+    results.binaryHash = metadata.binaryHash;
+    verify(process.env.PACKDECK_DESKTOP_EXE, results.binaryHash);
+    assert.equal(process.env.PACKDECK_DESKTOP_EXE, metadata.exe);
+    const saved = JSON.parse(fs.readFileSync(upgradeManifest, 'utf8'));
+    assertFilesIntact(upgradeRoot, saved.files);
+    verify(uiPrefs, saved.uiPrefsHash);
+    await windowCheck(async () => {}, upgradeElectron);
+    record('upgraded');
+    return;
+  }
   if (scope === 'package') {
     const metadata = JSON.parse(fs.readFileSync(path.join(home, 'candidate.json')));
     results.binaryHash = metadata.binaryHash;
