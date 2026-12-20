@@ -17,7 +17,7 @@ import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, 
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
-import { previewPartNames } from "./preview-part-names.ts";
+import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
@@ -1692,13 +1692,14 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   for (const profile of preview.profiles) {
     const status = profile.blockReason ? "BLOCKED" : profile.action;
     console.log(`  [${status}] ${literal(profile.name)} (+${profile.membersAdded}${profile.membersRemoved ? ` / -${profile.membersRemoved}` : ""})${profile.existingOn ? " (currently on)" : ""}`);
+    if (unchangedButPicked(preview, profile)) console.log("      members unchanged; the pack you pick can change which part loads");
     if (profile.missingPartRefs.length > 0) console.log(`      missing parts: ${profile.missingPartRefs.map(literal).join(", ")}`);
     if (profile.uncheckedPartRefs.length > 0) console.log(`      not looked for, a folder could not be listed: ${profile.uncheckedPartRefs.map(literal).join(", ")}`);
   }
   if (preview.packChoices.length > 0) {
     console.log(`Pack choices (${preview.packChoices.length}, pick each with --use <choice>=<pack> when you --apply):`);
     for (const choice of preview.packChoices) {
-      console.log(`  - ${choice.id} ${literal(choice.profile)}: ${choice.packs.map(literal).join(" or ")}, for ${choice.names.map(literal).join(", ")}`);
+      console.log(`  - ${choice.id} ${literal(choice.profile)}: ${choice.packs.map((packId) => literal(packChoiceOption(choice, packId))).join(" or ")}, for ${choice.names.map(literal).join(", ")}`);
     }
   }
   if (preview.missingPacks.length > 0) {

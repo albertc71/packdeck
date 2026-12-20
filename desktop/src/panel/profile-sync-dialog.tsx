@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
-import { previewPartNames } from "../../../src/preview-part-names.ts"
+import { packChoiceOption, previewPartNames, unchangedButPicked } from "../../../src/preview-part-names.ts"
 import type { ExportProfilesResult, ImportMode, ImportProfilesResult, ProfileImportPreview } from "../../../src/profile-sync"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
@@ -369,6 +369,9 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                       <span className="text-muted-foreground">
                         +{entry.membersAdded}{entry.membersRemoved ? ` / -${entry.membersRemoved}` : ""}
                       </span>
+                      {unchangedButPicked(preview, entry) ? (
+                        <span className="text-muted-foreground">Members unchanged; the pack you pick can change which part loads</span>
+                      ) : null}
                       {entry.blockDetail ? (
                         <span className="text-destructive-foreground">{entry.blockDetail}</span>
                       ) : null}
@@ -411,7 +414,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                       >
                         <NativeSelectOption value="">Choose</NativeSelectOption>
                         {choice.packs.map((packId) => (
-                          <NativeSelectOption key={packId} value={packId}>{packId}</NativeSelectOption>
+                          <NativeSelectOption key={packId} value={packId}>{packChoiceOption(choice, packId)}</NativeSelectOption>
                         ))}
                       </NativeSelect>
                     </li>

@@ -256,7 +256,8 @@ export class PackReader {
     return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort(byName) : [];
   }
 
-  // As list, but null for a plain folder that refuses listing, so the caller can name it instead of failing whole.
+  // As list, but null for a plain folder that refuses listing, so the caller can name it instead of failing whole. A
+  // reader that guards list overrides this too.
   listFolder(folder: string): fs.Dirent[] | null {
     this.step();
     if (!this.folder(folder)) return [];
@@ -1157,7 +1158,8 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
-  return Object.assign(parts, { unsearched: [...unsearched, ...parts.flatMap((group) => group.unlisted)] });
+  // Finding manifests and reading a plugin's commands can both meet one folder that refuses listing; it is named once.
+  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])] });
 }
 
 export type Target = "claude" | "codex" | "antigravity";
