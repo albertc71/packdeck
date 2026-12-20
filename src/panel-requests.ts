@@ -461,6 +461,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
       engine.toggleAgentsMany(items),
     "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
+    "packdeck.nativePlugins.list": () => engine.nativePlugins(),
+    "packdeck.instructions.list": () => engine.instructions(),
     "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
     "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
       if (typeof input?.previewHash !== "string" || !PREVIEW_HASH_RE.test(input.previewHash)) {
@@ -490,6 +492,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.update": ({ id }: { id: string }) => engine.update(id),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
+    "packdeck.setting.packageRunners": ({ enabled }: { enabled: boolean }) => engine.setPackageRunners(enabled === true),
     "packdeck.setting.liveReply": ({ place }: { place: "thread" | "tab" }) => engine.setLiveReply(place),
     "packdeck.setting.loadoutView": ({ enabled }: { enabled: boolean }) => engine.setLoadoutView(Boolean(enabled)),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),

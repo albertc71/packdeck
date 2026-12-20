@@ -28,7 +28,7 @@ export const shownView = (state: { view: View; confirmRestore: boolean; data: { 
     : state.view === "loadout"
       ? "profiles"
       : "plugins"
-export type HubTab = "skills" | "hooks" | "agents"
+export type HubTab = "skills" | "hooks" | "agents" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
