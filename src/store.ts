@@ -303,6 +303,8 @@ export interface PackdeckSettings {
   // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
   // the Live tab.
   liveReply?: "thread" | "tab";
+  // Whether the read-only Loadout view is shown in the sidebar and command palette. "off", the default, is not written.
+  loadoutView?: "off" | "on";
   // Whether a person has opted in to reviewing direct, version-pinned package runner invocations
   // (npx, uvx, bunx, pnpm dlx, pipx run) for pack parts. Off by default and not written when off.
   packageRunners?: "off" | "on";
@@ -326,6 +328,7 @@ export function loadSettings(home: string): PackdeckSettings {
     withdrawBeforeRemoval: saved?.withdrawBeforeRemoval === "off" ? "off" : "on",
     askPanel: saved?.askPanel === "studio" ? "studio" : "dock",
     liveReply: saved?.liveReply === "tab" ? "tab" : "thread",
+    loadoutView: saved?.loadoutView === "on" ? "on" : "off",
     ...(saved?.packageRunners === "on" ? { packageRunners: "on" as const } : {}),
     grokDedupeMode: saved?.grokDedupeMode === "disable-compat" ? "disable-compat" : "smart-omission",
   };
@@ -345,6 +348,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
     ...(settings.withdrawBeforeRemoval === "off" ? { withdrawBeforeRemoval: "off" } : {}),
     ...(settings.askPanel === "studio" ? { askPanel: "studio" } : {}),
     ...(settings.liveReply === "tab" ? { liveReply: "tab" } : {}),
+    ...(settings.loadoutView === "on" ? { loadoutView: "on" } : {}),
     ...(settings.packageRunners === "on" ? { packageRunners: "on" as const } : {}),
     ...(settings.grokDedupeMode === "disable-compat" ? { grokDedupeMode: "disable-compat" } : {}),
   };
