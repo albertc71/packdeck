@@ -188,3 +188,17 @@ test("of two folders named review-pr moved for an agent that has since gone, a p
   await until("a folder is back", () => folders.some((folder) => fs.existsSync(path.join(folder, "SKILL.md"))));
   assert.equal(folders.filter((folder) => fs.existsSync(folder)).length, 1, "the other folder stays where Packdeck moved it");
 });
+
+test("with no agent found, a library skill switched off for every agent is listed under Overrides", async (t) => {
+  const { doc, nav, row, until } = await setup(t, undefined, (dir) => ({ homes: { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") } }));
+  nav("library");
+  row("matt").click();
+  const switchOf = (name: string) => [...doc.querySelectorAll("tr")].find((node) => node.querySelector("button")?.textContent === name)?.querySelector<HTMLButtonElement>('button[role="switch"]');
+  await waitForDom(doc, "tdd's switch", () => switchOf("tdd"));
+  switchOf("tdd")!.click();
+  await until("tdd is switched off", () => switchOf("tdd")?.getAttribute("aria-checked") === "false");
+  chooseFilter(doc, "Filter packs", "overrides");
+  await waitForDom(doc, "the Overrides list", () => !switchOf("grill-with-docs"));
+  assert.deepEqual([...doc.querySelectorAll(".list .row-main b")].map((node) => node.textContent), ["matt"]);
+  assert.deepEqual([...doc.querySelectorAll("tr")].map((node) => node.querySelector("button")?.textContent), ["tdd"]);
+});
