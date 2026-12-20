@@ -25,6 +25,7 @@ import { findAgy } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
+import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 
@@ -3263,6 +3264,80 @@ if (payload.includes("rm -rf")) {
   await page.locator('[data-testid="agent-overview"]').waitFor();
   assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /grok-code/);
   await page.locator('[data-focus-key="close-inspector"]').click();
+});
+
+journey("Commands exposes native file controls, not retired Codex prompts", { timeout: 100_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const put = (home: string, relative: string, bytes: string) => {
+    const file = path.join(home, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    return file;
+  };
+  const review = put(env.PACKDECK_CLAUDE_HOME!, "commands/review-patch.md", "---\ndescription: Review a staged patch\n---\nReport regressions and missing tests.\n");
+  const retired = "---\ndescription: Summarize a branch\n---\nList the changes since main.\n";
+  const prompt = put(env.PACKDECK_CODEX_HOME!, "prompts/branch-summary.md", retired);
+  put(env.PACKDECK_CODEX_SKILLS!, "commit-notes/SKILL.md", "---\nname: commit-notes\ndescription: Draft notes from the staged diff\n---\nSummarize the behavior and checks.\n");
+  const pack = path.join(root, "review-tools");
+  put(pack, ".claude-plugin/plugin.json", '{"name":"review-tools"}');
+  put(pack, "commands/check-tests.md", "---\ndescription: Find missing tests\n---\nCheck the changed behavior against its fixtures.\n");
+  const engine = engineFromEnv(env);
+  engine.add(pack);
+  saveProfiles(env.PACKDECK_HOME!, [{ name: "Legacy", on: false, members: [{
+    kind: "command", packId: "installed:codex", memberId: "codex:command:branch-summary.md", memberName: "branch-summary", relativePath: "prompts/branch-summary.md",
+  }] }]);
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:commands"]').click();
+  const agent = page.getByLabel("Filter by agent", { exact: true });
+  const library = page.locator('[data-command-id="library:review-tools:.:commands/check-tests.md"]');
+  const toggle = page.getByRole("switch", { name: "Switch command /review-patch" });
+  await toggle.waitFor();
+  await library.waitFor();
+  await shot(page, "native-commands");
+  assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude"]);
+  assert.equal(await page.locator('[data-command-id="codex:command:branch-summary.md"]').count(), 0);
+  await toggle.click();
+  await idle(page);
+  assert.equal(fs.existsSync(review), false);
+  await toggle.click();
+  await idle(page);
+  assert.equal(fs.existsSync(review), true);
+
+  await library.click();
+  const overview = page.getByTestId("command-overview");
+  await overview.waitFor();
+  await shot(page, "native-command-inspector");
+  assert.match(await overview.innerText(), /Loaded by: Claude Code/);
+  assert.doesNotMatch(await overview.innerText(), /Codex|Antigravity/);
+  await page.getByRole("button", { name: "Close inspector" }).click();
+
+  await page.locator('[data-focus-key="open-palette"]').click();
+  const search = page.getByLabel("Command palette search");
+  const options = page.locator('.command-palette [role="option"]');
+  await search.fill("review-patch");
+  await options.filter({ hasText: "/review-patch" }).waitFor();
+  await search.fill("branch-summary");
+  await options.filter({ hasText: "/review-patch" }).waitFor({ state: "detached" });
+  assert.equal(await options.filter({ hasText: "/branch-summary" }).count(), 0);
+  await search.fill("commit-notes");
+  await options.filter({ hasText: "commit-notes" }).waitFor();
+  await page.keyboard.press("Escape");
+
+  await page.locator('[data-focus-key="nav:profiles"]').click();
+  await page.locator('[data-focus-key="profile:Legacy"]').click();
+  const saved = page.getByRole("row").filter({ hasText: "/branch-summary" });
+  await saved.waitFor();
+  await shot(page, "retired-command-member");
+  assert.match(await saved.innerText(), /Unavailable/);
+  assert.equal(await saved.getByRole("button", { name: "/branch-summary" }).count(), 0);
+  await saved.getByRole("button", { name: "Remove branch-summary from Legacy" }).click();
+  await saved.waitFor({ state: "detached" });
+  assert.equal(fs.readFileSync(prompt, "utf8"), retired);
+  await quit(t, app);
 });
 
 test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawer", { timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {

@@ -40,9 +40,6 @@ function CommandBadges({ cmd }: { cmd: SlashCommandRecord }) {
         if (label === "In profile") {
           return <Badge key={label} variant="secondary" title={`Generated profile copy in: ${cmd.activeInProfiles?.join(", ")}`}>{label}</Badge>
         }
-        if (label === "Deprecated") {
-          return <Badge key={label} variant="secondary" title="Codex deprecated custom prompts">{label}</Badge>
-        }
         if (label === "Duplicate") {
           return <Badge key={label} variant="destructive" title={cmd.duplicateStatus.detail}>{label}</Badge>
         }
@@ -238,7 +235,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see slash commands and prompts."
-                  : "Packdeck scans Claude, Grok Build, Cursor, Codex prompts, Pi prompts, and OpenCode commands plus library packs."}
+                  : "Packdeck scans Claude Code, Grok Build, Cursor, and OpenCode commands, Pi prompt templates, and library packs."}
               </EmptyDescription>
             </EmptyHeader>
             {active ? <ClearFilters onClear={clear} /> : null}
