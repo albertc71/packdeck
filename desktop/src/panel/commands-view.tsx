@@ -40,9 +40,6 @@ function CommandBadges({ cmd }: { cmd: SlashCommandRecord }) {
         if (label === "In profile") {
           return <Badge key={label} variant="secondary" title={`Generated profile copy in: ${cmd.activeInProfiles?.join(", ")}`}>{label}</Badge>
         }
-        if (label === "Deprecated") {
-          return <Badge key={label} variant="secondary" title="Codex deprecated custom prompts">{label}</Badge>
-        }
         if (label === "Duplicate") {
           return <Badge key={label} variant="destructive" title={cmd.duplicateStatus.detail}>{label}</Badge>
         }

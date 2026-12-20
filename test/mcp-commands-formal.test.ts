@@ -14,6 +14,8 @@ import { parseJsonOrJsonc } from "../src/hooks.ts";
 import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl, redactShownEntry, saveStashedMcp, toggleMcpServer } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { quarantineEntity } from "../src/quarantine.ts";
+import { loadEntityQuarantine, saveProfiles } from "../src/store.ts";
 import { parseTomlMcpServers } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { canApproveMcp, canDenyMcp, commandStateBadgeTexts, mcpStateBadgeText, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
@@ -370,14 +372,12 @@ test("formal rule 4: slash command duplicate & skill collision flags and exact-b
     const grokCmd = path.join(homes.grok, "commands", "review.md");
     const grokCmdText = "---\ndescription: Grok review\n---\nCheck in grok.\n";
     const cursorCmd = path.join(homes.cursor!, "commands", "tidy.md");
-    const codexPrompt = path.join(homes.codex, "prompts", "summary.md");
     const piPrompt = path.join(homes.pi!, "prompts", "standup.md");
     const opencodeCmd = path.join(homes.opencode!, "commands", "explain.md");
 
     writeFile(claudeCmd, claudeCmdText);
     writeFile(grokCmd, grokCmdText);
     writeFile(cursorCmd, "---\ndescription: Tidy\n---\nTidy code.\n");
-    writeFile(codexPrompt, "---\ndescription: Summary\n---\nSummarize diff.\n");
     writeFile(piPrompt, "---\ndescription: Standup\n---\nDaily notes.\n");
     writeFile(opencodeCmd, "---\ndescription: Explain\n---\nExplain code.\n");
     writeFile(path.join(homes.claude, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Review skill\n---\n# review\n");
@@ -385,13 +385,10 @@ test("formal rule 4: slash command duplicate & skill collision flags and exact-b
     const engine = openTestEngine(homes, binDir);
     engine.scan();
     const cmds = engine.commands();
-    assert.equal(cmds.length, 6);
 
     const claudeReview = cmds.find((c) => c.id === "claude:command:review.md")!;
     assert.ok(claudeReview.skillCollision, "claude /review must collide with skill review");
     assert.notEqual(claudeReview.duplicateStatus.status, "unique", "review appears in claude and grok");
-    const codexCmd = cmds.find((c) => c.id === "codex:command:summary.md")!;
-    assert.equal(codexCmd.deprecated, true);
 
     // Toggle off -> quarantined; Restore -> exact original bytes back
     const off = engine.toggleCommand(claudeReview.id, false);
@@ -403,6 +400,100 @@ test("formal rule 4: slash command duplicate & skill collision flags and exact-b
     assert.equal(fs.existsSync(claudeCmd), true);
     assert.equal(fs.readFileSync(claudeCmd, "utf8"), claudeCmdText);
     assert.equal(fs.existsSync(agyLog), false);
+  } finally {
+    cleanup();
+  }
+});
+
+// Captain's harness-support rule: offer management only for formats the target still loads.
+test("native command management only reaches supported harness folders", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const cases = [
+      ["claude", "claude", homes.claude, "commands", true],
+      ["grok", "grok", homes.grok, "commands", true],
+      ["cursor", "cursor", homes.cursor!, "commands", true],
+      ["pi", "pi", homes.pi!, "prompts", true],
+      ["pi", "pi", homes.pi!, "commands", false],
+      ["opencode", "opencode", homes.opencode!, "commands", true],
+      ["codex", "codex", homes.codex, "prompts", false],
+      ["codex", "codex", homes.codex, "commands", false],
+      ["antigravity", "gemini", homes.gemini, "commands", false],
+      ["copilot", "copilot", homes.copilot!, "commands", false],
+      ["kimi", "kimi-code", homes.kimiCode!, "commands", false],
+    ] as const;
+    const bytes = "---\ndescription: Review the staged diff\n---\nList the changed behavior and its tests.\n";
+    const rows = cases.map(([harness, rootId, home, folder, managed]) => {
+      const fileName = `${harness}-${folder}-review.md`;
+      const file = path.join(home, folder, fileName);
+      writeFile(file, bytes);
+      return { harness, rootId, id: `${rootId}:command:${fileName}`, file, folder, fileName, managed };
+    });
+    const engine = openTestEngine(homes, binDir);
+    engine.createProfile("Review");
+    assert.deepEqual(engine.commands({ sourceKind: "installed" }).map(({ id }) => id).sort(),
+      rows.filter(({ managed }) => managed).map(({ id }) => id).sort());
+    for (const { harness, rootId, id, file, folder, fileName, managed } of rows) {
+      assert.equal(engine.commands({ harness }).some((record) => record.id === id), managed, id);
+      if (managed) {
+        assert.deepEqual(engine.readCommand(id).command.harnesses, [harness]);
+        assert.equal(engine.readCommand(id).content, bytes);
+        assert.equal(engine.toggleCommand(id, false).changed, true);
+        assert.equal(fs.existsSync(file), false);
+        assert.equal(engine.toggleCommand(id, true).changed, true);
+      } else {
+        assert.throws(() => engine.readCommand(id), /no slash command found/);
+        for (const enabled of [true, false]) assert.throws(() => engine.toggleCommand(id, enabled), /no slash command found/);
+        assert.throws(() => engine.addToProfile("Review", `installed:${rootId}`, undefined, `${folder}/${fileName}`, { kind: "command", memberId: id }), /no slash command found/);
+      }
+      assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("retired Codex command members do not publish, and global Restore still owns old prompt backups", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const file = path.join(homes.codex, "prompts", "review.md");
+    const neighbor = path.join(homes.codex, "prompts", "status.md");
+    const bytes = "---\r\ndescription: Review a patch\r\n---\r\nFind regressions in the staged diff.\r\n";
+    const neighborBytes = "Summarize my current branch.\n";
+    const memberId = "codex:command:review.md";
+    const packId = "installed:codex";
+    const relativePath = "prompts/review.md";
+    writeFile(file, bytes);
+    writeFile(neighbor, neighborBytes);
+    const member = { kind: "command" as const, packId, memberId, memberName: "review", relativePath };
+    saveProfiles(homes.packdeck, [{ name: "Legacy", on: false, members: [member] }]);
+    const engine = openTestEngine(homes, binDir);
+    const enabled = engine.on("Legacy");
+    assert.match(enabled.effects.join("\n"), /left out the command review.*allowed command folders/);
+    const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("Legacy"));
+    assert.equal(fs.existsSync(path.join(generated, "commands", "review.md")), false);
+    assert.equal(fs.existsSync(path.join(generated, "command-skills", "review", "SKILL.md")), false);
+    assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    assert.deepEqual(engine.removeFromProfile("Legacy", packId, undefined, member).profile.members, []);
+
+    const makeOldBackup = () => quarantineEntity(homes.packdeck, {
+      entityKind: "command", id: memberId, packId, rootId: "codex", harness: "codex", harnesses: ["codex"],
+      name: "review", relativePath, targetPath: file,
+    }, entityAllowRoots(homes));
+    const backup = makeOldBackup();
+    assert.deepEqual(engine.commands({ harness: "codex" }), []);
+    assert.throws(() => engine.readCommand(`${memberId}#quarantined`), /no slash command found/);
+    assert.throws(() => engine.toggleCommand(memberId, true), /no slash command found/);
+    const replacement = "Review this new patch instead.\n";
+    writeFile(file, replacement);
+    assert.match(engine.restore(false).join("\n"), /could not restore quarantined command review/i);
+    assert.equal(fs.readFileSync(file, "utf8"), replacement);
+    assert.equal(fs.readFileSync(backup.quarantinePath, "utf8"), bytes);
+    fs.unlinkSync(file);
+    engine.restore(false);
+    assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    assert.equal(fs.readFileSync(neighbor, "utf8"), neighborBytes);
+    assert.deepEqual(loadEntityQuarantine(homes.packdeck), []);
   } finally {
     cleanup();
   }
@@ -873,7 +964,7 @@ test("shared badge helpers match palette words", () => {
   assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: true } as never), "Approved · active");
   assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: false } as never), "Approved · inactive");
   assert.deepEqual(
-    commandStateBadgeTexts({ quarantined: true, activeInProfiles: ["Work"], deprecated: false, duplicateStatus: { status: "unique" } } as never),
+    commandStateBadgeTexts({ quarantined: true, activeInProfiles: ["Work"], duplicateStatus: { status: "unique" } } as never),
     ["Quarantined", "In profile"],
   );
 });
@@ -1087,7 +1178,7 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
   const { homes, binDir, cleanup } = makeTempHomes();
   try {
     const claudeCmd = path.join(homes.claude, "commands", "dup.md");
-    const codexCmd = path.join(homes.codex, "prompts", "dup.md");
+    const cursorCmd = path.join(homes.cursor!, "commands", "dup.md");
     writeFile(claudeCmd, "---\ndescription: claude dup\n---\nbody\n");
     const engine = openTestEngine(homes, binDir);
 
@@ -1100,12 +1191,12 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
     assert.match(liveRead.command.states[0].detail ?? "", /Conflict:/);
     assert.throws(() => engine.toggleCommand("claude:command:dup.md#quarantined", true), /Conflict:/);
 
-    // Live-only overlap: keep claude dup quarantined (no profile), add codex live dup AND grok live dup.
+    // Live-only overlap: keep claude dup quarantined (no profile), add Cursor and Grok commands with the same name.
     fs.unlinkSync(claudeCmd);
-    writeFile(codexCmd, "---\ndescription: codex dup\n---\nbody\n");
+    writeFile(cursorCmd, "---\ndescription: Cursor review\n---\nReview the staged diff.\n");
     const grokCmd = path.join(homes.grok, "commands", "dup.md");
     writeFile(grokCmd, "---\ndescription: grok dup\n---\nbody\n");
-    assert.equal(engine.commands().find((c) => c.id === "codex:command:dup.md")!.duplicateStatus.status, "shadowed");
+    assert.equal(engine.commands().find((c) => c.id === "cursor:command:dup.md")!.duplicateStatus.status, "shadowed");
     assert.equal(engine.commands().find((c) => c.id === "claude:command:dup.md")!.duplicateStatus.status, "shadowed");
 
     // Library command emitted check: matching bytes in profile claim active; mismatched bytes do not.
@@ -1365,7 +1456,7 @@ test("round-7: exact stash source path, JSON delta property key, invalid TOML sc
     const indRec = engine.commands().find((c) => c.id === "library:ind-cmd:.:commands/only-cl.md")!;
     assert.deepEqual(indRec.activeInProfiles, ["IndProf"], "Claude command stays active when derived skill is removed");
     assert.deepEqual(indRec.activeHarnesses, ["claude"], "Codex must not be marked live when derived skill is missing");
-    assert.equal(indRec.duplicateStatus.status, "shadowed", "Codex live prompt must not overlap inactive Codex skill");
+    assert.equal(indRec.duplicateStatus.status, "unique", "a retired Codex prompt must not appear as a duplicate");
 
     // 6. Malformed .packdeck-commands.json (bad skillFile traversal) must not crash scanCommands.
     const recPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("IndProf"), ".packdeck-commands.json");
