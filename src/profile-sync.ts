@@ -12,6 +12,7 @@ import {
   loadProfiles,
   loadTags,
   normalizeTags,
+  packageRunnersAllowed,
   saveProfiles,
   saveTags,
 } from "./store.ts";
@@ -416,11 +417,13 @@ function sortMembers(members: PortableProfileMember[]): PortableProfileMember[] 
   return [...dedup.values()].sort((a, b) => compareText(canonicalMemberKey(a), canonicalMemberKey(b)));
 }
 
-function safePackParts(home: string, pack: PackRecord): ExecPart[] {
+// Export reads parts under the default rules, so a bundle never depends on this computer's package-runner setting;
+// the import preview reads this computer's parts under its own setting, as the parts list does.
+function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): ExecPart[] {
   if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return [];
   try {
     const filesRoot = packFilesRoot(home, pack.id);
-    return packParts(filesRoot, pack).flatMap((group) => [...group.hooks, ...group.servers]);
+    return packParts(filesRoot, pack, undefined, { allowPackageRunners }).flatMap((group) => [...group.hooks, ...group.servers]);
   } catch {
     return [];
   }
@@ -1113,6 +1116,7 @@ function computeImportPreview(
   const localProfileMap = new Map(localProfiles.map((profile) => [profile.name, profile]));
   const localTags = loadTags(home);
   const localApprovals = loadApprovals(home);
+  const allowPackageRunners = packageRunnersAllowed(home);
 
   const referencedBy = new Map<string, Set<string>>();
   for (const profile of bundle.profiles) {
@@ -1188,7 +1192,7 @@ function computeImportPreview(
       skillDifferences.push({ packId: pack.id, missingLocally, extraLocally });
     }
 
-    const localParts = safePackParts(home, localPack);
+    const localParts = safePackParts(home, localPack, allowPackageRunners);
     const exportedPartMap = new Map(pack.parts.map((part) => [part.id, part]));
     const localPartMap = new Map(localParts.map((part) => [part.id, part]));
 

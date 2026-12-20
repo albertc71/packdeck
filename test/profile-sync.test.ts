@@ -481,6 +481,58 @@ test("import preview reports missing packs, commit/skill/part differences, and f
   }
 });
 
+test("import preview judges this computer's executable parts under its own package-runner setting, and export does not depend on it", { skip: process.platform === "win32" && "the npx stand-in is a shell script" }, () => {
+  // Intent: goal "executable parts requiring fresh local exact-byte approval on this computer", read beside the
+  // opt-in package runners setting: the preview must say what this computer would do with a version-pinned npx server.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const binDir = path.join(targetEnv.root, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, "npx"), "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ""}`;
+  try {
+    for (const env of [sourceEnv, targetEnv]) {
+      writeHookPack(env.packdeckHome, {
+        id: "acme/runner",
+        source: "https://github.com/acme/runner",
+        commit: "4444444444444444444444444444444444444444",
+        skills: ["helper"],
+      });
+      fs.writeFileSync(
+        path.join(packFilesRoot(env.packdeckHome, "acme/runner"), ".mcp.json"),
+        JSON.stringify({ mcpServers: { github: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8"] } } }, null, 2) + "\n",
+      );
+    }
+    saveProfiles(sourceEnv.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/runner" }] }]);
+
+    const exportedOff = sourceEnv.engine.exportProfiles().json;
+    sourceEnv.engine.setPackageRunners(true);
+    assert.equal(sourceEnv.engine.exportProfiles().json, exportedOff);
+
+    const serverOf = (json: string) => {
+      const parts = targetEnv.engine.previewProfileImport(json).executablePartsNeedingApproval;
+      assert.equal(parts.length, 1);
+      return parts[0];
+    };
+    const whenOff = serverOf(exportedOff);
+    assert.equal(whenOff.localStatus, "refused");
+    assert.equal(whenOff.refusedReason, "it starts through the package runner npx, which downloads code each time");
+
+    targetEnv.engine.setPackageRunners(true);
+    const whenOn = serverOf(exportedOff);
+    assert.equal(whenOn.id, whenOff.id);
+    assert.equal(whenOn.localStatus, "needs-yes");
+    assert.equal(whenOn.refusedReason, null);
+    assert.equal(whenOn.requiresFreshApproval, true);
+    assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
+  } finally {
+    process.env.PATH = previousPath;
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
 test("import rejects smuggled local-only fields, stale digests, active profile mutations, and slug collisions", () => {
   // Intent: VISION.md code runs only on local exact-byte yes; no silent overwrite of active profiles.
   const env = makeTempEnv();
