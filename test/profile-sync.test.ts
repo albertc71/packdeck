@@ -834,8 +834,8 @@ test("the content comparison reads no more of a plugin's files than its budget a
     const filesRoot = packFilesRoot(env.packdeckHome, id);
     const hooks = [];
     for (const [folder, { count, bytes }] of Object.entries(folders)) {
-      // An empty folder sorted after the files, which a listing reaches only by going past them.
-      fs.mkdirSync(path.join(filesRoot, folder, "zz-empty"), { recursive: true });
+      // An empty folder sorted before the files, which a listing reaches before it meets any file.
+      fs.mkdirSync(path.join(filesRoot, folder, "aa-empty"), { recursive: true });
       for (let index = 0; index < count; index += 1) fs.writeFileSync(path.join(filesRoot, folder, `part-${index}.js`), Buffer.alloc(bytes, 97));
       hooks.push({ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${folder}/part-0.js` });
     }
@@ -854,14 +854,54 @@ test("the content comparison reads no more of a plugin's files than its budget a
     assert.equal(byCount.reads.length, SUPPORT_LIMITS.files);
     assert.equal(new Set(byCount.reads).size, SUPPORT_LIMITS.files);
     assert.deepEqual(byCount.outcomes, ["compared", "compared", tooMany, tooMany]);
-    // The first three folders are listed with their empty folder before the limit is spent; the fourth stops at its first file.
-    assert.equal(byCount.listed, 7);
+    // The first three folders are listed with their empty folder before the limit is spent; the fourth is never opened.
+    assert.equal(byCount.listed, 6);
 
     // Five 4.5 MiB files in one folder: the 20 MiB limit holds four of them.
     const bySize = hookPack("acme/models", { models: { count: 5, bytes: 4.5 * 1024 * 1024 } });
     assert.equal(bySize.reads.length, 4);
     assert.deepEqual(bySize.outcomes, [tooMany]);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("a pack file that cannot be read spends none of its plugin's file budget, so a later part that fits keeps its files", {
+  skip: (process.platform === "win32" && "file permissions work differently on Windows") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+}, () => {
+  // Intent: the per-plugin bound (SUPPORT_LIMITS) counts the files a plugin's parts bring with them; a file Packdeck
+  // could not read brings nothing, so it must not leave a later part that fits refused as too many.
+  const env = makeTempEnv("packdeck-failed-read-");
+  const secret = path.join(packFilesRoot(env.packdeckHome, "acme/rules"), "lib", "secret.js");
+  try {
+    const pack = writeHookPack(env.packdeckHome, { id: "acme/rules", source: "https://github.com/acme/rules", commit: "abababababababababababababababababababab", skills: ["rules-helper"] });
+    const files = packFilesRoot(env.packdeckHome, "acme/rules");
+    // The first hook's folder holds the file it runs and one beside it that this user may not open.
+    fs.mkdirSync(path.join(files, "lib"));
+    fs.writeFileSync(path.join(files, "lib", "run.js"), "require('./secret.js');\n");
+    fs.writeFileSync(secret, "module.exports = 'token';\n");
+    fs.chmodSync(secret, 0o000);
+    // The second hook's folder fills what is left of the limit after the one file the first hook brings.
+    fs.mkdirSync(path.join(files, "rules"));
+    for (let index = 0; index < SUPPORT_LIMITS.files - 1; index += 1) fs.writeFileSync(path.join(files, "rules", `rule-${index}.js`), `module.exports = ${index};\n`);
+    fs.mkdirSync(path.join(files, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(files, "hooks", "hooks.json"), JSON.stringify({
+      hooks: {
+        PostToolUse: [
+          { matcher: "Write", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/lib/run.js" }] },
+          { matcher: "Edit", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/rules/rule-0.js" }] },
+        ],
+      },
+    }, null, 2) + "\n");
+
+    const [unreadable, rules] = packParts(files, pack).flatMap((group) => group.hooks);
+    assert.equal(unreadable.label, "hook on PostToolUse matching Write");
+    assert.equal(unreadable.refused, "lib/secret.js is not a regular file in the pack");
+    assert.equal(rules.label, "hook on PostToolUse matching Edit");
+    assert.equal(rules.refused, null);
+    assert.equal(rules.support.size, SUPPORT_LIMITS.files - 1);
+  } finally {
+    if (fs.existsSync(secret)) fs.chmodSync(secret, 0o644);
     env.cleanup();
   }
 });
