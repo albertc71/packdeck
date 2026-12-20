@@ -375,7 +375,6 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       status,
       ...badgeTexts,
       cmd.quarantined ? "quarantined" : "",
-      cmd.deprecated ? "deprecated" : "",
       cmd.skillCollision ? "collides with skill" : "",
       cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
     ].filter(Boolean)

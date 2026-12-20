@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
-import { PACKDECK_WRITES } from "./compatibility.ts";
+import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
-import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
+import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -44,25 +44,15 @@ export function libraryCommandId(packId: string, root: string, fileName: string)
   return `library:${packId}:${cleanRoot}:${cleanFile}`;
 }
 
-interface CommandRootSpec {
-  rootId: string;
-  packId: string;
-  harness: HarnessId;
-  folder: string;
-  relativeBase: string;
-  deprecated?: boolean;
-}
+const libraryCommandTargets = AGENTS.filter(({ id }) =>
+  PACKDECK_WRITES_FOR[id].includes("commands") && RULES[id].commands.support === "loads",
+);
 
-function commandRoots(homes: Homes): CommandRootSpec[] {
-  const resolved = resolveHarnessHomes(homes);
-  return [
-    { rootId: "claude", packId: "installed:claude", harness: "claude", folder: path.join(resolved.claude, "commands"), relativeBase: resolved.claude },
-    { rootId: "grok", packId: "installed:grok", harness: "grok", folder: path.join(resolved.grok, "commands"), relativeBase: resolved.grok },
-    { rootId: "cursor", packId: "installed:cursor", harness: "cursor", folder: path.join(resolved.cursor, "commands"), relativeBase: resolved.cursor },
-    { rootId: "codex", packId: "installed:codex", harness: "codex", folder: path.join(resolved.codex, "prompts"), relativeBase: resolved.codex, deprecated: true },
-    { rootId: "pi", packId: "installed:pi", harness: "pi", folder: path.join(resolved.pi, "prompts"), relativeBase: resolved.pi },
-    { rootId: "opencode", packId: "installed:opencode", harness: "opencode", folder: path.join(resolved.opencode, "commands"), relativeBase: resolved.opencode },
-  ];
+function managedCommandQuarantine(home: string, roots: ReturnType<typeof installedCommandRoots>): EntityQuarantineEntry[] {
+  return loadEntityQuarantine(home).filter((entry) => entry.entityKind === "command" && roots.some((spec) =>
+    entry.rootId === spec.rootId && entry.packId === spec.packId && entry.id.startsWith(`${spec.rootId}:command:`) &&
+    entry.relativePath.startsWith(`${spec.folderName}/`),
+  ));
 }
 
 function extractDescription(text: string): string | undefined {
@@ -284,11 +274,10 @@ function joinDetails(...parts: Array<string | undefined>): string | undefined {
 }
 
 function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState[] {
-  const pubUnknownNote = publicationUnknownNote(unavailableProfiles);
-  return [
-    { harness: "claude", status: "read-only", canToggle: false, mode: "read-only", detail: joinDetails("Manage through a profile", pubUnknownNote) },
-    { harness: "codex", status: "read-only", canToggle: false, mode: "read-only", detail: joinDetails("Loaded as a skill in Codex profiles", pubUnknownNote) },
-  ];
+  const detail = joinDetails("Manage through a profile", publicationUnknownNote(unavailableProfiles));
+  return libraryCommandTargets.map(({ id }) => ({
+    harness: id, status: "read-only", canToggle: false, mode: "read-only", detail,
+  }));
 }
 
 function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loadProfiles>): EmittedCommandsIndex {
@@ -416,7 +405,7 @@ type CommandDestinationState = { status: "absent" | "occupied" | "unverified"; r
 // When a quarantine entry is provided, also runs the exact restore guard covering ancestors above the harness home.
 function installedCommandDestinationState(homes: Homes, id: string, entry?: EntityQuarantineEntry): CommandDestinationState {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
-  const spec = commandRoots(homes).find((s) => baseId.startsWith(`${s.rootId}:command:`));
+  const spec = installedCommandRoots(homes).find((s) => baseId.startsWith(`${s.rootId}:command:`));
   if (!spec) return { status: "unverified", reason: "command source root is unknown" };
   const relUnderCommands = baseId.slice(`${spec.rootId}:command:`.length);
   if (!relUnderCommands || relUnderCommands.includes("\0") || path.isAbsolute(relUnderCommands)) {
@@ -472,7 +461,7 @@ function installedCommandDestinationState(homes: Homes, id: string, entry?: Enti
 
 function commandQuarantineState(homes: Homes, home: string, id: string): CommandDestinationState | null {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
-  const entry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === baseId);
+  const entry = managedCommandQuarantine(home, installedCommandRoots(homes)).find((item) => item.id === baseId);
   if (!entry) return null;
   return installedCommandDestinationState(homes, baseId, entry);
 }
@@ -489,12 +478,12 @@ function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): B
 
 export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   const records: SlashCommandRecord[] = [];
-  const quarantined = loadEntityQuarantine(home).filter((item) => item.entityKind === "command");
+  const roots = installedCommandRoots(homes);
+  const quarantined = managedCommandQuarantine(home, roots);
   const quarantinedIds = new Set(quarantined.map((item) => item.id));
   const liveIds = new Set<string>();
   const profiles = loadProfiles(home);
   const emittedIndex = buildEmittedCommandsIndex(home, profiles);
-  const roots = commandRoots(homes);
 
   for (const spec of roots) {
     // Anchor safety checks at the harness home so a symlinked harness home itself is never walked.
@@ -538,11 +527,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         ? "Symbolic link metadata only; Packdeck does not read its target"
         : hasQuarantineConflict
           ? QUARANTINE_CONFLICT_LIVE_DETAIL
-          : readError
-            ? readError
-            : spec.deprecated
-              ? "Codex deprecated custom prompts; consider using a skill"
-              : undefined;
+          : readError;
       const detail = joinDetails(primaryDetail, pubUnknownNote);
       const states: HarnessEntityState[] = [
         {
@@ -565,7 +550,6 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         relativePath: relFromHome,
         sourceFile: file.full,
         ...(file.isSymlink ? { isSymlink: true, symlinkTarget: file.symlinkTarget } : {}),
-        ...(spec.deprecated ? { deprecated: true } : {}),
         ...(activeInProfiles.length > 0 ? { activeInProfiles, activeHarnesses: emitted.activeHarnesses } : {}),
         harnesses: [spec.harness],
         states,
@@ -578,9 +562,10 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
 
   for (const entry of quarantined) {
     const spec = roots.find((s) => s.rootId === entry.rootId);
+    if (!spec) continue;
     const subRel = entry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
-    const harnesses = entry.harnesses?.length ? entry.harnesses : entry.harness ? [entry.harness] : spec ? [spec.harness] : ["claude"];
+    const harnesses = [spec.harness];
     const emitted = emittedProfilesForCommand(
       home,
       profiles,
@@ -615,7 +600,6 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       relativePath: entry.relativePath,
       sourceFile: entry.originalPath,
       ...(entry.isSymlink ? { isSymlink: true, symlinkTarget: entry.symlinkTarget } : {}),
-      ...(spec?.deprecated ? { deprecated: true } : {}),
       ...(activeInProfiles.length > 0 ? { activeInProfiles, activeHarnesses: emitted.activeHarnesses } : {}),
       harnesses,
       states: harnesses.map((harness) => ({
@@ -666,12 +650,12 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
           packId: pack.id,
           relativePath: cmd.file,
           sourceFile: path.join(parts.root, cmd.file),
-          harnesses: ["claude", "codex", "antigravity"],
+          harnesses: libraryCommandTargets.map(({ id }) => id),
           states: libraryCommandStates(emitted.unavailableProfiles),
           quarantined: false,
           sha256: sha256Buffer(cmd.bytes),
           duplicateStatus: { status: "unique" },
-          loadedBy: PACKDECK_WRITES.command,
+          loadedBy: libraryCommandTargets.map(({ label }) => label),
           ...(activeInProfiles.length > 0 ? { activeInProfiles, activeHarnesses: emitted.activeHarnesses } : {}),
           ...(cmd.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : {}),
           ...(cmd.unreadable.length > 0 ? { leftOut: cmd.unreadable } : {}),
@@ -789,10 +773,11 @@ export function toggleCommandsMany(
 export function readCommandSource(homes: Homes, home: string, id: string): CommandSourceRead {
   // Check quarantine first without scanning every harness and pack (supports conflict IDs ending in #quarantined).
   const lookupQuarantineId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
-  const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === lookupQuarantineId);
+  const spec = installedCommandRoots(homes).find((s) => lookupQuarantineId.startsWith(`${s.rootId}:command:`));
+  const quarantinedEntry = spec ? managedCommandQuarantine(home, [spec]).find((item) => item.id === lookupQuarantineId) : undefined;
   const destState = installedCommandDestinationState(homes, lookupQuarantineId, quarantinedEntry);
   const isQuarantineConflict = destState.status === "occupied" && Boolean(quarantinedEntry);
-  if (quarantinedEntry && (id.endsWith("#quarantined") || destState.status !== "occupied")) {
+  if (spec && quarantinedEntry && (id.endsWith("#quarantined") || destState.status !== "occupied")) {
     const isConflict = isQuarantineConflict || id.endsWith("#quarantined");
     const isRouteUnverified = !isConflict && destState.status === "unverified";
     const disabledRoot = path.join(home, "disabled");
@@ -802,7 +787,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     }
     const subRel = quarantinedEntry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
-    const harnesses = quarantinedEntry.harnesses?.length ? quarantinedEntry.harnesses : quarantinedEntry.harness ? [quarantinedEntry.harness] : ["claude"];
+    const harnesses = [spec.harness];
     const readProfiles = loadProfiles(home);
     const emitted = emittedProfilesForCommand(home, readProfiles, buildEmittedCommandsIndex(home, readProfiles), lookupQuarantineId, (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId));
     const activeInProfiles = emitted.activeProfiles;
@@ -844,11 +829,10 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     };
   }
 
-  // Direct installed command lookup via checked descriptor anchored at the harness home.
-  const spec = commandRoots(homes).find((s) => id.startsWith(`${s.rootId}:command:`));
-  if (spec) {
+  // The direct lookup reaches only the same harness folder as the inventory.
+  if (spec && id === lookupQuarantineId) {
     const relUnderCommands = id.slice(`${spec.rootId}:command:`.length);
-    const relFromHome = path.join(path.basename(spec.folder), relUnderCommands).split(path.sep).join("/");
+    const relFromHome = `${spec.folderName}/${relUnderCommands}`;
     const resolved = resolveInstalledCommandFile(homes, spec.packId, relFromHome, entityAllowRoots(homes));
     if (!resolved) {
       if (isQuarantineConflict) {
@@ -881,7 +865,6 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
         packId: spec.packId,
         relativePath: relFromHome,
         sourceFile: resolved.file,
-        ...(spec.deprecated ? { deprecated: true } : {}),
         ...(activeInProfiles.length > 0 ? { activeInProfiles, activeHarnesses: emitted.activeHarnesses } : {}),
         harnesses: [spec.harness],
         states: [{
@@ -936,12 +919,12 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
               packId: pack.id,
               relativePath: cmd.file,
               sourceFile: path.join(parts.root, cmd.file),
-              harnesses: ["claude", "codex", "antigravity"],
+              harnesses: libraryCommandTargets.map(({ id }) => id),
               states: libraryCommandStates(emitted.unavailableProfiles),
               quarantined: false,
               sha256: sha256Buffer(bytes),
               duplicateStatus: { status: "unique" },
-              loadedBy: PACKDECK_WRITES.command,
+              loadedBy: libraryCommandTargets.map(({ label }) => label),
               ...(activeInProfiles.length > 0 ? { activeInProfiles, activeHarnesses: emitted.activeHarnesses } : {}),
               ...(cmd.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : {}),
               ...(cmd.unreadable.length > 0 ? { leftOut: cmd.unreadable } : {}),

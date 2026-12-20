@@ -375,15 +375,17 @@ export function Profiles() {
                 <TableBody>
                   {commandMembers.map((m) => {
                     const label = m.memberName ?? m.memberId ?? m.packId
+                    const commandId = profileCommands.find((cmd) => cmd.id === m.memberId)?.id
                     return (
                       <TableRow key={`command\n${m.packId}\n${m.memberId ?? label}`} className="hover:bg-transparent">
                         <TableCell className="px-3 whitespace-normal">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <CommandIcon className="size-3.5 text-muted-foreground" />
-                            {m.memberId ? (
-                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-mono font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openCommandInspector(m.memberId!)}>/{label}</Button>
+                            {commandId ? (
+                              <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-mono font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" onClick={() => actions.openCommandInspector(commandId)}>/{label}</Button>
                             ) : <span className="font-mono font-semibold">/{label}</span>}
                             <Badge variant="secondary" className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]">{packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}</Badge>
+                            {m.memberId && !commandId ? <Badge variant="warning">Unavailable</Badge> : null}
                             {clashIn(p.name, label, "command") ? <Badge variant="warning">clash</Badge> : null}
                           </div>
                         </TableCell>
