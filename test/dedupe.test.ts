@@ -190,6 +190,8 @@ test("comparableHookIdentity on Windows gives one hook for every separator spell
   const line = (written: string) => comparableHookIdentity("PreToolUse", "Bash", "command", written).sha256;
   assert.notEqual(line("'C:\\Tools\\QA  Tools\\guard.exe'"), line("'C:/Tools/QA Tools/guard.exe'"), "a space inside a quoted path was dropped");
   assert.notEqual(line("'D:/hooks/bin/check.exe' 'a b' c"), line("'D:/hooks/bin/check.exe' a 'b c'"), "words were joined across their bounds");
+  // A shell passes report\u00A0summary as one argument, splitting words only at spaces and tabs.
+  assert.notEqual(line("'D:\\hooks\\bin\\check.exe' report\u00A0summary"), line("D:/hooks/bin/check.exe report summary"), "a no-break space split an argument");
   assert.equal(line("'D:\\hooks\\bin\\check.exe'   --strict"), line("'D:/hooks/bin/check.exe' --strict"), "more spaces between words made another hook");
   // A shell passes ab to the first and a\b to the second.
   assert.notEqual(line("'D:\\hooks\\bin\\check.exe' a\\b"), line("D:/hooks/bin/check.exe 'a\\b'"), "an escaped argument was read as written");
