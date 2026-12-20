@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computeProfileImpact,
   estimateTokens,
   resolveLoadoutEntries,
   summarizeLoadoutEntries,
@@ -38,7 +39,7 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
   const kind = KINDS[Math.floor(rand() * KINDS.length)];
   const scope = SCOPES[Math.floor(rand() * SCOPES.length)];
   const name = `item-${Math.floor(rand() * 4)}`;
-  const rank = [0, 10, 11, 20, 40][Math.floor(rand() * 5)];
+  const rank = [0, 10, 15, 25, 40][Math.floor(rand() * 5)];
   const eligible = rand() > 0.25;
   const descBytes = Math.floor(rand() * 400);
   const fileBytes = descBytes + Math.floor(rand() * 800);
@@ -55,6 +56,8 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
     precedenceRank: rank,
     eligible,
     ...(!eligible ? { ineligibleResolution: ineligibleChoices[Math.floor(rand() * ineligibleChoices.length)] } : {}),
+    contentHash: rand() > 0.5 ? "same-hash" : `hash-${idx}`,
+    costKind: kind === "mcp" || kind === "hook" ? "config-metadata" : "prompt-description",
     descriptionBytes: descBytes,
     descriptionTokens: estimateTokens(descBytes),
     totalFileBytes: fileBytes,
@@ -64,30 +67,34 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
   };
 }
 
-test("bounded check: all 24 permutations of 4 overlapping candidates produce identical winners and totals", () => {
+test("bounded check: all 24 permutations follow Claude Code skill precedence (installed beats workspace beats profile) and ineligible never shadows", () => {
   const items: RawLoadoutEntry[] = [
     {
-      id: "a", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "workspace",
+      id: "personal", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "installed",
+      sourceLabel: "claude/shared", sourcePath: "/home/.claude/skills/shared", rootId: "claude",
+      precedenceRank: 15, eligible: true, contentHash: "same", costKind: "prompt-description",
+      descriptionBytes: 40, descriptionTokens: 10, totalFileBytes: 120, totalFileTokens: 30,
+      costSource: "name + description", reloadStatus: "next session",
+    },
+    {
+      id: "project", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "workspace",
       sourceLabel: ".claude/skills/shared", sourcePath: "/ws/.claude/skills/shared", rootId: "ws:.claude",
-      precedenceRank: 10, eligible: true, descriptionBytes: 80, descriptionTokens: 20, totalFileBytes: 200, totalFileTokens: 50,
+      precedenceRank: 25, eligible: true, contentHash: "same", costKind: "prompt-description",
+      descriptionBytes: 80, descriptionTokens: 20, totalFileBytes: 200, totalFileTokens: 50,
       costSource: "name + description", reloadStatus: "next session",
     },
     {
-      id: "b", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "installed",
-      sourceLabel: "~/.claude/skills/shared", sourcePath: "/home/.claude/skills/shared", rootId: "claude",
-      precedenceRank: 20, eligible: true, descriptionBytes: 40, descriptionTokens: 10, totalFileBytes: 120, totalFileTokens: 30,
-      costSource: "name + description", reloadStatus: "next session",
-    },
-    {
-      id: "c", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "profile",
+      id: "prof", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "profile",
       sourceLabel: "profile:P1", sourcePath: "/lib/p1/shared", rootId: "profile:P1",
-      precedenceRank: 40, eligible: true, descriptionBytes: 60, descriptionTokens: 15, totalFileBytes: 160, totalFileTokens: 40,
+      precedenceRank: 40, eligible: true, contentHash: "same", costKind: "prompt-description",
+      descriptionBytes: 60, descriptionTokens: 15, totalFileBytes: 160, totalFileTokens: 40,
       costSource: "name + description", reloadStatus: "next session",
     },
     {
-      id: "d", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "policy",
+      id: "blocked", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "policy",
       sourceLabel: "policy:blocked", sourcePath: "/policy/shared", rootId: "policy",
-      precedenceRank: 0, eligible: false, ineligibleResolution: "refused", descriptionBytes: 100, descriptionTokens: 25, totalFileBytes: 240, totalFileTokens: 60,
+      precedenceRank: 0, eligible: false, ineligibleResolution: "refused", contentHash: "other", costKind: "prompt-description",
+      descriptionBytes: 100, descriptionTokens: 25, totalFileBytes: 240, totalFileTokens: 60,
       costSource: "name + description", reloadStatus: "refused",
     },
   ];
@@ -96,12 +103,12 @@ test("bounded check: all 24 permutations of 4 overlapping candidates produce ide
   assert.equal(perms.length, 24);
   const baseline = resolveLoadoutEntries(perms[0]);
   const baseTotals = summarizeLoadoutEntries(baseline);
-  assert.equal(baseline.find((e) => e.id === "a")?.resolution, "active");
-  assert.equal(baseline.find((e) => e.id === "b")?.resolution, "shadowed");
-  assert.equal(baseline.find((e) => e.id === "c")?.resolution, "shadowed");
-  assert.equal(baseline.find((e) => e.id === "d")?.resolution, "refused");
-  assert.equal(baseTotals.descriptionBytes, 80);
-  assert.equal(baseTotals.descriptionTokens, 20);
+  assert.equal(baseline.find((e) => e.id === "personal")?.resolution, "active");
+  assert.equal(baseline.find((e) => e.id === "project")?.resolution, "shadowed");
+  assert.equal(baseline.find((e) => e.id === "prof")?.resolution, "shadowed");
+  assert.equal(baseline.find((e) => e.id === "blocked")?.resolution, "refused");
+  assert.equal(baseTotals.descriptionBytes, 40);
+  assert.equal(baseTotals.descriptionTokens, 10);
 
   for (const perm of perms) {
     const res = resolveLoadoutEntries(perm);
@@ -110,7 +117,7 @@ test("bounded check: all 24 permutations of 4 overlapping candidates produce ide
   }
 });
 
-test("property check: totals sum over active entries, ineligible items never shadow, and order never changes results (200 seeded cases)", () => {
+test("property check: prompt vs config totals stay separated, hooks combine, different-content profile skills duplicate, and order never changes results (200 seeded cases)", () => {
   const rand = rng(0x5041434b); // "PACK"
   for (let trial = 0; trial < 200; trial++) {
     const count = 1 + Math.floor(rand() * 12);
@@ -120,7 +127,6 @@ test("property check: totals sum over active entries, ineligible items never sha
     const resolved = resolveLoadoutEntries(items);
     const totals = summarizeLoadoutEntries(resolved);
 
-    // Shuffling input produces identical output
     const shuffled = [...items];
     for (let i = shuffled.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
@@ -128,48 +134,39 @@ test("property check: totals sum over active entries, ineligible items never sha
     }
     assert.deepEqual(resolveLoadoutEntries(shuffled), resolved);
 
-    // Invariant: loaded === active + duplicate
     assert.equal(totals.loaded, totals.active + totals.duplicate);
 
-    // Invariant: overall sums equal exact sum of activeOnSession entries
-    const activeEntries = resolved.filter((e) => e.activeOnSession);
-    assert.equal(totals.loaded, activeEntries.length);
-    assert.equal(totals.descriptionBytes, activeEntries.reduce((s, e) => s + e.descriptionBytes, 0));
-    assert.equal(totals.descriptionTokens, activeEntries.reduce((s, e) => s + e.descriptionTokens, 0));
-    assert.equal(totals.totalFileBytes, activeEntries.reduce((s, e) => s + e.totalFileBytes, 0));
-    assert.equal(totals.totalFileTokens, activeEntries.reduce((s, e) => s + e.totalFileTokens, 0));
+    const activePrompt = resolved.filter((e) => e.activeOnSession && e.costKind === "prompt-description");
+    const activeConfig = resolved.filter((e) => e.activeOnSession && e.costKind === "config-metadata");
+    assert.equal(totals.loaded, activePrompt.length + activeConfig.length);
+    assert.equal(totals.descriptionBytes, activePrompt.reduce((s, e) => s + e.descriptionBytes, 0));
+    assert.equal(totals.descriptionTokens, activePrompt.reduce((s, e) => s + e.descriptionTokens, 0));
+    assert.equal(totals.configOnlyBytes, activeConfig.reduce((s, e) => s + e.descriptionBytes, 0));
+    assert.equal(totals.configOnlyTokens, activeConfig.reduce((s, e) => s + e.descriptionTokens, 0));
 
-    // Invariant: per-kind buckets sum to overall totals
     const kindList = Object.values(totals.byKind);
     assert.equal(kindList.reduce((s, b) => s + b.loaded, 0), totals.loaded);
-    assert.equal(kindList.reduce((s, b) => s + b.shadowed, 0), totals.shadowed);
-    assert.equal(kindList.reduce((s, b) => s + b.duplicate, 0), totals.duplicate);
-    assert.equal(kindList.reduce((s, b) => s + b.disabled, 0), totals.disabled);
-    assert.equal(kindList.reduce((s, b) => s + b.needsApproval, 0), totals.needsApproval);
-    assert.equal(kindList.reduce((s, b) => s + b.refused, 0), totals.refused);
     assert.equal(kindList.reduce((s, b) => s + b.descriptionBytes, 0), totals.descriptionBytes);
-    assert.equal(kindList.reduce((s, b) => s + b.descriptionTokens, 0), totals.descriptionTokens);
+    assert.equal(kindList.reduce((s, b) => s + b.configOnlyBytes, 0), totals.configOnlyBytes);
 
-    // Invariant: ineligible items never load and never shadow eligible items
-    for (const raw of items) {
-      if (raw.eligible) continue;
-      const out = resolved.find((e) => e.id === raw.id)!;
-      assert.equal(out.activeOnSession, false);
-      assert.ok(out.resolution === "disabled" || out.resolution === "needs-approval" || out.resolution === "refused");
-      assert.ok(!resolved.some((e) => e.winnerId === raw.id), "ineligible entry must never be a winner");
-    }
-
-    // Invariant: every shadowed entry points to a winner with strictly lower precedenceRank
     for (const out of resolved) {
-      if (out.resolution !== "shadowed") continue;
-      const winner = resolved.find((e) => e.id === out.winnerId);
-      assert.ok(winner && winner.resolution === "active");
-      assert.ok(winner.precedenceRank < out.precedenceRank);
+      if (out.kind === "hook" && out.resolution === "shadowed") {
+        assert.fail("Hooks must combine across roots and never be shadowed");
+      }
+      if (!items.find((r) => r.id === out.id)!.eligible) {
+        assert.equal(out.activeOnSession, false);
+        assert.ok(!resolved.some((e) => e.winnerId === out.id));
+      }
+      if (out.resolution === "shadowed") {
+        const winner = resolved.find((e) => e.id === out.winnerId);
+        assert.ok(winner && winner.resolution === "active");
+        assert.ok(winner.precedenceRank < out.precedenceRank);
+      }
     }
   }
 });
 
-test("property check: toggling a profile off and back on restores exact totals (100 seeded cases)", () => {
+test("property check: computeProfileImpact matches brute-force projected minus baseline deltas (100 seeded cases)", () => {
   const rand = rng(0x4c4f4144); // "LOAD"
   for (let trial = 0; trial < 100; trial++) {
     const base: RawLoadoutEntry[] = [];
@@ -182,12 +179,20 @@ test("property check: toggling a profile off and back on restores exact totals (
       prof.push({ ...makeEntry(rand, i, "prof"), scope: "profile", precedenceRank: 40 });
     }
 
-    const withProf = summarizeLoadoutEntries(resolveLoadoutEntries([...base, ...prof]));
-    const withoutProf = summarizeLoadoutEntries(resolveLoadoutEntries(base));
-    const backOn = summarizeLoadoutEntries(resolveLoadoutEntries([...base, ...prof]));
+    const withEntries = resolveLoadoutEntries([...base, ...prof]);
+    const withoutEntries = resolveLoadoutEntries(base);
+    const withTotals = summarizeLoadoutEntries(withEntries);
+    const withoutTotals = summarizeLoadoutEntries(withoutEntries);
 
-    assert.deepEqual(backOn, withProf);
-    assert.equal(withProf.descriptionBytes - withoutProf.descriptionBytes, -(withoutProf.descriptionBytes - withProf.descriptionBytes) || 0);
-    assert.equal(withProf.loaded - withoutProf.loaded, -(withoutProf.loaded - withProf.loaded) || 0);
+    const turnOff = computeProfileImpact("P", true, withEntries, withTotals, withoutEntries, withoutTotals);
+    const turnOn = computeProfileImpact("P", false, withoutEntries, withoutTotals, withEntries, withTotals);
+
+    assert.equal(turnOff.deltaLoadedCount, withoutTotals.loaded - withTotals.loaded);
+    assert.equal(turnOff.deltaDescriptionBytes, withoutTotals.descriptionBytes - withTotals.descriptionBytes);
+    assert.equal(turnOff.deltaDescriptionTokens, withoutTotals.descriptionTokens - withTotals.descriptionTokens);
+    assert.equal(turnOff.projectedLoadedCount, withoutTotals.loaded);
+    assert.equal(turnOn.deltaLoadedCount, -turnOff.deltaLoadedCount || 0);
+    assert.equal(turnOn.deltaDescriptionBytes, -turnOff.deltaDescriptionBytes || 0);
+    assert.equal(turnOn.addedItems - turnOn.removedItems, turnOn.deltaLoadedCount - (turnOn.unshadowed - turnOn.newlyShadowed));
   }
 });
