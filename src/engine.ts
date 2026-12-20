@@ -46,7 +46,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   parseSource,
@@ -110,6 +110,7 @@ import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
+import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -1443,6 +1444,19 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return profile;
     },
+    exportProfiles(opts?: { profiles?: string[] }): ExportProfilesResult {
+      return exportPortableProfiles(options.home, {
+        ...(opts?.profiles ? { profiles: opts.profiles } : {}),
+        homes: registry().homes,
+        ...(options.accountsHome ? { accountsHome: options.accountsHome } : {}),
+      });
+    },
+    previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
+      return previewPortableProfileImport(options.home, input, opts);
+    },
+    importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string; picks?: Record<string, string> }): ImportProfilesResult {
+      return applyPortableProfileImport(options.home, input, opts);
+    },
     addToProfile(
       name: string,
       packId: string,
@@ -2405,7 +2419,10 @@ export function openEngine(options: EngineOptions) {
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
-        return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
+        const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
+        // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
+        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
+        return [...read.flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
@@ -2444,7 +2461,7 @@ export function openEngine(options: EngineOptions) {
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
-        });
+        }), ...unsearched];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
@@ -2627,6 +2644,7 @@ export function openEngine(options: EngineOptions) {
     add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
     scan: () => locked(() => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
+    importProfiles: (...args: Parameters<typeof engine.importProfiles>) => locked(() => engine.importProfiles(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => engine.addToProfile(...args)),
     addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => engine.addManyToProfile(...args)),
     setTags: (...args: Parameters<typeof engine.setTags>) => locked(() => engine.setTags(...args)),
