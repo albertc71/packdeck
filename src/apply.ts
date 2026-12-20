@@ -12,7 +12,7 @@ import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -115,7 +115,7 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
       const pack = packsById.get(packId);
       if (!pack || pack.libraryOnly) continue;
       const isWhole = wholePackIds.has(packId);
-      for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+      for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
         for (const hook of parts.hooks) {
           if (hook.inText) continue;
           const explicitlyPicked = hookMembers.some((member) => member.packId === packId && member.memberId === hook.id);
@@ -1261,7 +1261,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const partSources = candidatePackIds
       .map((packId) => packs.find((pack) => pack.id === packId))
       .filter((pack): pack is PackRecord => Boolean(pack))
-      .map((pack) => ({ pack, isWhole: wholePackIds.has(pack.id), roots: packParts(packFilesRoot(home, pack.id), pack, inventory) }));
+      .map((pack) => ({ pack, isWhole: wholePackIds.has(pack.id), roots: packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) }));
     const whole = partSources.filter((entry) => entry.isWhole);
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
@@ -2466,7 +2466,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode);
   const eligible = new Set<string>();
   for (const pack of packs) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory)) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
       for (const part of [...parts.hooks, ...parts.servers]) if (approvedNow(approvals, part)) eligible.add(`${part.id}\0${part.hash}`);
     }
   }
