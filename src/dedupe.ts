@@ -235,26 +235,29 @@ function literalShellWord(word: string): boolean {
   return true;
 }
 
-function normalizeHookTarget(hookType: string, target: string, comparable: boolean): string {
+function normalizeHookTarget(hookType: string, target: string): string {
   const collapsed = target.trim().replace(/\s+/g, " ");
   if (hookType !== "command" || !collapsed) return collapsed;
-  // The Windows comparison reads the words a shell gives, keeping spaces inside quotes and the bounds between words, so
-  // that only a program path's separators are read in one spelling there.
-  const windowsComparison = comparable && process.platform === "win32";
-  const line = windowsComparison ? target.trim() : collapsed;
-  const tokens = splitShellWords(line);
+  const tokens = splitShellWords(collapsed);
   if (tokens.length === 0) return collapsed;
   // Packdeck's hook emitter resolves bare commands on PATH to their full executable path; normalize
   // bare program names the same way so a user hook like "echo hi" matches "/usr/bin/echo hi".
   const first = tokens[0];
   const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
-  const program = resolved ?? first;
-  if (!windowsComparison) return [program, ...tokens.slice(1)].join(" ");
-  // On Windows the emitter writes that path with forward slashes, and Windows reads either separator. A path found on
-  // PATH, or one a shell reads as written, is compared in that spelling; backslashes a shell reads as escapes name
-  // another program.
-  const literal = resolved !== null || literalShellWord(line.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/)![0]);
-  return JSON.stringify([literal ? program.replaceAll("\\", "/") : program, ...tokens.slice(1)]);
+  const normalizedFirst = resolved ?? first;
+  return [normalizedFirst, ...tokens.slice(1)].join(" ");
+}
+
+// The words of a hook command as a POSIX shell gives them, spaces inside quotes and the bounds between words kept, with
+// the program path in the forward-slash spelling Packdeck's emitter writes on Windows, which reads either separator.
+// Null when a word holds a backslash the shell reads as an escape: the words it gives cannot be read from here, so the
+// hook is compared as written.
+function windowsComparisonWords(target: string): string | null {
+  const written = target.trim().match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g);
+  if (!written || !written.every(literalShellWord)) return null;
+  const [first, ...rest] = splitShellWords(target.trim());
+  const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
+  return JSON.stringify([(resolved ?? first).replaceAll("\\", "/"), ...rest]);
 }
 
 // A hook's identity as written. Installed hook ids are built from it and key saved tags and CLI references, so its
@@ -289,7 +292,8 @@ function hookIdentity(
   const normEvent = normalizeHookEvent(event);
   const normMatcher = matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
-  const normTarget = normalizeHookTarget(normType, target, comparable);
+  const normTarget = normalizeHookTarget(normType, target);
+  const words = comparable && process.platform === "win32" && normType === "command" ? windowsComparisonWords(target) : null;
   const hash = createHash("sha256");
   hashText(hash, "packdeck-hook-v1");
   hashText(hash, normEvent);
@@ -299,6 +303,9 @@ function hookIdentity(
     hashText(hash, "script-bytes");
     hashField(hash, scriptBytes);
     hashText(hash, scriptArgs.trim().replace(/\s+/g, " "));
+  } else if (words) {
+    hashText(hash, "words");
+    hashText(hash, words);
   } else {
     hashText(hash, "target");
     hashText(hash, normTarget);

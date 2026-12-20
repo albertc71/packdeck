@@ -24,7 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { assertLaunch, makeCli, makeExecutable, recordedLaunches, standInTerminal } from "./terminal-stand-ins.ts";
+import { assertLaunch, makeCli, makeExecutable, standInTerminal } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -347,9 +347,11 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   };
 
   let unrefCalled = false;
+  let spawns = 0;
   let capturedExe = "";
   let capturedArgs: string[] = [];
   const okSpawn: TerminalSpawnFn = (exe, args) => {
+    spawns += 1;
     capturedExe = exe;
     capturedArgs = args;
     const emitter = new EventEmitter();
@@ -382,6 +384,7 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   });
   assert.equal(result.launched, true);
   assert.equal(result.pid, 42424);
+  assert.equal(spawns, 1, "one launch started more than one terminal");
   assert.equal(unrefCalled, true);
   assert.equal(capturedExe, term.executable);
   assert.ok(capturedArgs.includes(preview.command));
@@ -490,7 +493,7 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(launchResult.launched, true);
   assert.equal(launchResult.binary, "agy");
 
-  assertLaunch(await recordedLaunches(launchLog), workspace, "agy -i 'Custom test prompt'");
+  await assertLaunch(launchLog, launchResult.pid, workspace, "agy -i 'Custom test prompt'");
 });
 
 test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces hash, and launches", async (t) => {
@@ -560,7 +563,7 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   assert.equal(launched.launched, true);
   assert.equal(launched.binary, "agy");
 
-  assertLaunch(await recordedLaunches(launchLog), workspace, skillPreview.command);
+  await assertLaunch(launchLog, launched.pid, workspace, skillPreview.command);
 
   // 7. Sanitization of control chars in defaultTestPrompt
   const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });

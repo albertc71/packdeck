@@ -39,7 +39,7 @@ function standInProgram(): string {
 export function standInTerminal(bin: string, log: string): NodeJS.ProcessEnv {
   // One appended write per start, so a second start adds a line instead of replacing the first.
   const recorder = `import fs from "node:fs";
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + "\\n");
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid, parent: process.ppid }) + "\\n");
 `;
   if (!windows) return { PACKDECK_TERMINAL: makeExecutable(bin, "fake-terminal", `#!${process.execPath}\n${recorder}`) };
   const script = path.join(bin, "record-launch.mjs");
@@ -50,29 +50,34 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.sl
   return { SystemRoot: process.env.SystemRoot };
 }
 
-type Launch = { argv: string[]; cwd: string };
+type Launch = { argv: string[]; cwd: string; pid: number; parent: number };
 
-// Every start the stand-in terminal has recorded so far; a line still being written is not yet one.
-export function launchesIn(log: string): Launch[] {
-  if (!fs.existsSync(log)) return [];
-  return fs.readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line) as Launch);
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
-// The starts recorded once the first one is.
-export async function recordedLaunches(log: string): Promise<Launch[]> {
-  for (const deadline = Date.now() + 20_000; launchesIn(log).length === 0; ) {
-    if (Date.now() > deadline) throw new Error("the stand-in terminal recorded no launch");
+// Waits for the terminal Packdeck reported starting, process pid, to exit, then checks that it is the one start the
+// stand-in recorded, in cwd, to run command. On Linux that process is the recorder; on Windows the stand-in wt.exe waits
+// for the recorder it starts. So its start is recorded by then, and the test's folder is free to remove. That a launch
+// spawns one terminal is the executeTerminalLaunch test's; this sees a second start only if it recorded first.
+// On Windows, Windows Terminal is told to open cwd and run Windows PowerShell with a script, given as base64 of its
+// UTF-16 text, that moves to cwd and runs command. On Linux the configured terminal runs a shell given "_", cwd and
+// command as its arguments.
+export async function assertLaunch(log: string, pid: number | null | undefined, cwd: string, command: string): Promise<void> {
+  assert.equal(typeof pid, "number", "Packdeck reported no terminal process");
+  for (const deadline = Date.now() + 20_000; running(pid!); ) {
+    if (Date.now() > deadline) throw new Error(`the stand-in terminal ${pid} is still running`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  return launchesIn(log);
-}
-
-// Checks the stand-in terminal was started once, in cwd, to run command. On Windows, Windows Terminal is told to open
-// cwd and run Windows PowerShell with a script, given as base64 of its UTF-16 text, that moves to cwd and runs command.
-// On Linux the configured terminal runs a shell given "_", cwd and command as its arguments.
-export function assertLaunch(launches: Launch[], cwd: string, command: string): void {
+  const launches = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line) as Launch) : [];
   assert.equal(launches.length, 1, "the terminal was not started exactly once");
-  const [{ argv, cwd: startedIn }] = launches;
+  const [{ argv, cwd: startedIn, pid: recorder, parent }] = launches;
+  assert.equal(windows ? parent : recorder, pid, "the recorded start is not the terminal Packdeck reported");
   assert.equal(startedIn, cwd);
   if (windows) {
     const powershell = path.win32.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
