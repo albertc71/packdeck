@@ -477,10 +477,6 @@ function commandQuarantineState(homes: Homes, home: string, id: string): Command
   return installedCommandDestinationState(homes, baseId, entry);
 }
 
-function commandQuarantineConflict(homes: Homes, home: string, id: string): boolean {
-  return commandQuarantineState(homes, home, id)?.status === "occupied";
-}
-
 function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): Buffer | null {
   try {
     const leaf = routeLeaf(file, boundary);

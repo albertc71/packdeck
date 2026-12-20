@@ -1514,17 +1514,17 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
   }
 });
 
-test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, library command publication uncertainty, and linked ancestor above harness home", () => {
+test("round-11: case-distinct allowed settings paths are refused on case-sensitive volumes", (t) => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
   const origPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
-    // 1. Even when platform is darwin, case-distinct allowed settings locations are never equated.
     const upperCursor = path.join(root, "CaseCursor");
     const lowerCursor = path.join(root, "casecursor");
     const upperFile = path.join(upperCursor, "mcp.json");
     const lowerFile = path.join(lowerCursor, "mcp.json");
     const serverOrig = JSON.stringify({ mcpServers: { cs: { command: "echo", args: ["upper"] } } }, null, 2) + "\n";
     writeFile(upperFile, serverOrig);
+    if (fs.existsSync(lowerCursor)) return t.skip("requires a case-sensitive filesystem");
     writeFile(lowerFile, JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
     const csHomes: Homes = { ...homes, cursor: upperCursor };
     const csEngine = openEngine({
@@ -1544,14 +1544,37 @@ test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, 
     assert.ok(csRestoreNotices.some((n) => /points to .* instead of configured source/i.test(n)));
     assert.equal(loadStashedMcp(homes.packdeck).length, 1);
     assert.equal(fs.readFileSync(lowerFile, "utf8"), JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+  } finally {
     Object.defineProperty(process, "platform", origPlatform);
+    cleanup();
+  }
+});
+
+test("round-10: moved-and-aliased stash location refusal, JSON stash enabled flag binding, library command publication uncertainty, and linked ancestor above harness home", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    // 1. After Off records a canonical location, moving that directory and placing an alias there must refuse On and Restore.
+    const movedTarget = path.join(root, "moved-cursor");
+    const origCursor = homes.cursor!;
+    const origCursorFile = path.join(origCursor, "mcp.json");
+    writeFile(origCursorFile, JSON.stringify({ mcpServers: { mv: { command: "echo", args: ["orig"] } } }, null, 2) + "\n");
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:mv", false);
+    fs.renameSync(origCursor, movedTarget);
+    fs.symlinkSync(movedTarget, origCursor);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:mv", true), /points to .* instead of configured source/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const mvNotices = engine.restore(false);
+    assert.ok(mvNotices.some((n) => /points to .* instead of configured source/i.test(n)));
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    fs.unlinkSync(origCursor);
+    fs.renameSync(movedTarget, origCursor);
     saveStashedMcp(homes.packdeck, []);
 
     // 2. JSON stash binds the entire removed value including any `enabled` property on both On and global Restore.
     const cursorFile = path.join(homes.cursor!, "mcp.json");
     const jsonWithEnabled = `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    "flagSrv": { "command": "echo", "enabled": true }\n  }\n}\n`;
     writeFile(cursorFile, jsonWithEnabled);
-    const engine = openTestEngine(homes, binDir);
     engine.toggleMcpServer("cursor:mcp:flagSrv", false);
     const afterOff = fs.readFileSync(cursorFile, "utf8");
     const drifted = afterOff.replace('"command": "true"', '"command": "true", "note": "unrelated"');
@@ -1560,6 +1583,7 @@ test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, 
       const removed = e.delta!.removed.replace('"enabled": true', '"enabled": false');
       return { ...e, delta: { ...e.delta!, removed, valueLength: e.delta!.valueLength! + 1 } };
     });
+    const validEnabledStash = loadStashedMcp(homes.packdeck);
     saveStashedMcp(homes.packdeck, flipped);
     assert.throws(() => engine.toggleMcpServer("cursor:mcp:flagSrv", true), /does not match its recorded definition/i);
     assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted);
@@ -1568,7 +1592,13 @@ test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, 
     assert.ok(flippedNotices.some((n) => /does not match its recorded definition/i.test(n)));
     assert.equal(fs.readFileSync(cursorFile, "utf8"), drifted);
     assert.equal(loadStashedMcp(homes.packdeck).length, 1);
-    saveStashedMcp(homes.packdeck, []);
+    // Unmodified valid backup still restores `"enabled": true` cleanly after unrelated drift.
+    saveStashedMcp(homes.packdeck, validEnabledStash);
+    const okDrift = engine.toggleMcpServer("cursor:mcp:flagSrv", true);
+    assert.equal(okDrift.changed, true);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+    const okParsed = parseJsonOrJsonc(fs.readFileSync(cursorFile, "utf8"))!.value as { mcpServers: Record<string, unknown> };
+    assert.deepEqual(okParsed.mcpServers.flagSrv, { command: "echo", enabled: true });
 
     // 3. Library command scan and direct read both surface publication uncertainty when metadata is missing.
     const packRoot = path.join(homes.packdeck, "library", "lib-pub");
@@ -1624,7 +1654,6 @@ test("round-10: case-distinct settings paths, JSON stash enabled flag mismatch, 
     assert.match(aboveRead.states[0].detail ?? "", /Cannot verify restore route/i);
     assert.throws(() => aliasedEngine.toggleCommand("claude:command:above.md", true), /cannot verify restore route/i);
   } finally {
-    Object.defineProperty(process, "platform", origPlatform);
     cleanup();
   }
 });
