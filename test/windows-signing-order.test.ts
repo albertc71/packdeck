@@ -133,7 +133,7 @@ test('PACK-391 release version matches the installer without losing application 
   }
 });
 
-test('PACK-391 pre-sign checks reject any incorrect fuse or ASAR resource', async () => {
+test('PACK-391 pre-sign checks reject any incorrect Electron fuse', async () => {
   const file = fileURLToPath(new URL('../desktop/assets/icon.ico', import.meta.url));
   const services = await preparedServices();
   await verifyPreparedApp(file, services);
@@ -142,6 +142,12 @@ test('PACK-391 pre-sign checks reject any incorrect fuse or ASAR resource', asyn
     wire[index] = wire[index] === 48 ? 49 : 48;
     await assert.rejects(() => verifyPreparedApp(file, { ...services, fuses: { ...services.fuses, getCurrentFuseWire: async () => wire } }), /Incorrect Electron fuse/);
   }
+});
+
+test('PACK-391 pre-sign checks reject missing or altered ASAR integrity', async () => {
+  const file = fileURLToPath(new URL('../desktop/assets/icon.ico', import.meta.url));
+  const services = await preparedServices();
+  await verifyPreparedApp(file, services);
   await assert.rejects(() => verifyPreparedApp(file, { ...services, readResource: () => ({ entries: [] }) }), /ASAR integrity/);
   await assert.rejects(() => verifyPreparedApp(file, { ...services, readAsarHeader: async () => ({ header: 'changed header' }) }), /ASAR integrity/);
 });
