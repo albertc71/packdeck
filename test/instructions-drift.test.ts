@@ -201,19 +201,43 @@ test("compareInstructionPair is symmetric, flags final-newline-only as endings-o
   assert.equal(eolRule.frontmatterOnly, undefined);
 });
 
-test("scanInstructionsAndRules detects ~/.codex/AGENTS.override.md and does not credit ~/AGENTS.md to Codex or Grok Build", (t) => {
+test("scanInstructionsAndRules detects ~/.codex/AGENTS.override.md replacing AGENTS.md and does not credit ~/AGENTS.md to Codex or Grok Build", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);
+  const agentsText = "# Default Codex instructions with extra text.\n";
+  const overrideText = "# Override\n";
   writeText(path.join(root, "AGENTS.md"), "# Home file\n");
-  writeText(path.join(homes.codex, "AGENTS.override.md"), "# Override\n");
+  writeText(path.join(homes.codex, "AGENTS.md"), agentsText);
+  writeText(path.join(homes.codex, "AGENTS.override.md"), overrideText);
 
   const report = scanInstructionsAndRules(homes);
   assert.equal(report.files.find((f) => f.displayPath === "~/AGENTS.md"), undefined);
   const override = report.files.find((f) => f.id === "global:codex:AGENTS.override.md");
   assert.ok(override);
   assert.equal(override.loadedBy[0]?.id, "codex");
-  assert.equal(report.toolWeights.find((w) => w.id === "codex")?.globalCount, 1);
+  const defaultCodex = report.files.find((f) => f.id === "global:codex:AGENTS.md");
+  assert.ok(defaultCodex);
+  assert.deepEqual(defaultCodex.loadedBy, []);
+  assert.equal(defaultCodex.overriddenBy, override.displayPath);
+  const codexWeight = report.toolWeights.find((w) => w.id === "codex");
+  assert.equal(codexWeight?.globalCount, 1);
+  assert.equal(codexWeight?.bytes, Buffer.byteLength(overrideText, "utf8"));
   assert.equal(report.toolWeights.find((w) => w.id === "grok")?.globalCount, 0);
+
+  // Empty/whitespace-only AGENTS.override.md must fall back to AGENTS.md.
+  writeText(path.join(homes.codex, "AGENTS.override.md"), "   \n\t\n");
+  const fallbackReport = scanInstructionsAndRules(homes);
+  const fallbackOverride = fallbackReport.files.find((f) => f.id === "global:codex:AGENTS.override.md");
+  assert.ok(fallbackOverride);
+  assert.deepEqual(fallbackOverride.loadedBy, []);
+  assert.ok(fallbackOverride.warnings.some((w) => /Empty file/i.test(w)));
+  const fallbackDefault = fallbackReport.files.find((f) => f.id === "global:codex:AGENTS.md");
+  assert.ok(fallbackDefault);
+  assert.deepEqual(fallbackDefault.loadedBy.map((t) => t.id), ["codex"]);
+  assert.equal(fallbackDefault.overriddenBy, undefined);
+  const fallbackCodexWeight = fallbackReport.toolWeights.find((w) => w.id === "codex");
+  assert.equal(fallbackCodexWeight?.globalCount, 1);
+  assert.equal(fallbackCodexWeight?.bytes, Buffer.byteLength(agentsText, "utf8"));
 });
 
 test("instructions CLI output matches panel IPC", (t) => {

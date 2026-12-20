@@ -115,6 +115,9 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
         {fmBits.length > 0 ? (
           <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{fmBits.join(" · ")}</div>
         ) : null}
+        {file.overriddenBy ? (
+          <div className="mt-0.5 text-[11px] text-muted-foreground">{`Replaced by ${file.overriddenBy}; not counted in tool totals.`}</div>
+        ) : null}
         {file.warnings.length > 0 ? (
           <div className="mt-1 flex flex-col gap-0.5 text-[11px] text-warning-foreground">
             {file.warnings.map((w, idx) => <span key={idx}>{w}</span>)}
@@ -128,7 +131,19 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
       </TableCell>
       <TableCell className="min-w-[140px] align-top">
         <div className="flex flex-wrap gap-1">
-          {file.loadedBy.map((tool) => (
+          {file.overriddenBy ? (
+            <Badge
+              variant="outline"
+              title={`Replaced by ${file.overriddenBy}`}
+              className="h-5 px-1.5 text-[10.5px] font-normal text-muted-foreground whitespace-nowrap"
+            >
+              Overridden
+            </Badge>
+          ) : file.loadedBy.length === 0 ? (
+            <Badge variant="outline" className="h-5 px-1.5 text-[10.5px] font-normal text-muted-foreground whitespace-nowrap">
+              Not loaded
+            </Badge>
+          ) : file.loadedBy.map((tool) => (
             <Badge
               key={tool.id + ":" + (tool.note ?? "")}
               variant="outline"
