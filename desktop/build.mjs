@@ -52,7 +52,8 @@ if (panelOnly !== -1) {
   fs.copyFileSync(path.join(root, "assets", "icon.ico"), path.join(out, "icon.ico"));
 } else {
   fs.rmSync(dist, { recursive: true, force: true });
-  await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/main.ts")], outfile: path.join(dist, "main.mjs") });
+  await build({ ...shared, external: ["electron", "./cli.mjs"], format: "esm", entryPoints: [path.join(root, "src/main.ts")], outfile: path.join(dist, "main.mjs") });
+  await build({ ...shared, format: "esm", entryPoints: [path.join(root, "../src/cli.ts")], outfile: path.join(dist, "cli.mjs") });
   await build({ ...shared, format: "esm", entryPoints: [path.join(root, "src/engine-worker.ts")], outfile: path.join(dist, "engine-worker.mjs") });
   // Electron loads a sandboxed preload only as CommonJS.
   await build({ ...shared, format: "cjs", entryPoints: [path.join(root, "src/preload.ts")], outfile: path.join(dist, "preload.cjs") });

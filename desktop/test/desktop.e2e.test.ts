@@ -3390,3 +3390,165 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   await page.locator('[data-focus-key="close-inspector"]').click();
 });
+
+// Intent: PACK-391 part 9 (bundled-desktop-cli) — Settings installs/removes a reversible per-user packdeck shim,
+// refuses foreign or hand-edited files, and runs packdeck-build and packdeck-change without Node.js or a repo clone.
+journey("Settings packdeck command installs a working headless shim, runs built-in skills without Node, and protects unowned files", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-cli-shim-");
+  const winPathFile = path.join(root, "win-user-path.txt");
+  const initialWinPath = "C:\\Windows\\System32;";
+  if (windows) fs.writeFileSync(winPathFile, initialWinPath, "utf8");
+  const env = { ...scratch(root), ...(windows ? { PACKDECK_WIN_PATH_FILE: winPathFile } : {}) };
+  const app = await launch(root, env);
+  const { page } = app;
+
+  const shimDir = windows
+    ? path.join(env.LOCALAPPDATA || path.join(root, "AppData", "Local"), "Packdeck", "bin")
+    : path.join(root, ".local", "bin");
+  const shimPath = path.join(shimDir, windows ? "packdeck.cmd" : "packdeck");
+
+  await click(page, "Settings");
+  const section = page.locator('[data-testid="settings-cli-shim"]');
+  await section.waitFor();
+  assert.equal(await section.locator('[data-testid="cli-shim-badge"]').textContent(), "Not installed");
+
+  await section.getByRole("button", { name: "Install command" }).click();
+  await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
+  await section.getByRole("button", { name: "Remove command" }).waitFor();
+  assert.equal(fs.existsSync(shimPath), true);
+  const ownedBytes = fs.readFileSync(shimPath);
+  if (windows) {
+    assert.equal(fs.readFileSync(winPathFile, "utf8"), `${initialWinPath}${shimDir};`);
+  } else {
+    assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111);
+  }
+  if (shots) {
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: path.join(shots, "after-settings-installed.png") });
+  }
+
+  // Run the installed shim while the GUI window is open, outside any repo clone, with Node absent from PATH.
+  const workDir = path.join(root, "outside-repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const emptyBin = path.join(root, "no-node-bin");
+  fs.mkdirSync(emptyBin, { recursive: true });
+  if (!windows) fs.symlinkSync("/bin/sh", path.join(emptyBin, "sh"));
+  const cliEnv: NodeJS.ProcessEnv = {
+    ...env,
+    PATH: windows ? `${shimDir};${process.env.SystemRoot ?? "C:\\Windows"}\\System32` : `${shimDir}:${emptyBin}`,
+    ELECTRON_RUN_AS_NODE: "1",
+  };
+  delete cliEnv.DISPLAY;
+  const runShim = (cliArgs: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
+    const command = windows ? (process.env.ComSpec || "cmd.exe") : shimPath;
+    const args = windows ? ["/d", "/s", "/c", shimPath, ...cliArgs] : cliArgs;
+    return spawnSync(command, args, { cwd: workDir, env: { ...cliEnv, ...extraEnv }, encoding: "utf8", timeout: 30_000 });
+  };
+
+  // Refused command must exit nonzero without creating PACKDECK_HOME.
+  const absentHome = path.join(root, "absent-packdeck-home");
+  const refused = runShim(["account", "connect", "antigravity"], { PACKDECK_HOME: absentHome });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /Antigravity/);
+  assert.equal(fs.existsSync(absentHome), false);
+
+  // packdeck-build flow through only the installed shim.
+  const stagedBuild = runShim(["stage", "build", "--text", "Format release notes", "--for", "claude", "--kind", "skill", "--json"]);
+  assert.equal(stagedBuild.status, 0, stagedBuild.stderr);
+  const draftId = (JSON.parse(stagedBuild.stdout) as { id: string }).id;
+  assert.ok(draftId);
+
+  const buildReq = runShim(["request", draftId]);
+  assert.equal(buildReq.status, 0, buildReq.stderr);
+  assert.ok(buildReq.stdout.includes("Format release notes"));
+
+  const skillDir = path.join(workDir, "packdeck-draft", "release-notes");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: release-notes\ndescription: Format release notes concisely.\n---\n\nSummarize grouped changes clearly.\n");
+
+  const validated = runShim(["validate", draftId, "--folder", path.join(workDir, "packdeck-draft"), "--json"]);
+  assert.equal(validated.status, 0, validated.stderr);
+  JSON.parse(validated.stdout);
+
+  const checked = runShim(["check", draftId, "--json"]);
+  assert.equal(checked.status, 0, checked.stderr);
+  JSON.parse(checked.stdout);
+
+  const inspected = runShim(["inspect", draftId, "--json"]);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  assert.equal((JSON.parse(inspected.stdout) as { id: string }).id, draftId);
+
+  // packdeck-change flow through only the installed shim.
+  const pluginsList = runShim(["plugins", "list", "--json"]);
+  assert.equal(pluginsList.status, 0, pluginsList.stderr);
+  assert.ok(Array.isArray(JSON.parse(pluginsList.stdout)));
+
+  const skillList = runShim(["list", "--json"]);
+  assert.equal(skillList.status, 0, skillList.stderr);
+  assert.ok(Array.isArray(JSON.parse(skillList.stdout)));
+
+  const changeFile = path.join(workDir, "packdeck-change.json");
+  fs.writeFileSync(changeFile, JSON.stringify({
+    title: "Create Demo profile",
+    operations: [{ op: "add", id: "profile:Demo" }],
+  }));
+  const changeCheck = runShim(["plugins", "check", changeFile, "--json"]);
+  assert.equal(changeCheck.status, 0, changeCheck.stderr);
+  assert.equal((JSON.parse(changeCheck.stdout) as { ok: boolean }).ok, true);
+
+  const changeStage = runShim(["plugins", "stage", changeFile, "--json"]);
+  assert.equal(changeStage.status, 0, changeStage.stderr);
+  assert.equal((JSON.parse(changeStage.stdout) as { changed: boolean }).changed, false);
+
+  // Standalone .js hook preview through the shim must resolve node, not the Electron/Packdeck binary.
+  const copilotHome = path.join(root, "copilot-hook-home");
+  const hookScript = path.join(copilotHome, "hooks", "check.js");
+  fs.mkdirSync(path.dirname(hookScript), { recursive: true });
+  fs.writeFileSync(hookScript, "console.log(JSON.stringify({ permissionDecision: 'allow' }));\n", { mode: 0o644 });
+  const hookList = runShim(["hooks", "list", "--harness", "copilot", "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  assert.equal(hookList.status, 0, hookList.stderr);
+  const hooks = JSON.parse(hookList.stdout) as Array<{ id: string }>;
+  assert.equal(hooks.length, 1);
+  const hookPreview = runShim(["hooks", "test", hooks[0].id, "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  assert.equal(hookPreview.status, 0, hookPreview.stderr);
+  const preview = JSON.parse(hookPreview.stdout) as { runnable: boolean; argv: string[] };
+  assert.equal(preview.runnable, true);
+  assert.equal(preview.argv[0], "node");
+
+  // Hand-edited shim must be left untouched and flagged as Blocked in Settings.
+  const edited = Buffer.concat([ownedBytes, Buffer.from(windows ? "rem user edit\r\n" : "# user edit\n")]);
+  fs.writeFileSync(shimPath, edited);
+  await click(page, "Profiles");
+  await click(page, "Settings");
+  await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
+  assert.ok((await section.locator('[data-testid="cli-shim-message"]').textContent())?.includes(shimPath));
+  assert.equal(await section.getByRole("button", { name: "Remove command" }).count(), 0);
+  assert.deepEqual(fs.readFileSync(shimPath), edited);
+
+  // Restore exact owned bytes and remove cleanly through Settings.
+  fs.writeFileSync(shimPath, ownedBytes);
+  await click(page, "Profiles");
+  await click(page, "Settings");
+  await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
+  await section.getByRole("button", { name: "Remove command" }).click();
+  await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Not installed" }).waitFor();
+  assert.equal(fs.existsSync(shimPath), false);
+  if (windows) {
+    assert.equal(fs.readFileSync(winPathFile, "utf8"), initialWinPath);
+  }
+
+  // Foreign file must never be replaced.
+  const foreign = Buffer.from(windows ? "@echo off\r\necho foreign\r\n" : "#!/bin/sh\necho foreign\n");
+  fs.mkdirSync(shimDir, { recursive: true });
+  fs.writeFileSync(shimPath, foreign);
+  await click(page, "Profiles");
+  await click(page, "Settings");
+  await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
+  assert.ok((await section.locator('[data-testid="cli-shim-message"]').textContent())?.includes(shimPath));
+  assert.equal(await section.getByRole("button", { name: "Install command" }).count(), 0);
+  assert.deepEqual(fs.readFileSync(shimPath), foreign);
+  if (shots) {
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: path.join(shots, "after-settings-blocked.png") });
+  }
+});
