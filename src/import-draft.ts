@@ -1258,6 +1258,11 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
       } finally { listing.closeSync(); }
       return children;
     }
+    // Ownership is decided from every declaration, so a folder that refuses listing stops the check instead of being
+    // named and skipped as an ordinary pack inventory does.
+    override listFolder(dir: string) {
+      return this.list(dir);
+    }
   }(source);
   const named = new Set<string>();
   const inspect = (base: string, skills: string[], skillsOnly: boolean) => {

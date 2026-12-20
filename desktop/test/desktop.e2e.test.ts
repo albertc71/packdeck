@@ -3803,6 +3803,36 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await profileSwitch(page, "Daily").click();
   await idle(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
+
+  // Importing again: Synced Writing's members are unchanged while its pack choice still decides the order, and a pack
+  // this computer lacks is offered as waiting to be added, with the pack that loads the part meanwhile named on Apply.
+  const againBundle = JSON.parse(importBundle);
+  againBundle.profiles.push({
+    name: "Synced Later",
+    members: [
+      { packId: "acme/helper", kind: "skill" },
+      { packId: "acme/missing-pack", kind: "skill" },
+      { packId: "acme/missing-pack", kind: "command", memberId: "library:acme/missing-pack:.:commands/review.md", memberName: "review" },
+    ],
+  });
+  await page.getByRole("button", { name: "Import" }).click();
+  await importBox.waitFor({ timeout: 10_000 });
+  await importBox.fill(JSON.stringify(againBundle, null, 2));
+  await page.getByRole("button", { name: "Preview import" }).click();
+  await preview.waitFor({ timeout: 10_000 });
+  assert.match(await preview.innerText(), /Synced Writing\s+Unchanged\s+\+0\s+Members unchanged; the pack you pick can change which part loads/);
+  assert.doesNotMatch(await preview.innerText(), /Synced Review\s+Unchanged\s+\+0\s+Members unchanged/);
+  const later = packChoices.getByLabel(/Synced Later/);
+  assert.deepEqual(await later.locator("option").allTextContents(), ["Choose", "acme/helper", "acme/missing-pack (not on this computer)"]);
+  await packChoice.selectOption("acme/starter");
+  await later.selectOption("acme/missing-pack");
+  await packChoices.scrollIntoViewIfNeeded();
+  await shot(page, "after-import-preview-again");
+  await applyBtn.click();
+  await page.waitForFunction(() => document.querySelector("#messages")?.textContent?.includes("Synced Later reads acme/missing-pack first"), { timeout: 10_000 });
+  const notice = await page.locator("#messages").innerText();
+  assert.match(notice, /Synced Writing already uses acme\/starter first for slash command review/);
+  assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: its slash command review loads once acme\/missing-pack is on this computer, and until then acme\/helper loads slash command review/);
 });
 
 test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {
