@@ -11,7 +11,9 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
 import { AgentInspector } from "./agent-inspector"
+import { CommandInspector } from "./command-inspector"
 import { HookInspector } from "./hook-inspector"
+import { McpInspector } from "./mcp-inspector"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
 import {
@@ -114,8 +116,14 @@ export function Reader() {
   const r = state.reader
   if (!r) return null
 
-  if (r.kind === "hook" || r.kind === "agent") {
-    const label = r.kind === "hook" ? `Inspect hook ${r.hookId}` : `Inspect agent ${r.agentId}`
+  if (r.kind === "hook" || r.kind === "agent" || r.kind === "mcp" || r.kind === "command") {
+    const label = r.kind === "hook"
+      ? `Inspect hook ${r.hookId}`
+      : r.kind === "agent"
+        ? `Inspect agent ${r.agentId}`
+        : r.kind === "mcp"
+          ? `Inspect MCP server ${r.mcpId}`
+          : `Inspect command ${r.commandId}`
     return (
       <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget) actions.closeReader() }}>
         <DialogContent
@@ -123,7 +131,10 @@ export function Reader() {
           aria-label={label}
           className="inspector-drawer top-0 right-0 bottom-0 left-auto flex h-full w-full max-w-[680px] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-l bg-background p-0 shadow-xl sm:max-w-[680px]"
         >
-          {r.kind === "hook" ? <HookInspector key={r.hookId} hookId={r.hookId} /> : <AgentInspector key={r.agentId} agentId={r.agentId} />}
+          {r.kind === "hook" ? <HookInspector key={r.hookId} hookId={r.hookId} />
+            : r.kind === "agent" ? <AgentInspector key={r.agentId} agentId={r.agentId} />
+            : r.kind === "mcp" ? <McpInspector key={r.mcpId} mcpId={r.mcpId} />
+            : <CommandInspector key={r.commandId} commandId={r.commandId} />}
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
       </Dialog>

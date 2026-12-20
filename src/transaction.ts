@@ -185,7 +185,7 @@ export async function withWriteLockYielding<T>(home: string, operation: () => Pr
   return result;
 }
 
-function preparedWrite(file: string, contents: string | Buffer, checkFolder?: () => void) {
+function preparedWrite(file: string, contents: string | Buffer, checkFolder?: () => void, mode?: number) {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   const refuse = (error: unknown): never => {
     try {
@@ -201,17 +201,18 @@ function preparedWrite(file: string, contents: string | Buffer, checkFolder?: ()
   try {
     const checked = pluginWriteActive();
     if (checked) checkWriteRoute(file);
-    const prior = checked ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
-    if (prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
-    fs.writeFileSync(temporary, contents, { flag: "wx", ...(prior ? { mode: prior.mode, flush: true } : checked ? { flush: true } : {}) });
-    if (prior) fs.chmodSync(temporary, prior.mode);
+    const prior = checked || mode === undefined ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    if (checked && prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
+    const fileMode = mode ?? (prior?.isFile() ? prior.mode : undefined);
+    fs.writeFileSync(temporary, contents, { flag: "wx", ...(fileMode !== undefined ? { mode: fileMode, flush: true } : checked ? { flush: true } : {}) });
+    if (fileMode !== undefined) fs.chmodSync(temporary, fileMode);
   } catch (error) { refuse(error); }
   return { temporary, publish: () => replacePluginPath(file, temporary), refuse };
 }
 
 // Confirm runs once after preparation. A folder check also guards creation and cleanup of the temporary file.
-export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void, checkFolder?: () => void): void {
-  const write = preparedWrite(file, contents, checkFolder);
+export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void, checkFolder?: () => void, mode?: number): void {
+  const write = preparedWrite(file, contents, checkFolder, mode);
   try {
     confirm?.();
     checkFolder?.();
