@@ -9,7 +9,7 @@ import { buildInstalledInventory } from "./harness-state.ts";
 import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, skillLinkName } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import type {
   CommandSkillCollision,
   HarnessEntityState,
@@ -230,12 +230,18 @@ function normalizedCommandOutputName(relUnderCommands: string): string {
   return `${clean.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
 }
 
-function emittedProfilesForCommand(home: string, profiles: ReturnType<typeof loadProfiles>, matchMember: (p: ReturnType<typeof loadProfiles>[number]) => boolean, emittedFileName: string): string[] {
-  const normalized = normalizedCommandOutputName(emittedFileName);
+function emittedProfilesForCommand(
+  home: string,
+  profiles: ReturnType<typeof loadProfiles>,
+  matchMember: (p: ReturnType<typeof loadProfiles>[number]) => boolean,
+  emittedFileName: string,
+  normalizeInstalledName = true,
+): string[] {
+  const fileName = normalizeInstalledName ? normalizedCommandOutputName(emittedFileName) : emittedFileName;
   const out: string[] = [];
   for (const p of profiles) {
     if (!p.on || !matchMember(p)) continue;
-    const candidate = path.join(home, "generated", "marketplace", "plugins", pluginSlug(p.name), "commands", normalized);
+    const candidate = path.join(home, "generated", "marketplace", "plugins", pluginSlug(p.name), "commands", fileName);
     const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
     if (stat && !stat.isSymbolicLink() && stat.isFile()) out.push(p.name);
   }
@@ -293,7 +299,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         {
           harness: spec.harness,
           status: "on",
-          canToggle: !file.isSymlink,
+          canToggle: !file.isSymlink && !hasQuarantineConflict,
           mode: file.isSymlink ? "read-only" : "quarantine",
           ...(file.isSymlink
             ? { detail: "Symbolic link metadata only; Packdeck does not read its target" }
@@ -375,10 +381,11 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   }
 
   const packs = loadPacks(home);
+  const allowPackageRunners = packageRunnersAllowed(home);
   const inventory: Inventory = new Map();
   for (const pack of packs) {
     const filesRoot = packFilesRoot(home, pack.id);
-    for (const parts of packParts(filesRoot, pack, inventory)) {
+    for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const cmd of parts.commands) {
         const { name, slashName } = commandDisplayName(cmd.name);
@@ -394,6 +401,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
                 (m.kind === "command" && m.memberId === id),
             ),
           cmd.name,
+          false,
         );
         records.push({
           id,
@@ -519,6 +527,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   const lookupQuarantineId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === lookupQuarantineId);
   if (quarantinedEntry && (id.endsWith("#quarantined") || !commandRoots(homes).some((s) => id.startsWith(`${s.rootId}:command:`) && fs.existsSync(path.join(s.folder, id.slice(`${s.rootId}:command:`.length)))))) {
+    const isConflict = id.endsWith("#quarantined");
     const disabledRoot = path.join(home, "disabled");
     const bytes = safeReadPlainBytes(quarantinedEntry.quarantinePath, disabledRoot, MAX_COMMAND_BYTES);
     if (!bytes) {
@@ -527,10 +536,10 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const subRel = quarantinedEntry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = quarantinedEntry.harnesses?.length ? quarantinedEntry.harnesses : quarantinedEntry.harness ? [quarantinedEntry.harness] : ["claude"];
-    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), (p) => p.members.some((m) => m.kind === "command" && m.memberId === id), subRel);
+    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId), subRel);
     return {
       command: {
-        id: quarantinedEntry.id,
+        id,
         name,
         slashName,
         ...(quarantinedEntry.metadata?.description ? { description: quarantinedEntry.metadata.description } : {}),
@@ -542,7 +551,13 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
         sourceFile: quarantinedEntry.originalPath,
         ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
         harnesses,
-        states: harnesses.map((harness) => ({ harness, status: "quarantined", canToggle: true, mode: "quarantine" })),
+        states: harnesses.map((harness) => ({
+          harness,
+          status: "quarantined",
+          canToggle: !isConflict,
+          mode: "quarantine",
+          ...(isConflict ? { detail: "Conflict: a new command file was recreated at the original path; both files are kept" } : {}),
+        })),
         quarantined: true,
         sha256: quarantinedEntry.sha256,
         duplicateStatus: { status: "unique" },
@@ -594,12 +609,13 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   // Direct library command lookup using packId embedded in the canonical ID.
   if (id.startsWith("library:")) {
     const packs = loadPacks(home);
+    const allowPackageRunners = packageRunnersAllowed(home);
     const profiles = loadProfiles(home);
     const inventory: Inventory = new Map();
     for (const pack of packs) {
       if (!id.startsWith(`library:${pack.id}:`)) continue;
       const filesRoot = packFilesRoot(home, pack.id);
-      for (const parts of packParts(filesRoot, pack, inventory)) {
+      for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
         const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
         for (const cmd of parts.commands) {
           if (libraryCommandId(pack.id, root, cmd.file) !== id) continue;
@@ -612,6 +628,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
             profiles,
             (p) => p.members.some((m) => (isWholePackMember(m) && m.packId === pack.id) || (m.kind === "command" && m.memberId === id)),
             cmd.name,
+            false,
           );
           return {
             command: {

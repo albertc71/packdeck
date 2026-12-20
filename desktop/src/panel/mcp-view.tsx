@@ -306,6 +306,11 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-auto p-[18px]">
+        {state.data?.mcpStashError ? (
+          <div className="mb-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground" role="alert">
+            MCP ownership record unreadable: {state.data.mcpStashError}. Installed MCP switches are disabled until this is repaired.
+          </div>
+        ) : null}
         {!filtered.length ? (
           <Empty className="m-auto max-w-md py-12">
             <EmptyHeader>
