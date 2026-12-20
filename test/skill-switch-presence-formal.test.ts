@@ -14,7 +14,8 @@ import type { HarnessId, Homes } from "../src/types.ts";
 // folder, and the skill's listed agents and the switch's reload steps name only found agents.
 // Bounded check: a skill in each skill folder Packdeck scans, except the read-only system one, with every set of found
 // agents among the agents that read that folder, each switched off for all and for each reader, through the command
-// line's route for one skill and for several, and the desktop panel's route.
+// line's route for one skill and for several, and the desktop panel's routes for one installed skill and for skills by
+// name.
 
 // The folders that make each agent found, and that a switch must not create for an agent that is not.
 const agentHomes = (homes: Homes): Record<string, string[]> => ({
@@ -39,7 +40,7 @@ function subsets<T>(items: T[]): T[][] {
   return out;
 }
 
-const routes = ["command line", "command line for several", "panel"] as const;
+const routes = ["command line", "command line for several", "panel", "panel by name"] as const;
 type Request = { route: (typeof routes)[number]; harness?: HarnessId };
 
 function check(rootId: string, found: HarnessId[], request: Request) {
@@ -66,13 +67,18 @@ function check(rootId: string, found: HarnessId[], request: Request) {
     const foundReaders = readers.filter((id) => found.includes(id));
     const refused = request.harness ? absent.includes(request.harness) : !foundReaders.length;
     const movesFolder = (id: HarnessId) => !HARNESSES.find((spec) => spec.id === id)!.configRoots.includes(rootId);
-    const moved = !refused && (request.harness ? movesFolder(request.harness) : foundReaders.some(movesFolder));
+    // Switching for all moves the folder when a found reader cannot switch it by settings; switching by name for all
+    // uses settings whenever a found reader can, and moves the folder only when none can.
+    const moved = !refused && (request.harness ? movesFolder(request.harness)
+      : request.route === "panel by name" ? foundReaders.every(movesFolder) : foundReaders.some(movesFolder));
     const before = files(root, homes.packdeck);
     const run = () => request.route === "command line"
       ? engine.skillSwitch("commit-message", false, packId, request.harness ? { harness: request.harness } : undefined)
       : request.route === "command line for several"
       ? engine.toggleInstalledMany({ items: [{ packId, relativePath: "commit-message", harness: request.harness ?? "all" }], enabled: false })
-      : engine.toggleInstalledSkill({ packId, relativePath: "commit-message", enabled: false, ...(request.harness ? { harness: request.harness } : {}) });
+      : request.route === "panel"
+      ? engine.toggleInstalledSkill({ packId, relativePath: "commit-message", enabled: false, ...(request.harness ? { harness: request.harness } : {}) })
+      : engine.skillSwitchMany([{ packId, relativePath: "commit-message", name: "commit-message", enabled: false, ...(request.harness ? { harness: request.harness } : {}) }]);
     if (refused) {
       assert.throws(run, /Packdeck found no .* folder on this computer|no agent Packdeck found on this computer reads/, `${name}: refused`);
       assert.deepEqual(files(root, homes.packdeck), before, `${name}: a refused switch changes nothing`);
