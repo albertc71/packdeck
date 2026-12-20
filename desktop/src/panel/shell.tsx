@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ActivityIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, CpuIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -37,12 +37,13 @@ export function PanelSidebar() {
   const sections = [
     ["profiles", "Profiles", LayersIcon, profiles.length],
     ["skills", "Skills", LibraryIcon, totalSkills],
+    ["loadout", "Loadout", CpuIcon, ""],
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
     ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, running.length || ""] as [View, string, React.ComponentType, number | ""]] : []),
     ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
-  ].filter(([id]) => !off.has(`view:${id}`)) as Array<[View, string, React.ComponentType, number | ""]>
+  ].filter(([id]) => viewOn(state.data, id as string)) as Array<[View, string, React.ComponentType, number | ""]>
   return (
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">
@@ -152,6 +153,7 @@ export function TopBar() {
   const heading = {
     profiles: "Profiles",
     skills: "Skills",
+    loadout: "Loadout",
     studio: "AI Studio",
     live: "Live",
     settings: "Settings",
@@ -166,6 +168,7 @@ export function TopBar() {
   const subtitle = {
     profiles: "Turn on multiple profiles to combine their skills, hooks and agents.",
     skills: skillsSummary,
+    loadout: "Read-only effective loadout, shadow winners and estimated context cost per agent.",
     studio: "Build skills, review packs or mix profiles.",
     live: "Replies as the AI writes them",
     settings: "Manage agents, connections and preferences.",
