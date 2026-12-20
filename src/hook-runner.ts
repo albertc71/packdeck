@@ -1155,14 +1155,22 @@ function formatCommandDisplay(argv: string[]): string {
     .join(" ");
 }
 
-function resolveStandaloneScriptArgv(scriptPath: string): string[] {
+// Under Electron (desktop main or headless --cli) process.execPath is the Packdeck binary, not Node.
+export function standaloneJsRuntime(
+  versions: NodeJS.ProcessVersions = process.versions,
+  execPath: string = process.execPath,
+): string {
+  return versions.electron ? "node" : execPath;
+}
+
+export function resolveStandaloneScriptArgv(scriptPath: string, platform: NodeJS.Platform = process.platform): string[] {
   const ext = path.extname(scriptPath).toLowerCase();
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     if (ext === ".ps1") return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath];
     // .cmd/.bat scripts are wrapped with cmd.exe /d /s /c by buildWindowsJobCommandLine so quoting happens in one place.
     if (ext === ".cmd" || ext === ".bat") return [scriptPath];
     if (ext === ".py") return ["python", scriptPath];
-    if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [process.execPath, scriptPath];
+    if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [standaloneJsRuntime(), scriptPath];
     if (ext === ".sh" || ext === ".bash") return ["sh", scriptPath];
     return [scriptPath];
   }
@@ -1176,7 +1184,7 @@ function resolveStandaloneScriptArgv(scriptPath: string): string[] {
   if (ext === ".sh" || ext === ".bash") return ["/bin/sh", scriptPath];
   if (ext === ".zsh") return ["zsh", scriptPath];
   if (ext === ".py") return ["python3", scriptPath];
-  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [process.execPath, scriptPath];
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return [standaloneJsRuntime(), scriptPath];
   if (ext === ".ps1") return ["pwsh", "-NoProfile", "-File", scriptPath];
   return [scriptPath];
 }

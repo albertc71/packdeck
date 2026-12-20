@@ -1,7 +1,10 @@
+import { flushStdio, parseCliInvocation, resolveDesktopTarget } from "./cli-mode.ts";
+import { cliShimStatus, installCliShim, removeCliShim, type CliShimOptions } from "./cli-shim.ts";
 import { clampZoom, nextZoom, viewItems, type ZoomAction } from "./zoom.ts";
 import { localViews } from "./local-views.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, utilityProcess } from "electron";
@@ -39,7 +42,31 @@ function saveZoomFactor(zoomFactor: number): void {
 let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
+const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
+
+// Headless CLI mode runs before single-instance locking, login-shell lookup, or window creation.
+// Give each CLI process its own disposable Chromium userData dir so it never shares the GUI's locked profile.
+if (invocation.mode === "cli") {
+  const cliProfile = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-"));
+  app.setPath("userData", cliProfile);
+  if (process.platform === "darwin") app.dock?.hide();
+  (globalThis as { __packdeckDesktopCli?: boolean }).__packdeckDesktopCli = true;
+  void (async () => {
+    let code = 1;
+    try {
+      const cli = (await import("./cli.mjs")) as { runCli: (argv: string[], options?: { workerDir?: string }) => Promise<number> };
+      code = await cli.runCli(invocation.args, { workerDir: runner });
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      code = 1;
+    } finally {
+      await flushStdio();
+      try { fs.rmSync(cliProfile, { recursive: true, force: true }); } catch { /* ignore temp cleanup errors on exit */ }
+      app.exit(code);
+    }
+  })();
+} else {
 const local = localViews(runner);
 
 // A window opened from the macOS Finder or a Linux menu gets a minimal PATH,
@@ -165,6 +192,34 @@ else {
       if (action === "in" || action === "out" || action === "reset") return applyZoom(action);
       return currentZoom;
     });
+    const shimOptions = async (): Promise<CliShimOptions> => {
+      const resolvedEnv = await workerEnv;
+      return {
+        home: app.getPath("home"),
+        env: process.env,
+        pathEnv: resolvedEnv.PATH,
+        recordPath: path.join(app.getPath("userData"), "cli-shim.json"),
+        target: resolveDesktopTarget({
+          isPackaged: app.isPackaged,
+          execPath: process.execPath,
+          appPath: app.getAppPath(),
+          env: process.env,
+        }),
+      };
+    };
+    const runShim = async (action: (options: CliShimOptions) => Promise<Awaited<ReturnType<typeof cliShimStatus>>>) => {
+      try { return { ok: true as const, value: await action(await shimOptions()) }; }
+      catch (error) { return { ok: false as const, message: error instanceof Error ? error.message : String(error) }; }
+    };
+    ipcMain.handle("packdeck:cli-shim-status", (event) =>
+      isFromPanel(event) ? runShim(cliShimStatus) : { ok: false, message: "Unknown sender" },
+    );
+    ipcMain.handle("packdeck:cli-shim-install", (event) =>
+      isFromPanel(event) ? runShim(installCliShim) : { ok: false, message: "Unknown sender" },
+    );
+    ipcMain.handle("packdeck:cli-shim-remove", (event) =>
+      isFromPanel(event) ? runShim(removeCliShim) : { ok: false, message: "Unknown sender" },
+    );
     ipcMain.handle("packdeck:pick-directory", async (event, defaultPath?: unknown) => {
       if (!isFromPanel(event) || !window) return null;
       const raw = typeof defaultPath === "string" ? defaultPath.trim() : "";
@@ -202,4 +257,5 @@ else {
     lookup?.kill("SIGKILL");
     requests.stop();
   });
+}
 }

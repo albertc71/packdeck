@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
 import { homesFromEnv } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
@@ -16,8 +17,9 @@ import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
-const args = process.argv.slice(2).filter((arg) => arg !== "--json");
-const asJson = process.argv.includes("--json");
+let args: string[] = [];
+let asJson = false;
+let cliWorkerDir: string | undefined;
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
@@ -36,7 +38,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  const engine = engineFromEnv();
+  const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
   try {
     await run(engine);
   } finally {
@@ -1425,8 +1427,24 @@ function emit(value: unknown): void {
   else console.log(visible(typeof value === "string" ? value : JSON.stringify(value, null, 2)));
 }
 
-main().catch((error) => {
-  const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
-  console.error(visible(message));
-  process.exitCode = 1;
-});
+export async function runCli(argv: string[] = process.argv.slice(2), cliOptions: { workerDir?: string } = {}): Promise<number> {
+  args = argv.filter((arg) => arg !== "--json");
+  asJson = argv.includes("--json");
+  cliWorkerDir = cliOptions.workerDir;
+  process.exitCode = undefined;
+  try {
+    await main();
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  } catch (error) {
+    const message = error instanceof PackdeckError ? error.message : error instanceof Error ? error.message : String(error);
+    console.error(visible(message));
+    return 1;
+  }
+}
+
+// The desktop main process sets this flag before importing the bundled CLI so it can invoke runCli directly.
+if (!(globalThis as { __packdeckDesktopCli?: boolean }).__packdeckDesktopCli) {
+  runCli(process.argv.slice(2)).then((code) => {
+    if (code !== 0) process.exitCode = code;
+  });
+}
