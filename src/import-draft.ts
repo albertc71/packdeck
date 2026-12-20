@@ -176,8 +176,14 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
 
 // What Save keeps of the plugin parts of a draft's files as they stand, for its selection or every skill before one is
 // made. A build's files are in its revision folder, and it selects every skill.
+// During staging, an unreadable settings.json must not abort an in-flight import; fail closed to false
+// so package runners stay refused until settings can be read again.
+function importPackageRunnersAllowed(home: string): boolean {
+  try { return packageRunnersAllowed(home); } catch { return false; }
+}
+
 function retainedOf(home: string, draft: ImportDraft, step?: () => void): Retained {
-  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step, packageRunnersAllowed(home));
+  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step, importPackageRunnersAllowed(home));
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
@@ -199,7 +205,7 @@ function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded
   const skills = [...draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder })), ...(draft.hidden ?? []).map((folder, index) => ({ key: `hidden-${index + 1}`, folder }))]
     .map((skill) => ({ ...skill, folderName: skill.folder ? path.posix.basename(skill.folder) : null }));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
-  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step, allowPackageRunners: packageRunnersAllowed(home) }) };
+  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step, allowPackageRunners: importPackageRunnersAllowed(home) }) };
 }
 
 // The files the checks read as plugin parts, by the same rules, and the files a hook or tool server names or that sit
