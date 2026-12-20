@@ -177,6 +177,16 @@ Restore also takes away each Grok plugin folder Packdeck published, while it sti
 
 If an earlier Packdeck version recorded Grok plugin paths in `config.toml`, restore refuses without changing settings, because those entries cannot be undone safely.
 
+## Windows code signing policy
+
+Windows release signing is planned through SignPath Foundation after the project is accepted. Local and pull request builds remain unsigned. Release signing requires a protected release tag, a GitHub environment approval and a separate SignPath approval. Maintainers review changes and approve signing requests for releases built from this repository. The release workflow signs only explicitly allowlisted Packdeck binaries, not third-party libraries. Signing does not guarantee a SmartScreen or Smart App Control verdict.
+
+Team roles: committers and reviewers, @albertc71; approvers, @albertc71.
+
+Privacy policy: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
 ## Desktop app
 
 The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the system light or dark theme. See [desktop/README.md](desktop/README.md) to run it and build its installers.
