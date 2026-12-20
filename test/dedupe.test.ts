@@ -160,8 +160,8 @@ test("canonicalHookIdentity normalizes event casing across Claude and Grok and d
 // Packdeck writes a program path it found with forward slashes on Windows, and a person may spell the same path with
 // backslashes; Windows reads either separator, so a duplicate hook is recognized whichever spelling each side uses.
 // Spaces inside quotes and the bounds between words still tell hooks apart, a line holding shell syntax such as a glob,
-// a variable or a backslash a POSIX shell reads as an escape is compared as written, and installed hook ids keep the
-// spelling as written, since saved tags and CLI references name them.
+// a home folder, a variable or a backslash a POSIX shell reads as an escape is compared as written, and installed hook
+// ids keep the spelling as written, since saved tags and CLI references name them.
 // Bounded check: every mix of the two separators in each path below, single-quoted, and double-quoted where a shell
 // reads it as written.
 test("comparableHookIdentity on Windows gives one hook for every separator spelling a shell reads as written", { skip: process.platform !== "win32" && "only Windows reads a program path with either separator" }, () => {
@@ -193,10 +193,9 @@ test("comparableHookIdentity on Windows gives one hook for every separator spell
   assert.equal(line("'D:\\hooks\\bin\\check.exe'   --strict"), line("'D:/hooks/bin/check.exe' --strict"), "more spaces between words made another hook");
   // A shell passes ab to the first and a\b to the second.
   assert.notEqual(line("'D:\\hooks\\bin\\check.exe' a\\b"), line("D:/hooks/bin/check.exe 'a\\b'"), "an escaped argument was read as written");
-  // A shell expands the glob and the variables outside single quotes and passes the single-quoted ones as written.
-  assert.notEqual(line("'D:\\hooks\\bin\\check.exe' *.json"), line("D:/hooks/bin/check.exe '*.json'"), "a glob was read as written");
-  for (const variable of ["$CLAUDE_PLUGIN_ROOT", '"$CLAUDE_PLUGIN_ROOT"']) {
-    assert.notEqual(line(`'D:\\hooks\\bin\\check.exe' ${variable}`), line("D:/hooks/bin/check.exe '$CLAUDE_PLUGIN_ROOT'"), `${variable} was read as written`);
+  // A shell expands each argument on the left and passes the single-quoted one on the right as written.
+  for (const [expanded, literal] of [["*.json", "'*.json'"], ["~/logs", "'~/logs'"], ["$CLAUDE_PLUGIN_ROOT", "'$CLAUDE_PLUGIN_ROOT'"], ['"$CLAUDE_PLUGIN_ROOT"', "'$CLAUDE_PLUGIN_ROOT'"], ['"`hostname`"', "'`hostname`'"]]) {
+    assert.notEqual(line(`'D:\\hooks\\bin\\check.exe' ${expanded}`), line(`D:/hooks/bin/check.exe ${literal}`), `${expanded} was read as written`);
   }
   const id = (word: string) => canonicalHookIdentity("PreToolUse", "Bash", "command", `${word} --strict`).sha256;
   assert.notEqual(id(`'${programs[2]}'`), id(`'${programs[2].replaceAll("\\", "/")}'`), "an installed hook id changed with its spelling");
