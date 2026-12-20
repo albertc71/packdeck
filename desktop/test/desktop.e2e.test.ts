@@ -3752,23 +3752,24 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
   // so." A pack with no skills is searched for plugin manifests, so a folder that cannot be listed may hide a plugin:
   // Export warns that the plugin may be left out, and the import preview sets aside only the part that folder could
-  // hide, naming the folder, while a part removed from a readable plugin of the same pack still shows as missing.
+  // hide, naming the folder, while a part removed from a readable plugin of the same pack still shows as missing. A hook
+  // whose command alone was edited keeps its label, so the preview tells the two apart by id.
   const root = scratchRoot(t, "packdeck-sync-unlisted-e2e-");
   const env = scratch(root);
   const packdeckHome = env.PACKDECK_HOME!;
   const files = path.join(packdeckHome, "library", "acme__suite", "files");
-  // Each plugin's hooks all run its one script, one hook for each matcher.
-  const writeHooks = (name: string, matchers: string[], script: string) => {
-    const hooks = matchers.map((matcher) => ({ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}` }] }));
-    fs.writeFileSync(path.join(files, "plugins", name, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: hooks } }, null, 2) + "\n");
+  // One PostToolUse hook for each matcher, running the plugin's script with the given arguments.
+  const writeHooks = (name: string, script: string, hooks: ReadonlyArray<readonly [matcher: string, args: string]>) => {
+    const groups = hooks.map(([matcher, args]) => ({ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}${args}` }] }));
+    fs.writeFileSync(path.join(files, "plugins", name, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: groups } }, null, 2) + "\n");
   };
-  for (const [name, matchers, script] of [["open", ["Write", "Read"], "lint.js"], ["locked", ["Edit"], "guard.js"]] as const) {
+  for (const [name, script, hooks] of [["open", "lint.js", [["Write", ""], ["Read", ""], ["Glob", ""]]], ["locked", "guard.js", [["Edit", ""]]]] as const) {
     const plugin = path.join(files, "plugins", name);
     fs.mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
     fs.mkdirSync(path.join(plugin, "hooks"));
     fs.writeFileSync(path.join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name, author: { name: "acme" } }, null, 2) + "\n");
     fs.writeFileSync(path.join(plugin, script), `console.log(${JSON.stringify(name)});\n`);
-    writeHooks(name, [...matchers], script);
+    writeHooks(name, script, hooks);
   }
   fs.writeFileSync(path.join(packdeckHome, "library", "acme__suite", "pack.json"), JSON.stringify({
     id: "acme/suite",
@@ -3792,16 +3793,20 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     return page.locator("#profile-export-json").inputValue();
   };
 
-  // The bundle another computer, which lists every folder of the pack and whose open plugin also hooks Read, would export.
+  // The bundle another computer, which lists every folder of the pack, whose open plugin also hooks Read and whose Glob
+  // hook runs without --fix, would export.
   const whole = await exportJson();
   assert.equal(await page.getByTestId("profile-export-warnings").count(), 0);
   await dialog.getByRole("button", { name: "Close" }).first().click();
 
-  writeHooks("open", ["Write"], "lint.js");
+  writeHooks("open", "lint.js", [["Write", ""], ["Glob", " --fix"]]);
   const locked = path.join(files, "plugins", "locked");
   fs.chmodSync(locked, 0o000);
   try {
-    await exportJson();
+    const here = await exportJson();
+    const globId = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: Array<{ id: string; label: string }> }> }).packs[0].parts.find((part) => part.label === "hook on PostToolUse matching Glob")!.id;
+    const [bundledGlob, localGlob] = [globId(whole), globId(here)];
+    assert.notEqual(bundledGlob, localGlob);
     assert.equal(
       (await page.getByTestId("profile-export-warnings").innerText()).trim(),
       "A plugin in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins.",
@@ -3817,8 +3822,12 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     const previewText = await preview.innerText();
     assert.match(previewText, /A plugin in acme\/suite may not have been compared; this computer could not list plugins\/locked while looking for plugins\./);
     assert.match(previewText, /Not compared hook on PostToolUse matching Edit: this computer could not list plugins\/locked while looking for plugins/);
-    assert.match(previewText, /Missing parts locally: hook on PostToolUse matching Read/);
-    assert.doesNotMatch(previewText, /Not compared hook on PostToolUse matching (Write|Read)/);
+    const line = (start: string) => previewText.split("\n").find((text) => text.startsWith(start));
+    assert.deepEqual(line("Missing parts locally: ")?.slice("Missing parts locally: ".length).split(", ").sort(), [`hook on PostToolUse matching Glob (${bundledGlob})`, "hook on PostToolUse matching Read"]);
+    assert.equal(line("Extra parts locally: "), `Extra parts locally: hook on PostToolUse matching Glob (${localGlob})`);
+    assert.equal(line(`acme/suite · hook on PostToolUse matching Glob (${bundledGlob})`), `acme/suite · hook on PostToolUse matching Glob (${bundledGlob})`);
+    assert.equal(line(`acme/suite · hook on PostToolUse matching Glob (${localGlob})`), `acme/suite · hook on PostToolUse matching Glob (${localGlob})`);
+    assert.doesNotMatch(previewText, /Not compared hook on PostToolUse matching (Write|Read|Glob)/);
     const badgeOf = async (label: string) => (await preview.getByRole("listitem").filter({ hasText: `acme/suite · ${label}` }).innerText()).includes("Folder not listed");
     assert.equal(await badgeOf("hook on PostToolUse matching Edit"), true);
     assert.equal(await badgeOf("hook on PostToolUse matching Write"), false);
