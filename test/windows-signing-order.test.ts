@@ -107,7 +107,7 @@ test('PACK-391 batches only explicitly allowlisted owned DLLs after fuse and ASA
 });
 
 test('PACK-391 release version matches the installer without losing application resources', async t => {
-  if (process.platform !== 'win32') return t.skip('Requires the packaged Windows Electron executable');
+  if (process.platform !== 'win32') return t.skip('only Windows Electron has a PE executable');
   const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
   const builderRequire = createRequire(desktopRequire.resolve('electron-builder'));
   const { NtExecutable, NtExecutableResource, Resource } = builderRequire('resedit');
