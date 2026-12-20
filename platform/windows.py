@@ -237,8 +237,9 @@ def windows_names(root):
 
 
 def stage(work, archive):
+    names = ('repo', 'cache') + (('candidate',) if (work / 'candidate').is_dir() else ())
     with tarfile.open(archive, 'w', format=tarfile.PAX_FORMAT) as tar:
-        for name in ('repo', 'cache'):
+        for name in names:
             windows_names(work / name)
             tar.add(work / name, name, filter=lambda info: info if info.isfile() or info.isdir() else None)
 
@@ -504,6 +505,16 @@ New-Item -ItemType Directory "$($in.trial)\home", "$($in.trial)\tmp" | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $in.archive -C $in.trial
 if ($LASTEXITCODE) { throw 'Unpacking the staged tree failed' }
 Remove-Item $in.archive
+$candidate = "$($in.trial)\candidate"
+if (Test-Path $candidate) {
+  # Apply (OI)(CI) only to the folder, then reset descendants so files inherit effective RX instead of inherit-only flags.
+  & icacls $candidate /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($in.sid):(OI)(CI)RX" | Out-Null
+  if ($LASTEXITCODE) { throw 'Setting read-only access on the candidate folder failed' }
+  if (Get-ChildItem -LiteralPath $candidate -Force) {
+    & icacls "$candidate\*" /reset /T | Out-Null
+    if ($LASTEXITCODE) { throw 'Resetting inherited access inside the candidate folder failed' }
+  }
+}
 if ($in.runtime) {
   # Electron's installer loads a module built against the Visual C++ runtime, which Windows does not ship. Install it
   # from the staged cache before the trial starts; reverting the guest removes it again.
@@ -647,8 +658,8 @@ class Guest:
         with archive.open('rb') as stream:
             self.agent.write(CONTROL + '\\stage.tar', stream)
         archive.unlink()
-        self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar',
-                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full') else '')
+        self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar', sid=self.guest['sid'],
+                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full', 'installed', 'broad') else '')
         self.agent.write(CONTROL + '\\launch.mjs', io.BytesIO(LAUNCHER.lstrip().encode()))
         # Process starts and ends, every socket call a program makes, every name lookup, and Task Scheduler's
         # record of the process it started for the trial.
