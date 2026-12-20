@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { confirmImport, stageFolder, validateImport } from "../src/import-draft.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import { packParts } from "../src/plugin-parts.ts";
 import {
   PORTABLE_PROFILE_FORMAT,
   PORTABLE_PROFILE_VERSION,
@@ -481,9 +482,10 @@ test("import preview reports missing packs, commit/skill/part differences, and f
   }
 });
 
-test("import preview judges this computer's executable parts under its own package-runner setting, and export does not depend on it", { skip: process.platform === "win32" && "the npx stand-in is a shell script" }, () => {
+test("the package-runner setting decides only this computer's part status in the import preview, never the bundle or the content comparison", { skip: process.platform === "win32" && "the npx stand-in is a shell script" }, () => {
   // Intent: goal "executable parts requiring fresh local exact-byte approval on this computer", read beside the
-  // opt-in package runners setting: the preview must say what this computer would do with a version-pinned npx server.
+  // opt-in package runners setting: the preview must say what this computer would do with a version-pinned npx server,
+  // report pack-content drift only when the pack's bytes differ, and claim no verdict for a pack this computer lacks.
   const sourceEnv = makeTempEnv("packdeck-src-");
   const targetEnv = makeTempEnv("packdeck-dst-");
   const binDir = path.join(targetEnv.root, "bin");
@@ -491,40 +493,53 @@ test("import preview judges this computer's executable parts under its own packa
   fs.writeFileSync(path.join(binDir, "npx"), "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
   const previousPath = process.env.PATH;
   process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ""}`;
+  const server = { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8", "--config", "${CLAUDE_PLUGIN_ROOT}/config.json"] };
+  const writeRunnerPack = (home: string, id: string) => {
+    writeHookPack(home, { id, source: `https://github.com/${id}`, commit: "4444444444444444444444444444444444444444", skills: [`${id.split("/")[1]}-helper`] });
+    const files = packFilesRoot(home, id);
+    fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: { github: server } }, null, 2) + "\n");
+    fs.writeFileSync(path.join(files, "config.json"), JSON.stringify({ owner: "acme", readOnly: true }, null, 2) + "\n");
+  };
   try {
-    for (const env of [sourceEnv, targetEnv]) {
-      writeHookPack(env.packdeckHome, {
-        id: "acme/runner",
-        source: "https://github.com/acme/runner",
-        commit: "4444444444444444444444444444444444444444",
-        skills: ["helper"],
-      });
-      fs.writeFileSync(
-        path.join(packFilesRoot(env.packdeckHome, "acme/runner"), ".mcp.json"),
-        JSON.stringify({ mcpServers: { github: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8"] } } }, null, 2) + "\n",
-      );
-    }
-    saveProfiles(sourceEnv.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/runner" }] }]);
+    writeRunnerPack(sourceEnv.packdeckHome, "acme/runner");
+    writeRunnerPack(sourceEnv.packdeckHome, "acme/elsewhere");
+    writeRunnerPack(targetEnv.packdeckHome, "acme/runner");
+    saveProfiles(sourceEnv.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/runner" }, { packId: "acme/elsewhere" }] }]);
 
-    const exportedOff = sourceEnv.engine.exportProfiles().json;
+    const exported = sourceEnv.engine.exportProfiles().json;
     sourceEnv.engine.setPackageRunners(true);
-    assert.equal(sourceEnv.engine.exportProfiles().json, exportedOff);
+    assert.equal(sourceEnv.engine.exportProfiles().json, exported);
 
-    const serverOf = (json: string) => {
-      const parts = targetEnv.engine.previewProfileImport(json).executablePartsNeedingApproval;
-      assert.equal(parts.length, 1);
-      return parts[0];
+    const previewNow = () => {
+      const preview = targetEnv.engine.previewProfileImport(exported);
+      const byPack = new Map(preview.executablePartsNeedingApproval.map((part) => [part.packId, part]));
+      assert.equal(byPack.size, 2);
+      return { preview, present: byPack.get("acme/runner")!, missing: byPack.get("acme/elsewhere")! };
     };
-    const whenOff = serverOf(exportedOff);
-    assert.equal(whenOff.localStatus, "refused");
-    assert.equal(whenOff.refusedReason, "it starts through the package runner npx, which downloads code each time");
+
+    const off = previewNow();
+    assert.equal(off.present.localStatus, "refused");
+    assert.equal(off.present.refusedReason, "it starts through the package runner npx, which downloads code each time");
+    assert.deepEqual(off.preview.partDifferences, []);
+    assert.equal(off.missing.localStatus, "pack-missing");
+    assert.equal(off.missing.refusedReason, "Refused at export under Packdeck's default rules, with package runners off; this computer checks it once the pack is added");
 
     targetEnv.engine.setPackageRunners(true);
-    const whenOn = serverOf(exportedOff);
-    assert.equal(whenOn.id, whenOff.id);
-    assert.equal(whenOn.localStatus, "needs-yes");
-    assert.equal(whenOn.refusedReason, null);
-    assert.equal(whenOn.requiresFreshApproval, true);
+    const on = previewNow();
+    assert.equal(on.present.id, off.present.id);
+    assert.equal(on.present.localStatus, "needs-yes");
+    assert.equal(on.present.refusedReason, null);
+    assert.equal(on.present.requiresFreshApproval, true);
+    assert.equal(on.present.localHash, off.present.localHash);
+    assert.deepEqual(on.preview.partDifferences, []);
+    assert.equal(on.missing.localStatus, "pack-missing");
+
+    fs.writeFileSync(path.join(packFilesRoot(targetEnv.packdeckHome, "acme/runner"), "config.json"), JSON.stringify({ owner: "acme", readOnly: false }, null, 2) + "\n");
+    for (const runners of [true, false]) {
+      targetEnv.engine.setPackageRunners(runners);
+      const edited = previewNow();
+      assert.deepEqual(edited.preview.partDifferences.map((diff) => ({ packId: diff.packId, changed: diff.changedHash.map((item) => item.id) })), [{ packId: "acme/runner", changed: [off.present.id] }]);
+    }
     assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
   } finally {
     process.env.PATH = previousPath;
@@ -708,41 +723,48 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
   }
 });
 
-test("portablePartDigest ignores local program paths while remaining sensitive to pack content bytes", () => {
-  // Intent: identical pack bytes across computers with different node or python paths must not report as changed.
-  const basePart = {
-    id: "hook-1",
-    packId: "acme/tools",
-    kind: "hook" as const,
-    root: ".",
-    alias: "abc123",
-    config: "hooks/hooks.json",
-    key: "PostToolUse/0/0",
-    label: "hook on PostToolUse",
-    command: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
-    launch: ["node", "${CLAUDE_PLUGIN_ROOT}/check.js"],
-    program: "/usr/local/bin/node",
-    runWith: ["/usr/local/bin/node"],
-    host: null,
-    entry: { type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/check.js" },
-    support: new Map([["check.js", Buffer.from("console.log('ok');\n")]]),
-    entryPoints: ["check.js"],
-    named: ["check.js"],
-    hash: "0".repeat(64),
-    refused: null,
-  };
-  const otherMachinePart = {
-    ...basePart,
-    program: "/opt/homebrew/bin/node",
-    runWith: ["/opt/homebrew/bin/node"],
-    hash: "f".repeat(64),
-  };
-  const modifiedBytesPart = {
-    ...basePart,
-    support: new Map([["check.js", Buffer.from("console.log('changed');\n")]]),
-  };
-  assert.equal(portablePartDigest(basePart), portablePartDigest(otherMachinePart));
-  assert.notEqual(portablePartDigest(basePart), portablePartDigest(modifiedBytesPart));
+test("portablePartDigest matches the same pack bytes whatever node this computer finds, or none, and changes when a named file changes", { skip: process.platform === "win32" && "the node stand-ins are shell scripts" }, () => {
+  // Intent: identical pack bytes across computers with different node or python paths, or none installed, must not
+  // report as changed, while an edit to a file the part runs must.
+  const env = makeTempEnv("packdeck-digest-");
+  const previousPath = process.env.PATH;
+  try {
+    const pack = writeHookPack(env.packdeckHome, {
+      id: "acme/tools",
+      source: "https://github.com/acme/tools",
+      commit: "5555555555555555555555555555555555555555",
+      skills: ["tools-helper"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    });
+    const filesRoot = packFilesRoot(env.packdeckHome, pack.id);
+    const nodeAt = (folder: string | null) => {
+      if (folder) {
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(path.join(folder, "node"), "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
+      }
+      process.env.PATH = folder ?? path.join(env.root, "no-programs");
+      const hooks = packParts(filesRoot, pack).flatMap((group) => group.hooks);
+      assert.equal(hooks.length, 1);
+      return hooks[0];
+    };
+    const here = nodeAt(path.join(env.root, "usr-local-bin"));
+    const elsewhere = nodeAt(path.join(env.root, "opt-homebrew-bin"));
+    const without = nodeAt(null);
+    assert.equal(here.program, path.join(env.root, "usr-local-bin", "node"));
+    assert.equal(elsewhere.program, path.join(env.root, "opt-homebrew-bin", "node"));
+    assert.notEqual(here.hash, elsewhere.hash);
+    assert.match(without.refused ?? "", /neither inside the pack nor installed on this computer/);
+    const original = portablePartDigest(here, filesRoot);
+    assert.equal(portablePartDigest(elsewhere, filesRoot), original);
+    assert.equal(portablePartDigest(without, filesRoot), original);
+
+    fs.writeFileSync(path.join(filesRoot, "check.js"), "console.log('changed');\n");
+    assert.notEqual(portablePartDigest(nodeAt(path.join(env.root, "usr-local-bin")), filesRoot), original);
+    assert.notEqual(portablePartDigest(nodeAt(null), filesRoot), original);
+  } finally {
+    process.env.PATH = previousPath;
+    env.cleanup();
+  }
 });
 
 test("CLI profile export and import plus panel requests enforce preview-first and exact digest", () => {
