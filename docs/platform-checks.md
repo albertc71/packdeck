@@ -2,7 +2,7 @@
 
 Run only reviewed code. Use the launcher, **not** a test file, `npm test` or an installer directly on a personal desktop. The test can write settings and launch programs. A different `HOME`, a VM snapshot or a network proxy alone is not isolation. Use an empty unprivileged identity, no agents or sign-ins, private display, no shared clipboard, folders, microphone, host services or key stores. Never use the real Antigravity program, even to check its version. Disposable stand-ins in the existing tests are intentional.
 
-**Current limits:** Linux has a verified isolation adapter, and a Linux x64 host can run `guards`, `cli`, `smoke` and `full` in a disposable Windows 11 guest (below). Mac checks remain blocked before running project code: live probes on GitHub-hosted `macos-26` (26.7.3) and `xcode-27` (27.0.1) arm64 runners proved macOS's built-in Seatbelt sandbox and `pf` firewall cannot enforce private trial-only loopback (details below), and standard hosted images do not supply a private desktop or nested Mac VM. The instructions below for blocked targets are prerequisites and a test protocol, not working coverage. Do not remove a guard to run them.
+**Current limits:** Linux has a verified isolation adapter, and a Linux x64 host can run `guards`, `cli`, `smoke`, `full`, `installed` and `broad` in a disposable Windows 11 guest (below). Mac checks remain blocked before running project code: live probes on GitHub-hosted `macos-26` (26.7.3) and `xcode-27` (27.0.1) arm64 runners proved macOS's built-in Seatbelt sandbox and `pf` firewall cannot enforce private trial-only loopback (details below), and standard hosted images do not supply a private desktop or nested Mac VM. The instructions below for blocked targets are prerequisites and a test protocol, not working coverage. Do not remove a guard to run them.
 
 ## Prepare once, run offline
 
@@ -39,6 +39,17 @@ Record the final clean Git revision and SHA-256 before reuse, independently of t
 }
 ```
 
+For Windows (`"kind": "exe"`), an optional `"upgradeFrom"` entry names a previous released NSIS installer to test an in-place upgrade before the candidate smoke check:
+
+```json
+{
+  "revision": "<40 hex characters>",
+  "kind": "exe",
+  "package": {"path": "Packdeck-Setup.exe", "sha256": "<64 hex characters>"},
+  "upgradeFrom": {"path": "Packdeck-Setup-0.2.0.exe", "sha256": "<64 hex characters>"}
+}
+```
+
 ```sh
 python3 -B platform/check.py /path/to/new-cache installed --manifest /path/to/candidate.json
 ```
@@ -58,7 +69,7 @@ python3 -B platform/prepare.py /path/to/new-cache --target win32-x64
 python3 -B platform/check.py /path/to/new-cache smoke --windows-guest /path/to/vm/launcher
 ```
 
-Add `--cli` to the preparation for a cli-only cache. Without it, the Windows preparation also stages Microsoft's Visual C++ x64 runtime installer, checked against the SHA-256 digest pinned in `platform/prepare.py`. Electron's installer loads a module built against that runtime, which Windows does not ship, so `smoke` and `full` install it in the guest before the check; the revert removes it, and the `clean` snapshot stays without it. `guards`, `cli`, `smoke` and `full` run in the guest; `unpacked`, `broad` and `installed` do not yet. Each round:
+Add `--cli` to the preparation for a cli-only cache. Without it, the Windows preparation also stages Microsoft's Visual C++ x64 runtime installer, checked against the SHA-256 digest pinned in `platform/prepare.py`. Electron's installer loads a module built against that runtime, which Windows does not ship, so `smoke`, `full`, `installed` and `broad` install it in the guest before the check; the revert removes it, and the `clean` snapshot stays without it. `guards`, `cli`, `smoke`, `full`, `installed` and `broad` run in the guest; `unpacked` does not yet. `broad` requires a cache prepared with `--broad`, builds the unsigned NSIS installer offline with `win.signExecutable` set to `false` and no credentials, installs it per-user under `C:\Trial\installed`, checks all six `electronFuses` against `desktop/package.json`, runs the smoke journey and `e2e` suite against the installed `Packdeck.exe`, and confirms clean uninstall. `installed` consumes `--manifest` without rebuilding it (also staging `upgradeFrom` when present to verify an in-place upgrade from v0.2.0 preserves local library, user-data preferences, and agent settings bytes intact before running the smoke journey, `e2e`, and clean uninstall). Clean uninstall confirms `Packdeck.exe`, all install-directory files, the per-user Uninstall registry entry, installer-created Desktop and Start Menu shortcuts, and app or uninstaller processes are removed while local data outside the install directory stays intact. Each round:
 
 * holds an exclusive lock on `.platform.lock` in the launcher's folder from the first revert to the last, so other adapters that share the VM and take the same lock never start or revert it underneath. It refuses to start while the VM is running.
 * reverts to `clean` and starts the VM headless (QEMU `-display none`), so no window opens on the host desktop. Before anything runs it requires that display setting, no VNC or SPICE server, only accepted device types, no inserted disc and only local sockets as character devices. It then deletes every network backend and confirms each one is gone, and refuses a VM whose network listing holds a hub, a filter or anything else it cannot read. The guest has no network at all, not only a blocked one.
