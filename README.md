@@ -54,7 +54,7 @@ The app and the command share one library, so a profile you make in one shows in
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action.
+- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
 
   <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
@@ -287,11 +287,14 @@ packdeck hooks test <hook-id> [--run --preview-hash <sha256>] [--dialect claude|
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
+packdeck native-plugins
+packdeck instructions
 packdeck launch-cmd --list-harnesses
 packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | --agent <id-or-name> | <name-or-id>] [--harness <id|agy>] [--cwd <dir>] [--prompt <text>] [--command <cmd>] [--terminal <id>] [--launch --preview-hash <sha256>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
+packdeck setting package-runners on|off
 packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
@@ -571,7 +574,7 @@ A profile that holds a pack whole also carries the pack's plugin parts. Packdeck
 - Commands go to Claude Code as commands; Codex gets each command as a skill.
 - Subagents go to Claude Code and Grok Build.
 - Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes. Approve library hooks by reviewing their full SHA-256 hash in the desktop Hook Inspector or running `packdeck parts allow <part-id>` in a terminal; tool servers require typing a yes in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
-- Packdeck refuses a part that starts through a package runner or runs a program that is neither inside the pack nor installed on this computer.
+- Packdeck refuses a part that starts through a package runner unless Allow package runners is turned on in Settings (off by default, permitting only direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations for approval; the yes binds the command and pack files, not the downloaded package or its dependencies, and on Windows `npx` and `pnpm` stay refused as `.cmd` batch files), or runs a program that is neither inside the pack nor installed on this computer. Downloaders and wrappers such as `env` and `cmd` stay refused in all modes.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
 
@@ -618,7 +621,7 @@ Warnings never block saving:
 - a skill name already in the library
 - hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
 
-A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
+A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked` by default, and Packdeck will not switch it on. When you turn on Allow package runners in Settings (`packdeck setting package-runners on`), direct exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations can be reviewed for exact-byte approval while wrappers, downloaders, unpinned versions and non-opt-in runners stay blocked. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
 
 ### More about checks
 

@@ -24,6 +24,8 @@ import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restore
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
+import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -70,6 +72,7 @@ import {
   loadSwitches,
   loadTags,
   normalizeTags,
+  packageRunnersAllowed,
   saveSettings,
   saveTags,
   saveTagsYielding,
@@ -2012,6 +2015,7 @@ export function openEngine(options: EngineOptions) {
         askPanel: settings.askPanel ?? "dock",
         liveReply: settings.liveReply ?? "thread",
         loadoutView: settings.loadoutView ?? "off",
+        packageRunners: settings.packageRunners ?? "off",
         grokDedupeMode: settings.grokDedupeMode ?? "smart-omission",
       };
     },
@@ -2103,6 +2107,39 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(options.home, { ...loadSettings(options.home), withdrawBeforeRemoval: next });
       return { withdrawBeforeRemoval: next };
+    },
+    setPackageRunners(enabled: boolean): (ApplyReport | { effects: string[] }) & { packageRunners: "on" | "off" } {
+      const next = enabled === true ? "on" : "off";
+      saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
+      if (next === "on") return { packageRunners: next, effects: [] };
+      const approvals = loadApprovals(options.home);
+      const runnerPartIds = new Set<string>();
+      for (const pack of loadPacks(options.home)) {
+        for (const rootParts of packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners: false })) {
+          for (const part of [...rootParts.hooks, ...rootParts.servers]) {
+            if (part.packageRunner !== undefined) runnerPartIds.add(part.id);
+          }
+        }
+      }
+      const removed = approvals.filter((approval) => runnerPartIds.has(approval.id));
+      if (removed.length === 0) return { packageRunners: next, effects: [] };
+      const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
+      const removedPackIds = new Set(removed.map((approval) => approval.packId));
+      const removedIds = new Set(removed.map((approval) => approval.id));
+      const holds = loadProfiles(options.home).some((profile) =>
+        profile.on &&
+        profile.members.some((member) =>
+          (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
+          (member.kind === "hook" && member.memberId !== undefined && removedIds.has(member.memberId)),
+        ),
+      );
+      const refreshed = refreshWithdrawnApprovals(
+        options,
+        kept,
+        holds,
+        `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
+      );
+      return { packageRunners: next, ...refreshed };
     },
     setTags(key: string, tags: string[]) {
       const k = key.trim();
@@ -2212,6 +2249,12 @@ export function openEngine(options: EngineOptions) {
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
     },
+    nativePlugins(): NativePluginReport {
+      return scanNativePlugins(options.homes, options.home);
+    },
+    instructions(): InstructionsDriftReport {
+      return scanInstructionsAndRules(options.homes);
+    },
     terminalEnvironment(detectOpts: TerminalDetectOptions = {}): TerminalEnvironment {
       return getTerminalEnvironment({ env: crewEnv, ...detectOpts });
     },
@@ -2280,12 +2323,13 @@ export function openEngine(options: EngineOptions) {
       // Pausing Packdeck’s editor does not turn off a separately installed native plugin.
       const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
       const listed = new Set<string>();
+      const allowPackageRunners = packageRunnersAllowed(options.home);
       const rows = chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
-        return packParts(filesRoot, pack, inventory).flatMap((parts) => {
+        return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : [];
           const commands = isWhole ? parts.commands : [];
@@ -2510,6 +2554,7 @@ export function openEngine(options: EngineOptions) {
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
+    setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
     restore: (includeReloads = false) => {
       let trouble: string | null = null;
@@ -3183,8 +3228,9 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
 }
 
 function findPart(home: string, id: string): ExecPart {
+  const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of loadPacks(home)) {
-    for (const parts of packParts(packFilesRoot(home, pack.id), pack)) {
+    for (const parts of packParts(packFilesRoot(home, pack.id), pack, undefined, { allowPackageRunners })) {
       const found = [...parts.hooks, ...parts.servers].find((part) => part.id === id);
       if (found) return found;
     }
@@ -3233,13 +3279,24 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       throw error;
     }
   }
+  return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+}
+
+function refreshWithdrawnApprovals(
+  options: EngineOptions,
+  approvals: Approval[],
+  holds: boolean,
+  failPrefix: string,
+  inventory: Inventory = new Map(),
+): ApplyReport | { effects: string[] } {
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
     effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
     if (holds) return apply(options.home, options, { approvals });
   } catch (error) {
-    return { effects: [...effects, `Packdeck took the yes back, but could not refresh the agents' copies: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }
   return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
 }
