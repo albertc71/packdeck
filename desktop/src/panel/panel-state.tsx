@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -757,6 +757,16 @@ function usePanelState() {
     batchTags: (keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) =>
       void run(() => request("packdeck.tags.batch", { keys, ...ops }), "Updating tags"),
     toggleSkill: (pack: string, name: string, relativePath?: string) => {
+      const folder = installed.find((item) => item.packId === pack && item.relativePath === (relativePath ?? name))
+      // A moved folder no found agent reads goes back by its own path and for no agent in particular: a named agent
+      // that is gone is refused, and a switch by name could put back another copy with the same name.
+      if (folder && restorable(folder)) {
+        void run(
+          () => request("packdeck.installed.toggle", { pack, path: folder.relativePath, enabled: true }),
+          `Switching ${name} on`,
+        )
+        return
+      }
       if (grokOnly(packFor(pack))) {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name

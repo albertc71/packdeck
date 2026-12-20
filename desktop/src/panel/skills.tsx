@@ -6,6 +6,7 @@ import {
   BotIcon,
   CommandIcon,
   FileIcon,
+  InfoIcon,
   LayoutGridIcon,
   LibraryIcon,
   ListIcon,
@@ -44,6 +45,9 @@ import {
   agentStatusText,
   count,
   packSwitchState,
+  NO_READER_NOTE,
+  readerless,
+  restorable,
   SHARED_FOLDER_WARNING,
   skillSwitchText,
   tagBadgeClass,
@@ -427,6 +431,10 @@ function BatchToolbar({
     .filter((item) => item.installed && !item.system && item.states.some((s) => s.canToggle && (!activeHarness || s.harness === activeHarness)))
   const installedTargets = installedItems
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
+  // A folder no found agent reads that Packdeck moved can only be put back, which Enable does for every agent at once.
+  const restoreTargets = activeHarness ? [] : selectedItems
+    .filter((item) => item.installed && !item.system && restorable(item))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryItems = selectedItems
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
@@ -501,8 +509,8 @@ function BatchToolbar({
           type="button"
           variant="outline"
           size="xs"
-          disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch(installedTargets, activeLibraryTargets, true)}
+          disabled={busy || (installedTargets.length === 0 && restoreTargets.length === 0 && activeLibraryTargets.length === 0)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets], activeLibraryTargets, true)}
         >
           Enable
         </Button>
@@ -852,6 +860,11 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
         </Badge>
       ) : null}
       {footerAction}
+      {item.installed && readerless(item) ? (
+        <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-muted-foreground">
+          <InfoIcon className="size-3 shrink-0" />{NO_READER_NOTE}
+        </span>
+      ) : null}
       {item.states.some(movesSharedFolder) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}
