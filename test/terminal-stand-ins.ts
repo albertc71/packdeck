@@ -65,9 +65,8 @@ function running(pid: number): boolean {
 // stand-in recorded, in cwd, to run command. On Linux that process is the recorder; on Windows the stand-in wt.exe waits
 // for the recorder it starts. So its start is recorded by then, and the test's folder is free to remove. That a launch
 // spawns one terminal is the executeTerminalLaunch test's; this sees a second start only if it recorded first.
-// On Windows, Windows Terminal is told to open cwd and run Windows PowerShell with a script, given as base64 of its
-// UTF-16 text, that moves to cwd and runs command. On Linux the configured terminal runs a shell given "_", cwd and
-// command as its arguments.
+// On Windows, Windows Terminal is told to open cwd and run Windows PowerShell with a script that moves to cwd and runs
+// command. On Linux the configured terminal runs a shell given "_", cwd and command as its arguments.
 export async function assertLaunch(log: string, pid: number | null | undefined, cwd: string, command: string): Promise<void> {
   assert.equal(typeof pid, "number", "Packdeck reported no terminal process");
   for (const deadline = Date.now() + 20_000; running(pid!); ) {
@@ -82,9 +81,17 @@ export async function assertLaunch(log: string, pid: number | null | undefined, 
   if (windows) {
     const powershell = path.win32.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     assert.deepEqual(argv.slice(0, -1), ["-d", cwd, powershell, "-NoExit", "-EncodedCommand"]);
-    assert.equal(Buffer.from(argv.at(-1)!, "base64").toString("utf16le"), `Set-Location -LiteralPath '${cwd.replaceAll("'", "''")}'\n${command}`);
+    assert.deepEqual(windowsLaunchScript(argv.at(-1)!), { cwd, command });
   } else {
     assert.equal(argv.length, 8);
     assert.deepEqual([argv[0], argv[2], ...argv.slice(4, 7)], ["-e", "-c", "_", cwd, command]);
   }
+}
+
+// The folder and command of a Windows launch's PowerShell script, given as base64 of its UTF-16 text. PowerShell reads a
+// folder word as written when it holds only these characters, and otherwise inside single quotes, where '' is one '.
+export function windowsLaunchScript(encoded: string): { cwd: string | undefined; command: string } {
+  const [location, ...command] = Buffer.from(encoded, "base64").toString("utf16le").split("\n");
+  const word = location.match(/^Set-Location -LiteralPath (?:'((?:[^']|'')*)'|([A-Za-z0-9_./:\\-]+))$/);
+  return { cwd: word ? (word[1]?.replaceAll("''", "'") ?? word[2]) : undefined, command: command.join("\n") };
 }

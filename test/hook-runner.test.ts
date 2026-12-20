@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { startsProgram } from "../src/ai-programs.ts";
 import { loadApprovals } from "../src/approvals.ts";
+import { needsShellExecution } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import {
   buildHookStdinPreset,
@@ -16,7 +17,6 @@ import {
   isBlockedMetadataHost,
   MAX_HOOK_OUTPUT_BYTES,
   MAX_HOOK_TIMEOUT_MS,
-  needsShellExecution,
   parseHookVerdict,
   resolveTimeoutMs,
   scrubHookEnv,
