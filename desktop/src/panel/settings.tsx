@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { harnessCapabilities } from "./hub-shared"
-import { request } from "./model"
+import { request, type CliShimStatus } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
@@ -22,7 +22,7 @@ function Setting({ title, detail, children }: { title: string; detail: string; c
         <b className="font-semibold">{title}</b>
         <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{detail}</span>
       </div>
-      <div className="flex shrink-0 gap-1.5">{children}</div>
+      <div className="flex shrink-0 items-center gap-1.5">{children}</div>
     </div>
   )
 }
@@ -139,6 +139,90 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
   )
 }
 
+function CommandLineTool() {
+  const { set } = usePanel()
+  const bridge = window.packdeckCliShim
+  const [status, setStatus] = React.useState<CliShimStatus | null>(null)
+  const [working, setWorking] = React.useState(false)
+  const [error, setError] = React.useState("")
+  React.useEffect(() => {
+    if (!bridge) return
+    let active = true
+    void bridge.status().then(
+      (next) => { if (active) setStatus(next) },
+      (err) => { if (active) setError(message(err)) },
+    )
+    return () => { active = false }
+  }, [bridge])
+  if (!bridge) return null
+  const apply = (action: "install" | "remove") => {
+    setWorking(true)
+    setError("")
+    void (action === "install" ? bridge.install() : bridge.remove()).then(
+      (next) => {
+        setStatus(next)
+        setWorking(false)
+        set({ notice: action === "install" ? `Installed packdeck at ${next.shimPath}` : `Removed packdeck from ${next.shimPath}` })
+      },
+      (err) => {
+        setError(message(err))
+        setWorking(false)
+        void bridge.status().then((next) => setStatus(next), () => undefined)
+      },
+    )
+  }
+  const copyHint = async (hint: string) => {
+    try { await navigator.clipboard.writeText(hint); set({ notice: "Copied the PATH line." }) }
+    catch (err) { setError(message(err)) }
+  }
+  const badge = (() => {
+    if (!status) return { variant: "secondary" as const, label: "Checking…" }
+    if (status.state === "installed") return { variant: "success" as const, label: "Installed" }
+    if (status.state === "installed-stale") return { variant: "warning" as const, label: "Update needed" }
+    if (status.state === "modified" || status.state === "conflict") return { variant: "warning" as const, label: "Blocked" }
+    return { variant: "secondary" as const, label: "Not installed" }
+  })()
+  const detail = status?.shimPath
+    ? `Per-user command for terminals and built-in skills without Node.js or a repository clone. Path: ${status.shimPath}`
+    : "Per-user packdeck command for terminals and built-in skills without Node.js or a repository clone."
+  return (
+    <section className="flex flex-col gap-2" data-testid="settings-cli-shim">
+      <Cap>Command line</Cap>
+      <Card size="sm" className="gap-0 py-0">
+        <Setting title="packdeck command" detail={detail}>
+          <Badge variant={badge.variant} data-testid="cli-shim-badge">{badge.label}</Badge>
+          {status?.canInstall ? (
+            <Button variant="outline" size="sm" disabled={working} onClick={() => apply("install")}>
+              {status.state === "installed-stale" ? "Update command" : "Install command"}
+            </Button>
+          ) : null}
+          {status?.canRemove ? (
+            <Button variant="outline" size="sm" disabled={working} onClick={() => apply("remove")}>
+              Remove command
+            </Button>
+          ) : null}
+        </Setting>
+        {status?.message ? (
+          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground [overflow-wrap:anywhere]" data-testid="cli-shim-message">{status.message}</p>
+        ) : null}
+        {status?.pathHint ? (
+          <div className="flex flex-wrap items-center gap-2 border-t px-3.5 py-2.5 text-xs" data-testid="cli-shim-path-hint">
+            <span className="text-muted-foreground">Add this folder to your shell PATH:</span>
+            <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 font-mono text-[11px] [overflow-wrap:anywhere]">{status.pathHint}</code>
+            <Button variant="outline" size="xs" onClick={() => void copyHint(status.pathHint!)}>Copy</Button>
+          </div>
+        ) : null}
+        {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath ? (
+          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">Added to your Windows user PATH. Remove command undoes this entry.</p>
+        ) : null}
+        {error ? (
+          <p className="border-t px-3.5 py-2.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]" role="alert" data-testid="cli-shim-error">{error}</p>
+        ) : null}
+      </Card>
+    </section>
+  )
+}
+
 function PackUpdates() {
   const { state, run } = usePanel()
   const enabled = state.data?.packUpdates === "on"
@@ -225,6 +309,7 @@ export function Settings() {
           </Card>
         </section>
         <PackUpdates />
+        <CommandLineTool />
         <section className="flex flex-col gap-2">
           <Cap>Switching</Cap>
           <Card size="sm" className="gap-0 py-0">
