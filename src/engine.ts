@@ -12,6 +12,7 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
@@ -2038,6 +2039,19 @@ export function openEngine(options: EngineOptions) {
         grokBin: opts?.grokBin,
       });
       return applied ? { ...report, applied } : report;
+    },
+    loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
+      const rawDir = typeof opts?.workspaceDir === "string" ? opts.workspaceDir.trim() : "";
+      if (rawDir.includes("\0")) throw new PackdeckError("workspace path cannot contain a null byte");
+      const expanded = rawDir === "~"
+        ? os.homedir()
+        : /^~[\\/]/.test(rawDir)
+          ? path.join(os.homedir(), rawDir.slice(2))
+          : rawDir;
+      return computeLoadout(registry().homes, options.home, {
+        ...(expanded ? { workspaceDir: expanded } : {}),
+        ...(opts?.pendingReloads?.length ? { pendingReloads: opts.pendingReloads } : {}),
+      });
     },
     grokSkillsOff() {
       return grokSkillsOff(options.home, options);

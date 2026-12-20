@@ -14,6 +14,7 @@ import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, 
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
+import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
 const args = process.argv.slice(2).filter((arg) => arg !== "--json");
@@ -596,6 +597,17 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (report.applied) printReport(report.applied);
     }
     if (!fix && !report.zeroActiveDuplicates) process.exitCode = 1;
+    return;
+  }
+  if (command === "loadout") {
+    const workspaceDir = flag(rest, "--workspace");
+    const agentFilter = flag(rest, "--agent");
+    const report = engine.loadout(workspaceDir ? { workspaceDir } : undefined);
+    if (asJson) {
+      emit(report);
+    } else {
+      console.log(visible(formatLoadoutText(report, agentFilter)));
+    }
     return;
   }
   if (command === "fingerprint") {
