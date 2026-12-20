@@ -249,7 +249,18 @@ export class PackReader {
 
   list(folder: string): fs.Dirent[] {
     this.step();
-    return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) : [];
+    return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort(byName) : [];
+  }
+
+  // As list, but null for a plain folder that refuses listing, so the caller can name it instead of failing whole.
+  listFolder(folder: string): fs.Dirent[] | null {
+    this.step();
+    if (!this.folder(folder)) return [];
+    try {
+      return fs.readdirSync(folder, { withFileTypes: true }).sort(byName);
+    } catch {
+      return null;
+    }
   }
 
   executable(file: string): boolean {
@@ -624,7 +635,10 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
     if (known !== undefined) return known;
     const found: string[] = [];
     const visit = (current: string): string | null => {
-      for (const entry of context.reader.list(path.join(context.root, current))) {
+      // A folder that refuses listing refuses only the parts that bring it; every other part of the pack is still read.
+      const entries = context.reader.listFolder(path.join(context.root, current));
+      if (entries === null) return `${current} is a folder in the pack that could not be listed`;
+      for (const entry of entries) {
         const relativeEntry = `${current}/${entry.name}`;
         if (!context.keeps.takes(relativeEntry)) continue;
         if (entry.isSymbolicLink()) return `${relativeEntry} is a link`;
@@ -690,14 +704,7 @@ export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[],
 }
 
 function namedFilesReading(part: ExecPart, context: RootContext): NamedFilesReading {
-  let files: ReturnType<typeof supportFiles>;
-  try {
-    files = supportFiles(part.named, context);
-  } catch {
-    // A folder found in the pack that then refuses listing throws; its error names this computer's path, so the
-    // reason names the pack files instead.
-    return { unreadable: `${part.named.join(", ")} could not be read` };
-  }
+  const files = supportFiles(part.named, context);
   if (typeof files === "string") return { unreadable: files };
   const hash = createHash("sha256");
   for (const unit of files.units) hash.update(`${unit}\0${unitDigest(unit, files.files, context)}\0`);

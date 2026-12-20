@@ -8,7 +8,7 @@ import { saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { confirmImport, stageFolder, validateImport } from "../src/import-draft.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import { defaultHomes, packDir, packFilesRoot, pluginSlug } from "../src/paths.ts";
 import { namedFilesDigests, PackReader, packParts, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
 import {
   PORTABLE_PROFILE_FORMAT,
@@ -824,9 +824,9 @@ test("the content comparison reads no more of a plugin's files than its budget a
       this.reads.push(path.resolve(file));
       return super.read(file);
     }
-    list(folder: string): fs.Dirent[] {
+    listFolder(folder: string): fs.Dirent[] | null {
       this.listed.push(path.resolve(folder));
-      return super.list(folder);
+      return super.listFolder(folder);
     }
   }
   const hookPack = (id: string, folders: Record<string, { count: number; bytes: number }>) => {
@@ -904,14 +904,14 @@ test("a part whose named pack files cannot be read is not compared, on either co
     const unlisted = sourceEnv.engine.exportProfiles().json;
     unlock();
     assert.equal(bundleParts(unlisted).length, 2);
-    assert.deepEqual(serverOf(unlisted), { ...serverOf(unlisted), hash: null, unreadable: "conf/settings.json could not be read" });
-    assert.deepEqual(comparison(unlisted), [{ packId: "acme/conf", changed: 0, notCompared: ["the exporting computer could not read its pack files: conf/settings.json could not be read"] }]);
+    assert.deepEqual(serverOf(unlisted), { ...serverOf(unlisted), hash: null, unreadable: "conf is a folder in the pack that could not be listed" });
+    assert.deepEqual(comparison(unlisted), [{ packId: "acme/conf", changed: 0, notCompared: ["the exporting computer could not read its pack files: conf is a folder in the pack that could not be listed"] }]);
 
     const readable = sourceEnv.engine.exportProfiles().json;
     assert.match(serverOf(readable).hash ?? "", /^[0-9a-f]{64}$/);
     assert.deepEqual(comparison(readable), []);
     lock(path.join(targetFiles, "conf"));
-    assert.deepEqual(comparison(readable), [{ packId: "acme/conf", changed: 0, notCompared: ["this computer could not read its pack files: conf/settings.json could not be read"] }]);
+    assert.deepEqual(comparison(readable), [{ packId: "acme/conf", changed: 0, notCompared: ["this computer could not read its pack files: conf is a folder in the pack that could not be listed"] }]);
     unlock();
 
     for (const files of [sourceFiles, targetFiles]) {
@@ -929,6 +929,65 @@ test("a part whose named pack files cannot be read is not compared, on either co
     unlock();
     sourceEnv.cleanup();
     targetEnv.cleanup();
+  }
+});
+
+test("a folder the parts reader cannot list refuses only the part that brings it: the parts list, switching and export keep every other part", {
+  skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+}, () => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so", applied as the per-part refusal chosen for this case: the part whose folder cannot be listed is refused and
+  // named, and the pack's other parts are listed, switched on and exported as before.
+  const env = makeTempEnv("packdeck-unlisted-");
+  const vendor = path.join(packFilesRoot(env.packdeckHome, "acme/vendor"), "lib", "vendor");
+  try {
+    writeHookPack(env.packdeckHome, { id: "acme/vendor", source: "https://github.com/acme/vendor", commit: "9999999999999999999999999999999999999999", skills: ["vendor-helper"] });
+    const files = packFilesRoot(env.packdeckHome, "acme/vendor");
+    fs.writeFileSync(path.join(files, "lint.js"), "console.log('lint');\n");
+    fs.mkdirSync(vendor, { recursive: true });
+    fs.writeFileSync(path.join(files, "lib", "run.js"), "require('./vendor/left-pad.js');\n");
+    fs.writeFileSync(path.join(vendor, "left-pad.js"), "module.exports = (text) => text;\n");
+    fs.mkdirSync(path.join(files, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(files, "hooks", "hooks.json"), JSON.stringify({
+      hooks: {
+        PostToolUse: [
+          { matcher: "Write", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/lint.js" }] },
+          { matcher: "Edit", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/lib/run.js" }] },
+        ],
+      },
+    }, null, 2) + "\n");
+    env.engine.createProfile("Work");
+    env.engine.addToProfile("Work", "acme/vendor");
+    fs.chmodSync(vendor, 0o000);
+
+    type Row = { id?: string; label?: string; status?: string; hash?: string; refused?: string | null };
+    const rows = () => (env.engine.parts() as Row[]).filter((row) => row.id && row.label?.startsWith("hook"));
+    const byMatcher = (matcher: string) => rows().find((row) => row.label!.includes(`matching ${matcher}`))!;
+    assert.equal(rows().length, 2);
+    assert.equal(byMatcher("Edit").status, "refused");
+    assert.equal(byMatcher("Edit").refused, "lib/vendor is a folder in the pack that could not be listed");
+    assert.equal(byMatcher("Write").status, "needs-yes");
+
+    env.engine.allowPart(byMatcher("Write").id!, byMatcher("Write").hash!);
+    env.engine.on("Work");
+    assert.equal(byMatcher("Write").status, "allowed");
+    assert.equal(byMatcher("Edit").status, "refused");
+    const generated = path.join(env.packdeckHome, "generated", "marketplace", "plugins", pluginSlug("Work"));
+    const written = (fs.readdirSync(generated, { recursive: true, withFileTypes: true }) as fs.Dirent[])
+      .filter((entry) => entry.isFile())
+      .map((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8"))
+      .join("\n");
+    assert.match(written, /lint\.js/);
+    assert.doesNotMatch(written, /lib\/run\.js/);
+
+    const exported = (JSON.parse(env.engine.exportProfiles().json) as { packs: Array<{ parts: Array<{ label: string; hash: string | null; unreadable?: string }> }> }).packs[0].parts;
+    assert.deepEqual(
+      exported.map((part) => [part.label, part.hash === null ? part.unreadable : "digest"]).sort(),
+      [["hook on PostToolUse matching Edit", "lib/vendor is a folder in the pack that could not be listed"], ["hook on PostToolUse matching Write", "digest"]],
+    );
+  } finally {
+    if (fs.existsSync(vendor)) fs.chmodSync(vendor, 0o755);
+    env.cleanup();
   }
 });
 
