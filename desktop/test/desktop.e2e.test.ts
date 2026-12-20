@@ -3555,6 +3555,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
 
 test("Profiles UI exports deterministic JSON and imports after preview without auto-fetching or auto-approving", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   // Intent: goal Profiles UI export and import with preview of missing packs, differences, and fresh approval requirements.
+  // Where two whole packs of an imported profile bring a slash command by the same name, the import preview asks which
+  // pack goes first and Import waits for the pick (the choice made when this was reviewed).
   const root = scratchRoot(t, "packdeck-sync-e2e-");
   const env = scratch(root);
   const packdeckHome = env.PACKDECK_HOME!;
@@ -3567,6 +3569,33 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "starter" }));
   fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: alpha test skill\n---\n# alpha\n");
   fs.writeFileSync(path.join(packdeckHome, "library", "acme__starter", "files", "check.js"), "console.log('ok');\n");
+  for (const [folder, id] of [["acme__starter", "acme/starter"], ["acme__helper", "acme/helper"]]) {
+    fs.mkdirSync(path.join(packdeckHome, "library", folder, "files", "commands"), { recursive: true });
+    fs.writeFileSync(path.join(packdeckHome, "library", folder, "files", "commands", "review.md"), `---\ndescription: review from ${id}\n---\nFrom ${id}.\n`);
+  }
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes"), { recursive: true });
+  fs.mkdirSync(path.join(packdeckHome, "library", "acme__helper", "files", ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__helper", "files", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "helper" }));
+  fs.writeFileSync(path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes", "SKILL.md"), "---\nname: helper-notes\ndescription: helper test skill\n---\n# helper-notes\n");
+  fs.writeFileSync(
+    path.join(packdeckHome, "library", "acme__helper", "pack.json"),
+    JSON.stringify({
+      id: "acme/helper",
+      source: "https://github.com/acme/helper",
+      author: "acme",
+      commit: "2222222222222222222222222222222222222222",
+      branch: "main",
+      defaultBranch: "main",
+      skills: [{
+        packId: "acme/helper",
+        name: "helper-notes",
+        author: "acme",
+        directory: path.join(packdeckHome, "library", "acme__helper", "files", "helper-notes"),
+        relativePath: "helper-notes",
+      }],
+      installedPluginNames: ["helper"],
+    }, null, 2) + "\n",
+  );
   fs.writeFileSync(
     path.join(packdeckHome, "library", "acme__starter", "files", "hooks", "hooks.json"),
     JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/check.js" }] }] } }),
@@ -3620,6 +3649,17 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
         }],
       },
       {
+        id: "acme/helper",
+        source: "https://github.com/acme/helper",
+        sourceKind: "github",
+        commit: "2222222222222222222222222222222222222222",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "helper-notes", relativePath: "helper-notes" }],
+        parts: [],
+      },
+      {
         id: "acme/missing-pack",
         source: "https://github.com/acme/missing-pack",
         sourceKind: "github",
@@ -3646,6 +3686,12 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
         { packId: "acme/starter", kind: "skill", skillName: "gamma" },
         { packId: "acme/starter", kind: "command", memberId: "library:acme/starter:.:commands/triage.md", memberName: "triage" },
         { packId: "acme/missing-pack", kind: "skill" },
+      ],
+    }, {
+      name: "Synced Writing",
+      members: [
+        { packId: "acme/helper", kind: "skill" },
+        { packId: "acme/starter", kind: "skill" },
       ],
     }],
     tags: { "acme/starter:alpha": ["synced"] },
@@ -3689,7 +3735,14 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   assert.match(previewText, /Missing part: acme\/starter slash command triage/);
   assert.match(previewText, /fedcba9/);
   assert.match(previewText, /fresh local exact-byte approval/i);
+  const packChoices = page.getByTestId("profile-import-pack-choices");
+  assert.match(await packChoices.innerText(), /Pick the pack that goes first \(1\)\nSynced Writing · slash command review\n/i);
+  const packChoice = packChoices.getByLabel(/Synced Writing/);
+  assert.deepEqual(await packChoice.locator("option").allTextContents(), ["Choose", "acme/helper", "acme/starter"]);
   await applyBtn.waitFor({ timeout: 10_000 });
+  // Adverse case: Import profiles waits for a pick of the pack that goes first.
+  assert.equal(await applyBtn.isDisabled(), true);
+  await packChoice.selectOption("acme/starter");
   assert.equal(await applyBtn.isEnabled(), true);
   await preview.scrollIntoViewIfNeeded();
   await shot(page, "after-import-preview");
@@ -3705,12 +3758,15 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
     await delay(250);
   }
 
-  // Adverse case 1: editing JSON after preview disables Import profiles again until re-previewed.
+  // Adverse case 1: editing JSON after preview disables Import profiles again until re-previewed and picked again.
   await importBox.fill(`${importBundle}\n`);
   assert.equal(await applyBtn.isDisabled(), true);
   await importBox.fill(importBundle);
   await page.getByRole("button", { name: "Preview import" }).click();
   await preview.waitFor({ timeout: 10_000 });
+  assert.equal(await packChoice.inputValue(), "");
+  assert.equal(await applyBtn.isDisabled(), true);
+  await packChoice.selectOption("acme/starter");
   assert.equal(await applyBtn.isEnabled(), true);
 
   // Adverse case 2: if apply fails (e.g. an active profile with the same name appears), the refusal shows inside the open dialog.
@@ -3735,6 +3791,8 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   const imported = savedProfiles.find((p: { name: string }) => p.name === "Synced Review");
   assert.ok(imported, "Synced Review profile saved");
   assert.equal(imported.on, false, "Imported profile must start off");
+  const writing = savedProfiles.find((p: { name: string }) => p.name === "Synced Writing");
+  assert.deepEqual(writing.members.map((member: { packId: string }) => member.packId), ["acme/starter", "acme/helper"], "the picked pack goes first");
   assert.equal(fs.existsSync(path.join(packdeckHome, "approvals.json")), false, "approvals.json must never be written on import");
   assert.equal(fs.existsSync(path.join(packdeckHome, "library", "acme__missing-pack")), false, "missing pack must never be auto-fetched");
 

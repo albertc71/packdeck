@@ -323,6 +323,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const result = engine.importProfiles(json, {
       mode: parsed.mode,
       ...(parsed.digest !== undefined ? { digest: parsed.digest } : {}),
+      picks: parsed.picks,
     });
     if (asJson) emit(result);
     else {
@@ -1621,12 +1622,14 @@ function parseProfileImportArgs(argv: string[]): {
   apply: boolean;
   mode: "merge" | "replace";
   digest?: string;
+  picks: Record<string, string>;
 } {
   let file: string | undefined;
   let previewFlag = false;
   let applyFlag = false;
   let mode: "merge" | "replace" = "merge";
   let digest: string | undefined;
+  const picks: Record<string, string> = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--preview") {
@@ -1641,6 +1644,13 @@ function parseProfileImportArgs(argv: string[]): {
       mode = val;
     } else if (arg === "--digest") {
       digest = required(argv[++i], "--digest needs a 64-character SHA-256");
+    } else if (arg === "--use") {
+      const pick = required(argv[++i], "--use needs <choice>=<pack>");
+      const split = pick.indexOf("=");
+      if (split <= 0 || split === pick.length - 1) throw new PackdeckError("--use needs <choice>=<pack>, with a choice the preview lists");
+      const id = pick.slice(0, split);
+      if (picks[id] !== undefined) throw new PackdeckError(`--use names pack choice ${id} twice`);
+      picks[id] = pick.slice(split + 1);
     } else if (arg === "-" || !arg.startsWith("--")) {
       if (file !== undefined) throw new PackdeckError(`unexpected extra argument for profile import: ${arg}`);
       file = arg;
@@ -1649,11 +1659,13 @@ function parseProfileImportArgs(argv: string[]): {
     }
   }
   if (previewFlag && applyFlag) throw new PackdeckError("profile import takes either --preview or --apply, not both");
+  if (!applyFlag && Object.keys(picks).length > 0) throw new PackdeckError("--use goes with --apply");
   return {
     file: required(file, "profile import needs a JSON file path (or - for stdin)"),
     apply: applyFlag,
     mode,
     ...(digest !== undefined ? { digest } : {}),
+    picks,
   };
 }
 
@@ -1682,6 +1694,12 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
     console.log(`  [${status}] ${literal(profile.name)} (+${profile.membersAdded}${profile.membersRemoved ? ` / -${profile.membersRemoved}` : ""})${profile.existingOn ? " (currently on)" : ""}`);
     if (profile.missingPartRefs.length > 0) console.log(`      missing parts: ${profile.missingPartRefs.map(literal).join(", ")}`);
     if (profile.uncheckedPartRefs.length > 0) console.log(`      not looked for, a folder could not be listed: ${profile.uncheckedPartRefs.map(literal).join(", ")}`);
+  }
+  if (preview.packChoices.length > 0) {
+    console.log(`Pack choices (${preview.packChoices.length}, pick each with --use <choice>=<pack> when you --apply):`);
+    for (const choice of preview.packChoices) {
+      console.log(`  - ${choice.id} ${literal(choice.profile)}: ${choice.packs.map(literal).join(" or ")}, for ${choice.names.map(literal).join(", ")}`);
+    }
   }
   if (preview.missingPacks.length > 0) {
     console.log(`Missing packs (${preview.missingPacks.length}, never auto-fetched):`);

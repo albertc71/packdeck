@@ -1454,7 +1454,7 @@ export function openEngine(options: EngineOptions) {
     previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
       return previewPortableProfileImport(options.home, input, opts);
     },
-    importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string }): ImportProfilesResult {
+    importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string; picks?: Record<string, string> }): ImportProfilesResult {
       return applyPortableProfileImport(options.home, input, opts);
     },
     addToProfile(

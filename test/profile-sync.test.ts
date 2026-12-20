@@ -1816,6 +1816,146 @@ test("the import preview names a hook, subagent, MCP server or slash command a p
   }
 });
 
+// A pack with one skill and the slash commands, subagents and MCP servers given, each file naming the pack it came from.
+function writeNamedPartsPack(home: string, id: string, parts: { commands?: string[]; agents?: string[]; servers?: string[] }): void {
+  const short = id.split("/").pop()!;
+  writeHookPack(home, { id, source: `https://github.com/${id}`, commit: "4".repeat(40), skills: [`${short}-notes`] });
+  const files = packFilesRoot(home, id);
+  for (const [folder, names] of [["commands", parts.commands ?? []], ["agents", parts.agents ?? []]] as const) {
+    if (names.length === 0) continue;
+    fs.mkdirSync(path.join(files, folder), { recursive: true });
+    for (const name of names) fs.writeFileSync(path.join(files, folder, `${name}.md`), `---\nname: ${name}\ndescription: ${name} from ${id}\n---\nFrom ${id}.\n`);
+  }
+  if (parts.servers?.length) {
+    fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries(parts.servers.map((name) => [name, { command: "node", args: [`${short}-${name}.js`] }])) }, null, 2) + "\n");
+  }
+}
+
+test("the import preview asks which pack goes first where packs of one profile bring a slash command, subagent or MCP server by the same name, and Apply needs a pick for each", () => {
+  // Intent: a profile uses the part of the pack it reads first when two of its packs bring one by the same name, and an
+  // export does not carry the order the profile's packs had; the person importing picks the pack in the preview.
+  const source = makeTempEnv("packdeck-pick-src-");
+  const target = makeTempEnv("packdeck-pick-dst-");
+  const writePacks = (home: string) => {
+    writeNamedPartsPack(home, "acme/code", { commands: ["review"], agents: ["helper"] });
+    writeNamedPartsPack(home, "acme/writing", { commands: ["review"], agents: ["helper"] });
+    writeNamedPartsPack(home, "acme/extra", { commands: ["review"] });
+    writeNamedPartsPack(home, "acme/srv-one", { servers: ["issues"] });
+    writeNamedPartsPack(home, "acme/srv-two", { servers: ["issues"] });
+  };
+  try {
+    writePacks(source.packdeckHome);
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/writing");
+    source.engine.addToProfile("Work", "acme/code");
+    for (const server of source.engine.mcpServers().filter((item) => item.packId.startsWith("acme/srv-"))) {
+      source.engine.addToProfile("Work", server.packId, undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
+    }
+    // A single command picked beside two whole packs that bring one by its name never goes first, on any computer.
+    const extra = source.engine.commands().find((item) => item.packId === "acme/extra")!;
+    source.engine.addToProfile("Work", "acme/extra", undefined, undefined, { kind: "command", memberId: extra.id, memberName: extra.name });
+    const json = source.engine.exportProfiles().json;
+
+    writePacks(target.packdeckHome);
+    const preview = target.engine.previewProfileImport(json);
+    assert.deepEqual(preview.packChoices.map(({ profile, packs, names }) => ({ profile, packs, names })), [
+      { profile: "Work", packs: ["acme/srv-one", "acme/srv-two"], names: ["MCP server issues"] },
+      { profile: "Work", packs: ["acme/code", "acme/writing"], names: ["slash command review", "subagent helper"] },
+    ]);
+    assert.equal(preview.canApply, true);
+    assert.ok(preview.warnings.some((line) => line.startsWith("Pick the pack that goes first for 2 set(s) of packs")), preview.warnings.join("\n"));
+    const [serverChoice, codeOrWriting] = preview.packChoices.map((choice) => choice.id);
+
+    const printed = runCli(["profile", "import", "-", "--preview"], target, json);
+    assert.equal(printed.status, 0, printed.stderr);
+    const lines = printed.stdout.split("\n");
+    assert.ok(lines.includes(`  - ${codeOrWriting} Work: acme/code or acme/writing, for slash command review, subagent helper`), printed.stdout);
+    assert.ok(lines.includes(`  - ${serverChoice} Work: acme/srv-one or acme/srv-two, for MCP server issues`), printed.stdout);
+
+    const importWith = (picks?: Record<string, string>) => target.engine.importProfiles(json, { digest: preview.digest, ...(picks ? { picks } : {}) });
+    assert.throws(() => importWith(), /pick the pack that goes first before importing: Work \(MCP server issues: acme\/srv-one or acme\/srv-two\); Work \(slash command review, subagent helper: acme\/code or acme\/writing\)/);
+    assert.throws(() => importWith({ [codeOrWriting]: "acme/writing" }), /pick the pack that goes first before importing: Work \(MCP server issues/);
+    assert.throws(() => importWith({ [codeOrWriting]: "acme/writing", [serverChoice]: "acme/extra" }), /acme\/extra is not one of the packs to pick from/);
+    assert.throws(() => importWith({ [codeOrWriting]: "acme/writing", [serverChoice]: "acme/srv-two", "000000000000": "acme/code" }), /this import has no pack choice 000000000000/);
+    assert.equal(loadProfiles(target.packdeckHome).length, 0);
+
+    const applied = runCli(["profile", "import", "-", "--apply", "--digest", preview.digest, "--use", `${codeOrWriting}=acme/writing`, "--use", `${serverChoice}=acme/srv-two`], target, json);
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.ok(applied.stdout.split("\n").includes("Work uses acme/writing first for slash command review, subagent helper"), applied.stdout);
+    const order = [...new Set(loadProfiles(target.packdeckHome).find((profile) => profile.name === "Work")!.members.map((member) => member.packId))];
+    assert.deepEqual(order, ["acme/writing", "acme/code", "acme/extra", "acme/srv-two", "acme/srv-one"]);
+
+    // Merging into a profile this computer already holds asks only where the bundle names one of the packs.
+    writeNamedPartsPack(target.packdeckHome, "acme/old-one", { commands: ["tidy"] });
+    writeNamedPartsPack(target.packdeckHome, "acme/old-two", { commands: ["tidy"] });
+    saveProfiles(target.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/old-one" }, { packId: "acme/old-two" }, { packId: "acme/code" }] }]);
+    const merging = target.engine.previewProfileImport(json);
+    assert.deepEqual(merging.packChoices.map(({ packs, names }) => ({ packs, names })), [
+      { packs: ["acme/srv-one", "acme/srv-two"], names: ["MCP server issues"] },
+      { packs: ["acme/code", "acme/writing"], names: ["slash command review", "subagent helper"] },
+    ]);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("bounded check: after an import with a pick for each pack choice, turning the profile on loads each shared slash command from the pack picked for it, and Apply refuses picks no pack order can meet", () => {
+  // Rule: after an import with a pick for every pack choice, turning the profile on loads each slash command several
+  // of its packs share from the pack picked for it; Apply refuses a set of picks no order of the packs can meet.
+  // Bound: three whole packs sharing three command names in overlapping pairs and all three, every one of the 12 sets
+  // of picks.
+  const source = makeTempEnv("packdeck-order-src-");
+  const target = makeTempEnv("packdeck-order-dst-");
+  const writePacks = (home: string) => {
+    writeNamedPartsPack(home, "acme/a", { commands: ["x", "z"] });
+    writeNamedPartsPack(home, "acme/b", { commands: ["x", "y", "z"] });
+    writeNamedPartsPack(home, "acme/c", { commands: ["y", "z"] });
+  };
+  try {
+    writePacks(source.packdeckHome);
+    source.engine.createProfile("Work");
+    for (const packId of ["acme/c", "acme/a", "acme/b"]) source.engine.addToProfile("Work", packId);
+    const json = source.engine.exportProfiles().json;
+    writePacks(target.packdeckHome);
+    const preview = target.engine.previewProfileImport(json);
+    const sets = { x: ["acme/a", "acme/b"], y: ["acme/b", "acme/c"], z: ["acme/a", "acme/b", "acme/c"] };
+    const choiceFor = (packs: string[]) => preview.packChoices.find((choice) => JSON.stringify(choice.packs) === JSON.stringify(packs))!;
+    assert.deepEqual(preview.packChoices.map((choice) => choice.names), [["slash command x"], ["slash command y"], ["slash command z"]]);
+
+    const orders = [["acme/a", "acme/b", "acme/c"], ["acme/a", "acme/c", "acme/b"], ["acme/b", "acme/a", "acme/c"], ["acme/b", "acme/c", "acme/a"], ["acme/c", "acme/a", "acme/b"], ["acme/c", "acme/b", "acme/a"]];
+    const generated = path.join(target.packdeckHome, "generated", "marketplace", "plugins", pluginSlug("Work"));
+    const loaded = (name: string) => {
+      const found = (fs.readdirSync(generated, { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter((entry) => entry.isFile() && entry.name === `${name}.md` && path.basename(entry.parentPath) === "commands");
+      assert.equal(found.length, 1, `one command ${name}`);
+      return /From (acme\/[a-c])\./.exec(fs.readFileSync(path.join(found[0].parentPath, found[0].name), "utf8"))![1];
+    };
+    let met = 0;
+    for (const x of sets.x) for (const y of sets.y) for (const z of sets.z) {
+      const picked = { x, y, z };
+      const meetable = orders.some((order) => (Object.keys(sets) as Array<keyof typeof sets>).every((name) => sets[name].every((packId) => order.indexOf(picked[name]) <= order.indexOf(packId))));
+      const picks = { [choiceFor(sets.x).id]: x, [choiceFor(sets.y).id]: y, [choiceFor(sets.z).id]: z };
+      if (!meetable) {
+        assert.throws(() => target.engine.importProfiles(json, { digest: preview.digest, picks }), /the packs picked for Work cannot all go first: a profile reads each pack once, and the picks put acme\/[a-c] before acme\/[a-c] before acme\/[a-c]/, JSON.stringify(picked));
+        assert.equal(loadProfiles(target.packdeckHome).length, 0);
+        continue;
+      }
+      met += 1;
+      target.engine.importProfiles(json, { digest: preview.digest, picks });
+      target.engine.on("Work");
+      assert.deepEqual({ x: loaded("x"), y: loaded("y"), z: loaded("z") }, picked);
+      target.engine.off("Work");
+      saveProfiles(target.packdeckHome, []);
+    }
+    // Five of the 12 can be met: the pack picked for z goes before both others, so x and y go to it wherever it is one
+    // of their packs.
+    assert.equal(met, 5);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
 test("updating an existing pack skips unresolvable members of off imported profiles, and adding a missing pack refuses skill name clashes", async () => {
   // Intent: an imported off profile referencing missing packs must not block updating other packs, and adding the missing pack later must not create a duplicate-skill clash.
   const env = makeTempEnv("packdeck-add-update-");

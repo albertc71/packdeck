@@ -340,12 +340,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.preview needs JSON text");
       return engine.previewProfileImport(json, { ...(mode ? { mode } : {}) });
     },
-    "packdeck.profile.import.apply": ({ json, mode, digest }: { json: string; mode?: "merge" | "replace"; digest?: string }) => {
+    "packdeck.profile.import.apply": ({ json, mode, digest, picks }: { json: string; mode?: "merge" | "replace"; digest?: string; picks?: Record<string, string> }) => {
       if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.apply needs JSON text");
       if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
         throw new PackdeckError("packdeck.profile.import.apply requires the exact 64-character digest returned by packdeck.profile.import.preview");
       }
-      return engine.importProfiles(json, { ...(mode ? { mode } : {}), digest });
+      if (picks !== undefined && (typeof picks !== "object" || picks === null || Array.isArray(picks) || Object.values(picks).some((pack) => typeof pack !== "string"))) {
+        throw new PackdeckError("packdeck.profile.import.apply picks must map each pack choice to a pack id");
+      }
+      return engine.importProfiles(json, { ...(mode ? { mode } : {}), digest, ...(picks ? { picks } : {}) });
     },
     "packdeck.profile.add": ({ name, pack, skill, relativePath, kind, memberId, memberName }: { name: string; pack: string; skill?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }) =>
       engine.addToProfile(name, pack, skill, relativePath, kind ? { kind, memberId, memberName } : undefined),

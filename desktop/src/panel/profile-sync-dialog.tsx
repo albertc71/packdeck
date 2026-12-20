@@ -187,6 +187,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
   const [json, setJson] = React.useState("")
   const [mode, setMode] = React.useState<ImportMode>("merge")
   const [preview, setPreview] = React.useState<ProfileImportPreview | null>(null)
+  const [picks, setPicks] = React.useState<Record<string, string>>({})
   const [previewing, setPreviewing] = React.useState(false)
   const [importing, setImporting] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -227,6 +228,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
     try {
       const result = await request("packdeck.profile.import.preview", { json, mode }) as ProfileImportPreview
       setPreview(result)
+      setPicks({})
     } catch (err) {
       setPreview(null)
       setError(err instanceof Error ? err.message : String(err))
@@ -235,8 +237,10 @@ function ImportPane({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const picked = preview ? preview.packChoices.every((choice) => choice.packs.includes(picks[choice.id] ?? "")) : false
+
   const runApply = async () => {
-    if (!preview || !preview.canApply) return
+    if (!preview || !preview.canApply || !picked) return
     setImporting(true)
     setError("")
     let started = false
@@ -248,6 +252,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
             json,
             mode,
             digest: preview.digest,
+            picks,
           }) as ImportProfilesResult
           const firstSelected = result.createdProfiles[0] ?? result.updatedProfiles[0] ?? result.unchangedProfiles[0]
           const summary = result.effects.length > 0 ? result.effects.join(". ") : "Profiles already matched this export."
@@ -388,6 +393,33 @@ function ImportPane({ onClose }: { onClose: () => void }) {
               )}
             </section>
 
+            {preview.packChoices.length > 0 ? (
+              <section className="flex flex-col gap-1.5" data-testid="profile-import-pack-choices">
+                <Cap>Pick the pack that goes first ({preview.packChoices.length})</Cap>
+                <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                  {preview.packChoices.map((choice) => (
+                    <li key={choice.id} className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-2.5 py-1.5">
+                      <label htmlFor={`pack-choice-${choice.id}`} className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                        <span className="font-semibold">{choice.profile}</span>
+                        <span className="text-muted-foreground"> · {choice.names.join(", ")}</span>
+                      </label>
+                      <NativeSelect
+                        id={`pack-choice-${choice.id}`}
+                        size="sm"
+                        value={picks[choice.id] ?? ""}
+                        onChange={(e) => setPicks((current) => ({ ...current, [choice.id]: e.target.value }))}
+                      >
+                        <NativeSelectOption value="">Choose</NativeSelectOption>
+                        {choice.packs.map((packId) => (
+                          <NativeSelectOption key={packId} value={packId}>{packId}</NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+
             {preview.missingPacks.length > 0 ? (
               <section className="flex flex-col gap-1.5">
                 <Cap>Missing packs ({preview.missingPacks.length})</Cap>
@@ -489,7 +521,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
         <Button
           type="button"
           variant="brand"
-          disabled={!preview || !preview.canApply || importing || previewing}
+          disabled={!preview || !preview.canApply || !picked || importing || previewing}
           onClick={() => void runApply()}
         >
           {importing ? "Importing…" : "Import profiles"}

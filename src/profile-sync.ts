@@ -204,6 +204,19 @@ export interface ProfileImportEntryPreview {
   uncheckedPartRefs: string[];
 }
 
+// Two or more packs of one profile that each bring a slash command, subagent or MCP server by the same name. Turning the
+// profile on keeps the part of the pack it reads first, and an exported profile does not carry the order its packs had,
+// so the person importing picks the pack that goes first.
+export interface PackChoice {
+  // The same for one profile and one set of packs, so Apply can be given the pick the preview asked for.
+  id: string;
+  profile: string;
+  // In the order the profile reads them without a pick.
+  packs: string[];
+  // What the packs bring by the same name, such as "slash command review" or "MCP server issues".
+  names: string[];
+}
+
 export interface ProfileImportPreview {
   format: typeof PORTABLE_PROFILE_FORMAT;
   version: typeof PORTABLE_PROFILE_VERSION;
@@ -221,6 +234,8 @@ export interface ProfileImportPreview {
     tagCount: number;
   };
   blockedProfiles: string[];
+  // Apply needs one of its packs picked for each.
+  packChoices: PackChoice[];
   // A pack either computer could not search whole for plugins, one notice each, which Apply repeats in its effects.
   incompleteSearches: string[];
   warnings: string[];
@@ -488,30 +503,29 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
   }
 }
 
-// Whether this computer's copy of a pack holds the part a hook, subagent, MCP server or slash command member names,
-// matched as turning the profile on matches it in src/apply.ts.
+// Whether a slash command or subagent member picks a command or subagent a pack holds, matched as turning the profile
+// on matches it in src/apply.ts.
+function commandPicked(member: PortableProfileMember, root: string, part: TextPart): boolean {
+  return member.memberId
+    ? member.memberId === libraryCommandId(member.packId, root, part.file)
+    : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase();
+}
+
+function agentPicked(member: PortableProfileMember, part: TextPart): boolean {
+  const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
+  return member.memberId === `library:${member.packId}:agent:${part.name}` ||
+    member.memberId === part.name ||
+    member.memberName?.toLowerCase() === agentName.toLowerCase();
+}
+
+// Whether this computer's copy of a pack holds the part a hook, subagent, MCP server or slash command member names.
 function memberFound(member: PortableProfileMember, read: PackPartsRead): boolean {
   if (member.kind === "hook" || member.kind === "mcp") {
     const kind = member.kind === "hook" ? "hook" : "server";
     return read.parts.some((part) => part.kind === kind && part.id === member.memberId);
   }
-  if (member.kind === "command") {
-    return read.texts.some(({ root, part }) =>
-      part.kind === "command" &&
-      (member.memberId
-        ? member.memberId === libraryCommandId(member.packId, root, part.file)
-        : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase()),
-    );
-  }
-  if (member.kind === "agent") {
-    return read.texts.some(({ part }) => {
-      if (part.kind !== "agent") return false;
-      const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
-      return member.memberId === `library:${member.packId}:agent:${part.name}` ||
-        member.memberId === part.name ||
-        member.memberName?.toLowerCase() === agentName.toLowerCase();
-    });
-  }
+  if (member.kind === "command") return read.texts.some(({ root, part }) => part.kind === "command" && commandPicked(member, root, part));
+  if (member.kind === "agent") return read.texts.some(({ part }) => part.kind === "agent" && agentPicked(member, part));
   return true;
 }
 
@@ -548,6 +562,87 @@ function memberLabel(member: PortableProfileMember, exported: PortablePackSource
     if (label) return `${member.packId} ${label}`;
   }
   return `${member.packId} ${MEMBER_KIND_WORDS[member.kind]} ${member.memberName ?? member.memberId ?? "with no name"}`;
+}
+
+function isWholeMember(member: ProfileMember): boolean {
+  return member.skillName === undefined && (member.kind === undefined || member.kind === "skill");
+}
+
+// The pack choices a profile saved with these members needs on this computer. Turning a profile on reads its whole
+// packs first, then the packs it picks single parts from, each in the order its members first name it, and the first
+// pack to bring a slash command, subagent or tool server by a name keeps that name (src/apply.ts). Member order
+// cannot put a pack a profile picks single parts from before a whole pack, so only packs of one kind compete. A choice
+// is asked only where the bundle names one of its packs; packs the profile held before the import keep their order.
+function packChoicesFor(
+  profile: string,
+  members: readonly ProfileMember[],
+  bundlePackIds: ReadonlySet<string>,
+  packMap: ReadonlyMap<string, PackRecord>,
+  readLocal: (pack: PackRecord) => PackPartsRead,
+): PackChoice[] {
+  const whole = new Set(members.filter(isWholeMember).map((member) => member.packId));
+  const order = [...new Set([...whole, ...members.filter((member) => member.kind !== undefined && member.kind !== "skill").map((member) => member.packId)])];
+  const holders = new Map<string, { name: string; packs: string[] }>();
+  const bring = (key: string, name: string, packId: string) => {
+    const held = holders.get(key) ?? { name, packs: [] };
+    if (!held.packs.includes(packId)) held.packs.push(packId);
+    holders.set(key, held);
+  };
+  for (const packId of order) {
+    const pack = packMap.get(packId);
+    if (!pack || isInstalledPackId(packId)) continue;
+    const read = readLocal(pack);
+    const named = members.filter((member) => member.packId === packId).map(localMemberToPortable);
+    const isWhole = whole.has(packId);
+    for (const part of read.parts) {
+      if (part.kind !== "server" || part.inText) continue;
+      if (isWhole || named.some((member) => member.kind === "mcp" && member.memberId === part.id)) {
+        bring(`server\0${part.key.toLowerCase()}`, `MCP server ${part.key}`, packId);
+      }
+    }
+    for (const { root, part } of read.texts) {
+      const picked = isWhole || named.some((member) => member.kind === part.kind && (part.kind === "command" ? commandPicked(member, root, part) : agentPicked(member, part)));
+      if (!picked) continue;
+      bring(`${part.kind}\0${part.name.toLowerCase()}`, `${part.kind === "command" ? "slash command" : "subagent"} ${part.name.replace(/\.md$/i, "")}`, packId);
+    }
+  }
+  const choices = new Map<string, PackChoice>();
+  for (const { name, packs } of holders.values()) {
+    const competing = packs.some((packId) => whole.has(packId)) ? packs.filter((packId) => whole.has(packId)) : packs;
+    if (competing.length < 2 || !competing.some((packId) => bundlePackIds.has(packId))) continue;
+    const key = JSON.stringify([profile, [...competing].sort(compareText)]);
+    const choice = choices.get(key) ?? { id: sha256(key).slice(0, 12), profile, packs: competing, names: [] };
+    choice.names.push(name);
+    choices.set(key, choice);
+  }
+  return [...choices.values()]
+    .map((choice) => ({ ...choice, names: [...new Set(choice.names)].sort(compareText) }))
+    .sort((a, b) => compareText(a.names[0], b.names[0]));
+}
+
+// Puts each picked pack before the other packs of its choice, moving a pack forward only to just before the first pack
+// it must go before, so packs no pick orders keep the order they had.
+function orderForPicks(profile: string, members: ProfileMember[], picks: ReadonlyArray<{ pack: string; over: readonly string[] }>): ProfileMember[] {
+  if (picks.length === 0) return members;
+  const packs = [...new Set(members.map((member) => member.packId))];
+  const before = new Map<string, Set<string>>();
+  for (const pick of picks) {
+    for (const other of pick.over) before.set(other, (before.get(other) ?? new Set<string>()).add(pick.pack));
+  }
+  const placed: string[] = [];
+  const placing: string[] = [];
+  const place = (packId: string) => {
+    if (placed.includes(packId)) return;
+    if (placing.includes(packId)) {
+      throw new PackdeckError(`the packs picked for ${profile} cannot all go first: a profile reads each pack once, and the picks put ${[...placing.slice(placing.indexOf(packId)), packId].join(" before ")}`);
+    }
+    placing.push(packId);
+    for (const first of packs) if (before.get(packId)?.has(first)) place(first);
+    placing.pop();
+    placed.push(packId);
+  };
+  for (const packId of packs) place(packId);
+  return [...members].sort((a, b) => placed.indexOf(a.packId) - placed.indexOf(b.packId));
 }
 
 export type PortableDigest = { hash: string } | { unreadable: string };
@@ -1510,7 +1605,9 @@ function computeImportPreview(
 
   const profiles: ProfileImportEntryPreview[] = [];
   const blockedProfiles: string[] = [];
+  const packChoices: PackChoice[] = [];
   for (const incoming of bundle.profiles) {
+    const bundlePackIds = new Set(incoming.members.map((member) => member.packId));
     const existing = localProfileMap.get(incoming.name);
     const missingPackRefs = [...new Set(incoming.members.map((m) => m.packId).filter((id) => !localPackMap.has(id)))].sort(compareText);
     const missingSkillRefs = [...new Set(
@@ -1546,7 +1643,9 @@ function computeImportPreview(
 
     if (!existing) {
       const slugOwner = localProfiles.find((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
-      const clash = resolvableSkillClashError(incoming.name, sortMembers(incoming.members).map(portableMemberToLocal), localPackMap);
+      const created = sortMembers(incoming.members).map(portableMemberToLocal);
+      packChoices.push(...packChoicesFor(incoming.name, created, bundlePackIds, localPackMap, readLocal));
+      const clash = resolvableSkillClashError(incoming.name, created, localPackMap);
       const blockReason: ProfileImportEntryPreview["blockReason"] = slugOwner ? "plugin-id" : clash ? "clash" : undefined;
       const blockDetail = slugOwner
         ? `${incoming.name} uses the same plugin as ${slugOwner.name}`
@@ -1568,6 +1667,7 @@ function computeImportPreview(
 
     const merged = mergeMembers(existing.members, incoming.members, mode);
     const action = merged.added === 0 && merged.removed === 0 ? "unchanged" : "update";
+    if (action === "update") packChoices.push(...packChoicesFor(incoming.name, merged.next, bundlePackIds, localPackMap, readLocal));
     const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
     const isActiveUpdate = existing.on && action === "update";
     const blockReason: ProfileImportEntryPreview["blockReason"] = isActiveUpdate ? "active" : clash ? "clash" : undefined;
@@ -1620,6 +1720,9 @@ function computeImportPreview(
   for (const entry of profiles) {
     if (entry.blockReason === "clash" && entry.blockDetail) warnings.push(entry.blockDetail);
   }
+  if (packChoices.length > 0) {
+    warnings.push(`Pick the pack that goes first for ${packChoices.length} set(s) of packs before importing: they bring a slash command, subagent or MCP server by the same name, and a profile uses the part of the pack it reads first.`);
+  }
   const activeBlocked = profiles.filter((p) => p.blockReason === "active").map((p) => p.name);
   const slugBlocked = profiles.filter((p) => p.blockReason === "plugin-id").map((p) => p.name);
   if (activeBlocked.length > 0) {
@@ -1642,6 +1745,7 @@ function computeImportPreview(
     profiles,
     tags: { keysToAdd, keysToUpdate, tagCount },
     blockedProfiles,
+    packChoices,
     incompleteSearches,
     warnings,
     canApply: blockedProfiles.length === 0,
@@ -1664,7 +1768,7 @@ export function previewPortableProfileImport(
 export function applyPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode; digest?: string } = {},
+  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string> } = {},
 ): ImportProfilesResult {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
@@ -1683,6 +1787,21 @@ export function applyPortableProfileImport(
     const slugBlocked = preview.profiles.filter((p) => p.blockReason === "plugin-id").map((p) => p.name);
     throw new PackdeckError(`profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}`);
   }
+  const picks = options.picks ?? {};
+  for (const id of Object.keys(picks)) {
+    if (!preview.packChoices.some((choice) => choice.id === id)) throw new PackdeckError(`this import has no pack choice ${id}; preview it again`);
+  }
+  const describeChoice = (choice: PackChoice) => `${choice.profile} (${choice.names.join(", ")}: ${choice.packs.join(" or ")})`;
+  const unpicked = preview.packChoices.filter((choice) => picks[choice.id] === undefined);
+  if (unpicked.length > 0) throw new PackdeckError(`pick the pack that goes first before importing: ${unpicked.map(describeChoice).join("; ")}`);
+  for (const choice of preview.packChoices) {
+    if (!choice.packs.includes(picks[choice.id])) throw new PackdeckError(`${picks[choice.id]} is not one of the packs to pick from for ${describeChoice(choice)}`);
+  }
+  const ordered = (name: string, members: ProfileMember[]) =>
+    orderForPicks(name, members, preview.packChoices.filter((choice) => choice.profile === name).map((choice) => ({
+      pack: picks[choice.id],
+      over: choice.packs.filter((packId) => packId !== picks[choice.id]),
+    })));
 
   const profiles = loadProfiles(home);
   const createdProfiles: string[] = [];
@@ -1696,7 +1815,7 @@ export function applyPortableProfileImport(
       if (taken) throw new PackdeckError(`${incoming.name} uses the same plugin as ${taken.name}`);
       const created: Profile = {
         name: incoming.name,
-        members: sortMembers(incoming.members).map(portableMemberToLocal),
+        members: ordered(incoming.name, sortMembers(incoming.members).map(portableMemberToLocal)),
         on: false,
       };
       profiles.push(created);
@@ -1708,7 +1827,7 @@ export function applyPortableProfileImport(
       unchangedProfiles.push(incoming.name);
       continue;
     }
-    existing.members = merged.next;
+    existing.members = ordered(incoming.name, merged.next);
     updatedProfiles.push(incoming.name);
   }
 
@@ -1736,6 +1855,7 @@ export function applyPortableProfileImport(
   if (createdProfiles.length > 0) effects.push(`Created ${createdProfiles.length} profile(s) (off): ${createdProfiles.join(", ")}`);
   if (updatedProfiles.length > 0) effects.push(`Updated ${updatedProfiles.length} profile(s): ${updatedProfiles.join(", ")}`);
   if (updatedTagKeys > 0) effects.push(`Updated tags for ${updatedTagKeys} item(s)`);
+  for (const choice of preview.packChoices) effects.push(`${choice.profile} uses ${picks[choice.id]} first for ${choice.names.join(", ")}`);
   if (preview.missingPacks.length > 0) effects.push(`Not fetched (${preview.missingPacks.length} missing pack(s)): ${preview.missingPacks.map((p) => p.id).join(", ")}`);
   const freshNeeded = preview.executablePartsNeedingApproval.filter((part) => part.requiresFreshApproval).length;
   if (freshNeeded > 0) effects.push(`Not approved (${freshNeeded} executable part(s) need fresh local exact-byte approval)`);
