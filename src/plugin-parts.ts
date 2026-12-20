@@ -642,6 +642,20 @@ function unitDigest(unit: string, files: Map<string, Buffer>, context: RootConte
   return digest;
 }
 
+// The pack files a part's command names, digested by path and bytes whether or not this computer can switch the part
+// on: a refused part brings no support files, so its hash alone cannot tell two copies of the same pack bytes apart
+// from an edited one. Files that cannot be taken give the reason in place of a digest.
+export function namedFilesDigest(filesRoot: string, part: ExecPart): string {
+  const reader = new PackReader(filesRoot);
+  const root = path.join(filesRoot, part.root);
+  const context: RootContext = { packId: part.packId, root, rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false };
+  const files = supportFiles(part.named, context);
+  if (typeof files === "string") return `unreadable\0${files}`;
+  const hash = createHash("sha256");
+  for (const unit of files.units) hash.update(`${unit}\0${unitDigest(unit, files.files, context)}\0`);
+  return hash.digest("hex");
+}
+
 // A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs
 // Packdeck found for it, which are what it writes and what runs, the files it brings and which of them run directly,
 // so an edit to another entry in the same config leaves its yes standing and a program found elsewhere asks again.

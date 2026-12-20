@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, packParts, type ExecPart } from "./plugin-parts.ts";
+import { canonical, namedFilesDigest, packParts, type ExecPart } from "./plugin-parts.ts";
 import {
   PackdeckError,
   assertUniqueNames,
@@ -429,22 +429,16 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
   }
 }
 
-// Machine-independent digest of an executable part's pack content, omitting local program paths so
-// identical pack bytes match across computers even when node or python lives elsewhere. Local approval
-// checks still bind strictly to ExecPart.hash.
-export function portablePartDigest(part: ExecPart): string {
+// Machine-independent digest of an executable part's pack content: its declaration and the pack files its command
+// names, read whether or not this computer can switch it on. It leaves out every local verdict - where node or python
+// lives, whether package runners are allowed, which files run directly - so identical pack bytes match across
+// computers. Local approval checks still bind strictly to ExecPart.hash.
+export function portablePartDigest(part: ExecPart, filesRoot: string): string {
   const hash = createHash("sha256");
   const root = part.root.replace(/\\/g, "/");
   const config = part.config.replace(/\\/g, "/");
-  for (const item of [part.packId, root, part.kind, config, part.key, canonical(part.entry)]) {
+  for (const item of [part.packId, root, part.kind, config, part.key, canonical(part.entry), namedFilesDigest(filesRoot, part)]) {
     hash.update(`${item}\0`);
-  }
-  for (const file of [...part.support.keys()].sort(compareText)) {
-    const bytes = part.support.get(file)!;
-    hash.update(`${file.replace(/\\/g, "/")}\0${createHash("sha256").update(bytes).digest("hex")}\0`);
-  }
-  for (const entryPoint of [...part.entryPoints].sort(compareText)) {
-    hash.update(`x\0${entryPoint.replace(/\\/g, "/")}\0`);
   }
   return hash.digest("hex");
 }
@@ -482,7 +476,7 @@ function resolvableSkillClashError(
   }
 }
 
-function buildPortablePart(part: ExecPart, machinePaths: readonly string[]): PortablePartSummary | null {
+function buildPortablePart(part: ExecPart, filesRoot: string, machinePaths: readonly string[]): PortablePartSummary | null {
   if (
     isUnsafePortableText(part.id, machinePaths) ||
     isUnsafePortableText(part.config, machinePaths) ||
@@ -499,7 +493,7 @@ function buildPortablePart(part: ExecPart, machinePaths: readonly string[]): Por
     config: part.config.replace(/\\/g, "/"),
     key: part.key,
     label: part.label,
-    hash: portablePartDigest(part),
+    hash: portablePartDigest(part, filesRoot),
     refused: part.refused !== null,
   };
 }
@@ -669,7 +663,7 @@ export function exportPortableProfiles(
 
     const parts = sortParts(
       safePackParts(home, pack)
-        .map((part) => buildPortablePart(part, machinePaths))
+        .map((part) => buildPortablePart(part, packFilesRoot(home, pack.id), machinePaths))
         .filter((part): part is PortablePartSummary => part !== null),
     );
 
@@ -1158,8 +1152,8 @@ function computeImportPreview(
           key: part.key,
           exportedHash: part.hash,
           localHash: null,
-          localStatus: part.refused ? "refused" : "pack-missing",
-          refusedReason: part.refused ? "refused on source computer" : null,
+          localStatus: "pack-missing",
+          refusedReason: part.refused ? "Refused at export under Packdeck's default rules, with package runners off; this computer checks it once the pack is added" : null,
           requiresFreshApproval: true,
         });
       }
@@ -1192,6 +1186,7 @@ function computeImportPreview(
       skillDifferences.push({ packId: pack.id, missingLocally, extraLocally });
     }
 
+    const localFilesRoot = packFilesRoot(home, localPack.id);
     const localParts = safePackParts(home, localPack, allowPackageRunners);
     const exportedPartMap = new Map(pack.parts.map((part) => [part.id, part]));
     const localPartMap = new Map(localParts.map((part) => [part.id, part]));
@@ -1218,7 +1213,7 @@ function computeImportPreview(
         });
         continue;
       }
-      const localHash = portablePartDigest(localPart);
+      const localHash = portablePartDigest(localPart, localFilesRoot);
       if (localHash !== part.hash) {
         changedHash.push({
           id: part.id,
@@ -1247,7 +1242,7 @@ function computeImportPreview(
 
     for (const extraId of extraParts) {
       const localPart = localPartMap.get(extraId)!;
-      const localHash = portablePartDigest(localPart);
+      const localHash = portablePartDigest(localPart, localFilesRoot);
       const localStatus = classifyLocalPart(localPart, localApprovals);
       executablePartsNeedingApproval.push({
         id: localPart.id,
