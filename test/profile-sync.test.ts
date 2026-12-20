@@ -1032,43 +1032,63 @@ for (const variant of [{ name: "with a skill", skills: ["vendor-helper"] }, { na
   }
 });
 
-test("a plugin in a folder Packdeck cannot list is named, not left out: the parts list, switching, export and the import preview keep the readable plugin and name the folder", {
-  skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
-}, () => {
-  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
-  // so." A pack with no skills is searched for plugin manifests; a folder that cannot be listed may hold a plugin, so
-  // it is named wherever that plugin would show, and the plugins Packdeck can read keep working.
-  const sourceEnv = makeTempEnv("packdeck-src-");
-  const targetEnv = makeTempEnv("packdeck-dst-");
-  const locked: string[] = [];
-  const lock = (folder: string) => {
-    fs.chmodSync(folder, 0o000);
-    locked.push(folder);
-  };
-  const unlock = () => {
-    for (const folder of locked.splice(0)) fs.chmodSync(folder, 0o755);
-  };
-  const plugin = (files: string, name: string, matcher: string, script: string) => {
-    const root = path.join(files, "plugins", name);
+const UNLISTABLE_SKIP = (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions");
+
+// A pack with no skills, acme/suite, whose plugins each bring one hook; each entry gives the plugin's folder inside the
+// pack's files, the hook's matcher and the script it runs.
+function writeSuite(home: string, plugins: Array<[folder: string, matcher: string, script: string]>): string {
+  const files = packFilesRoot(home, "acme/suite");
+  for (const [folder, matcher, script] of plugins) {
+    const root = path.join(files, folder);
+    const name = path.basename(folder).trim() || "spaced";
     fs.mkdirSync(path.join(root, ".claude-plugin"), { recursive: true });
     fs.mkdirSync(path.join(root, "hooks"));
     fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name, author: { name: "acme" } }, null, 2) + "\n");
     fs.writeFileSync(path.join(root, script), `console.log(${JSON.stringify(name)});\n`);
     fs.writeFileSync(path.join(root, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}` }] }] } }, null, 2) + "\n");
+  }
+  savePack(home, { id: "acme/suite", source: "https://github.com/acme/suite", author: "acme", commit: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", branch: "main", defaultBranch: "main", skills: [], installedPluginNames: plugins.map(([folder]) => path.basename(folder).trim() || "spaced") });
+  return files;
+}
+
+// Folders made unlistable for one test, given back their permissions so the scratch homes can be removed.
+function folderLocks() {
+  const locked: string[] = [];
+  return {
+    lock(folder: string) {
+      fs.chmodSync(folder, 0o000);
+      locked.push(folder);
+    },
+    unlock() {
+      for (const folder of locked.splice(0)) fs.chmodSync(folder, 0o755);
+    },
   };
-  const writeSuite = (home: string) => {
-    const files = packFilesRoot(home, "acme/suite");
-    plugin(files, "open", "Write", "lint.js");
-    plugin(files, "locked", "Edit", "guard.js");
-    savePack(home, { id: "acme/suite", source: "https://github.com/acme/suite", author: "acme", commit: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", branch: "main", defaultBranch: "main", skills: [], installedPluginNames: ["open", "locked"] });
-    return path.join(files, "plugins", "locked");
-  };
+}
+
+type SuitePack = { id: string; parts: Array<{ id: string; label: string }>; unsearched?: string[] };
+const suiteOf = (json: string) => (JSON.parse(json) as { packs: SuitePack[] }).packs.find((pack) => pack.id === "acme/suite")!;
+const suiteComparison = (engine: ReturnType<typeof makeTempEnv>["engine"], json: string) =>
+  engine.previewProfileImport(json).partDifferences.map((diff) => ({
+    packId: diff.packId,
+    missing: diff.missingLocally,
+    extra: diff.extraLocally,
+    notCompared: diff.notCompared.map((item) => [item.label, item.reason]),
+  }));
+
+test("a plugin in a folder Packdeck cannot list is named, not left out: the parts list, switching, export and the import preview keep the readable plugin and name the folder", { skip: UNLISTABLE_SKIP }, () => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so." A pack with no skills is searched for plugin manifests; a folder that cannot be listed may hold a plugin, so
+  // it is named wherever that plugin would show, and the plugins Packdeck can read keep working.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locks = folderLocks();
+  const suite: Array<[string, string, string]> = [["plugins/open", "Write", "lint.js"], ["plugins/locked", "Edit", "guard.js"]];
   try {
-    const sourceLocked = writeSuite(sourceEnv.packdeckHome);
-    const targetLocked = writeSuite(targetEnv.packdeckHome);
+    const sourceLocked = path.join(writeSuite(sourceEnv.packdeckHome, suite), "plugins", "locked");
+    const targetLocked = path.join(writeSuite(targetEnv.packdeckHome, suite), "plugins", "locked");
     sourceEnv.engine.createProfile("Work");
     sourceEnv.engine.addToProfile("Work", "acme/suite");
-    lock(sourceLocked);
+    locks.lock(sourceLocked);
 
     type Row = { kind?: string; id?: string; label?: string; status?: string; hash?: string; folder?: string; reason?: string };
     const rows = () => sourceEnv.engine.parts() as Row[];
@@ -1082,7 +1102,8 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
 
     const write = rows().find((row) => row.kind === "hook")!;
     sourceEnv.engine.allowPart(write.id!, write.hash!);
-    sourceEnv.engine.on("Work");
+    const switched = sourceEnv.engine.on("Work");
+    assert.ok(switched.effects.includes("Work: a plugin in acme/suite may be left out; Packdeck could not list plugins/locked while looking for plugins"), switched.effects.join("\n"));
     const generated = path.join(sourceEnv.packdeckHome, "generated", "marketplace", "plugins", pluginSlug("Work"));
     const written = (fs.readdirSync(generated, { recursive: true, withFileTypes: true }) as fs.Dirent[])
       .filter((entry) => entry.isFile())
@@ -1091,19 +1112,15 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
     assert.match(written, /lint\.js/);
     sourceEnv.engine.off("Work");
 
-    type BundlePack = { id: string; parts: Array<{ id: string; label: string }>; unsearched?: string[] };
-    const suiteOf = (json: string) => (JSON.parse(json) as { packs: BundlePack[] }).packs.find((pack) => pack.id === "acme/suite")!;
-    const comparison = (json: string) =>
-      targetEnv.engine.previewProfileImport(json).partDifferences.map((diff) => ({
-        packId: diff.packId,
-        missing: diff.missingLocally,
-        extra: diff.extraLocally,
-        notCompared: diff.notCompared.map((item) => [item.label, item.reason]),
-      }));
+    const comparison = (json: string) => suiteComparison(targetEnv.engine, json);
     const statusOf = (json: string, label: string) => targetEnv.engine.previewProfileImport(json).executablePartsNeedingApproval.find((part) => part.label === label)?.localStatus;
+    const fromSource = "A plugin in acme/suite may be missing from this bundle; the exporting computer could not list plugins/locked while looking for plugins";
+    const here = "A plugin in acme/suite may not have been compared; this computer could not list plugins/locked while looking for plugins";
 
-    const partial = sourceEnv.engine.exportProfiles().json;
-    unlock();
+    const exported = sourceEnv.engine.exportProfiles();
+    const partial = exported.json;
+    assert.deepEqual(exported.warnings, ["A plugin in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins."]);
+    locks.unlock();
     assert.deepEqual(suiteOf(partial).parts.map((part) => part.label), ["hook on PostToolUse matching Write"]);
     assert.deepEqual(suiteOf(partial).unsearched, ["plugins/locked"]);
     assert.deepEqual(comparison(partial), [{
@@ -1112,29 +1129,162 @@ test("a plugin in a folder Packdeck cannot list is named, not left out: the part
       extra: [],
       notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list plugins/locked while looking for plugins"]],
     }]);
+    assert.deepEqual(targetEnv.engine.previewProfileImport(partial).incompleteSearches, [fromSource]);
 
-    const whole = sourceEnv.engine.exportProfiles().json;
-    assert.equal(suiteOf(whole).unsearched, undefined);
-    assert.deepEqual(comparison(whole), []);
-    lock(targetLocked);
-    assert.deepEqual(comparison(whole), [{
+    const whole = sourceEnv.engine.exportProfiles();
+    assert.equal(suiteOf(whole.json).unsearched, undefined);
+    assert.deepEqual(whole.warnings, []);
+    assert.deepEqual(comparison(whole.json), []);
+    locks.lock(targetLocked);
+    assert.deepEqual(comparison(whole.json), [{
       packId: "acme/suite",
       missing: [],
       extra: [],
       notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins"]],
     }]);
-    assert.equal(statusOf(whole, "hook on PostToolUse matching Edit"), "not-searched");
+    assert.equal(statusOf(whole.json, "hook on PostToolUse matching Edit"), "not-searched");
+
+    // Neither computer finds the hidden plugin, so no part differs, and both notices still name what was not searched,
+    // before and after Apply.
+    assert.deepEqual(comparison(partial), []);
+    const bothHidden = targetEnv.engine.previewProfileImport(partial);
+    assert.deepEqual(bothHidden.incompleteSearches, [fromSource, here]);
+    assert.ok(bothHidden.warnings.includes(`${fromSource}.`) && bothHidden.warnings.includes(`${here}.`), bothHidden.warnings.join("\n"));
 
     // The folder list is pack-relative text like every other field a bundle carries.
     const carrying = (unsearched: unknown) => {
-      const bundle = JSON.parse(partial) as { packs: BundlePack[] };
+      const bundle = JSON.parse(partial) as { packs: SuitePack[] };
       bundle.packs.find((pack) => pack.id === "acme/suite")!.unsearched = unsearched as string[];
       return JSON.stringify(bundle);
     };
     assert.throws(() => targetEnv.engine.previewProfileImport(carrying(["/home/someone/plugins/locked"])), /unsearched\[0\] must not contain a local machine path/);
+    assert.throws(() => targetEnv.engine.previewProfileImport(carrying([""])), /unsearched\[0\] must not be empty/);
     assert.throws(() => targetEnv.engine.previewProfileImport(carrying([])), /unsearched must be a list of folders/);
+
+    const applied = targetEnv.engine.importProfiles(partial, { digest: bothHidden.digest });
+    assert.deepEqual(applied.createdProfiles, ["Work"]);
+    assert.deepEqual(applied.effects.filter((line) => line.startsWith("A plugin in")), [fromSource, here]);
   } finally {
-    unlock();
+    locks.unlock();
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
+test("a folder Packdeck cannot list sets aside only the parts it could hide: a part added or removed in a readable plugin of the same pack is still missing or extra, in both directions", { skip: UNLISTABLE_SKIP }, () => {
+  // Intent: the import preview names part differences (task goal), and a folder that could not be listed is named
+  // rather than left out (VISION.md); a part elsewhere in the pack does not depend on that folder, so its difference
+  // is still named as one.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locks = folderLocks();
+  try {
+    const sourceFiles = writeSuite(sourceEnv.packdeckHome, [["plugins/open", "Write", "lint.js"], ["plugins/locked", "Edit", "guard.js"], ["plugins/added", "Glob", "find.js"]]);
+    const targetFiles = writeSuite(targetEnv.packdeckHome, [["plugins/open", "Write", "lint.js"], ["plugins/locked", "Edit", "guard.js"], ["plugins/local", "Read", "read.js"]]);
+    sourceEnv.engine.createProfile("Work");
+    sourceEnv.engine.addToProfile("Work", "acme/suite");
+    const idOf = (env: ReturnType<typeof makeTempEnv>, matcher: string) =>
+      (env.engine.parts() as Array<{ id?: string; label?: string }>).find((row) => row.label === `hook on PostToolUse matching ${matcher}`)!.id!;
+    const glob = idOf(sourceEnv, "Glob");
+    const read = idOf(targetEnv, "Read");
+    const comparison = (json: string) => suiteComparison(targetEnv.engine, json);
+
+    // The exporting computer could not list the Edit hook's plugin folder, its manifest folder or the folder of its
+    // hooks file: each hides that hook and no other.
+    const partials = new Map<string, string>();
+    for (const folder of ["plugins/locked", "plugins/locked/.claude-plugin", "plugins/locked/hooks"]) {
+      locks.lock(path.join(sourceFiles, folder));
+      partials.set(folder, sourceEnv.engine.exportProfiles().json);
+      locks.unlock();
+      assert.deepEqual(suiteOf(partials.get(folder)!).unsearched, [folder]);
+      assert.deepEqual(comparison(partials.get(folder)!), [{
+        packId: "acme/suite",
+        missing: [glob],
+        extra: [read],
+        notCompared: [["hook on PostToolUse matching Edit", `the exporting computer could not list ${folder} while looking for plugins`]],
+      }], folder);
+    }
+    const partial = partials.get("plugins/locked")!;
+
+    // A pack whose files could not be listed at all could hide every plugin.
+    locks.lock(sourceFiles);
+    const unlisted = sourceEnv.engine.exportProfiles().json;
+    locks.unlock();
+    const top = "the exporting computer could not list . while looking for plugins";
+    assert.deepEqual(comparison(unlisted).map((diff) => ({ ...diff, notCompared: [...diff.notCompared].sort() })), [{
+      packId: "acme/suite",
+      missing: [],
+      extra: [],
+      notCompared: [["hook on PostToolUse matching Edit", top], ["hook on PostToolUse matching Read", top], ["hook on PostToolUse matching Write", top]],
+    }]);
+
+    // This computer could not list plugins/locked: the same, seen from the other side.
+    const whole = sourceEnv.engine.exportProfiles().json;
+    locks.lock(path.join(targetFiles, "plugins", "locked"));
+    assert.deepEqual(comparison(whole), [{
+      packId: "acme/suite",
+      missing: [glob],
+      extra: [read],
+      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins"]],
+    }]);
+    locks.unlock();
+
+    // A folder whose name the exporting computer did not share could hide any plugin of the pack, so nothing only this
+    // computer holds is called extra, and the notice names what is known.
+    const unshared = JSON.parse(partial) as { packs: SuitePack[] };
+    unshared.packs.find((pack) => pack.id === "acme/suite")!.unsearched = ["a folder whose name is not shared"];
+    const reason = "the exporting computer could not list a folder whose name is not shared while looking for plugins";
+    const preview = targetEnv.engine.previewProfileImport(JSON.stringify(unshared));
+    assert.deepEqual(suiteComparison(targetEnv.engine, JSON.stringify(unshared)), [{
+      packId: "acme/suite",
+      missing: [glob],
+      extra: [],
+      notCompared: [["hook on PostToolUse matching Read", reason], ["hook on PostToolUse matching Edit", reason]],
+    }]);
+    assert.deepEqual(preview.incompleteSearches, [`A plugin in acme/suite may be missing from this bundle; ${reason}`]);
+  } finally {
+    locks.unlock();
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
+test("a pack folder Packdeck cannot list is written so that import reads it back: a name of only spaces as it is, a name a bundle may not carry as not shared", { skip: UNLISTABLE_SKIP }, () => {
+  // Intent: export and import are deterministic portable JSON (task goal), so a bundle Packdeck writes is one it reads
+  // back; a folder name made only of spaces is a name a pack can hold.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locks = folderLocks();
+  const suite: Array<[string, string, string]> = [["plugins/open", "Write", "lint.js"], ["  ", "Edit", "guard.js"]];
+  try {
+    const sourceFiles = writeSuite(sourceEnv.packdeckHome, suite);
+    writeSuite(targetEnv.packdeckHome, suite);
+    sourceEnv.engine.createProfile("Work");
+    sourceEnv.engine.addToProfile("Work", "acme/suite");
+    locks.lock(path.join(sourceFiles, "  "));
+    const exported = sourceEnv.engine.exportProfiles();
+    locks.unlock();
+    assert.deepEqual(suiteOf(exported.json).unsearched, ["  "]);
+    const preview = targetEnv.engine.previewProfileImport(exported.json);
+    assert.equal(preview.digest, exported.digest);
+    assert.deepEqual(suiteComparison(targetEnv.engine, exported.json), [{
+      packId: "acme/suite",
+      missing: [],
+      extra: [],
+      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list    while looking for plugins"]],
+    }]);
+    assert.deepEqual(targetEnv.engine.importProfiles(exported.json, { digest: preview.digest }).createdProfiles, ["Work"]);
+
+    // A folder whose name a bundle may not carry, such as one named like Packdeck's state file, is written as a
+    // folder whose name is not shared, and that bundle is read back too.
+    fs.mkdirSync(path.join(sourceFiles, "plugins", "state.json"));
+    locks.lock(path.join(sourceFiles, "plugins", "state.json"));
+    const unshared = sourceEnv.engine.exportProfiles();
+    locks.unlock();
+    assert.deepEqual(suiteOf(unshared.json).unsearched, ["a folder whose name is not shared"]);
+    assert.equal(targetEnv.engine.previewProfileImport(unshared.json).digest, unshared.digest);
+  } finally {
+    locks.unlock();
     sourceEnv.cleanup();
     targetEnv.cleanup();
   }

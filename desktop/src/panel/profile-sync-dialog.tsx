@@ -134,6 +134,15 @@ function ExportPane({ onClose }: { onClose: () => void }) {
           </div>
         ) : null}
 
+        {result && result.warnings.length > 0 ? (
+          <Alert data-testid="profile-export-warnings" className="border-warning-border bg-warning-soft text-warning-foreground">
+            <TriangleAlertIcon />
+            <AlertDescription className="text-xs text-warning-foreground [overflow-wrap:anywhere]">
+              {result.warnings.join(" ")}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
         {omitted ? (
           <div className="rounded-lg border bg-surface px-3 py-2 text-xs text-muted-foreground">
             Omitted machine-local items:{" "}

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, namedFilesDigests, packParts, type ExecPart } from "./plugin-parts.ts";
+import { canonical, namedFilesDigests, packParts, unsearchedFolders, unsearchedHides, type ExecPart } from "./plugin-parts.ts";
 import {
   PackdeckError,
   assertUniqueNames,
@@ -106,6 +106,8 @@ export interface ExportProfilesResult {
   bundle: PortableProfileBundle;
   json: string;
   digest: string;
+  // What the export may leave out and why, for the person exporting; the bundle itself carries none of it.
+  warnings: string[];
 }
 
 export type ImportMode = "merge" | "replace";
@@ -211,6 +213,8 @@ export interface ProfileImportPreview {
     tagCount: number;
   };
   blockedProfiles: string[];
+  // A pack either computer could not search whole for plugins, one notice each, which Apply repeats in its effects.
+  incompleteSearches: string[];
   warnings: string[];
   canApply: boolean;
   excluded: PortableProfileBundle["excluded"];
@@ -324,6 +328,19 @@ function containsSensitiveMarker(value: string): boolean {
 
 function isUnsafePortableText(value: string, machinePaths: readonly string[]): boolean {
   return isLocalMachinePath(value, machinePaths) || containsSensitiveMarker(value);
+}
+
+// A pack folder whose name an export does not share is written as these words, and an import that reads them assumes
+// the folder could hold any of the pack's plugins.
+const UNSHARED_FOLDER = "a folder whose name is not shared";
+
+// Why a bundle cannot carry this pack folder name, or null. Export writes UNSHARED_FOLDER for a name with a problem and
+// import refuses one, so every folder name an export writes is one an import takes back.
+function portableFolderProblem(folder: string, machinePaths: readonly string[] = []): string | null {
+  if (folder === "") return "must not be empty";
+  if (isLocalMachinePath(folder, machinePaths)) return "must not contain a local machine path";
+  if (containsSensitiveMarker(folder)) return "must not reference local-only state files";
+  return null;
 }
 
 export function sanitizeRemoteSource(
@@ -662,6 +679,7 @@ export function exportPortableProfiles(
   let installedPackCount = 0;
   const localPackSources: string[] = [];
   const portablePacks: PortablePackSource[] = [];
+  const warnings: string[] = [];
 
   for (const pack of allPacks) {
     if (pack.origin === "installed" || isInstalledPackId(pack.id)) {
@@ -699,7 +717,8 @@ export function exportPortableProfiles(
         .map((part) => buildPortablePart(part, digests.get(part.id)!, machinePaths))
         .filter((part): part is PortablePartSummary => part !== null),
     );
-    const unsearched = [...new Set(packPartsRead.unsearched.map((folder) => (isUnsafePortableText(folder, machinePaths) ? "a folder whose name is not shared" : folder)))].sort(compareText);
+    const unsearched = [...new Set(packPartsRead.unsearched.map((folder) => (portableFolderProblem(folder, machinePaths) === null ? folder : UNSHARED_FOLDER)))].sort(compareText);
+    if (packPartsRead.unsearched.length > 0) warnings.push(`A plugin in ${pack.id} may be left out of this export; this computer ${unsearchedFolders(packPartsRead.unsearched)}.`);
 
     portablePacks.push({
       id: pack.id,
@@ -761,7 +780,7 @@ export function exportPortableProfiles(
   };
 
   const json = JSON.stringify(bundle, null, 2) + "\n";
-  return { bundle, json, digest: sha256(json) };
+  return { bundle, json, digest: sha256(json), warnings };
 }
 
 function asPlainObject(value: unknown, label: string): Record<string, unknown> {
@@ -968,8 +987,8 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       if (!Array.isArray(item.unsearched) || item.unsearched.length === 0) throw new PackdeckError(`packs[${idx}].unsearched must be a list of folders`);
       unsearched = item.unsearched.map((folder, fIdx) => {
         const text = expectString(folder, `packs[${idx}].unsearched[${fIdx}]`);
-        if (!text.trim()) throw new PackdeckError(`packs[${idx}].unsearched[${fIdx}] must not be empty`);
-        assertPortableText(text, `packs[${idx}].unsearched[${fIdx}]`);
+        const problem = portableFolderProblem(text);
+        if (problem) throw new PackdeckError(`packs[${idx}].unsearched[${fIdx}] ${problem}`);
         return text;
       });
     }
@@ -1186,9 +1205,11 @@ function computeImportPreview(
   const skillDifferences: SkillDiffPreview[] = [];
   const partDifferences: PartDiffPreview[] = [];
   const executablePartsNeedingApproval: ExecutablePartPreview[] = [];
+  const incompleteSearches: string[] = [];
   const seenMissing = new Set<string>();
 
   for (const pack of bundle.packs) {
+    if (pack.unsearched) incompleteSearches.push(`A plugin in ${pack.id} may be missing from this bundle; the exporting computer ${unsearchedFolders(pack.unsearched)}`);
     const localPack = localPackMap.get(pack.id);
     if (!localPack) {
       seenMissing.add(pack.id);
@@ -1256,20 +1277,30 @@ function computeImportPreview(
     const exportedPartMap = new Map(pack.parts.map((part) => [part.id, part]));
     const localPartMap = new Map(localParts.map((part) => [part.id, part]));
 
+    if (localRead.unsearched.length > 0) incompleteSearches.push(`A plugin in ${pack.id} may not have been compared; this computer ${unsearchedFolders(localRead.unsearched)}`);
     // A side that could not list a folder of the pack may hold a plugin there it could not find, so a part only the
-    // other side holds is not compared rather than called missing or extra.
-    const unsearchedHere = localRead.unsearched.length > 0 ? `this computer could not list ${localRead.unsearched.join(", ")} while looking for plugins` : null;
-    const unsearchedThere = pack.unsearched ? `the exporting computer could not list ${pack.unsearched.join(", ")} while looking for plugins` : null;
+    // other side holds is not compared, rather than called missing or extra, when that folder could hide it there.
+    const hiders = (folders: readonly string[] | undefined, part: { root: string; config: string }) =>
+      (folders ?? []).filter((folder) => folder === UNSHARED_FOLDER || unsearchedHides(folder, part.root, part.config));
+    const hiddenHere = (part: PortablePartSummary): string | null => {
+      const folders = hiders(localRead.unsearched, part);
+      return folders.length > 0 ? `this computer ${unsearchedFolders(folders)}` : null;
+    };
+    const hiddenThere = (part: ExecPart): string | null => {
+      const folders = hiders(pack.unsearched, part);
+      return folders.length > 0 ? `the exporting computer ${unsearchedFolders(folders)}` : null;
+    };
     const onlyExported = [...exportedPartMap.keys()].filter((id) => !localPartMap.has(id)).sort(compareText);
     const onlyLocal = [...localPartMap.keys()].filter((id) => !exportedPartMap.has(id)).sort(compareText);
-    const missingParts = unsearchedHere ? [] : onlyExported;
-    const extraParts = unsearchedThere ? [] : onlyLocal;
+    const missingParts = onlyExported.filter((id) => hiddenHere(exportedPartMap.get(id)!) === null);
+    const extraParts = onlyLocal.filter((id) => hiddenThere(localPartMap.get(id)!) === null);
     const changedHash: PartHashDiff[] = [];
     const notCompared: PartNotCompared[] = [];
 
     for (const part of pack.parts) {
       const localPart = localPartMap.get(part.id);
       if (!localPart) {
+        const unsearchedHere = hiddenHere(part);
         if (unsearchedHere) notCompared.push({ id: part.id, kind: part.kind, label: part.label, config: part.config, reason: unsearchedHere });
         executablePartsNeedingApproval.push({
           id: part.id,
@@ -1322,6 +1353,7 @@ function computeImportPreview(
 
     for (const extraId of onlyLocal) {
       const localPart = localPartMap.get(extraId)!;
+      const unsearchedThere = hiddenThere(localPart);
       if (unsearchedThere) notCompared.push({ id: localPart.id, kind: localPart.kind, label: localPart.label, config: localPart.config, reason: unsearchedThere });
       const localHash = localHashOf(localPart);
       const localStatus = classifyLocalPart(localPart, localApprovals);
@@ -1456,6 +1488,7 @@ function computeImportPreview(
   if (freshNeeded > 0) {
     warnings.push(`${freshNeeded} executable part(s) require fresh local exact-byte approval on this computer before they can run.`);
   }
+  for (const notice of incompleteSearches) warnings.push(`${notice}.`);
   for (const entry of profiles) {
     if (entry.blockReason === "clash" && entry.blockDetail) warnings.push(entry.blockDetail);
   }
@@ -1481,6 +1514,7 @@ function computeImportPreview(
     profiles,
     tags: { keysToAdd, keysToUpdate, tagCount },
     blockedProfiles,
+    incompleteSearches,
     warnings,
     canApply: blockedProfiles.length === 0,
     excluded: excludedFlags(),
@@ -1577,6 +1611,7 @@ export function applyPortableProfileImport(
   if (preview.missingPacks.length > 0) effects.push(`Not fetched (${preview.missingPacks.length} missing pack(s)): ${preview.missingPacks.map((p) => p.id).join(", ")}`);
   const freshNeeded = preview.executablePartsNeedingApproval.filter((part) => part.requiresFreshApproval).length;
   if (freshNeeded > 0) effects.push(`Not approved (${freshNeeded} executable part(s) need fresh local exact-byte approval)`);
+  effects.push(...preview.incompleteSearches);
 
   return {
     applied: createdProfiles.length > 0 || updatedProfiles.length > 0 || updatedTagKeys > 0,

@@ -296,15 +296,18 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           tags: Object.keys(exported.bundle.tags).length,
           excluded: exported.bundle.excluded,
           ...(exported.bundle.omitted ? { omitted: exported.bundle.omitted } : {}),
+          ...(exported.warnings.length > 0 ? { warnings: exported.warnings } : {}),
         });
       } else {
         console.log(`Exported ${exported.bundle.profiles.length} profile(s), ${exported.bundle.packs.length} pack source(s), and ${Object.keys(exported.bundle.tags).length} tag key(s) to ${visible(outFile)}`);
         console.log(`Digest: ${exported.digest}`);
         console.log("Excluded: approvals.json, plugin-history.json, state.json, .code-views, local machine paths, accounts");
+        for (const warn of exported.warnings) console.error(`warning: ${visible(warn)}`);
       }
       return;
     }
     process.stdout.write(exported.json);
+    for (const warn of exported.warnings) console.error(`warning: ${visible(warn)}`);
     return;
   }
   if (command === "profile" && rest[0] === "import") {
