@@ -1298,7 +1298,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       });
     const whole = partSources.filter((entry) => entry.isWhole);
     for (const { pack, roots } of partSources) {
-      if (roots.unsearched.length > 0) notices.push(`${profile.name}: a plugin in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`);
+      if (roots.unsearched.length > 0) notices.push(`${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`);
     }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {

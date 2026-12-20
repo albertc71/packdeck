@@ -2421,7 +2421,7 @@ export function openEngine(options: EngineOptions) {
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
         // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
-        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so a plugin in it cannot be shown` }));
+        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
         return [...read.flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));

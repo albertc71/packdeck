@@ -138,6 +138,9 @@ export interface PluginParts {
   // The manifests, configs, commands and subagents that declare parts, without the files the hooks and tool
   // servers run, so a caller keeping only some declarations can keep only their support.
   declarations: string[];
+  // Folders of commands or subagents, relative to the pack's files, that refused listing. Their readable neighbours
+  // are still read, so only what such a folder holds is left out, and the caller names it.
+  unlisted: string[];
 }
 
 function posix(value: string): string {
@@ -471,6 +474,7 @@ interface RootContext {
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
   keeps: Keeps;
   allowPackageRunners: boolean;
+  unlisted: string[];
 }
 
 export interface PartPolicy {
@@ -612,7 +616,7 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
 const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
 export const unlistedFolder = (folder: string): string => `${folder} is a folder in the pack that could not be listed`;
 // The words every notice of a search for plugin manifests that could not list some folders ends with.
-export const unsearchedFolders = (folders: readonly string[]): string => `could not list ${folders.join(", ")} while looking for plugins`;
+export const unsearchedFolders = (folders: readonly string[]): string => `could not list ${folders.join(", ")} while looking for plugins and their parts`;
 const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes;
 
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
@@ -709,7 +713,7 @@ export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[],
   for (const part of [...parts].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     let context = roots.get(part.root);
     if (!context) {
-      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false };
+      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false, unlisted: [] };
       roots.set(part.root, context);
     }
     readings.set(part.id, namedFilesReading(part, context));
@@ -985,7 +989,12 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
     if (place.endsWith(".md") && context.reader.read(start)) found.push({ name: path.posix.basename(place), file: place });
     else {
       const visit = (current: string) => {
-        for (const entry of context.reader.list(current)) {
+        const entries = context.reader.listFolder(current);
+        if (entries === null) {
+          context.unlisted.push(posix(path.relative(context.reader.filesRoot, current)) || ".");
+          return;
+        }
+        for (const entry of entries) {
           const full = path.join(current, entry.name);
           if (entry.isDirectory()) visit(full);
           else if (entry.isFile() && entry.name.endsWith(".md")) found.push({ name: posix(path.relative(start, full)), file: posix(path.relative(context.root, full)) });
@@ -1007,7 +1016,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 // passes what it keeps.
 export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL, allowPackageRunners = false): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners, unlisted: [] };
   // A manifest or config the caller does not keep is not there once the pack is saved, so it neither selects nor
   // declares anything.
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
@@ -1022,7 +1031,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const bytes = reader.read(path.join(root, file));
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [] };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
@@ -1071,7 +1080,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     }
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)] };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
@@ -1114,8 +1123,9 @@ export function unsearchedHides(folder: string, root: string, config: string): b
 // operation makes a new one, so it never sees files from before it began.
 export type Inventory = Map<string, PackParts>;
 
-// A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests, so a
-// caller can name what it could not search rather than leave a plugin out without a word.
+// A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests or for a
+// plugin's commands and subagents, so a caller can name what it could not search rather than leave it out without a
+// word.
 export type PackParts = PluginParts[] & { unsearched: string[] };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
@@ -1147,7 +1157,7 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
-  return Object.assign(parts, { unsearched });
+  return Object.assign(parts, { unsearched: [...unsearched, ...parts.flatMap((group) => group.unlisted)] });
 }
 
 export type Target = "claude" | "codex" | "antigravity";
