@@ -356,6 +356,30 @@ function isValidDelta(delta: unknown): delta is NonNullable<StashedMcpEntry["del
   return true;
 }
 
+const TOML_INVALID_ENABLED_REASON = "enabled flag has an unsupported non-boolean value; left read-only";
+
+function resolvedSourceFileForId(id: string, homes: Homes): string | null {
+  const marker = ":mcp:";
+  const at = id.indexOf(marker);
+  if (at <= 0) return null;
+  const prefix = id.slice(0, at);
+  const resolved = resolveHarnessHomes(homes);
+  if (prefix === "codex") return path.join(resolved.codex, "config.toml");
+  if (prefix === "grok") return path.join(resolved.grok, "config.toml");
+  const jsonSource = jsonMcpSources(homes).find((s) => s.idPrefix === prefix);
+  return jsonSource ? jsonSource.filePath : null;
+}
+
+function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes): void {
+  const expected = resolvedSourceFileForId(entry.id, homes);
+  if (!expected) {
+    throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
+  }
+  if (normalizePath(entry.sourceFile) !== normalizePath(expected)) {
+    throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${expected}; leaving file and stash untouched`);
+  }
+}
+
 const VALID_SOURCE_BINDINGS: Record<string, { rootId: string; format: "json" | "toml"; action: "stash" | "set-enabled"; container: string; basenames: string[] }> = {
   "codex": { rootId: "codex", format: "toml", action: "set-enabled", container: "mcp_servers", basenames: ["config.toml"] },
   "grok": { rootId: "grok", format: "toml", action: "set-enabled", container: "mcp_servers", basenames: ["config.toml"] },
@@ -1040,6 +1064,7 @@ export function scanMcpAndPartSummaries(
       const enabled = server.enabled !== false;
       const stashedEntry = stashedById.get(id);
       const def = tomlMcpServerDefinition(raw, server.name);
+      const invalidScalarEnabled = Boolean(def && def.hasEnabled && def.enabledRaw !== "true" && def.enabledRaw !== "false");
       const readOnlyReason = stashLockReason
         ?? (!server.canEditEnabled
           ? server.readOnlyReason
@@ -1047,9 +1072,11 @@ export function scanMcpAndPartSummaries(
             ? "TOML table could not be located lexically; left read-only"
             : def.ambiguous
               ? (def.ambiguousReason ?? "ambiguous TOML server definition; left read-only")
-              : !enabled && !stashedEntry
-                ? "Disabled externally; Packdeck did not disable it and will not overwrite it"
-                : undefined);
+              : invalidScalarEnabled
+                ? TOML_INVALID_ENABLED_REASON
+                : !enabled && !stashedEntry
+                  ? "Disabled externally; Packdeck did not disable it and will not overwrite it"
+                  : undefined);
       const rec = makeRedactedRecordFromEntry(server.rawValues, {
         id,
         name: server.name,
@@ -1608,13 +1635,11 @@ export function toggleMcpServer(
     allowPart?: (partId: string, hash: string) => { effects: string[] };
     denyPart?: (partId: string) => { effects: string[] };
     approvalHash?: string;
-    expectedSha256?: string;
   },
 ): McpToggleResult {
   const all = scanMcpServers(options.homes, home);
-  const foundTarget = all.find((item) => item.id === id);
-  if (!foundTarget) throw new PackdeckError(`no MCP server found: ${id}`);
-  const target = partActions?.expectedSha256 ? { ...foundTarget, sha256: partActions.expectedSha256 } : foundTarget;
+  const target = all.find((item) => item.id === id);
+  if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
 
   if (target.sourceKind === "library") {
     const partId = target.partId ?? target.id;
@@ -1640,6 +1665,7 @@ export function toggleMcpServer(
   const place = resolveSafeMcpFile(target.sourceFile, options.homes, options.allowRoots);
   const stashedList = loadStashedMcp(home);
   const existingStash = stashedList.find((item) => item.id === target.id);
+  if (existingStash) assertStashMatchesResolvedSource(existingStash, options.homes);
 
   const effects: string[] = [];
   if (!fs.existsSync(place)) {
@@ -1724,7 +1750,7 @@ export function toggleMcpServer(
       if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous ${header} table; refusing to edit`);
       const rawPrevToken = def.hasEnabled ? (def.enabledRaw ?? "") : "absent";
       if (rawPrevToken !== "absent" && rawPrevToken !== "true" && rawPrevToken !== "false") {
-        throw new PackdeckError(`MCP server "${target.name}" has unsupported enabled value (${rawPrevToken}); leaving it untouched`);
+        throw new PackdeckError(`MCP server "${target.name}": ${TOML_INVALID_ENABLED_REASON}`);
       }
       const previousEnabled = {
         existed: def.hasEnabled,
@@ -1974,15 +2000,65 @@ function restoreMcpInText(
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", true) };
 }
 
-function parseDeltaEntryValue(stash: StashedMcpEntry): unknown {
+function parseDeltaPropertyKey(removed: string, valueOffset?: number): string | null {
+  if (typeof valueOffset === "number" && valueOffset > 0 && valueOffset <= removed.length) {
+    const beforeValue = removed.slice(0, valueOffset).replace(/[\s,]+$/, "");
+    if (!beforeValue.endsWith(":")) return null;
+    const beforeColon = beforeValue.slice(0, -1).trimEnd();
+    if (!beforeColon.endsWith('"')) return null;
+    let i = beforeColon.length - 2;
+    while (i >= 0) {
+      if (beforeColon[i] === '"') {
+        let bs = 0;
+        for (let j = i - 1; j >= 0 && beforeColon[j] === "\\"; j--) bs++;
+        if (bs % 2 === 0) {
+          try {
+            const key = JSON.parse(beforeColon.slice(i));
+            return typeof key === "string" ? key : null;
+          } catch {
+            return null;
+          }
+        }
+      }
+      i--;
+    }
+    return null;
+  }
+  const cleaned = removed.replace(/^[\s,]*/, "").replace(/[\s,]*$/, "");
+  const start = cleaned.indexOf('"');
+  if (start < 0) return null;
+  const keyStr = readJsonStringEnd(cleaned, start);
+  const afterKey = skipSpaceAndComments(cleaned, keyStr.end);
+  if (cleaned[afterKey] !== ":") return null;
+  try {
+    const key = JSON.parse(cleaned.slice(start, keyStr.end));
+    return typeof key === "string" ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseDeltaEntryValue(stash: StashedMcpEntry, verifyKey = false): unknown {
   const delta = stash.delta;
   if (!delta?.removed) throw new PackdeckError(`stash record for ${stash.serverKey} is missing backup data`);
   // Use the recorded lexical value span when present so quoted text inside preceding comments cannot mislead parsing.
   if (typeof delta.valueOffset === "number" && typeof delta.valueLength === "number" && delta.valueOffset >= 0 && delta.valueOffset + delta.valueLength <= delta.removed.length) {
+    if (verifyKey) {
+      const propKey = parseDeltaPropertyKey(delta.removed, delta.valueOffset);
+      if (propKey !== stash.serverKey) {
+        throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
+      }
+    }
     const rawValue = delta.removed.slice(delta.valueOffset, delta.valueOffset + delta.valueLength);
     const parsed = parseJsonOrJsonc(rawValue);
     if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from recorded span`);
     return parsed.value;
+  }
+  if (verifyKey) {
+    const propKey = parseDeltaPropertyKey(delta.removed);
+    if (propKey !== stash.serverKey) {
+      throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
+    }
   }
   const cleaned = delta.removed.replace(/^[\s,]*/, "").replace(/[\s,]*$/, "");
   const colonAt = (() => {
@@ -1998,8 +2074,8 @@ function parseDeltaEntryValue(stash: StashedMcpEntry): unknown {
   return parsed.value;
 }
 
-function extractEntryValueFromStash(stash: StashedMcpEntry): Record<string, unknown> {
-  const fromDelta = stash.delta?.removed ? parseDeltaEntryValue(stash) : undefined;
+function extractEntryValueFromStash(stash: StashedMcpEntry, verifyKey = false): Record<string, unknown> {
+  const fromDelta = stash.delta?.removed ? parseDeltaEntryValue(stash, verifyKey) : undefined;
   if (stash.entryValue !== undefined) {
     if (!isRecord(stash.entryValue)) {
       throw new PackdeckError(`stash record for ${stash.serverKey} has a non-object entryValue; refusing to restore`);
@@ -2040,7 +2116,7 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
   if (existing) {
     throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
   }
-  const entryValue = extractEntryValueFromStash(stash);
+  const entryValue = extractEntryValueFromStash(stash, true);
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
 }
 
@@ -2084,6 +2160,7 @@ export function restoreAllStashedMcpServers(
 
   for (const entry of entries) {
     try {
+      assertStashMatchesResolvedSource(entry, homes);
       const place = resolveSafeMcpFile(entry.sourceFile, homes, allowRoots);
       if (!fs.existsSync(place)) {
         notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} no longer exists`);

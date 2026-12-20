@@ -1102,6 +1102,10 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
     engine.on("EmitProf");
     assert.deepEqual(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, ["EmitProf"]);
     writeFile(path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("EmitProf"), "commands", "same-out.md"), "different content\n");
+    const afterCmdCorrupt = engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!;
+    assert.deepEqual(afterCmdCorrupt.activeHarnesses, ["codex", "antigravity"], "corrupting Claude command keeps derived skill active for Codex/Antigravity only");
+    const emitSkillPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("EmitProf"), "command-skills", "same-out", "SKILL.md");
+    if (fs.existsSync(emitSkillPath)) fs.unlinkSync(emitSkillPath);
     assert.equal(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, undefined);
 
     // CLI colon-containing MCP name resolves as a name when no exact ID matches.
@@ -1184,13 +1188,35 @@ test("round-6: TOML array-of-tables reorder fails both guarded Off and drift Res
     writeFile(codexToml, orig);
     const engine = openTestEngine(homes, binDir);
 
-    // Capture scanned sha256 BEFORE reordering, then reorder and attempt guarded Off -> MUST refuse.
-    const preScan = engine.mcpServers().find((s) => s.id === "codex:mcp:ord")!;
-    writeFile(codexToml, reordered);
-    assert.throws(
-      () => toggleMcpServer(homes.packdeck, { homes, allowRoots: entityAllowRoots(homes) }, "codex:mcp:ord", false, undefined, { expectedSha256: preScan.sha256 }),
-      /changed since it was scanned/i,
-    );
+    // Return orig to scan reads and reordered to toggleMcpServer's guarded read so ordinary Off compares the real scanned digest.
+    const realReadFileSync = fs.readFileSync.bind(fs);
+    let sawScanRead = false;
+    let sawGuardedRead = false;
+    const origFsRead = fs.readFileSync;
+    (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof p === "string" && path.resolve(p) === path.resolve(codexToml)) {
+        const stack = new Error().stack ?? "";
+        if (stack.includes("scanMcpAndPartSummaries")) {
+          sawScanRead = true;
+          return orig;
+        }
+        sawGuardedRead = true;
+        return reordered;
+      }
+      return (realReadFileSync as (...args: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    try {
+      assert.throws(
+        () => toggleMcpServer(homes.packdeck, { homes, allowRoots: entityAllowRoots(homes) }, "codex:mcp:ord", false),
+        /changed since it was scanned/i,
+      );
+      assert.equal(sawScanRead, true, "expected scan read to receive original bytes");
+      assert.equal(sawGuardedRead, true, "expected guarded Off read to receive reordered bytes");
+    } finally {
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = origFsRead;
+    }
+    assert.equal(fs.readFileSync(codexToml, "utf8"), orig, "failed guarded Off must not write config.toml");
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0, "failed guarded Off must not write disabled-mcp.json");
 
     // Fresh Off succeeds; reordering while disabled MUST refuse drift Restore and keep stash.
     writeFile(codexToml, orig);
@@ -1248,6 +1274,86 @@ test("round-6: recreated symlink conflict refuses read/toggle; identical library
     const recB = allCmds.find((c) => c.id === "library:win-b:.:commands/dup-win.md")!;
     const winners = [recA, recB].filter((r) => r.activeInProfiles?.includes("WinProf"));
     assert.equal(winners.length, 1, "exactly one identical same-name command may claim activeInProfiles");
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-7: exact stash source path, JSON delta property key, invalid TOML scalar reason, double-dot command name, independent skill/command verification, and corrupt publication record", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    // 1. Stash pointing to a matching basename (mcp.json) at another allowed source (pi) is refused on both On and Restore.
+    const cursorFile = path.join(homes.cursor!, "mcp.json");
+    const decoyFile = path.join(homes.pi!, "mcp.json");
+    writeFile(cursorFile, JSON.stringify({ mcpServers: { s1: { command: "echo" } } }, null, 2) + "\n");
+    writeFile(decoyFile, JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:s1", false);
+    const stashPath = path.join(homes.packdeck, "disabled-mcp.json");
+    const origJournal = fs.readFileSync(stashPath, "utf8");
+    const parsed = JSON.parse(origJournal) as { version: number; entries: Array<Record<string, unknown>> };
+    parsed.entries[0].sourceFile = decoyFile;
+    writeFile(stashPath, JSON.stringify(parsed, null, 2) + "\n");
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:s1", true), /configured source/i);
+    const restoreNotices = engine.restore(false);
+    assert.ok(restoreNotices.some((n) => /configured source/i.test(n)));
+    assert.equal(fs.readFileSync(decoyFile, "utf8"), JSON.stringify({ mcpServers: {} }, null, 2) + "\n");
+
+    // 2. JSON drift Restore refuses when delta.removed names a different property than stash.serverKey.
+    writeFile(stashPath, origJournal);
+    writeFile(cursorFile, JSON.stringify({ mcpServers: { unrelated: { command: "keep" } } }, null, 2) + "\n");
+    const mismatched = JSON.parse(origJournal) as { version: number; entries: Array<{ delta: { removed: string; valueOffset?: number; valueLength?: number } }> };
+    mismatched.entries[0].delta.removed = mismatched.entries[0].delta.removed.replace('"s1"', '"wrongKey"');
+    if (typeof mismatched.entries[0].delta.valueOffset === "number") {
+      mismatched.entries[0].delta.valueOffset += 6;
+    }
+    writeFile(stashPath, JSON.stringify(mismatched, null, 2) + "\n");
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:s1", true), /property name/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+
+    // 3. Non-boolean TOML scalar enabled flag is read-only in scan and refused without leaking raw config value.
+    const secretVal = "SUPER_RAW_FLAG_TOKEN";
+    writeFile(path.join(homes.codex, "config.toml"), `[mcp_servers.badflag]\ncommand = "echo"\nenabled = "${secretVal}"\n`);
+    const badFlag = engine.mcpServers().find((s) => s.id === "codex:mcp:badflag")!;
+    assert.equal(badFlag.states[0].canToggle, false);
+    assert.equal((badFlag.readOnlyReason ?? "").includes(secretVal), false);
+    assert.throws(
+      () => engine.toggleMcpServer("codex:mcp:badflag", false),
+      (err: unknown) => err instanceof Error && /non-boolean/i.test(err.message) && !err.message.includes(secretVal),
+    );
+
+    // 4. Legitimate double-dot inside command filename is tracked consistently across conflict scan, read, and toggle.
+    const ddCmd = path.join(homes.claude, "commands", "foo..bar.md");
+    writeFile(ddCmd, "---\ndescription: dd\n---\nbody\n");
+    engine.toggleCommand("claude:command:foo..bar.md", false);
+    fs.symlinkSync(path.join(root, "missing-target.md"), ddCmd);
+    const ddBackup = engine.commands().find((c) => c.id === "claude:command:foo..bar.md#quarantined");
+    assert.ok(ddBackup, "double-dot filename conflict backup must get #quarantined id");
+    assert.equal(ddBackup.states[0].canToggle, false);
+    assert.throws(() => engine.readCommand("claude:command:foo..bar.md"), /Conflict:/);
+    assert.throws(() => engine.toggleCommand("claude:command:foo..bar.md#quarantined", true), /Conflict:/);
+
+    // 5. Missing/edited derived skill does NOT hide a valid Claude command, and does NOT treat Codex as live.
+    const indPack = path.join(homes.packdeck, "library", "ind-cmd");
+    const indFiles = path.join(indPack, "files");
+    writeFile(path.join(indFiles, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "ind-cmd" }));
+    writeFile(path.join(indFiles, "commands", "only-cl.md"), "---\ndescription: ind\n---\nind body\n");
+    writeFile(path.join(indPack, "pack.json"), JSON.stringify({ id: "ind-cmd", source: indFiles, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+    writeFile(path.join(homes.codex, "prompts", "only-cl.md"), "---\ndescription: codex live\n---\nbody\n");
+    engine.createProfile("IndProf");
+    engine.addToProfile("IndProf", "ind-cmd", undefined, undefined, { kind: "command", memberId: "library:ind-cmd:.:commands/only-cl.md", memberName: "only-cl" });
+    engine.on("IndProf");
+    const skillCopy = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("IndProf"), "command-skills", "only-cl", "SKILL.md");
+    if (fs.existsSync(skillCopy)) fs.unlinkSync(skillCopy);
+    const indRec = engine.commands().find((c) => c.id === "library:ind-cmd:.:commands/only-cl.md")!;
+    assert.deepEqual(indRec.activeInProfiles, ["IndProf"], "Claude command stays active when derived skill is removed");
+    assert.deepEqual(indRec.activeHarnesses, ["claude"], "Codex must not be marked live when derived skill is missing");
+    assert.equal(indRec.duplicateStatus.status, "shadowed", "Codex live prompt must not overlap inactive Codex skill");
+
+    // 6. Malformed .packdeck-commands.json (bad skillFile traversal) must not crash scanCommands.
+    const recPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("IndProf"), ".packdeck-commands.json");
+    writeFile(recPath, JSON.stringify({ commands: [{ id: "library:ind-cmd:.:commands/only-cl.md", file: "commands/only-cl.md", sha256: "a".repeat(64), skillFile: "../outside", skillSha256: "b".repeat(64) }] }));
+    assert.doesNotThrow(() => engine.commands());
   } finally {
     cleanup();
   }
