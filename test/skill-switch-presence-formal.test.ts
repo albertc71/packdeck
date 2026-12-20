@@ -14,8 +14,8 @@ import type { HarnessId, Homes } from "../src/types.ts";
 // folder, and the skill's listed agents and the switch's reload steps name only found agents.
 // Bounded check: a skill in each skill folder Packdeck scans, except the read-only system one, with every set of found
 // agents among the agents that read that folder, each switched off for all and for each reader, through the command
-// line's route for one skill and for several, and the desktop panel's routes for one installed skill and for skills by
-// name.
+// line's routes for one name and for names, and the desktop panel's routes for one installed skill, a batch of them and
+// skills by name.
 
 // The folders that make each agent found, and that a switch must not create for an agent that is not.
 const agentHomes = (homes: Homes): Record<string, string[]> => ({
@@ -23,12 +23,11 @@ const agentHomes = (homes: Homes): Record<string, string[]> => ({
   copilot: [homes.copilot!], kimi: [homes.kimi!, homes.kimiCode!], opencode: [homes.opencode!], cursor: [homes.cursor!],
 });
 
-// Every file under the home with its bytes, leaving out Packdeck's own folder.
-function files(dir: string, skip: string, out = new Map<string, string>()): Map<string, string> {
+// Every file under the home with its bytes, Packdeck's own records of saved switches and moved folders included.
+function files(dir: string, out = new Map<string, string>()): Map<string, string> {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (full === skip) continue;
-    if (entry.isDirectory()) { out.set(full, "dir"); files(full, skip, out); }
+    if (entry.isDirectory()) { out.set(full, "dir"); files(full, out); }
     else out.set(full, fs.readFileSync(full, "utf8"));
   }
   return out;
@@ -40,7 +39,7 @@ function subsets<T>(items: T[]): T[][] {
   return out;
 }
 
-const routes = ["command line", "command line for several", "panel", "panel by name"] as const;
+const routes = ["command line", "command line by names", "panel", "panel batch", "panel by name"] as const;
 type Request = { route: (typeof routes)[number]; harness?: HarnessId };
 
 function check(rootId: string, found: HarnessId[], request: Request) {
@@ -57,6 +56,8 @@ function check(rootId: string, found: HarnessId[], request: Request) {
     const packId = `installed:${rootId}`;
     const readers = HARNESSES.filter((spec) => spec.reads.includes(rootId)).map((spec) => spec.id);
     const absent = readers.filter((id) => !found.includes(id));
+    // Every built-in agent not found, whether or not it reads this folder: a switch must not reach any of them.
+    const missing = HARNESSES.filter((spec) => spec.id !== "custom" && !found.includes(spec.id));
     const name = `${rootId} folder, found ${found.join("+") || "none"}, ${request.route} switch for ${request.harness ?? "all"}`;
 
     const listed = engine.installed().find((item) => item.packId === packId && item.relativePath === "commit-message");
@@ -71,25 +72,26 @@ function check(rootId: string, found: HarnessId[], request: Request) {
     // uses settings whenever a found reader can, and moves the folder only when none can.
     const moved = !refused && (request.harness ? movesFolder(request.harness)
       : request.route === "panel by name" ? foundReaders.every(movesFolder) : foundReaders.some(movesFolder));
-    const before = files(root, homes.packdeck);
+    const before = files(root);
     const run = () => request.route === "command line"
       ? engine.skillSwitch("commit-message", false, packId, request.harness ? { harness: request.harness } : undefined)
-      : request.route === "command line for several"
+      : request.route === "command line by names"
+      ? engine.toggleInstalledMany({ names: ["commit-message"], pack: packId, harness: request.harness ?? "all", enabled: false })
+      : request.route === "panel batch"
       ? engine.toggleInstalledMany({ items: [{ packId, relativePath: "commit-message", harness: request.harness ?? "all" }], enabled: false })
       : request.route === "panel"
       ? engine.toggleInstalledSkill({ packId, relativePath: "commit-message", enabled: false, ...(request.harness ? { harness: request.harness } : {}) })
       : engine.skillSwitchMany([{ packId, relativePath: "commit-message", name: "commit-message", enabled: false, ...(request.harness ? { harness: request.harness } : {}) }]);
     if (refused) {
       assert.throws(run, /Packdeck found no .* folder on this computer|no agent Packdeck found on this computer reads/, `${name}: refused`);
-      assert.deepEqual(files(root, homes.packdeck), before, `${name}: a refused switch changes nothing`);
+      assert.deepEqual(files(root), before, `${name}: a refused switch changes nothing, its saved switches and moved folders included`);
       return;
     }
     const report = run();
     assert.equal(fs.existsSync(folder), !moved, `${name}: the folder ${moved ? "moves" : "stays"}`);
-    for (const id of absent) {
-      for (const dir of owned[id]) assert.equal(fs.existsSync(dir), false, `${name}: no folder of ${id} is created`);
-      const line = reloadLine(HARNESSES.find((spec) => spec.id === id)!);
-      assert.ok(!report.effects.includes(line), `${name}: no reload step for ${id}`);
+    for (const spec of missing) {
+      for (const dir of owned[spec.id]) assert.equal(fs.existsSync(dir), false, `${name}: no folder of ${spec.id} is created`);
+      assert.ok(!report.effects.includes(reloadLine(spec)), `${name}: no reload step for ${spec.id}`);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

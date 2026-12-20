@@ -1599,6 +1599,7 @@ export function openEngine(options: EngineOptions) {
         const inventory = lookup.inventory().filter((item) => item.packId === packId);
         const targets = inventory.filter((item) => {
           if (!enabled && item.system) return false;
+          if (enabled && !item.states.length && item.quarantined) return true;
           return item.states.some((s) =>
             s.canToggle && (enabled
               ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"
@@ -1939,7 +1940,8 @@ export function openEngine(options: EngineOptions) {
             ? item.states.filter((s) => s.harness === filters.harness)
             : item.states;
           if (filters.status === "on") return relevant.some((s) => s.status === "on");
-          if (filters.status === "off") return relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
+          // A moved folder is off for every agent, including when no agent Packdeck found reads it.
+          if (filters.status === "off") return (!filters.harness || filters.harness === "all") && item.quarantined || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
           if (filters.status === "external-off") return relevant.some((s) => s.status === "off-external");
           return true;
         });

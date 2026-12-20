@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { openEngine } from "../src/engine.ts";
 import { HARNESSES } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { fixtures, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
 
 // Intent (skill switches and absent agents): a skill card shows switches only for agents whose folder Packdeck found,
-// so its switch acts for them alone, and a folder no found agent reads says so instead of offering a switch.
+// so its switch acts for them alone, and a folder no found agent reads says so instead of offering a switch. One Packdeck
+// moved earlier can still be put back, from every view that lists it.
 test("on a computer with Claude Code alone, skill cards show and switch Claude Code only", async (t) => {
   let homes = defaultHomes("");
   const { doc, nav } = await setup(t, undefined, (dir) => {
@@ -44,4 +46,79 @@ test("on a computer with Claude Code alone, skill cards show and switch Claude C
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides, { "ub-mode": "off" });
   assert.ok(fs.existsSync(path.join(homes.claude, "skills", "ub-mode", "SKILL.md")), "the folder stays where Claude Code reads it");
   for (const missing of [homes.codex, homes.gemini, homes.grok, homes.kimi!]) assert.equal(fs.existsSync(missing), false, `${missing} is not created`);
+});
+
+// The shared folder's review-pr, moved for Kimi Code CLI, which reads that folder, before Kimi's own folder went: now no
+// agent Packdeck finds reads it, and only putting it back is left.
+async function movedForGoneAgent(t: import("node:test").TestContext) {
+  let folder = "";
+  const panel = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    folder = path.join(homes.agents!, "skills", "review-pr");
+    fs.cpSync(path.join(fixtures, "toolkit", "skills", "review-pr"), folder, { recursive: true });
+    fs.mkdirSync(homes.kimi!, { recursive: true });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+    engine.installed();
+    engine.skillSwitch("review-pr", false, "installed:agents", { harness: "kimi" });
+    fs.rmSync(homes.kimi!, { recursive: true });
+    assert.equal(fs.existsSync(folder), false, "the folder was moved for Kimi Code CLI");
+    return { homes };
+  });
+  const { doc, nav, row } = panel;
+  const results = () => {
+    const list = doc.querySelector<HTMLElement>(".skill-results")!;
+    Object.defineProperties(list, { clientWidth: { value: 1000 }, clientHeight: { value: 1200 }, scrollTop: { value: 0, writable: true } });
+    list.dispatchEvent(new doc.defaultView!.Event("scroll"));
+    return list;
+  };
+  const offCard = async () => {
+    nav("installed");
+    chooseFilter(doc, "Filter by status", "off");
+    const list = results();
+    await waitForDom(doc, "the moved folder under Off", () => list.querySelector('[data-skill-key="installed:agents:review-pr"]'));
+    return list.querySelector<HTMLElement>('[data-skill-key="installed:agents:review-pr"]')!;
+  };
+  const packRow = async () => {
+    nav("library");
+    row("Shared agents").click();
+    const line = () => [...doc.querySelectorAll("tr")].find((node) => node.querySelector("button")?.textContent === "review-pr");
+    await waitForDom(doc, "the moved folder's row", line);
+    return line()!;
+  };
+  const back = () => panel.until("the folder is back", () => fs.existsSync(path.join(folder, "SKILL.md")));
+  return { ...panel, offCard, packRow, back };
+}
+
+test("a folder moved for an agent that has since gone is listed under Off and switched back on from By agent / pack", async (t) => {
+  const { offCard, packRow, back } = await movedForGoneAgent(t);
+  await offCard();
+  const line = await packRow();
+  assert.match(line.textContent!, /No agent/);
+  const toggle = line.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+  assert.equal(toggle.disabled, false);
+  toggle.click();
+  await back();
+});
+
+test("a folder moved for an agent that has since gone is switched back on from its inspector", async (t) => {
+  const { doc, packRow, back, until } = await movedForGoneAgent(t);
+  (await packRow()).querySelector("button")!.click();
+  const toggle = () => doc.querySelector<HTMLButtonElement>('[aria-label="Inspect review-pr"] button[role="switch"]');
+  // The inspector's switch waits while it loads the skill's files.
+  await until("the inspector's switch is ready", () => toggle() && !toggle()!.disabled);
+  assert.equal(toggle()!.getAttribute("aria-checked"), "false");
+  toggle()!.click();
+  await back();
+});
+
+test("a folder moved for an agent that has since gone is switched back on by the batch toolbar's Enable", async (t) => {
+  const { doc, offCard, back } = await movedForGoneAgent(t);
+  (await offCard()).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  const enable = [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((node) => node.textContent?.trim() === "Enable")!;
+  assert.equal(enable.disabled, false);
+  enable.click();
+  await back();
 });

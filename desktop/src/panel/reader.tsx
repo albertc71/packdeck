@@ -22,7 +22,9 @@ import {
   agentList,
   inProfile,
   installedPackInfo,
+  NO_READER_NOTE,
   packName,
+  readerless,
   packTitle,
   skillTagKey,
   switchedCopies,
@@ -254,7 +256,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
             {r.draft ? null : <PanelSwitch
               checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
               label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
-              disabled={busy || Boolean(installedMatch?.system)}
+              disabled={busy || Boolean(installedMatch?.system) || Boolean(installedMatch && readerless(installedMatch) && !installedMatch.quarantined)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
             {r.draft || !viewOn(state.data, "studio") ? null : (
@@ -378,7 +380,11 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
             <div className="flex flex-col gap-4">
               <section className="flex flex-col gap-2">
                 <Cap>Per-agent status</Cap>
-                {installedMatch ? (
+                {installedMatch && readerless(installedMatch) ? (
+                  <div className="rounded-lg border bg-card px-3 py-2.5 text-xs text-muted-foreground">
+                    {NO_READER_NOTE}{installedMatch.quarantined ? " Packdeck moved it; its switch puts it back." : ""}
+                  </div>
+                ) : installedMatch ? (
                   <div className="flex flex-col gap-1.5">
                     {installedMatch.states.map((st) => {
                       const label = labels[st.harness] ?? st.harness
@@ -411,7 +417,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : (enabled.agents.length ? offFor.length === enabled.agents.length : override && !override.enabled) ? "Packdeck switched it off"
+                        : (enabled.agents.length ? offFor.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
                         : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
                         : override && kept.length ? "Packdeck's switch is not applied: profiles decide"

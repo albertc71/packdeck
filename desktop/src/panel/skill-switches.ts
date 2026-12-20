@@ -86,7 +86,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     if (!item.packId.startsWith("installed:")) continue
     let values = installed.get(item.packId)
     if (!values) installed.set(item.packId, (values = new Map()))
-    const off = item.states.some((s) => s.status === "off-packdeck" || s.status === "quarantined")
+    const off = item.quarantined || item.states.some((s) => s.status === "off-packdeck" || s.status === "quarantined")
     values.set(item.name, !off && values.get(item.name) !== false)
   }
   // A switch saved for an installed folder without an agent reaches the agents whose own settings switch that folder,
@@ -188,7 +188,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
   }
 
   const offElsewhere = (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) =>
-    bySkill([...holders(pack, name, relativePath)].flatMap(([agent, holding]) =>
+    bySkill([...holders(pack, name, relativePath)].filter(([agent]) => found.includes(agent)).flatMap(([agent, holding]) =>
       holding.filter((holder) => identity(holder.packId, holder.name) !== identity(pack, name) && !cleared?.(holder, agent)).map((skill) => ({ skill, agent }))),
     ).map(({ packId, name, agents }) => ({ packId, pack: packs?.get(packId), name, agents }))
 
