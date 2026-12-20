@@ -67,7 +67,7 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
   };
 }
 
-test("bounded check: all 24 permutations follow Claude Code skill precedence (installed beats workspace beats profile) and ineligible never shadows", () => {
+test("bounded check: all 24 permutations keep lower precedence rank active (15 beats 25 beats 40) and ineligible entries never shadow", () => {
   const items: RawLoadoutEntry[] = [
     {
       id: "personal", identityKey: "skill:shared", kind: "skill", name: "shared", scope: "installed",
