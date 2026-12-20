@@ -1529,8 +1529,88 @@ test("after importing a profile with missing packs or skills, other profiles sti
     env.engine.off("Existing");
     assert.throws(() => env.engine.on("HookSynced"), /unknown pack acme\/hook-missing/);
     assert.throws(() => env.engine.on("AgentSynced"), /unknown pack acme\/agent-missing/);
+
+    // So must MCP server and slash command members, which profiles can hold too.
+    saveProfiles(env.packdeckHome, [
+      ...loadProfiles(env.packdeckHome),
+      { name: "McpSynced", on: false, members: [{ packId: "acme/mcp-missing", kind: "mcp", memberId: "server-1", memberName: "helper" }] },
+      {
+        name: "CommandSynced",
+        on: false,
+        members: [{ packId: "acme/command-missing", kind: "command", memberId: "library:acme/command-missing:.:commands/review.md", memberName: "review" }],
+      },
+    ]);
+    env.engine.on("Existing");
+    env.engine.off("Existing");
+    assert.throws(() => env.engine.on("McpSynced"), /unknown pack acme\/mcp-missing/);
+    assert.throws(() => env.engine.on("CommandSynced"), /unknown pack acme\/command-missing/);
   } finally {
     env.cleanup();
+  }
+});
+
+test("a profile's MCP server and slash command travel with it, without a false skill clash, while installed servers' and commands' tags stay on this computer", () => {
+  // Intent: export carries every profile membership; profiles can hold a library pack's MCP servers and slash
+  // commands, and installed items, like installed skills, hooks and agents, belong to this computer alone.
+  const source = makeTempEnv("packdeck-mcp-src-");
+  const target = makeTempEnv("packdeck-mcp-dst-");
+  const writePacks = (home: string) => {
+    writeHookPack(home, { id: "acme/base", source: "https://github.com/acme/base", commit: "1".repeat(40), skills: ["notes"] });
+    writeHookPack(home, { id: "acme/tools", source: "https://github.com/acme/tools", commit: "2".repeat(40), skills: ["notes"] });
+    const files = packFilesRoot(home, "acme/tools");
+    fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: { issues: { command: "node", args: ["server.js"] } } }, null, 2) + "\n");
+    fs.mkdirSync(path.join(files, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(files, "commands", "triage.md"), "---\ndescription: Triage open issues\n---\nList the open issues and sort them.\n");
+  };
+  try {
+    writePacks(source.packdeckHome);
+    fs.mkdirSync(path.join(source.homes.claude, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(source.homes.claude, "commands", "deploy-local.md"), "---\ndescription: Deploy from this computer\n---\nDeploy.\n");
+    fs.writeFileSync(path.join(source.userHome, ".claude.json"), JSON.stringify({ mcpServers: { "local-db": { command: "node", args: ["db.js"] } } }, null, 2) + "\n");
+
+    const server = source.engine.mcpServers().find((item) => item.sourceKind === "library" && item.name === "issues")!;
+    const command = source.engine.commands().find((item) => item.sourceKind === "library" && item.name === "triage")!;
+    const localServer = source.engine.mcpServers().find((item) => item.sourceKind === "installed" && item.name === "local-db")!;
+    const localCommand = source.engine.commands().find((item) => item.sourceKind === "installed" && item.name === "deploy-local")!;
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/base");
+    source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
+    source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "command", memberId: command.id, memberName: command.name });
+    source.engine.addToProfile("Work", "", undefined, undefined, { kind: "command", memberId: localCommand.id, memberName: localCommand.name });
+    saveTags(source.packdeckHome, {
+      [`mcp:${server.id}`]: ["issues"],
+      [`command:${command.id}`]: ["triage"],
+      [`mcp:${localServer.id}`]: ["local-only"],
+      [`command:${localCommand.id}`]: ["local-only"],
+    });
+
+    const exported = source.engine.exportProfiles();
+    const bundle = JSON.parse(exported.json) as { profiles: Array<{ name: string; members: unknown[] }>; tags: Record<string, string[]>; omitted?: Record<string, number> };
+    assert.deepEqual(bundle.profiles.find((profile) => profile.name === "Work")?.members, [
+      { packId: "acme/base", kind: "skill" },
+      { packId: "acme/tools", kind: "command", memberId: "library:acme/tools:.:commands/triage.md", memberName: "triage" },
+      { packId: "acme/tools", kind: "mcp", memberId: server.id, memberName: "issues" },
+    ]);
+    assert.deepEqual(bundle.tags, { [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
+    assert.equal(bundle.omitted?.installedMembers, 1);
+    assert.equal(bundle.omitted?.localTagKeys, 2);
+    assert.doesNotMatch(exported.json, /local-db|deploy-local|local-only/);
+
+    writePacks(target.packdeckHome);
+    const preview = target.engine.previewProfileImport(exported.json);
+    const work = preview.profiles.find((entry) => entry.name === "Work");
+    assert.equal(work?.blockReason, undefined);
+    assert.equal(preview.canApply, true);
+    target.engine.importProfiles(exported.json, { digest: preview.digest });
+    assert.deepEqual(loadProfiles(target.packdeckHome).find((profile) => profile.name === "Work")?.members, [
+      { packId: "acme/base" },
+      { packId: "acme/tools", kind: "command", memberId: "library:acme/tools:.:commands/triage.md", memberName: "triage" },
+      { packId: "acme/tools", kind: "mcp", memberId: server.id, memberName: "issues" },
+    ]);
+    assert.deepEqual(loadTags(target.packdeckHome), { [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
+  } finally {
+    source.cleanup();
+    target.cleanup();
   }
 });
 
