@@ -212,8 +212,8 @@ export interface ProfileImportEntryPreview {
 // profile on keeps the part of the pack it reads first, and an exported profile does not carry the order its packs had,
 // so the person importing picks the pack that goes first.
 export interface PackChoice {
-  // The same for one profile, one set of packs and the names they share, so Apply takes a pick only for the choice the
-  // preview showed.
+  // The same for one profile, one set of packs, the names they share and which of those packs wait, so Apply takes a
+  // pick only for the choice the preview showed.
   id: string;
   profile: string;
   // In the order the profile reads them without a pick.
@@ -665,8 +665,9 @@ function nameHolders(
 // ahead of each other pack of the set whose part could load in its place, so an import never changes which pack loads a
 // part it did not ask about, while packs whose part cannot load now stay free to move for a pick: the import keeps what
 // loads now, and a server that later gets a yes here loads in the order the profile then has. Names one set of packs
-// brings share a choice, since one order of those packs decides them all, and a choice's id covers its names, so a pick
-// made for some names is never taken for a name the preview did not show.
+// brings share a choice, since one order of those packs decides them all, and a choice's id covers its names and which
+// of its packs wait, so a pick made for some names, or while a pack waited, is never taken for a name or a wait the
+// preview did not show.
 function packChoicesFor(
   profile: string,
   members: readonly ProfileMember[],
@@ -701,16 +702,18 @@ function packChoicesFor(
   }
   const choices = [...asked.values()].map(({ packs, names, waiting }) => {
     const sorted = [...names].sort(compareText);
+    const waits = packs.filter((packId) => waiting.has(packId)).map((packId) => ({
+      pack: packId,
+      names: [...waiting.get(packId)!].sort(compareText),
+      until: packMap.has(packId) ? "yes" as const : "pack" as const,
+    }));
+    const shownWaits = [...waits].sort((a, b) => compareText(a.pack, b.pack));
     return {
-      id: sha256(JSON.stringify([profile, [...packs].sort(compareText), sorted])).slice(0, 12),
+      id: sha256(JSON.stringify([profile, [...packs].sort(compareText), sorted, shownWaits])).slice(0, 12),
       profile,
       packs,
       names: sorted,
-      waiting: packs.filter((packId) => waiting.has(packId)).map((packId) => ({
-        pack: packId,
-        names: [...waiting.get(packId)!].sort(compareText),
-        until: packMap.has(packId) ? "yes" as const : "pack" as const,
-      })),
+      waiting: waits,
     };
   });
   return { choices: choices.sort((a, b) => compareText(a.names[0], b.names[0])), keep, keys };
