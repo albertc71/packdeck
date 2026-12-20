@@ -4,6 +4,7 @@ import { clampZoom, nextZoom, viewItems, type ZoomAction } from "./zoom.ts";
 import { localViews } from "./local-views.ts";
 import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, utilityProcess } from "electron";
@@ -45,7 +46,10 @@ const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
 
 // Headless CLI mode runs before single-instance locking, login-shell lookup, or window creation.
+// Give each CLI process its own disposable Chromium userData dir so it never shares the GUI's locked profile.
 if (invocation.mode === "cli") {
+  const cliProfile = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-"));
+  app.setPath("userData", cliProfile);
   if (process.platform === "darwin") app.dock?.hide();
   (globalThis as { __packdeckDesktopCli?: boolean }).__packdeckDesktopCli = true;
   void (async () => {
@@ -58,6 +62,7 @@ if (invocation.mode === "cli") {
       code = 1;
     } finally {
       await flushStdio();
+      try { fs.rmSync(cliProfile, { recursive: true, force: true }); } catch { /* ignore temp cleanup errors on exit */ }
       app.exit(code);
     }
   })();
@@ -202,8 +207,8 @@ else {
         }),
       };
     };
-    const runShim = async (action: (options: CliShimOptions) => ReturnType<typeof cliShimStatus>) => {
-      try { return { ok: true as const, value: action(await shimOptions()) }; }
+    const runShim = async (action: (options: CliShimOptions) => Promise<Awaited<ReturnType<typeof cliShimStatus>>>) => {
+      try { return { ok: true as const, value: await action(await shimOptions()) }; }
       catch (error) { return { ok: false as const, message: error instanceof Error ? error.message : String(error) }; }
     };
     ipcMain.handle("packdeck:cli-shim-status", (event) =>

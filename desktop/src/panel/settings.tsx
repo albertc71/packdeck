@@ -212,7 +212,7 @@ function CommandLineTool() {
             <Button variant="outline" size="xs" onClick={() => void copyHint(status.pathHint!)}>Copy</Button>
           </div>
         ) : null}
-        {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath ? (
+        {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath && status.inPath ? (
           <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">Added to your Windows user PATH. Remove command undoes this entry.</p>
         ) : null}
         {error ? (
