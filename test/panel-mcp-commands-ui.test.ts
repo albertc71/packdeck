@@ -1,0 +1,240 @@
+// Engine & panel UI tests covering all 9 installed MCP sources, all 6 command folders,
+// profile membership + apply emission/omission, clashes, hand-edit protection, and desktop UI flows.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { homesFromEnv } from "../src/paths.ts";
+import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
+
+function writeFile(filePath: string, content: string) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+function seedFullEnv(dir: string) {
+  const claude = path.join(dir, ".claude");
+  const codex = path.join(dir, ".codex");
+  const grok = path.join(dir, ".grok");
+  const cursor = path.join(dir, ".cursor");
+  const gemini = path.join(dir, ".gemini", "config");
+  const opencode = path.join(dir, ".config", "opencode");
+  const copilot = path.join(dir, ".copilot");
+  const pi = path.join(dir, ".pi", "agent");
+  const packdeck = path.join(dir, ".packdeck");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const agyLog = path.join(dir, "agy.log");
+  const agyBin = path.join(binDir, "agy");
+  writeFile(agyBin, `#!/bin/sh\necho "AGY $*" >> "${agyLog}"\nexit 1\n`);
+  fs.chmodSync(agyBin, 0o755);
+
+  const secretVal = "TOP_SECRET_UI_VALUE_778899";
+
+  // 9 user MCP sources
+  writeFile(path.join(dir, ".claude.json"), JSON.stringify({
+    oauthAccount: { token: secretVal },
+    mcpServers: { "claude-json-srv": { command: "echo", args: ["cj"], env: { TOKEN: secretVal } } },
+  }, null, 2) + "\n");
+  writeFile(path.join(claude, "settings.json"), JSON.stringify({
+    model: "claude-opus-4-6",
+    mcpServers: { "claude-settings-srv": { command: "echo", args: ["cs"] } },
+  }, null, 2) + "\n");
+  writeFile(path.join(codex, "config.toml"), `[mcp_servers.codex-srv]\ncommand = "echo"\nargs = ["cx"]\n`);
+  writeFile(path.join(grok, "config.toml"), `[mcp_servers.grok-srv]\nurl = "https://grok.example/mcp"\nhttp_headers = { Authorization = "Bearer ${secretVal}" }\n`);
+  writeFile(path.join(cursor, "mcp.json"), JSON.stringify({ mcpServers: { "cursor-srv": { command: "echo" } } }, null, 2) + "\n");
+  writeFile(path.join(gemini, "mcp_config.json"), JSON.stringify({ mcpServers: { "gemini-srv": { serverUrl: "https://g.example/mcp" } } }, null, 2) + "\n");
+  writeFile(path.join(opencode, "opencode.json"), JSON.stringify({ mcp: { "opencode-srv": { type: "local", command: ["echo"], enabled: true } } }, null, 2) + "\n");
+  writeFile(path.join(copilot, "mcp-config.json"), JSON.stringify({ mcpServers: { "copilot-srv": { command: "echo" } } }, null, 2) + "\n");
+  writeFile(path.join(pi, "mcp.json"), JSON.stringify({ mcpServers: { "pi-srv": { command: "echo" } } }, null, 2) + "\n");
+
+  // 6 command/prompt folders + colliding skill
+  writeFile(path.join(claude, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Review skill\n---\n# review\n");
+  writeFile(path.join(claude, "commands", "review.md"), "---\ndescription: Review command\n---\nRun review.\n");
+  writeFile(path.join(grok, "commands", "deploy.md"), "---\ndescription: Deploy command\n---\nRun deploy.\n");
+  writeFile(path.join(cursor, "commands", "tidy.md"), "---\ndescription: Tidy command\n---\nTidy.\n");
+  writeFile(path.join(codex, "prompts", "sum.md"), "---\ndescription: Codex summary prompt\n---\nSum.\n");
+  writeFile(path.join(pi, "prompts", "note.md"), "---\ndescription: Pi prompt\n---\nNote.\n");
+  writeFile(path.join(opencode, "commands", "explain.md"), "---\ndescription: Explain command\n---\nExplain.\n");
+
+  // Library pack with approvable MCP server, refused MCP server, command, and skill
+  const packRoot = path.join(packdeck, "library", "demo-pack");
+  const filesRoot = path.join(packRoot, "files");
+  writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "demo-pack" }));
+  writeFile(path.join(filesRoot, "skills", "helper", "SKILL.md"), "---\nname: helper\ndescription: Helper\n---\n# helper\n");
+  writeFile(path.join(filesRoot, "commands", "ship.md"), "---\ndescription: Ship checklist\n---\nShip it.\n");
+  writeFile(path.join(filesRoot, "scripts", "echo.mjs"), "export const ok = true;\n");
+  writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      "safe-echo": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/echo.mjs"], env: { API_KEY: secretVal } },
+      "refused-npx": { command: "npx", args: ["-y", "remote-srv"] },
+    },
+  }, null, 2) + "\n");
+  writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+    id: "demo-pack",
+    source: filesRoot,
+    author: "tester",
+    commit: null,
+    branch: null,
+    defaultBranch: null,
+    skills: [{ packId: "demo-pack", name: "helper", author: "tester", directory: path.join(filesRoot, "skills", "helper"), relativePath: "skills/helper" }],
+    installedPluginNames: [],
+  }, null, 2) + "\n");
+
+  const homes = homesFromEnv({
+    HOME: dir,
+    PACKDECK_HOME: packdeck,
+    PACKDECK_CLAUDE_HOME: claude,
+    PACKDECK_CODEX_HOME: codex,
+    PACKDECK_GEMINI_HOME: gemini,
+    PACKDECK_GROK_HOME: grok,
+    PACKDECK_GROK_SYSTEM_DIR: path.join(dir, "grok-system"),
+    PACKDECK_PI_HOME: pi,
+    PACKDECK_COPILOT_HOME: copilot,
+    PACKDECK_OPENCODE_HOME: opencode,
+    PACKDECK_CURSOR_HOME: cursor,
+    PACKDECK_AGENTS_HOME: path.join(dir, ".agents"),
+  }, dir);
+
+  return { homes, packdeck, claude, agyLog, secretVal };
+}
+
+test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard, and UI flows", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const env = seedFullEnv(dir);
+  const engine = openEngine({
+    home: env.packdeck,
+    homes: env.homes,
+    allowRoots: [
+      env.packdeck,
+      env.claude,
+      env.homes.codex,
+      env.homes.gemini,
+      env.homes.grok,
+      env.homes.pi!,
+      env.homes.copilot!,
+      env.homes.opencode!,
+      env.homes.cursor!,
+      env.homes.agents!,
+    ],
+    registerWithCli: false,
+  });
+
+  // Verify all 9 installed MCP sources + 2 library MCP servers
+  const mcpList = engine.mcpServers();
+  const expectedInstalledMcp = [
+    "claude-json-srv",
+    "claude-settings-srv",
+    "codex-srv",
+    "grok-srv",
+    "cursor-srv",
+    "gemini-srv",
+    "opencode-srv",
+    "copilot-srv",
+    "pi-srv",
+  ];
+  for (const name of expectedInstalledMcp) {
+    assert.ok(mcpList.some((m) => m.name === name && m.sourceKind === "installed"), `missing installed MCP server ${name}`);
+  }
+  assert.ok(mcpList.some((m) => m.name === "safe-echo" && m.sourceKind === "library" && m.approvalStatus === "needs-yes"));
+  assert.ok(mcpList.some((m) => m.name === "refused-npx" && m.sourceKind === "library" && m.approvalStatus === "refused"));
+
+  // Verify all 6 installed command folders + 1 library command
+  const cmdList = engine.commands();
+  assert.equal(cmdList.length, 7);
+
+  // Profile membership: installed MCP refused, library MCP allowed, installed command allowed
+  engine.createProfile("Work");
+  assert.throws(
+    () => engine.addToProfile("Work", "installed:claude", undefined, undefined, { kind: "mcp", memberName: "claude-json-srv" }),
+    /only library pack MCP servers/i,
+  );
+  const safeEcho = mcpList.find((m) => m.name === "safe-echo")!;
+  engine.addToProfile("Work", "demo-pack", undefined, undefined, { kind: "mcp", memberId: safeEcho.id, memberName: safeEcho.name });
+  engine.addToProfile("Work", "installed:claude", undefined, undefined, { kind: "command", memberId: "claude:command:review.md", memberName: "review" });
+
+  // Unapproved library MCP is omitted when profile switches on
+  const onRes = engine.on("Work");
+  assert.ok(onRes.effects.some((e) => e.includes("safe-echo") && e.includes("approve")));
+
+  // Hand-edit guard: after disabling claude-json-srv, adding a same-named entry by hand stops overwrite on Restore
+  engine.toggleMcpServer("claude-json:mcp:claude-json-srv", false);
+  const cjPath = path.join(dir, ".claude.json");
+  const handEdited = JSON.parse(fs.readFileSync(cjPath, "utf8"));
+  handEdited.mcpServers["claude-json-srv"] = { command: "hand-edited-cmd" };
+  fs.writeFileSync(cjPath, JSON.stringify(handEdited, null, 2) + "\n", "utf8");
+  const notices = engine.restore(false);
+  assert.ok(notices.some((n) => n.includes("added by hand") || n.includes("could not restore MCP server claude-json-srv")));
+  assert.equal(JSON.parse(fs.readFileSync(cjPath, "utf8")).mcpServers["claude-json-srv"].command, "hand-edited-cmd");
+
+  // Mount panel UI and exercise packdeck.parts, MCP tab, McpInspector Approve/Deny, Commands tab, Contents, and Ctrl+K
+  const handlers = createPanelRequests(engine);
+  const called: string[] = [];
+  mount(async (name, input) => {
+    called.push(name);
+    const fn = handlers[name as keyof typeof handlers];
+    if (!fn) return {};
+    return await fn(input as never);
+  });
+
+  const doc = dom.window.document;
+  await waitForDom(doc, "profiles nav", () => Boolean(doc.querySelector('[data-focus-key="nav:profiles"]') && called.includes("packdeck.parts")));
+  assert.ok(called.includes("packdeck.parts"), "desktop UI must call packdeck.parts");
+
+  // Check expandable Contents on Profile
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:profiles"]')!.click();
+  await waitForDom(doc, "profile contents toggle", () => Boolean(doc.querySelector('[data-focus-key="profile-contents-toggle:Work"]')));
+  const profileContentsBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-contents-toggle:Work"]')!;
+  assert.ok(profileContentsBtn.textContent?.includes("1 needs approval"));
+  profileContentsBtn.click();
+  await tick();
+  assert.ok(doc.body.textContent?.includes("safe-echo"));
+
+  // Navigate to MCP tab & open safe-echo inspector
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
+  await waitForDom(doc, "safe-echo row", () => Boolean(doc.querySelector(`[data-mcp-id="${safeEcho.id}"]`)));
+  doc.querySelector<HTMLElement>(`[data-mcp-id="${safeEcho.id}"]`)!.click();
+  await waitForDom(doc, "MCP approval panel", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
+
+  // Secret redacted in inspector DOM
+  assert.equal(doc.body.textContent?.includes(env.secretVal), false, "secret value must never appear in UI");
+  assert.equal(doc.querySelector('[data-testid="mcp-approval-hash"]')?.textContent?.trim(), safeEcho.approvalHash);
+
+  // Approve -> calls packdeck.part.allow
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')!.click();
+  await waitForDom(doc, "approve settles", () => called.includes("packdeck.part.allow") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')?.disabled);
+
+  // Deny -> calls packdeck.part.deny
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')!.click();
+  await waitForDom(doc, "deny settles", () => called.includes("packdeck.part.deny") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')?.disabled);
+
+  // Close inspector and check Commands tab collision badge
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
+  await tick();
+  doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
+  await waitForDom(doc, "command review row", () => Boolean(doc.querySelector('[data-command-id="claude:command:review.md"]')));
+  assert.ok(doc.body.textContent?.includes("Collides with skill"));
+
+  // Check Ctrl+K search finds MCP server and opens its inspector
+  doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
+  await waitForDom(doc, "palette search", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
+  const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  setter.call(paletteInput, "safe-echo");
+  paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForDom(doc, "safe-echo palette result", () =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("safe-echo")),
+  );
+  const option = [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].find((b) => b.textContent?.includes("safe-echo"));
+  assert.ok(option, "Ctrl+K must show safe-echo MCP server");
+  option.click();
+  await waitForDom(doc, "MCP inspector from Ctrl+K", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
+
+  // Verify agy was never executed
+  assert.equal(fs.existsSync(env.agyLog), false);
+});

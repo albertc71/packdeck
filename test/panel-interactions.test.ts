@@ -3214,7 +3214,8 @@ test('the Talk panel setting moves Ask Packdeck into an AI Studio thread, and Ct
 // navigating, search, the reader and the inspector stay usable while only writing actions wait.
 test('running change shows one status line while navigation, search and inspector stay usable', async t => {
   const READ_ONLY_IPCS = new Set([
-    'packdeck.snapshot', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
+    'packdeck.snapshot', 'packdeck.parts', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
+    'packdeck.mcp.list', 'packdeck.mcp.read', 'packdeck.commands.list', 'packdeck.commands.read',
     'packdeck.ai.providers', 'packdeck.ai.preview', 'packdeck.ai.sessions', 'packdeck.ai.threads',
     'packdeck.plugins.check', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
   ]);
@@ -3295,7 +3296,8 @@ test('running change shows one status line while navigation, search and inspecto
 // before state or the after state, never a mix of before and after or of two different reader requests.
 test('bounded check: concurrent write rejection and atomic before/after reads in every order of 4 events', async t => {
   const READ_ONLY_IPCS = new Set([
-    'packdeck.snapshot', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
+    'packdeck.snapshot', 'packdeck.parts', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
+    'packdeck.mcp.list', 'packdeck.mcp.read', 'packdeck.commands.list', 'packdeck.commands.read',
     'packdeck.ai.providers', 'packdeck.ai.preview', 'packdeck.ai.sessions', 'packdeck.ai.threads',
     'packdeck.plugins.check', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
   ]);

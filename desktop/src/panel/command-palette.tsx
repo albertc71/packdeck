@@ -14,6 +14,7 @@ import {
   PlusIcon,
   PuzzleIcon,
   RefreshCwIcon,
+  ServerIcon,
   ShuffleIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
@@ -21,13 +22,13 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentStatusLabel, agentTagKey, hookStatusLabel, hookTagKey } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStatusLabel, mcpTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, packTitle, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
   id: string
-  kind: "action" | "profile" | "pack" | "skill" | "hook" | "agent"
+  kind: "action" | "profile" | "pack" | "skill" | "hook" | "agent" | "mcp" | "command"
   title: string
   subtitle: string
   badge?: string
@@ -51,7 +52,7 @@ export type PaletteResultsProps = {
 // Kept for each snapshot, so opening the palette again does not index a large library again.
 const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
 
-function buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "hooks" | "subagents" | "tags" | "labels" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
+function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "hooks" | "subagents" | "mcpServers" | "commands" | "tags" | "labels" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
   const close = () => set({ paletteOpen: false })
 
   const allItems: PaletteItem[] = [
@@ -230,6 +231,24 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels
       run: () => { close(); latestActions.current.go("skills", "all", "instructions") },
     },
     {
+      id: "action:view-mcp",
+      kind: "action",
+      title: "Switch to MCP servers",
+      subtitle: "Inspect, approve, deny, and toggle MCP tool servers across your agents",
+      badge: "View",
+      icon: <ServerIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.go("skills", "all", "mcp") },
+    },
+    {
+      id: "action:view-commands",
+      kind: "action",
+      title: "Switch to Commands",
+      subtitle: "Browse slash commands and prompts, check collisions, and toggle them",
+      badge: "View",
+      icon: <CommandIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.go("skills", "all", "commands") },
+    },
+    {
       id: "action:dedupe",
       kind: "action",
       title: "Deduplicate skills, hooks and agents",
@@ -312,13 +331,43 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels
     })
   }
 
+  for (const mcp of mcpServers) {
+    const mcpTags = tags[mcpTagKey(mcp.id)] ?? []
+    const harnessNames = mcp.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const status = mcpStatusLabel(mcp)
+    const where = mcp.host ? mcp.host : mcp.sourceKind === "library" ? mcp.packId : mcp.relativePath
+    allItems.push({
+      id: `mcp:${mcp.id}`,
+      kind: "mcp",
+      title: mcp.name,
+      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames}${mcp.refused ? " · refused" : ""}${mcp.approvalStatus === "needs-yes" ? " · needs approval" : ""}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      badge: `MCP · ${status}`,
+      icon: <ServerIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
+    })
+  }
+
+  for (const cmd of commands) {
+    const cmdTags = tags[commandTagKey(cmd.id)] ?? []
+    const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    allItems.push({
+      id: `command:${cmd.id}`,
+      kind: "command",
+      title: cmd.slashName,
+      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames}${cmd.skillCollision ? " · collides with skill" : ""}${cmd.duplicateStatus.status !== "unique" ? " · duplicate" : ""}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
+      badge: `Cmd · ${commandStatusLabel(cmd)}`,
+      icon: <CommandIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },
+    })
+  }
+
   // An entry that would only lead into something switched off is not offered. Restore stays whatever is off.
   const needs = (id: string): string[] =>
     id === "action:ai-mix" ? ["studio", "mix-with-ai"]
     : id.startsWith("action:ai-") || id === "action:add-from-link" ? ["studio"]
     : id === "action:new-profile" ? ["profiles"]
     : id.startsWith("action:view-") || id.startsWith("pack:") ? ["skills"]
-    : id.startsWith("skill:") || id.startsWith("hook:") || id.startsWith("agent:") ? ["inspector"]
+    : id.startsWith("skill:") || id.startsWith("hook:") || id.startsWith("agent:") || id.startsWith("mcp:") || id.startsWith("command:") ? ["inspector"]
     : []
   const offered = allItems.filter((item) => needs(item.id).every((view) => viewOn(data, view)))
 
@@ -345,17 +394,17 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
 }
 
 export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
-  const { state, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions } = usePanel()
+  const { state, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions } = usePanel()
   const busy = state.busy
   const data = state.data
   const items = React.useMemo(() => {
     let found = data ? built.get(data) : undefined
     if (!found) {
-      found = buildItems({ data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions })
+      found = buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions })
       if (data) built.set(data, found)
     }
     return found
-  }, [data, set, profiles, packs, hooks, subagents, tags, labels, getCatalog, latestActions])
+  }, [data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions])
   const list = React.useRef<HTMLUListElement>(null)
   const deferred = React.useDeferredValue(query)
   const results = React.useMemo(() => rank(items, deferred), [items, deferred])

@@ -739,6 +739,167 @@ export interface ParsedTomlHook {
   canSpliceBlock: boolean;
 }
 
+export interface ParsedTomlMcpServer {
+  name: string;
+  tableHeader: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  enabled?: boolean;
+  hasEnabledKey: boolean;
+  envKeys: string[];
+  headerKeys: string[];
+  rawValues: Record<string, unknown>;
+  blockStart: number;
+  blockEnd: number;
+  canEditEnabled: boolean;
+  readOnlyReason?: string;
+}
+
+function parseTomlTableEntries(body: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const statement of tomlStatements(body)) {
+    if ("header" in statement || !statement.keys || statement.keys.length === 0) continue;
+    const val = parseTomlValueAt(body, statement.valueStart);
+    if (val === undefined) continue;
+    if (statement.keys.length === 1) {
+      out[statement.keys[0]] = val;
+    } else {
+      let cursor = out;
+      for (let i = 0; i < statement.keys.length - 1; i++) {
+        const seg = statement.keys[i];
+        const next = cursor[seg];
+        if (!next || typeof next !== "object" || Array.isArray(next)) {
+          cursor[seg] = {};
+        }
+        cursor = cursor[seg] as Record<string, unknown>;
+      }
+      cursor[statement.keys[statement.keys.length - 1]] = val;
+    }
+  }
+  return out;
+}
+
+// Parses Codex/Grok TOML MCP server tables (`[mcp_servers.<name>]`, plus optional `.env` and `.http_headers` sub-tables).
+export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
+  if (!text.trim()) return [];
+  const servers = new Map<string, ParsedTomlMcpServer>();
+  const dottedConflicts = new Set<string>();
+  const duplicateMain = new Set<string>();
+
+  const ensure = (name: string, header: string, start: number, end: number): ParsedTomlMcpServer => {
+    let existing = servers.get(name);
+    if (!existing) {
+      existing = {
+        name,
+        tableHeader: header,
+        hasEnabledKey: false,
+        envKeys: [],
+        headerKeys: [],
+        rawValues: {},
+        blockStart: start,
+        blockEnd: end,
+        canEditEnabled: true,
+      };
+      servers.set(name, existing);
+    }
+    return existing;
+  };
+
+  const addKeys = (target: string[], obj: Record<string, unknown>) => {
+    for (const k of Object.keys(obj)) if (!target.includes(k)) target.push(k);
+  };
+
+  for (const block of tableBlocks(text)) {
+    if (block.header.startsWith("[[")) continue;
+    const inner = block.header.slice(1, -1);
+    const parts = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token)).filter((v): v is string => v !== null);
+    if (parts.length < 2 || parts[0] !== "mcp_servers") continue;
+    const name = parts[1];
+    const sub = parts[2];
+    const body = text.slice(block.headerEnd, block.end);
+    const entries = parseTomlTableEntries(body);
+
+    if (parts.length === 2) {
+      if (servers.has(name) && servers.get(name)!.tableHeader === block.header) {
+        duplicateMain.add(name);
+      }
+      const rec = ensure(name, block.header, block.start, block.end);
+      rec.tableHeader = block.header;
+      rec.blockStart = block.start;
+      rec.blockEnd = block.end;
+      Object.assign(rec.rawValues, entries);
+      if (typeof entries.command === "string") rec.command = entries.command;
+      if (Array.isArray(entries.args) && entries.args.every((v) => typeof v === "string")) rec.args = entries.args as string[];
+      if (typeof entries.url === "string") rec.url = entries.url;
+      if (typeof entries.enabled === "boolean") {
+        rec.enabled = entries.enabled;
+        rec.hasEnabledKey = true;
+      }
+      if (entries.env && typeof entries.env === "object" && !Array.isArray(entries.env)) {
+        addKeys(rec.envKeys, entries.env as Record<string, unknown>);
+      }
+      if (entries.http_headers && typeof entries.http_headers === "object" && !Array.isArray(entries.http_headers)) {
+        addKeys(rec.headerKeys, entries.http_headers as Record<string, unknown>);
+      }
+      if (entries.headers && typeof entries.headers === "object" && !Array.isArray(entries.headers)) {
+        addKeys(rec.headerKeys, entries.headers as Record<string, unknown>);
+      }
+    } else if (parts.length === 3 && sub === "env") {
+      const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, block.start, block.end);
+      addKeys(rec.envKeys, entries);
+      rec.rawValues.env = { ...(typeof rec.rawValues.env === "object" && rec.rawValues.env && !Array.isArray(rec.rawValues.env) ? (rec.rawValues.env as Record<string, unknown>) : {}), ...entries };
+    } else if (parts.length === 3 && (sub === "http_headers" || sub === "headers")) {
+      const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, block.start, block.end);
+      addKeys(rec.headerKeys, entries);
+      rec.rawValues.http_headers = { ...(typeof rec.rawValues.http_headers === "object" && rec.rawValues.http_headers && !Array.isArray(rec.rawValues.http_headers) ? (rec.rawValues.http_headers as Record<string, unknown>) : {}), ...entries };
+    }
+  }
+
+  // Also detect dotted / inline definitions such as `mcp_servers.foo = { command = ... }` (marked read-only).
+  let current: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+      continue;
+    }
+    if (!statement.keys || statement.keys.length === 0) continue;
+    const full = [...current, ...statement.keys];
+    if (full[0] === "mcp_servers" && full.length >= 2) {
+      const name = full[1];
+      if (current.length < 2) {
+        dottedConflicts.add(name);
+        const val = parseTomlValueAt(text, statement.valueStart);
+        const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, statement.valueStart, statement.valueStart);
+        if (val && typeof val === "object" && !Array.isArray(val) && full.length === 2) {
+          const obj = val as Record<string, unknown>;
+          Object.assign(rec.rawValues, obj);
+          if (typeof obj.command === "string") rec.command = obj.command;
+          if (Array.isArray(obj.args) && obj.args.every((v) => typeof v === "string")) rec.args = obj.args as string[];
+          if (typeof obj.url === "string") rec.url = obj.url;
+          if (typeof obj.enabled === "boolean") { rec.enabled = obj.enabled; rec.hasEnabledKey = true; }
+          if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) addKeys(rec.envKeys, obj.env as Record<string, unknown>);
+          if (obj.http_headers && typeof obj.http_headers === "object" && !Array.isArray(obj.http_headers)) addKeys(rec.headerKeys, obj.http_headers as Record<string, unknown>);
+          if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) addKeys(rec.headerKeys, obj.headers as Record<string, unknown>);
+        }
+      }
+    }
+  }
+
+  for (const [name, rec] of servers) {
+    if (duplicateMain.has(name)) {
+      rec.canEditEnabled = false;
+      rec.readOnlyReason = `duplicate [mcp_servers.${name}] table headers`;
+    } else if (dottedConflicts.has(name) || hasDottedTableConflict(text, ["mcp_servers", name])) {
+      rec.canEditEnabled = false;
+      rec.readOnlyReason = "defined as a dotted key or inline table";
+    }
+  }
+
+  return [...servers.values()];
+}
+
 // Parses TOML hooks in both Grok Build style ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]])
 // and Kimi Code style ([[hooks]] with event/matcher/command/url fields).
 export function parseTomlHooks(text: string): ParsedTomlHook[] {

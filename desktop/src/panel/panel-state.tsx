@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type Profile, type ProfileMemberKind, type Reload, type Snapshot, type TerminalTestTarget } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -28,7 +28,7 @@ export const shownView = (state: { view: View; confirmRestore: boolean; data: { 
     : state.view === "loadout"
       ? "profiles"
       : "plugins"
-export type HubTab = "skills" | "hooks" | "agents" | "native-plugins" | "instructions"
+export type HubTab = "skills" | "hooks" | "agents" | "mcp" | "commands" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list"
 export type Filter = "all" | "github" | "installed" | "overrides"
@@ -38,11 +38,18 @@ export type HookSourceFilter = "all" | "installed" | "library" | "policy"
 export type HookStatusFilter = "all" | "on" | "off" | "needs-approval" | "quarantined-or-stashed" | "enforced" | "duplicate"
 export type AgentSourceFilter = "all" | "installed" | "library"
 export type AgentStatusFilter = "all" | "on" | "off" | "quarantined" | "duplicate"
-export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags" | "overview" | "test-run" | "source"
+export type McpSourceFilter = "all" | "installed" | "library"
+export type McpTransportFilter = "all" | McpTransportKind
+export type McpStatusFilter = "all" | "on" | "off" | "needs-approval" | "refused" | "stashed" | "duplicate"
+export type CommandSourceFilter = "all" | "installed" | "library"
+export type CommandStatusFilter = "all" | "on" | "quarantined" | "duplicate" | "collision"
+export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags" | "overview" | "test-run" | "source" | "config"
 export type ReaderTarget =
   | { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string }
   | { kind: "hook"; hookId: string; from: View; key?: string }
   | { kind: "agent"; agentId: string; from: View; key?: string }
+  | { kind: "mcp"; mcpId: string; from: View; key?: string }
+  | { kind: "command"; commandId: string; from: View; key?: string }
 export type State = {
   data: Snapshot | null
   view: View
@@ -70,6 +77,16 @@ export type State = {
   agentSource: AgentSourceFilter
   agentStatus: AgentStatusFilter
   agentTag: string
+  mcpHarness: string
+  mcpSource: McpSourceFilter
+  mcpTransport: McpTransportFilter
+  mcpStatus: McpStatusFilter
+  mcpTag: string
+  commandHarness: string
+  commandSource: CommandSourceFilter
+  commandStatus: CommandStatusFilter
+  commandTag: string
+  parts: PartItem[]
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
@@ -96,6 +113,8 @@ export type State = {
   text: string | null
   hookRead: HookSourceRead | null
   agentRead: AgentSourceRead | null
+  mcpRead: McpSourceRead | null
+  commandRead: CommandSourceRead | null
   // Quick-launch "Test in terminal" dialog target (keeps Inspector open when opened from inside it).
   terminalTarget: TerminalTestTarget | null
   lastTerminalCwd: string
@@ -171,10 +190,13 @@ const initial: State = {
   skillsSource: "all", skillsTag: "all",
   hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all",
   agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all",
+  mcpHarness: "all", mcpSource: "all", mcpTransport: "all", mcpStatus: "all", mcpTag: "all",
+  commandHarness: "all", commandSource: "all", commandStatus: "all", commandTag: "all",
+  parts: [],
   selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null,
+  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -299,8 +321,9 @@ function usePanelState() {
       done.notice = result.notice
       done.reload = result.reload
       done.data = await request("packdeck.snapshot")
+      done.parts = await request("packdeck.parts").catch(() => []) as PartItem[]
       done.drafts = await request("packdeck.draft.list")
-      // Keep an open hook or agent inspector's source/frontmatter view aligned with in-drawer writes or Refresh.
+      // Keep an open hook, agent, MCP, or command inspector's source/config view aligned with in-drawer writes or Refresh.
       const open = currentReader.current
       if (open?.kind === "hook") {
         const stillThere = (done.data?.hooks ?? []).some((h) => h.id === open.hookId)
@@ -334,6 +357,38 @@ function usePanelState() {
           done.agentRead = null
           done.text = ""
         }
+      } else if (open?.kind === "mcp") {
+        const stillThere = (done.data?.mcpServers ?? []).some((m) => m.id === open.mcpId)
+        if (stillThere) {
+          const mcpRead = await request("packdeck.mcp.read", { id: open.mcpId }).catch(() => null) as McpSourceRead | null
+          if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
+            done.mcpRead = mcpRead
+            if (mcpRead) {
+              done.text = mcpRead.content
+              done.file = mcpRead.mcp.relativePath || mcpRead.mcp.sourceFile
+              done.readerError = ""
+            }
+          }
+        } else if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
+          done.mcpRead = null
+          done.text = ""
+        }
+      } else if (open?.kind === "command") {
+        const stillThere = (done.data?.commands ?? []).some((c) => c.id === open.commandId)
+        if (stillThere) {
+          const commandRead = await request("packdeck.commands.read", { id: open.commandId }).catch(() => null) as CommandSourceRead | null
+          if (currentReader.current?.kind === "command" && currentReader.current.commandId === open.commandId) {
+            done.commandRead = commandRead
+            if (commandRead) {
+              done.text = commandRead.content
+              done.file = commandRead.command.relativePath || commandRead.command.sourceFile
+              done.readerError = ""
+            }
+          }
+        } else if (currentReader.current?.kind === "command" && currentReader.current.commandId === open.commandId) {
+          done.commandRead = null
+          done.text = ""
+        }
       }
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -358,6 +413,8 @@ function usePanelState() {
           ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
           ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
           ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
+          ...(shouldResetHarness(s.mcpHarness) ? { mcpHarness: "all" } : {}),
+          ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
           notice: joinNotices(done.notice, s.notice),
         }
       })
@@ -521,6 +578,9 @@ function usePanelState() {
   const crew = state.data?.crew
   const hooks = React.useMemo(() => state.data?.hooks ?? [], [state.data])
   const subagents = React.useMemo(() => state.data?.subagents ?? [], [state.data])
+  const mcpServers = React.useMemo(() => state.data?.mcpServers ?? [], [state.data])
+  const commands = React.useMemo(() => state.data?.commands ?? [], [state.data])
+  const parts = state.parts
   const dedupe = state.data?.dedupe
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
@@ -570,10 +630,10 @@ function usePanelState() {
       )
     },
     addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>) => {
-      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : "skill"
+      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : items[0]?.kind === "mcp" ? "MCP server" : items[0]?.kind === "command" ? "command" : "skill"
       void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, noun)} to ${name}`)
     },
-    addEntityToProfile: (name: string, pack: string, kind: "hook" | "agent", memberId: string, memberName: string) =>
+    addEntityToProfile: (name: string, pack: string, kind: "hook" | "agent" | "mcp" | "command", memberId: string, memberName: string) =>
       void run(
         () => request("packdeck.profile.add", { name, pack, kind, memberId, memberName }),
         `Adding ${memberName} to ${name}`,
@@ -615,6 +675,43 @@ function usePanelState() {
       void run(
         () => request("packdeck.agents.toggleMany", { items }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "agent")}`,
+      ),
+    toggleMcp: (id: string, nextEnabled: boolean, harness?: HarnessId) => {
+      const mcp = mcpServers.find((item) => item.id === id)
+      const what = mcp?.name ?? id
+      const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
+      void run(
+        () => request("packdeck.mcp.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
+        `Switching MCP server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+      )
+    },
+    toggleMcpBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) =>
+      void run(
+        () => request("packdeck.mcp.toggleMany", { items }),
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "MCP server")}`,
+      ),
+    approveMcpPart: (id: string, hash: string, name?: string) =>
+      void run(
+        () => request("packdeck.part.allow", { id, hash }),
+        `Approving MCP server ${name ?? id}`,
+      ),
+    denyMcpPart: (id: string, name?: string) =>
+      void run(
+        () => request("packdeck.part.deny", { id }),
+        `Revoking approval for ${name ?? id}`,
+      ),
+    toggleCommand: (id: string, nextEnabled: boolean) => {
+      const cmd = commands.find((item) => item.id === id)
+      const what = cmd?.slashName ?? id
+      void run(
+        () => request("packdeck.commands.toggle", { id, enabled: nextEnabled }),
+        `Switching command ${what} ${nextEnabled ? "on" : "off"}`,
+      )
+    },
+    toggleCommandsBatch: (items: Array<{ id: string; enabled: boolean }>, nextEnabled: boolean) =>
+      void run(
+        () => request("packdeck.commands.toggleMany", { items }),
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "command")}`,
       ),
     runDeduplicate: () =>
       void run(async () => {
@@ -741,6 +838,8 @@ function usePanelState() {
         text: null,
         hookRead: null,
         agentRead: null,
+        mcpRead: null,
+        commandRead: null,
         readerError: "",
       })
       void request("packdeck.hooks.read", { id: hookId }).then(
@@ -772,6 +871,8 @@ function usePanelState() {
         text: null,
         hookRead: null,
         agentRead: null,
+        mcpRead: null,
+        commandRead: null,
         readerError: "",
       })
       void request("packdeck.agents.read", { id: agentId }).then(
@@ -783,6 +884,72 @@ function usePanelState() {
           if (readSeq.current !== seq) return
           const msg = (error as Error)?.message || String(error)
           set({ readerError: msg, agentRead: null, text: "" })
+        },
+      )
+    },
+    openMcpInspector: (mcpId: string, tab: InspectorTab = "overview") => {
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect an MCP server" })
+        return
+      }
+      const trigger = document.activeElement
+      readerTrigger.current = trigger && trigger.closest("[data-mcp-id]")?.getAttribute("data-mcp-id") === mcpId
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      const seq = ++readSeq.current
+      set({
+        reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
+        inspectorTab: tab,
+        files: [],
+        file: "",
+        text: null,
+        hookRead: null,
+        agentRead: null,
+        mcpRead: null,
+        commandRead: null,
+        readerError: "",
+      })
+      void request("packdeck.mcp.read", { id: mcpId }).then(
+        (mcpRead: McpSourceRead) => {
+          if (readSeq.current !== seq) return
+          set({ mcpRead, text: mcpRead.content, file: mcpRead.mcp.relativePath || mcpRead.mcp.sourceFile, readerError: "" })
+        },
+        (error: unknown) => {
+          if (readSeq.current !== seq) return
+          const msg = (error as Error)?.message || String(error)
+          set({ readerError: msg, mcpRead: null, text: "" })
+        },
+      )
+    },
+    openCommandInspector: (commandId: string, tab: InspectorTab = "overview") => {
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect a command" })
+        return
+      }
+      const trigger = document.activeElement
+      readerTrigger.current = trigger && trigger.closest("[data-command-id]")?.getAttribute("data-command-id") === commandId
+        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      const seq = ++readSeq.current
+      set({
+        reader: { kind: "command", commandId, key: `command:${commandId}`, from: state.view },
+        inspectorTab: tab,
+        files: [],
+        file: "",
+        text: null,
+        hookRead: null,
+        agentRead: null,
+        mcpRead: null,
+        commandRead: null,
+        readerError: "",
+      })
+      void request("packdeck.commands.read", { id: commandId }).then(
+        (commandRead: CommandSourceRead) => {
+          if (readSeq.current !== seq) return
+          set({ commandRead, text: commandRead.content, file: commandRead.command.relativePath || commandRead.command.sourceFile, readerError: "" })
+        },
+        (error: unknown) => {
+          if (readSeq.current !== seq) return
+          const msg = (error as Error)?.message || String(error)
+          set({ readerError: msg, commandRead: null, text: "" })
         },
       )
     },
@@ -801,7 +968,7 @@ function usePanelState() {
       readSeq.current++
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
-      set({ reader: null, hookRead: null, agentRead: null })
+      set({ reader: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null })
     },
     openTerminalTest: (target: TerminalTestTarget) => {
       set({ terminalTarget: target })
@@ -1043,7 +1210,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, packs, installed, hooks, subagents, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

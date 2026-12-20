@@ -596,7 +596,7 @@ function keepsHeldSkills(home: string, packId: string, names: string[]): void {
   for (const profile of loadProfiles(home)) {
     for (const member of profile.members) {
       if (member.packId !== packId) continue;
-      if (member.kind === "hook" || member.kind === "agent") continue;
+      if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") continue;
       if (!member.skillName || !names.includes(member.skillName)) {
         throw new PackdeckError(`${profile.name} holds ${member.skillName ?? "the whole pack"}`);
       }
@@ -899,7 +899,7 @@ export function isWholePackMember(member: Profile["members"][number]): boolean {
 export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
   const chosen: SkillRecord[] = [];
   for (const member of profile.members) {
-    if (member.kind === "hook" || member.kind === "agent") continue;
+    if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") continue;
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);

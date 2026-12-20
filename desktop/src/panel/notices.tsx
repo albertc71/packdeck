@@ -52,7 +52,7 @@ export function Notices() {
       {[...groups].map(([key, group]) => {
         const names = group.map((c) => c.name).join(", "), where = group[0].profiles
         const kind = group[0].kind ?? "skill"
-        const kindLabel = kind === "hook" ? "Hook" : kind === "agent" ? "Agent" : "Skill"
+        const kindLabel = kind === "hook" ? "Hook" : kind === "agent" ? "Agent" : kind === "mcp" ? "MCP server" : kind === "command" ? "Command" : "Skill"
         return (
           <Alert key={`clash:${key}`} role={undefined} variant="warning" className={`${notice} warn has-data-[slot=alert-action]:pr-22`}>
             <TriangleAlertIcon />
