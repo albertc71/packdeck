@@ -17,6 +17,7 @@ import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, 
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
+import { previewPartNames } from "./preview-part-names.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
@@ -1673,6 +1674,7 @@ function readProfileImportText(file: string): string {
 }
 
 function printProfileImportPreview(preview: ProfileImportPreview): void {
+  const partName = previewPartNames(preview.executablePartsNeedingApproval);
   console.log(`Profile import (${preview.mode}) · digest ${preview.digest}`);
   console.log(`Profiles: ${preview.profiles.length} · Tags: ${preview.tags.keysToAdd} new key(s), ${preview.tags.keysToUpdate} updated key(s)`);
   for (const profile of preview.profiles) {
@@ -1702,18 +1704,14 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   }
   if (preview.partDifferences.length > 0) {
     console.log(`Part differences (${preview.partDifferences.length}):`);
-    // Part differences carry part ids, which mean nothing to a person; every part only one side holds is listed with its
-    // label among the executable parts.
-    const labels = (packId: string, ids: string[]) =>
-      ids.map((id) => literal(preview.executablePartsNeedingApproval.find((part) => part.packId === packId && part.id === id)?.label ?? id)).join(", ");
     for (const diff of preview.partDifferences) {
-      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing parts: ${labels(diff.packId, diff.missingLocally)}`);
-      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra parts: ${labels(diff.packId, diff.extraLocally)}`);
+      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing parts: ${diff.missingLocally.map((id) => literal(partName(diff.packId, id))).join(", ")}`);
+      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra parts: ${diff.extraLocally.map((id) => literal(partName(diff.packId, id))).join(", ")}`);
       for (const ch of diff.changedHash) {
-        console.log(`  - ${literal(diff.packId)} changed ${literal(ch.label)}: exported ${ch.exportedHash.slice(0, 12)} vs local ${ch.localHash.slice(0, 12)}`);
+        console.log(`  - ${literal(diff.packId)} changed ${literal(partName(diff.packId, ch.id))}: exported ${ch.exportedHash.slice(0, 12)} vs local ${ch.localHash.slice(0, 12)}`);
       }
       for (const item of diff.notCompared) {
-        console.log(`  - ${literal(diff.packId)} not compared ${literal(item.label)}: ${literal(item.reason)}`);
+        console.log(`  - ${literal(diff.packId)} not compared ${literal(partName(diff.packId, item.id))}: ${literal(item.reason)}`);
       }
     }
   }
@@ -1722,7 +1720,7 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
     console.log(`Executable parts requiring fresh local exact-byte approval (${fresh.length}, never auto-approved):`);
     for (const part of fresh) {
       const hash = part.localHash ?? part.exportedHash ?? "none";
-      console.log(`  - ${literal(part.packId)} ${literal(part.label)} [${part.localStatus}] sha256:${hash}`);
+      console.log(`  - ${literal(part.packId)} ${literal(partName(part.packId, part.id))} [${part.localStatus}] sha256:${hash}`);
     }
   }
   for (const warn of preview.warnings) {

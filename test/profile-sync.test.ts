@@ -1254,6 +1254,37 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
   }
 });
 
+test("the CLI import preview tells apart two parts of one pack that share a label, and names a part whose label is its own by the label alone", () => {
+  // Intent: the import preview names part differences (task goal). Editing only a hook's command keeps its event and
+  // matcher, so the hook the bundle holds and the one this computer holds share a label and must not read as one part.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  try {
+    writeSuite(sourceEnv.packdeckHome, [["plugins/open", "Write", "lint.js"], ["plugins/kept", "Read", "read.js"]]);
+    writeSuite(targetEnv.packdeckHome, [["plugins/open", "Write", "fix.js"], ["plugins/kept", "Read", "read.js"]]);
+    sourceEnv.engine.createProfile("Work");
+    sourceEnv.engine.addToProfile("Work", "acme/suite");
+    const writeHook = (env: ReturnType<typeof makeTempEnv>) =>
+      (env.engine.parts() as Array<{ id?: string; label?: string }>).find((row) => row.label === "hook on PostToolUse matching Write")!.id!;
+    const [bundled, local] = [writeHook(sourceEnv), writeHook(targetEnv)];
+    assert.notEqual(bundled, local);
+
+    const printed = runCli(["profile", "import", "-", "--preview"], targetEnv, sourceEnv.engine.exportProfiles().json);
+    assert.equal(printed.status, 0, printed.stderr);
+    const lines = printed.stdout.split("\n").filter((line) => line.startsWith("  - acme/suite "));
+    assert.deepEqual(lines.map((line) => line.replace(/ sha256:[0-9a-f]{64}$/, "")).sort(), [
+      `  - acme/suite extra parts: hook on PostToolUse matching Write (${local})`,
+      `  - acme/suite hook on PostToolUse matching Read [needs-yes]`,
+      `  - acme/suite hook on PostToolUse matching Write (${bundled}) [pack-missing]`,
+      `  - acme/suite hook on PostToolUse matching Write (${local}) [needs-yes]`,
+      `  - acme/suite missing parts: hook on PostToolUse matching Write (${bundled})`,
+    ].sort());
+  } finally {
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
 test("a pack folder Packdeck cannot list is written so that import reads it back: a name of only spaces as it is, a name a bundle may not carry as not shared", { skip: UNLISTABLE_SKIP }, () => {
   // Intent: export and import are deterministic portable JSON (task goal), so a bundle Packdeck writes is one it reads
   // back; a folder name made only of spaces is a name a pack can hold.

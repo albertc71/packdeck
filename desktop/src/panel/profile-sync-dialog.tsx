@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
+import { previewPartNames } from "../../../src/preview-part-names.ts"
 import type { ExportProfilesResult, ImportMode, ImportProfilesResult, ProfileImportPreview } from "../../../src/profile-sync"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
@@ -269,10 +270,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
   }
 
   const freshApprovalParts = preview?.executablePartsNeedingApproval.filter((p) => p.requiresFreshApproval) ?? []
-  // Part differences carry part ids, which mean nothing to a person; every part only one side holds is listed with its
-  // label among the executable parts.
-  const partLabels = (packId: string, ids: string[]) =>
-    ids.map((id) => preview?.executablePartsNeedingApproval.find((part) => part.packId === packId && part.id === id)?.label ?? id).join(", ")
+  const partName = React.useMemo(() => previewPartNames(preview?.executablePartsNeedingApproval ?? []), [preview])
 
   return (
     <>
@@ -435,16 +433,16 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                   {preview.partDifferences.map((diff) => (
                     <li key={`part-${diff.packId}`} className="rounded-md border bg-background px-2.5 py-1.5 [overflow-wrap:anywhere]">
                       <span className="font-semibold">{diff.packId}</span>
-                      {diff.missingLocally.length ? <div className="text-warning-foreground">Missing parts locally: {partLabels(diff.packId, diff.missingLocally)}</div> : null}
-                      {diff.extraLocally.length ? <div className="text-muted-foreground">Extra parts locally: {partLabels(diff.packId, diff.extraLocally)}</div> : null}
+                      {diff.missingLocally.length ? <div className="text-warning-foreground">Missing parts locally: {diff.missingLocally.map((id) => partName(diff.packId, id)).join(", ")}</div> : null}
+                      {diff.extraLocally.length ? <div className="text-muted-foreground">Extra parts locally: {diff.extraLocally.map((id) => partName(diff.packId, id)).join(", ")}</div> : null}
                       {diff.changedHash.map((ch) => (
                         <div key={ch.id} className="text-warning-foreground">
-                          Changed {ch.label}: <span className="font-mono text-[11px]">exported {ch.exportedHash.slice(0, 12)} vs local {ch.localHash.slice(0, 12)}</span>
+                          Changed {partName(diff.packId, ch.id)}: <span className="font-mono text-[11px]">exported {ch.exportedHash.slice(0, 12)} vs local {ch.localHash.slice(0, 12)}</span>
                         </div>
                       ))}
                       {diff.notCompared.map((item) => (
                         <div key={item.id} className="text-warning-foreground">
-                          Not compared {item.label}: {item.reason}
+                          Not compared {partName(diff.packId, item.id)}: {item.reason}
                         </div>
                       ))}
                     </li>
@@ -465,7 +463,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                     return (
                       <li key={part.id} className="flex flex-col gap-0.5 rounded-md border bg-background px-2.5 py-1.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold [overflow-wrap:anywhere]">{part.packId} · {part.label}</span>
+                          <span className="font-semibold [overflow-wrap:anywhere]">{part.packId} · {partName(part.packId, part.id)}</span>
                           <Badge variant={badge.variant}>{badge.label}</Badge>
                         </div>
                         <span className="text-muted-foreground [overflow-wrap:anywhere]">{part.config}</span>
