@@ -68,6 +68,11 @@ export type InstalledSkill = {
 }
 export type CustomSkillRoot = { id: string; path: string }
 
+// A folder no agent Packdeck found reads has nothing to switch off; one Packdeck moved can still be put back, which needs
+// no agent. Every view of an installed skill asks these, so they all offer the same action.
+export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
+export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
+
 export type Skill = { studioKey?: string; name: string; packId: string; directory?: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
   agent?: AgentIdentity
@@ -254,7 +259,7 @@ export function packSwitchState(
   if (p.id.startsWith("installed:")) {
     const items = installed.filter((item) => item.packId === p.id)
     if (items.length > 0) {
-      const toggleable = items.filter((item) => !item.system && item.states.some((s) => s.canToggle))
+      const toggleable = items.filter((item) => !item.system && (item.states.some((s) => s.canToggle) || restorable(item)))
       const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
       const systemCount = items.filter((item) => item.system).length
       const total = toggleable.length
@@ -377,7 +382,7 @@ export type CatalogSkill = {
 
 // Row sizing and rendering must agree on the exact labels that take up space.
 export function skillSwitchText(item: CatalogSkill) {
-  if (item.installed && !item.states.length) return item.isOn ? "No agent" : "Off"
+  if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"
   const toggleable = item.states.filter((s) => s.canToggle)
   const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
@@ -453,7 +458,7 @@ export function buildCatalogSkills(
     const toggleable = item.states.filter((s) => s.canToggle)
     const isOn = toggleable.length > 0
       ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
-      : item.states.length ? item.states.some((s) => s.status === "on") : !item.quarantined
+      : readerless(item) ? !item.quarantined : item.states.some((s) => s.status === "on")
     add({
       key: item.key,
       name: item.name,
@@ -470,8 +475,7 @@ export function buildCatalogSkills(
       system: Boolean(item.system),
       quarantined: item.quarantined,
       isSymlink: Boolean(item.isSymlink),
-      // A folder no found agent reads has nothing to switch off, but one Packdeck moved can still go back.
-      canToggle: toggleable.length > 0 || (!item.states.length && item.quarantined),
+      canToggle: toggleable.length > 0 || restorable(item),
       isOn,
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],

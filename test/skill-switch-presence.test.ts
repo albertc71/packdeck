@@ -10,8 +10,9 @@ import { defaultHomes } from "../src/paths.ts";
 
 // Intent (skill switches and absent agents): a skill's switches and reload steps cover only agents whose folder Packdeck
 // found, so a switch never creates a missing agent's settings. The bounded check in
-// skill-switch-presence-formal.test.ts owns the rule for skills already on the computer; these cover a library skill and
-// a folder moved for an agent that has since gone.
+// skill-switch-presence-formal.test.ts owns the rule for skills already on the computer; these cover a library skill, a
+// folder moved for an agent that has since gone, and what counts as found: a file in an agent's place does not, and an
+// Agent whose only skill folder is shared does.
 
 const packFixture = fileURLToPath(new URL("fixtures/pstack", import.meta.url));
 const skillFixture = fileURLToPath(new URL("fixtures/matt/skills/tdd/", import.meta.url));
@@ -63,4 +64,26 @@ test("a folder moved for an agent that is no longer found switches back on throu
   engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "tdd", enabled: true });
   assert.ok(fs.existsSync(path.join(folder, "SKILL.md")), "the panel's switch put the folder back");
   assert.equal(listed().quarantined, false);
+});
+
+test("a file where Kimi Code CLI's folder belongs does not make it found, so a Claude Code folder is not moved for it", (t) => {
+  const { homes, engine } = claudeOnly(t);
+  const folder = path.join(homes.skillRoots.find((root) => root.id === "claude")!.path, "tdd");
+  fs.cpSync(skillFixture, folder, { recursive: true });
+  fs.writeFileSync(homes.kimi!, "");
+  // A switch by name finds only skills already listed, as the panel and `packdeck installed` list them first.
+  engine.installed();
+
+  assert.throws(() => engine.skillSwitch("tdd", false, "installed:claude", { harness: "kimi" }), /Packdeck found no Kimi Code CLI folder on this computer/);
+  assert.ok(fs.existsSync(path.join(folder, "SKILL.md")), "the folder Claude Code reads stays");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")), {});
+});
+
+test("an Agent added with only a shared skill folder is reported as found", (t) => {
+  const { homes, engine } = claudeOnly(t);
+  fs.mkdirSync(homes.skillRoots.find((root) => root.id === "agents")!.path, { recursive: true });
+  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: {
+    id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.agents/skills", switch: "quarantine" }],
+  } }] });
+  assert.equal(engine.harnesses().find((report) => report.id === "deepseek")?.folderFound, true);
 });
