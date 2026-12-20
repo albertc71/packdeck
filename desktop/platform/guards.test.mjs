@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { complete, restore, verify } from './evidence.mjs';
 import { report } from './suites.mjs';
 
@@ -301,4 +302,111 @@ test('a stage that outlives its limit fails even if it exits 0, and one with no 
   // The same command with time left does write its marker, so the missing marker above means it never started.
   const control = runStage(1_800_000, process.execPath, write, { encoding: 'utf8' }, Date.now() + 60_000);
   assert.deepEqual([control.timedOut, control.failed, control.status, fs.readFileSync(marker, 'utf8')], [false, false, 0, 'started']);
+});
+
+test('staged reads optional upgradeFrom only for Windows exe manifests', async t => {
+  const { staged } = await import('./packages.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/staged-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const pkgHash = 'a'.repeat(64);
+  const prevHash = 'b'.repeat(64);
+  fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify({
+    revision: '0'.repeat(40), kind: 'exe',
+    package: { path: 'Packdeck-Setup.exe', sha256: pkgHash },
+    upgradeFrom: { path: 'Packdeck-Setup-0.2.0.exe', sha256: prevHash },
+  }));
+  const withUpgrade = staged(folder);
+  assert.equal(withUpgrade.file, path.join(folder, 'Packdeck.exe'));
+  assert.equal(withUpgrade.sha256, pkgHash);
+  assert.equal(withUpgrade.upgradeFrom, path.join(folder, 'previous.exe'));
+  assert.equal(withUpgrade.upgradeFromHash, prevHash);
+
+  fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify({
+    revision: '0'.repeat(40), kind: 'exe',
+    package: { path: 'Packdeck-Setup.exe', sha256: pkgHash },
+  }));
+  const plain = staged(folder);
+  assert.equal(plain.upgradeFrom, undefined);
+
+  fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify({
+    revision: '0'.repeat(40), kind: 'AppImage',
+    package: { path: 'Packdeck.AppImage', sha256: pkgHash },
+    upgradeFrom: { path: 'prev.AppImage', sha256: prevHash },
+  }));
+  assert.throws(() => staged(folder), assert.AssertionError);
+});
+
+test('built picks up upgrade-from.json only for Windows exe candidates', async t => {
+  const { built } = await import('./packages.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/built-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const releaseDir = path.join(folder, 'release');
+  const candidateDir = path.join(folder, 'candidate');
+  fs.mkdirSync(releaseDir);
+  fs.mkdirSync(candidateDir);
+  fs.writeFileSync(path.join(releaseDir, 'Packdeck Setup 0.2.0.exe'), 'setup-bytes');
+  const prevHash = 'c'.repeat(64);
+  const plain = built({ platform: 'win32', releaseDir, candidateDir });
+  assert.equal(plain.kind, 'exe');
+  assert.equal(plain.upgradeFrom, undefined);
+
+  fs.writeFileSync(path.join(candidateDir, 'upgrade-from.json'), JSON.stringify({ sha256: prevHash }));
+  const withUpgrade = built({ platform: 'win32', releaseDir, candidateDir });
+  assert.equal(withUpgrade.upgradeFrom, path.join(candidateDir, 'previous.exe'));
+  assert.equal(withUpgrade.upgradeFromHash, prevHash);
+
+  fs.writeFileSync(path.join(candidateDir, 'upgrade-from.json'), JSON.stringify({ sha256: 'not-a-hash' }));
+  assert.throws(() => built({ platform: 'win32', releaseDir, candidateDir }), assert.AssertionError);
+});
+
+test('snapshotFiles and assertFilesIntact detect changed, missing, and extra local data files', async t => {
+  const { assertFilesIntact, snapshotFiles } = await import('./packages.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/upgrade-data-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  fs.mkdirSync(path.join(folder, 'library'), { recursive: true });
+  fs.writeFileSync(path.join(folder, 'library', 'profiles.json'), '[{"name":"Daily"}]');
+  fs.writeFileSync(path.join(folder, 'settings.json'), '{\r\n  "note": "café 茶"\r\n}\r\n');
+  const before = snapshotFiles(folder);
+  assert.doesNotThrow(() => assertFilesIntact(folder, before));
+
+  fs.writeFileSync(path.join(folder, 'settings.json'), '{\n  "note": "café 茶"\n}\n');
+  assert.throws(() => assertFilesIntact(folder, before), /local data changed/);
+
+  fs.writeFileSync(path.join(folder, 'settings.json'), '{\r\n  "note": "café 茶"\r\n}\r\n');
+  fs.writeFileSync(path.join(folder, 'extra.txt'), 'surprise');
+  assert.throws(() => assertFilesIntact(folder, before), /local data changed/);
+
+  fs.unlinkSync(path.join(folder, 'extra.txt'));
+  fs.unlinkSync(path.join(folder, 'library', 'profiles.json'));
+  assert.throws(() => assertFilesIntact(folder, before), /local data changed/);
+});
+
+test('verifyFuses checks all six configured electronFuses and fails on any mismatch', async () => {
+  const { verifyFuses } = await import('./packages.mjs');
+  const FuseV1Options = {
+    RunAsNode: 0,
+    EnableNodeOptionsEnvironmentVariable: 1,
+    EnableNodeCliInspectArguments: 2,
+    EnableEmbeddedAsarIntegrityValidation: 3,
+    OnlyLoadAppFromAsar: 4,
+    EnableCookieEncryption: 5,
+  };
+  const constants = { FuseState: { ENABLE: 49, DISABLE: 48 } };
+  const goodWire = [48, 48, 48, 49, 49, 49];
+  const count = await verifyFuses('Packdeck.exe', 'desktop/package.json', {
+    fuses: { FuseV1Options, getCurrentFuseWire: async () => goodWire },
+    constants,
+  });
+  assert.equal(count, 6);
+  for (let index = 0; index < 6; index++) {
+    const badWire = [...goodWire];
+    badWire[index] = badWire[index] === 49 ? 48 : 49;
+    await assert.rejects(() => verifyFuses('Packdeck.exe', 'desktop/package.json', {
+      fuses: { FuseV1Options, getCurrentFuseWire: async () => badWire },
+      constants,
+    }), assert.AssertionError);
+  }
 });

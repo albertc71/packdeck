@@ -5,10 +5,14 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import hashlib
+import tarfile
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import candidate
+import output
 import windows
 from windows import Busy, Unsupported, UnexpectedAttempt
 
@@ -477,6 +481,113 @@ class Lock(unittest.TestCase):
             with self.assertRaises(Busy):
                 with windows.held(launcher):
                     pass
+
+
+class WindowsCandidate(unittest.TestCase):
+    """Windows installed-mode staging checks revision, target, SHA-256 digests, optional upgradeFrom, and valid names."""
+
+    def test_stage_win32_exe_with_optional_upgrade_from(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        manifest_dir = root / 'manifest'
+        manifest_dir.mkdir()
+        pkg_bytes = b'candidate-nsis-bytes'
+        prev_bytes = b'v0.2.0-nsis-bytes'
+        (manifest_dir / 'Packdeck-Setup.exe').write_bytes(pkg_bytes)
+        (manifest_dir / 'Packdeck-Setup-0.2.0.exe').write_bytes(prev_bytes)
+        pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
+        prev_hash = hashlib.sha256(prev_bytes).hexdigest()
+        revision = 'a' * 40
+        manifest = manifest_dir / 'manifest.json'
+        manifest.write_text(json.dumps({
+            'revision': revision,
+            'kind': 'exe',
+            'package': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash},
+            'upgradeFrom': {'path': 'Packdeck-Setup-0.2.0.exe', 'sha256': prev_hash},
+        }))
+        work = root / 'work'
+        for folder in ('repo', 'cache'):
+            (work / folder).mkdir(parents=True)
+            (work / folder / 'ok.txt').write_text('ok')
+        self.assertEqual(candidate.stage(manifest, work, revision, 'win32'), 'exe')
+        self.assertEqual((work / 'candidate' / 'Packdeck.exe').read_bytes(), pkg_bytes)
+        self.assertEqual((work / 'candidate' / 'previous.exe').read_bytes(), prev_bytes)
+        archive = root / 'stage.tar'
+        windows.stage(work, archive)
+        with tarfile.open(archive, 'r') as tar:
+            names = set(tar.getnames())
+        self.assertTrue({'candidate/manifest.json', 'candidate/Packdeck.exe', 'candidate/previous.exe'} <= names)
+
+    def test_stage_upgrade_verifies_digest_and_writes_marker(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        prev_bytes = b'v0.2.0-nsis-bytes'
+        prev = root / 'Packdeck-Setup-0.2.0.exe'
+        prev.write_bytes(prev_bytes)
+        prev_hash = hashlib.sha256(prev_bytes).hexdigest()
+        work = root / 'work'
+        work.mkdir()
+        candidate.stage_upgrade(prev, prev_hash, work)
+        self.assertEqual((work / 'candidate' / 'previous.exe').read_bytes(), prev_bytes)
+        self.assertEqual(json.loads((work / 'candidate' / 'upgrade-from.json').read_text()), {'sha256': prev_hash})
+        bad_work = root / 'bad-work'
+        bad_work.mkdir()
+        with self.assertRaises(ValueError):
+            candidate.stage_upgrade(prev, '0' * 64, bad_work)
+        link = root / 'link.exe'
+        link.symlink_to(prev)
+        sym_work = root / 'sym-work'
+        sym_work.mkdir()
+        with self.assertRaises(ValueError):
+            candidate.stage_upgrade(link, prev_hash, sym_work)
+
+    def test_stage_refuses_bad_target_hash_path_or_upgrade_from(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        manifest_dir = root / 'manifest'
+        manifest_dir.mkdir()
+        pkg_bytes = b'candidate-nsis-bytes'
+        (manifest_dir / 'Packdeck-Setup.exe').write_bytes(pkg_bytes)
+        (root / 'outside.exe').write_bytes(pkg_bytes)
+        pkg_hash = hashlib.sha256(pkg_bytes).hexdigest()
+        revision = 'b' * 40
+        manifest = manifest_dir / 'manifest.json'
+        cases = [
+            ('wrong platform', 'linux', {'revision': revision, 'kind': 'exe',
+                                         'package': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash}}),
+            ('wrong revision', 'win32', {'revision': 'c' * 40, 'kind': 'exe',
+                                         'package': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash}}),
+            ('wrong hash', 'win32', {'revision': revision, 'kind': 'exe',
+                                     'package': {'path': 'Packdeck-Setup.exe', 'sha256': '0' * 64}}),
+            ('traversal path', 'win32', {'revision': revision, 'kind': 'exe',
+                                         'package': {'path': '../outside.exe', 'sha256': pkg_hash}}),
+            ('upgradeFrom on AppImage', 'linux', {'revision': revision, 'kind': 'AppImage',
+                                                  'package': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash},
+                                                  'unpacked': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash},
+                                                  'upgradeFrom': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash}}),
+            ('upgradeFrom bad hash', 'win32', {'revision': revision, 'kind': 'exe',
+                                               'package': {'path': 'Packdeck-Setup.exe', 'sha256': pkg_hash},
+                                               'upgradeFrom': {'path': 'Packdeck-Setup.exe', 'sha256': 'f' * 64}}),
+        ]
+        for index, (label, target, record_data) in enumerate(cases):
+            with self.subTest(label):
+                case_work = root / f'work-{index}'
+                case_work.mkdir()
+                manifest.write_text(json.dumps(record_data))
+                with self.assertRaises(ValueError):
+                    candidate.stage(manifest, case_work, revision, target)
+
+    def test_output_accepts_windows_install_records_only_in_shape(self):
+        for line in ('CHECK install-previous', 'CHECK upgrade', 'CHECK upgrade-seed', 'CHECK upgrade-verify',
+                     'CHECK upgraded', 'CHECK uninstall', 'CHECK uninstalled', 'CHECK failed upgrade',
+                     'CHECK timeout uninstall', f'CHECK upgrade-from {"a" * 64}'):
+            self.assertEqual(output.checked(line), line)
+        for bad in ('CHECK upgrade-from short', 'CHECK failed upgraded', 'CHECK uninstalled extra'):
+            with self.assertRaises(ValueError):
+                output.checked(bad)
 
 
 if __name__ == '__main__':
