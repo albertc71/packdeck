@@ -54,7 +54,7 @@ The app and the command share one library, so a profile you make in one shows in
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action.
+- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
 
   <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
@@ -287,6 +287,8 @@ packdeck hooks test <hook-id> [--run --preview-hash <sha256>] [--dialect claude|
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
+packdeck native-plugins
+packdeck instructions
 packdeck launch-cmd --list-harnesses
 packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | --agent <id-or-name> | <name-or-id>] [--harness <id|agy>] [--cwd <dir>] [--prompt <text>] [--command <cmd>] [--terminal <id>] [--launch --preview-hash <sha256>]
 packdeck setting single-skill-switch on
