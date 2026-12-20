@@ -170,7 +170,6 @@ export interface ProfileImportEntryPreview {
   name: string;
   action: "create" | "update" | "unchanged";
   existingOn: boolean;
-  blockedByActive: boolean;
   blockReason?: "active" | "plugin-id" | "clash";
   blockDetail?: string;
   membersAdded: number;
@@ -1318,7 +1317,6 @@ function computeImportPreview(
         name: incoming.name,
         action: "create",
         existingOn: false,
-        blockedByActive: false,
         ...(blockReason ? { blockReason, blockDetail } : {}),
         membersAdded: incoming.members.length,
         membersRemoved: 0,
@@ -1331,9 +1329,9 @@ function computeImportPreview(
     const merged = mergeMembers(existing.members, incoming.members, mode);
     const action = merged.added === 0 && merged.removed === 0 ? "unchanged" : "update";
     const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
-    const blockedByActive = existing.on && action === "update";
-    const blockReason: ProfileImportEntryPreview["blockReason"] = blockedByActive ? "active" : clash ? "clash" : undefined;
-    const blockDetail = blockedByActive
+    const isActiveUpdate = existing.on && action === "update";
+    const blockReason: ProfileImportEntryPreview["blockReason"] = isActiveUpdate ? "active" : clash ? "clash" : undefined;
+    const blockDetail = isActiveUpdate
       ? `turn off active profile ${incoming.name} before importing changes`
       : clash ?? undefined;
     if (blockReason) blockedProfiles.push(incoming.name);
@@ -1341,7 +1339,6 @@ function computeImportPreview(
       name: incoming.name,
       action,
       existingOn: existing.on,
-      blockedByActive,
       ...(blockReason ? { blockReason, blockDetail } : {}),
       membersAdded: merged.added,
       membersRemoved: merged.removed,

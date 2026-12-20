@@ -342,7 +342,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
               {preview.profiles.length ? (
                 <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
                   {preview.profiles.map((entry) => {
-                    const blocked = Boolean(entry.blockReason) || entry.blockedByActive
+                    const blocked = Boolean(entry.blockReason)
                     return (
                     <li key={entry.name} className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-2.5 py-1.5">
                       <span className="font-semibold [overflow-wrap:anywhere]">{entry.name}</span>

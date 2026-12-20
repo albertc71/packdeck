@@ -1673,7 +1673,7 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   console.log(`Profile import (${preview.mode}) · digest ${preview.digest}`);
   console.log(`Profiles: ${preview.profiles.length} · Tags: ${preview.tags.keysToAdd} new key(s), ${preview.tags.keysToUpdate} updated key(s)`);
   for (const profile of preview.profiles) {
-    const status = profile.blockedByActive ? "BLOCKED" : profile.action;
+    const status = profile.blockReason ? "BLOCKED" : profile.action;
     console.log(`  [${status}] ${literal(profile.name)} (+${profile.membersAdded}${profile.membersRemoved ? ` / -${profile.membersRemoved}` : ""})${profile.existingOn ? " (currently on)" : ""}`);
   }
   if (preview.missingPacks.length > 0) {

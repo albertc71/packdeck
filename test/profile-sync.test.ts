@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
+import { confirmImport, stageFolder, validateImport } from "../src/import-draft.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
 import {
@@ -737,6 +738,40 @@ test("CLI profile export and import plus panel requests enforce preview-first an
     const replaced = applyPortableProfileImport(dst.packdeckHome, stdoutExport.stdout, { mode: "replace" });
     assert.deepEqual(replaced.updatedProfiles, ["Shipping"]);
     assert.equal(loadProfiles(dst.packdeckHome)[0].members.length, 1);
+
+    // Human-readable CLI preview marks plugin-id and duplicate-skill clashes as [BLOCKED], not [create].
+    writeHookPack(dst.packdeckHome, {
+      id: "acme/cli-a",
+      source: "https://github.com/acme/cli-a",
+      commit: "1111111111111111111111111111111111111111",
+      skills: ["dup"],
+    });
+    writeHookPack(dst.packdeckHome, {
+      id: "acme/cli-b",
+      source: "https://github.com/acme/cli-b",
+      commit: "2222222222222222222222222222222222222222",
+      skills: ["dup"],
+    });
+    const blockedBundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [],
+      profiles: [
+        { name: "shipping", members: [] },
+        {
+          name: "Clash Profile",
+          members: [
+            { packId: "acme/cli-a", kind: "skill", skillName: "dup" },
+            { packId: "acme/cli-b", kind: "skill", skillName: "dup" },
+          ],
+        },
+      ],
+      tags: {},
+    });
+    const blockedPreview = runCli(["profile", "import", "-", "--preview"], dst, blockedBundle);
+    assert.equal(blockedPreview.status, 0, blockedPreview.stderr);
+    assert.match(blockedPreview.stdout, /\[BLOCKED\] shipping\b/);
+    assert.match(blockedPreview.stdout, /\[BLOCKED\] Clash Profile\b/);
   } finally {
     src.cleanup();
     dst.cleanup();
@@ -932,14 +967,50 @@ test("preview preserves separate plugin-id and clash block reasons without text 
     assert.equal(preview.canApply, false);
     const slugEntry = preview.profiles.find((p) => p.name === "my-work");
     const clashEntry = preview.profiles.find((p) => p.name === "my-work two");
-    assert.equal(slugEntry?.blockedByActive, false);
     assert.equal(slugEntry?.blockReason, "plugin-id");
     assert.match(slugEntry?.blockDetail ?? "", /same plugin as My Work/);
-    assert.equal(clashEntry?.blockedByActive, false);
     assert.equal(clashEntry?.blockReason, "clash");
     assert.match(clashEntry?.blockDetail ?? "", /already holds a skill named dup/);
     assert.match(preview.warnings.join("\n"), /plugin id: my-work\b/i);
     assert.match(preview.warnings.join("\n"), /my-work two already holds a skill named dup/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("confirmImport refuses a staged pack that causes a duplicate skill clash in an imported profile", () => {
+  // Intent: staged imports must enforce the same duplicate-skill rule as pack add and update.
+  const env = makeTempEnv("packdeck-confirm-clash-");
+  try {
+    writeHookPack(env.packdeckHome, {
+      id: "existing-pack",
+      source: "https://github.com/acme/existing-pack",
+      commit: "1111111111111111111111111111111111111111",
+      skills: ["shared"],
+    });
+    const stagedDir = path.join(env.root, "staged-clash-pack");
+    fs.mkdirSync(path.join(stagedDir, "shared"), { recursive: true });
+    fs.writeFileSync(
+      path.join(stagedDir, "shared", "SKILL.md"),
+      "---\nname: shared\ndescription: clashes with existing-pack\n---\n# shared\n",
+    );
+    saveProfiles(env.packdeckHome, [{
+      name: "ImportedStagedClash",
+      on: false,
+      members: [
+        { packId: "existing-pack", skillName: "shared" },
+        { packId: "staged-clash-pack" },
+      ],
+    }]);
+
+    const draft = stageFolder(env.packdeckHome, stagedDir);
+    assert.ok(draft.choices.length > 0);
+    validateImport(env.packdeckHome, draft.id, { selection: draft.choices.map((c) => c.code) });
+    assert.throws(
+      () => confirmImport(env.packdeckHome, draft.id, () => []),
+      /ImportedStagedClash already holds a skill named shared/,
+    );
+    assert.equal(fs.existsSync(packDir(env.packdeckHome, "staged-clash-pack")), false);
   } finally {
     env.cleanup();
   }
