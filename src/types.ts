@@ -370,7 +370,6 @@ export interface SlashCommandRecord {
   sourceFile: string;
   isSymlink?: boolean;
   symlinkTarget?: string;
-  deprecated?: boolean;
   harnesses: HarnessId[];
   states: HarnessEntityState[];
   quarantined: boolean;
