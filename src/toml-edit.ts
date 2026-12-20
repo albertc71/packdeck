@@ -942,49 +942,76 @@ export interface TomlMcpServerDefinition {
 export function tomlMcpServerDefinition(text: string, serverName: string): TomlMcpServerDefinition | null {
   if (!text.trim()) return null;
   const mainBlocks: TableBlock[] = [];
-  const subBlocks: Array<{ pathKey: string; body: string }> = [];
+  const subBlocks: Array<{ pathKey: string; isArray: boolean; body: string }> = [];
   const seenSubKeys = new Set<string>();
+  const arrayPrefixes: string[] = [];
+  let hasArraySubtable = false;
   let ambiguousReason: string | undefined;
 
-  for (const block of tableBlocks(text)) {
-    const isArray = block.header.startsWith("[[");
-    const inner = isArray ? block.header.slice(2, -2) : block.header.slice(1, -1);
-    const parts = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token)).filter((v): v is string => v !== null);
-    if (parts.length < 2 || parts[0] !== "mcp_servers" || parts[1] !== serverName) continue;
-    const body = text.slice(block.headerEnd, block.end);
-    if (parts.length === 2) {
-      if (isArray) {
-        ambiguousReason ??= `array-of-tables [[mcp_servers.${serverName}]] is not supported`;
+  try {
+    for (const block of tableBlocks(text)) {
+      const isArray = block.header.startsWith("[[");
+      const inner = isArray ? block.header.slice(2, -2) : block.header.slice(1, -1);
+      const parts = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token)).filter((v): v is string => v !== null);
+      if (parts.length < 2 || parts[0] !== "mcp_servers" || parts[1] !== serverName) continue;
+      const body = text.slice(block.headerEnd, block.end);
+      if (parts.length === 2) {
+        if (isArray) {
+          ambiguousReason ??= `array-of-tables [[mcp_servers.${serverName}]] is not supported`;
+        } else {
+          mainBlocks.push(block);
+        }
       } else {
-        mainBlocks.push(block);
+        if (parts[2] === "enabled") {
+          ambiguousReason ??= `"enabled" is defined as a subtable under [mcp_servers.${serverName}]; left read-only`;
+        }
+        const normalizedPath = parts.map(formatTomlKey).join(".");
+        const pathKey = `${isArray ? "array:" : "table:"}${normalizedPath}`;
+        if (isArray) {
+          hasArraySubtable = true;
+          arrayPrefixes.push(`${normalizedPath}.`);
+        } else {
+          const underArray = arrayPrefixes.some((pref) => normalizedPath.startsWith(pref));
+          if (!underArray && seenSubKeys.has(pathKey)) {
+            ambiguousReason ??= `duplicate subtable ${parts.join(".")} under mcp_servers.${serverName}`;
+          }
+          seenSubKeys.add(pathKey);
+        }
+        subBlocks.push({ pathKey, isArray, body: body.replace(/\r\n/g, "\n").trim() });
       }
-    } else {
-      const pathKey = `${isArray ? "array:" : "table:"}${parts.map(formatTomlKey).join(".")}`;
-      if (!isArray && seenSubKeys.has(pathKey)) {
-        ambiguousReason ??= `duplicate subtable ${parts.join(".")} under mcp_servers.${serverName}`;
-      }
-      seenSubKeys.add(pathKey);
-      subBlocks.push({ pathKey, body: body.replace(/\r\n/g, "\n").trim() });
     }
-  }
 
-  let hasDotted = false;
-  let current: string[] = [];
-  for (const statement of tomlStatements(text)) {
-    if ("header" in statement) {
-      const inner = statement.header.replace(/^\[+|\]+$/g, "");
-      current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
-      continue;
+    let hasDotted = false;
+    let current: string[] = [];
+    for (const statement of tomlStatements(text)) {
+      if ("header" in statement) {
+        const inner = statement.header.replace(/^\[+|\]+$/g, "");
+        current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+        continue;
+      }
+      if (!statement.keys || statement.keys.length === 0) continue;
+      const full = [...current, ...statement.keys];
+      if (full[0] === "mcp_servers" && full[1] === serverName && current.length < 2) {
+        hasDotted = true;
+        break;
+      }
+      if (full[0] === "mcp_servers" && full[1] === serverName && full[2] === "enabled" && full.length > 3) {
+        ambiguousReason ??= `"enabled" is defined as a dotted table under [mcp_servers.${serverName}]; left read-only`;
+      }
     }
-    if (!statement.keys || statement.keys.length === 0) continue;
-    const full = [...current, ...statement.keys];
-    if (full[0] === "mcp_servers" && full[1] === serverName && current.length < 2) {
-      hasDotted = true;
-      break;
+    if (hasDotted || hasDottedTableConflict(text, ["mcp_servers", serverName])) {
+      ambiguousReason ??= "defined as a dotted key or inline table";
     }
-  }
-  if (hasDotted || hasDottedTableConflict(text, ["mcp_servers", serverName])) {
-    ambiguousReason ??= "defined as a dotted key or inline table";
+  } catch (err) {
+    return {
+      mainBlock: { header: `[mcp_servers.${formatTomlKey(serverName)}]`, start: 0, headerEnd: 0, end: 0 },
+      fullCanonical: "",
+      nonFlagCanonical: "",
+      ambiguous: true,
+      ambiguousReason: `TOML could not be parsed safely: ${err instanceof Error ? err.message : String(err)}`,
+      hasEnabled: false,
+      enabledRaw: null,
+    };
   }
 
   if (mainBlocks.length === 0) return null;
@@ -994,7 +1021,20 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
 
   const mainBlock = mainBlocks[0];
   const mainBody = text.slice(mainBlock.headerEnd, mainBlock.end);
-  const enabledMatches = findAssignments(mainBody, "enabled");
+  let enabledMatches: Array<{ start: number; end: number; indent: string; raw: string }> = [];
+  try {
+    enabledMatches = findAssignments(mainBody, "enabled");
+  } catch (err) {
+    return {
+      mainBlock,
+      fullCanonical: "",
+      nonFlagCanonical: "",
+      ambiguous: true,
+      ambiguousReason: `TOML "enabled" value could not be read safely: ${err instanceof Error ? err.message : String(err)}`,
+      hasEnabled: false,
+      enabledRaw: null,
+    };
+  }
   if (enabledMatches.length > 1) {
     ambiguousReason ??= `duplicate "enabled" key in [mcp_servers.${serverName}]`;
   }
@@ -1007,14 +1047,17 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
     ? (mainBody.slice(0, enabledMatches[0].start) + mainBody.slice(enabledMatches[0].end)).replace(/\r\n/g, "\n").trim()
     : mainBody.replace(/\r\n/g, "\n").trim();
 
-  const sortedSubs = [...subBlocks].sort((a, b) => a.pathKey.localeCompare(b.pathKey) || a.body.localeCompare(b.body));
+  // Preserve exact lexical order whenever array-of-tables blocks are present so reordering entries changes the identity.
+  const orderedSubs = hasArraySubtable
+    ? subBlocks.map(({ pathKey, body }) => ({ pathKey, body }))
+    : [...subBlocks].sort((a, b) => a.pathKey.localeCompare(b.pathKey) || a.body.localeCompare(b.body)).map(({ pathKey, body }) => ({ pathKey, body }));
   const fullCanonical = JSON.stringify({
     main: mainBody.replace(/\r\n/g, "\n").trim(),
-    subs: sortedSubs,
+    subs: orderedSubs,
   });
   const nonFlagCanonical = JSON.stringify({
     main: strippedMain,
-    subs: sortedSubs,
+    subs: orderedSubs,
   });
 
   return {
