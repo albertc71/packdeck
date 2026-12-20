@@ -73,7 +73,8 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
   return parents;
 }
 
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[]): InstalledSkillView[] {
+// absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set()): InstalledSkillView[] {
   const paused = new Set(homes.inactiveAgents);
   const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"));
   const codexText = paused.has("codex") ? "" : readIf(path.join(homes.codex, "config.toml"));
@@ -92,8 +93,8 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
     const rel = skill.relativePath ?? path.basename(skill.directory);
     const meta = skillRootMeta(skill);
     const root = rootById.get(meta.rootId);
-    const harnesses = root?.harnesses ?? meta.harnesses;
-    const configHarnesses = root?.configHarnesses ?? meta.configHarnesses;
+    const harnesses = (root?.harnesses ?? meta.harnesses).filter((id) => !absent.has(id));
+    const configHarnesses = (root?.configHarnesses ?? meta.configHarnesses).filter((id) => !absent.has(id));
     const folderName = skill.folderName ?? path.basename(skill.directory);
     const key = skillKey(skill.packId, rel);
     const quarantinedEntry = quarantineByKey.get(key);

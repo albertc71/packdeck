@@ -39,14 +39,18 @@ export interface HarnessReport {
   own: string[];
   infinitary: boolean;
   command?: string;
-  // True when the harness's own folder, or a skill folder only it reads, exists on this computer. Packdeck does not look
-  // for the program itself.
+  // True when the harness's own folder, or a skill folder only it reads, is a folder on this computer; for an agent added
+  // from a manifest, any skill folder the manifest names. Packdeck does not look for the program itself.
   folderFound: boolean;
   settingsFile?: string;
   // switch says how Packdeck turns a skill in that root off for this harness: through the harness's settings, or by moving
   // the folder, which every harness that reads the root sees.
   roots: { id: string; path: string; exists: boolean; shared: boolean; switch: "settings" | "folders" }[];
 }
+
+// A file where an agent's folder belongs does not make the agent found: switching for it could move a folder another
+// agent reads. statSync, not lstatSync: for a path under a file, lstatSync throws ENOTDIR even with throwIfNoEntry false.
+const isFolder = (dir: string) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
 
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
 // setups for Copilot CLI, Kimi Code, OpenCode, and Cursor are also live-detected.
@@ -71,7 +75,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
   return specs.filter((spec) => spec.id !== "custom").map((spec) => {
     const roots = spec.reads.flatMap((id) => {
       const root = rootsById.get(id);
-      return root ? [{ id, path: root.path, exists: fs.existsSync(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
+      return root ? [{ id, path: root.path, exists: isFolder(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
     });
     const home = spec.settings && homes[spec.settings.home];
     return {
@@ -82,9 +86,17 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       hooks: spec.hooks, agents: spec.agents,
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
-      folderFound: ownHomeDirs(spec, homes).some((dir) => fs.existsSync(dir)) || roots.some((root) => root.exists && spec.own.includes(root.id)),
+      // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
+      folderFound: ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };
   });
+}
+
+// Built-in agents whose folder Packdeck did not find. A skill switch acts only for found agents, so switching a skill
+// never creates a missing agent's settings or moves a folder for it. An agent added from a manifest is never in this
+// set: its manifest is the person's word that it is there.
+export function absentAgents(homes: Homes): Set<HarnessId> {
+  return new Set(harnessReports(homes).filter((report) => !report.folderFound).map((report) => report.id));
 }
