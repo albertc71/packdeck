@@ -3,6 +3,8 @@ import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
 import { homesFromEnv } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
+import { atomicWrite } from "./transaction.ts";
+import type { ProfileImportPreview } from "./profile-sync.ts";
 import { engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
 import readline from "node:readline";
@@ -268,6 +270,63 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "profile" && rest[0] === "create") {
     emit(engine.createProfile(required(rest[1], "profile create needs a name")));
+    return;
+  }
+  if (command === "profile" && rest[0] === "export") {
+    const outFile = flag(rest.slice(1), "--out");
+    const selectedProfiles = flags(rest.slice(1), "--profile");
+    for (let i = 1; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--out" || arg === "--profile") {
+        if (rest[i + 1] === undefined) throw new PackdeckError(`${arg} needs a value`);
+        i += 1;
+        continue;
+      }
+      throw new PackdeckError(`unknown option for profile export: ${arg}`);
+    }
+    const exported = engine.exportProfiles(selectedProfiles.length > 0 ? { profiles: selectedProfiles } : undefined);
+    if (outFile) {
+      atomicWrite(outFile, exported.json);
+      if (asJson) {
+        emit({
+          file: outFile,
+          digest: exported.digest,
+          packs: exported.bundle.packs.length,
+          profiles: exported.bundle.profiles.length,
+          tags: Object.keys(exported.bundle.tags).length,
+          excluded: exported.bundle.excluded,
+          ...(exported.bundle.omitted ? { omitted: exported.bundle.omitted } : {}),
+        });
+      } else {
+        console.log(`Exported ${exported.bundle.profiles.length} profile(s), ${exported.bundle.packs.length} pack source(s), and ${Object.keys(exported.bundle.tags).length} tag key(s) to ${visible(outFile)}`);
+        console.log(`Digest: ${exported.digest}`);
+        console.log("Excluded: approvals.json, plugin-history.json, state.json, .code-views, local machine paths, accounts");
+      }
+      return;
+    }
+    process.stdout.write(exported.json);
+    return;
+  }
+  if (command === "profile" && rest[0] === "import") {
+    const parsed = parseProfileImportArgs(rest.slice(1));
+    const json = readProfileImportText(parsed.file);
+    if (!parsed.apply) {
+      const preview = engine.previewProfileImport(json, { mode: parsed.mode });
+      if (asJson) emit(preview);
+      else printProfileImportPreview(preview);
+      return;
+    }
+    const result = engine.importProfiles(json, {
+      mode: parsed.mode,
+      ...(parsed.digest !== undefined ? { digest: parsed.digest } : {}),
+    });
+    if (asJson) emit(result);
+    else {
+      printProfileImportPreview(result.preview);
+      console.log("");
+      for (const line of result.effects) console.log(visible(line));
+      if (result.effects.length === 0) console.log("No changes were needed.");
+    }
     return;
   }
   if (command === "profile" && rest[0] === "add") {
@@ -947,7 +1006,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -1549,6 +1608,116 @@ function printTerminalLaunchResult(result: TerminalLaunchResult): void {
   console.log(`Launched ${result.binary} in ${visible(result.terminal.label)}`);
   console.log(`Workspace:  ${visible(result.cwd)}`);
   console.log(`Command:    ${visible(result.command)}`);
+}
+
+const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
+
+function parseProfileImportArgs(argv: string[]): {
+  file: string;
+  apply: boolean;
+  mode: "merge" | "replace";
+  digest?: string;
+} {
+  let file: string | undefined;
+  let previewFlag = false;
+  let applyFlag = false;
+  let mode: "merge" | "replace" = "merge";
+  let digest: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--preview") {
+      previewFlag = true;
+    } else if (arg === "--apply") {
+      applyFlag = true;
+    } else if (arg === "--file") {
+      file = required(argv[++i], "--file needs a path or -");
+    } else if (arg === "--mode") {
+      const val = required(argv[++i], "--mode needs merge or replace");
+      if (val !== "merge" && val !== "replace") throw new PackdeckError("--mode must be merge or replace");
+      mode = val;
+    } else if (arg === "--digest") {
+      digest = required(argv[++i], "--digest needs a 64-character SHA-256");
+    } else if (arg === "-" || !arg.startsWith("--")) {
+      if (file !== undefined) throw new PackdeckError(`unexpected extra argument for profile import: ${arg}`);
+      file = arg;
+    } else {
+      throw new PackdeckError(`unknown option for profile import: ${arg}`);
+    }
+  }
+  if (previewFlag && applyFlag) throw new PackdeckError("profile import takes either --preview or --apply, not both");
+  return {
+    file: required(file, "profile import needs a JSON file path (or - for stdin)"),
+    apply: applyFlag,
+    mode,
+    ...(digest !== undefined ? { digest } : {}),
+  };
+}
+
+function readProfileImportText(file: string): string {
+  if (file === "-") {
+    const data = fs.readFileSync(0);
+    if (data.byteLength > MAX_PROFILE_IMPORT_BYTES) throw new PackdeckError("profile import file is over 16 MB");
+    return data.toString("utf8");
+  }
+  try {
+    const size = fs.statSync(file).size;
+    if (size > MAX_PROFILE_IMPORT_BYTES) throw new PackdeckError("profile import file is over 16 MB");
+    return fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(`cannot read profile import file (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+}
+
+function printProfileImportPreview(preview: ProfileImportPreview): void {
+  console.log(`Profile import (${preview.mode}) · digest ${preview.digest}`);
+  console.log(`Profiles: ${preview.profiles.length} · Tags: ${preview.tags.keysToAdd} new key(s), ${preview.tags.keysToUpdate} updated key(s)`);
+  for (const profile of preview.profiles) {
+    const status = profile.blockedByActive ? "BLOCKED" : profile.action;
+    console.log(`  [${status}] ${literal(profile.name)} (+${profile.membersAdded}${profile.membersRemoved ? ` / -${profile.membersRemoved}` : ""})${profile.existingOn ? " (currently on)" : ""}`);
+  }
+  if (preview.missingPacks.length > 0) {
+    console.log(`Missing packs (${preview.missingPacks.length}, never auto-fetched):`);
+    for (const pack of preview.missingPacks) {
+      const src = pack.source ? literal(pack.source) : pack.reason === "local-source-omitted" ? "local source omitted" : "source unavailable";
+      const pin = pack.commit ? ` @${pack.commit.slice(0, 7)}` : "";
+      console.log(`  - ${literal(pack.id)} (${src}${pin}) for ${pack.referencedByProfiles.map(literal).join(", ") || "no profile"}`);
+    }
+  }
+  if (preview.commitDifferences.length > 0) {
+    console.log(`Commit differences (${preview.commitDifferences.length}):`);
+    for (const diff of preview.commitDifferences) {
+      console.log(`  - ${literal(diff.id)}: exported ${diff.exportedCommit?.slice(0, 7) ?? "none"} vs local ${diff.localCommit?.slice(0, 7) ?? "none"}`);
+    }
+  }
+  if (preview.skillDifferences.length > 0) {
+    console.log(`Skill differences (${preview.skillDifferences.length}):`);
+    for (const diff of preview.skillDifferences) {
+      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing locally: ${diff.missingLocally.map(literal).join(", ")}`);
+      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra locally: ${diff.extraLocally.map(literal).join(", ")}`);
+    }
+  }
+  if (preview.partDifferences.length > 0) {
+    console.log(`Part differences (${preview.partDifferences.length}):`);
+    for (const diff of preview.partDifferences) {
+      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing parts: ${diff.missingLocally.map(literal).join(", ")}`);
+      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra parts: ${diff.extraLocally.map(literal).join(", ")}`);
+      for (const ch of diff.changedHash) {
+        console.log(`  - ${literal(diff.packId)} changed ${literal(ch.label)}: exported ${ch.exportedHash.slice(0, 12)} vs local ${ch.localHash.slice(0, 12)}`);
+      }
+    }
+  }
+  const fresh = preview.executablePartsNeedingApproval.filter((part) => part.requiresFreshApproval);
+  if (fresh.length > 0) {
+    console.log(`Executable parts requiring fresh local exact-byte approval (${fresh.length}, never auto-approved):`);
+    for (const part of fresh) {
+      const hash = part.localHash ?? part.exportedHash ?? "none";
+      console.log(`  - ${literal(part.packId)} ${literal(part.label)} [${part.localStatus}] sha256:${hash}`);
+    }
+  }
+  for (const warn of preview.warnings) {
+    console.error(`warning: ${visible(warn)}`);
+  }
 }
 
 function emit(value: unknown): void {

@@ -14,6 +14,7 @@ import { ContentsSummary } from "./contents-summary"
 import { count, installedPackInfo, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
 import { useKeepShown, usePanel, viewOn } from "./panel-state"
 import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows } from "./parts"
+import { ProfileSyncDialog, type ProfileSyncMode } from "./profile-sync-dialog"
 
 function ProfileForm() {
   const { state, set, run, actions } = usePanel()
@@ -50,7 +51,7 @@ function ProfileForm() {
   )
 }
 
-function FirstProfile() {
+function FirstProfile({ onImport }: { onImport: () => void }) {
   const { state, packs, actions } = usePanel()
   const skills = packs.reduce((total, p) => total + p.skills.length, 0)
   return (
@@ -71,6 +72,9 @@ function FirstProfile() {
               <Button variant="brand" size="lg" data-focus-key="first-profile" onClick={actions.startCreate}>
                 <PlusIcon />Create first profile
               </Button>
+              <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
+                Import profiles
+              </Button>
               {skills ? (
                 <Button variant="ghost" onClick={() => actions.go("skills", "all", "skills")}>
                   <LibraryIcon />Browse {count(skills, "skill")}
@@ -88,6 +92,7 @@ function FirstProfile() {
 
 export function Profiles() {
   const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const [syncMode, setSyncMode] = React.useState<ProfileSyncMode | null>(null)
   const busy = state.busy
   const summary = (p: Profile) => {
     const wholeCount = p.members.filter(isWholePackMember).length
@@ -110,7 +115,14 @@ export function Profiles() {
   }
   const toggle = (p: Profile) => actions.toggleProfile(p.name, !p.on)
   useKeepShown("selected", (profileFor(state.selected) ?? profiles[0])?.name, Boolean(profileFor(state.selected)))
-  if (!profiles.length) return <FirstProfile />
+  if (!profiles.length) {
+    return (
+      <>
+        <FirstProfile onImport={() => setSyncMode("import")} />
+        {syncMode ? <ProfileSyncDialog mode={syncMode} onClose={() => setSyncMode(null)} /> : null}
+      </>
+    )
+  }
   const p = profileFor(state.selected) ?? profiles[0]
   const remove = (m: Member) => () => {
     const pack = packFor(m.packId)
@@ -155,6 +167,10 @@ export function Profiles() {
           <div className="flex flex-wrap items-center gap-2">
             <Cap>{active} of {profiles.length} on</Cap>
             <Button variant="outline" size="xs" data-focus-key="profiles-all-off" disabled={busy || !active} onClick={actions.allProfilesOff} className="ml-auto">Turn all off</Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="xs" data-focus-key="profiles-export" disabled={busy} onClick={() => setSyncMode("export")} className="flex-1">Export</Button>
+            <Button variant="outline" size="xs" data-focus-key="profiles-import" disabled={busy} onClick={() => setSyncMode("import")} className="flex-1">Import</Button>
           </div>
           {state.create ? <ProfileForm /> : null}
         </>
@@ -416,6 +432,7 @@ export function Profiles() {
           </Empty>
         ) : null}
       </div>
+      {syncMode ? <ProfileSyncDialog mode={syncMode} onClose={() => setSyncMode(null)} /> : null}
     </>
   )
 }

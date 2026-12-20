@@ -335,6 +335,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
     "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
+    "packdeck.profile.export": ({ profiles }: { profiles?: string[] } = {}) => engine.exportProfiles({ ...(profiles ? { profiles } : {}) }),
+    "packdeck.profile.import.preview": ({ json, mode }: { json: string; mode?: "merge" | "replace" }) => {
+      if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.preview needs JSON text");
+      return engine.previewProfileImport(json, { ...(mode ? { mode } : {}) });
+    },
+    "packdeck.profile.import.apply": ({ json, mode, digest }: { json: string; mode?: "merge" | "replace"; digest?: string }) => {
+      if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.apply needs JSON text");
+      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
+        throw new PackdeckError("packdeck.profile.import.apply requires the exact 64-character digest returned by packdeck.profile.import.preview");
+      }
+      return engine.importProfiles(json, { ...(mode ? { mode } : {}), digest });
+    },
     "packdeck.profile.add": ({ name, pack, skill, relativePath, kind, memberId, memberName }: { name: string; pack: string; skill?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }) =>
       engine.addToProfile(name, pack, skill, relativePath, kind ? { kind, memberId, memberName } : undefined),
     "packdeck.profile.addMany": ({ name, items }: { name: string; items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }> }) =>
