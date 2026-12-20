@@ -120,6 +120,7 @@ test("a skill switched off for Grok goes in [skills].disabled and comes back on 
 
 test("Pi's skills are switched off with a -folder entry in its settings.json, leaving the shared folder in place", (t) => {
   const { engine, homes } = setup(t);
+  fs.mkdirSync(homes.pi!, { recursive: true });
   const folder = path.join(homes.skillRoots.find((root) => root.id === "agents")!.path, "tdd");
   fs.mkdirSync(path.dirname(folder), { recursive: true });
   fs.cpSync(skillFixture, folder, { recursive: true });

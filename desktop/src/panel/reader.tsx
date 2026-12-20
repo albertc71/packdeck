@@ -411,7 +411,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
                         ? "Grok Build: switched in its config.toml"
-                        : offFor.length === enabled.agents.length ? "Packdeck switched it off"
+                        : (enabled.agents.length ? offFor.length === enabled.agents.length : override && !override.enabled) ? "Packdeck switched it off"
                         : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
                         : override && kept.length ? "Packdeck's switch is not applied: profiles decide"

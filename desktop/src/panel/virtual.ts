@@ -1,6 +1,6 @@
 import * as React from "react"
 import {
-  agentStatusText, SHARED_FOLDER_WARNING, sharedSwitchText, skillSwitchText,
+  agentStatusText, NO_READER_NOTE, SHARED_FOLDER_WARNING, sharedSwitchText, skillSwitchText,
   type CatalogSkill, type DuplicateStatus, type HarnessSkillState,
 } from "./model"
 
@@ -117,6 +117,7 @@ function rowLayout(
     }
     let agents = wrappedHeight(agentWidth, badges, 4)
     if (item.crew?.warning) agents += 4 + warningHeight(agentWidth, text, item.crew.warning)
+    if (item.installed && !item.states.length) agents += 4 + warningHeight(agentWidth, text, NO_READER_NOTE)
     if (item.states.some(movesSharedFolder)) {
       warning ||= warningHeight(agentWidth, text)
       agents += 4 + warning

@@ -727,9 +727,10 @@ test('the batch toolbar names a shared folder instead of one agent when switchin
     const root = path.join(dir, 'claude', 'skills');
     fs.mkdirSync(path.join(root, 'commit-message'), { recursive: true });
     fs.writeFileSync(path.join(root, 'commit-message', 'SKILL.md'), '---\nname: commit-message\ndescription: Writes a clear commit message from the staged changes.\n---\n');
+    fs.mkdirSync(path.join(dir, 'kimi'));
     return { homes: {
       packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
-      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
+      gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), kimi: path.join(dir, 'kimi'),
       skillRoots: [{ id: 'claude', path: root, harnesses: ['claude', 'kimi'], configHarnesses: ['claude'] }],
     } };
   });
