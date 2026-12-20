@@ -1072,11 +1072,12 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
-// dot folder such as .claude-plugin belongs to the folder above it.
+// dot folder such as .claude-plugin belongs to the folder above it. A folder that refuses listing adds no root, and
+// the rest of the pack is still searched; a part that brings that folder is refused when its files are read.
 export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot)): string[] {
   const roots = new Set<string>();
   const visit = (folder: string) => {
-    for (const entry of reader.list(folder)) {
+    for (const entry of reader.listFolder(folder) ?? []) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory() && entry.name !== ".git") visit(full);
       else if (entry.isFile() && entry.name === "plugin.json" && MANIFESTS.some((manifest) => posix(full).endsWith(`/${manifest}`) || posix(full) === manifest)) {

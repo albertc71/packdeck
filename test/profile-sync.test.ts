@@ -972,7 +972,8 @@ test("a part whose named pack files cannot be read is not compared, on either co
   }
 });
 
-test("a folder the parts reader cannot list refuses only the part that brings it: the parts list, switching and export keep every other part", {
+// A pack with skills finds its plugin root from them; one with none finds it by walking its files for a manifest.
+for (const variant of [{ name: "with a skill", skills: ["vendor-helper"] }, { name: "with no skills", skills: [] }]) test(`a folder the parts reader cannot list refuses only the part that brings it: the parts list, switching and export keep every other part (${variant.name})`, {
   skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
 }, () => {
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
@@ -981,7 +982,7 @@ test("a folder the parts reader cannot list refuses only the part that brings it
   const env = makeTempEnv("packdeck-unlisted-");
   const vendor = path.join(packFilesRoot(env.packdeckHome, "acme/vendor"), "lib", "vendor");
   try {
-    writeHookPack(env.packdeckHome, { id: "acme/vendor", source: "https://github.com/acme/vendor", commit: "9999999999999999999999999999999999999999", skills: ["vendor-helper"] });
+    writeHookPack(env.packdeckHome, { id: "acme/vendor", source: "https://github.com/acme/vendor", commit: "9999999999999999999999999999999999999999", skills: variant.skills });
     const files = packFilesRoot(env.packdeckHome, "acme/vendor");
     fs.writeFileSync(path.join(files, "lint.js"), "console.log('lint');\n");
     fs.mkdirSync(vendor, { recursive: true });
