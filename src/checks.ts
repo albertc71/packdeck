@@ -1211,7 +1211,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           message: !listed
             ? `The ${what} ${name} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
             : optIn?.allowed
-            ? `The ${what} ${name} starts through the opted-in package runner ${launch.runner} (${optIn.packageSpec}); it requires an exact-byte yes before switching on: ${command}`
+            ? `The ${what} ${name} starts through the opted-in package runner ${launch.runner} (${optIn.packageSpec}); switching it on requires a yes for the exact command and pack files, not the downloaded package or its dependencies: ${command}`
             : optIn && !optIn.allowed && optIn.runner !== null
             ? `The ${what} ${name} cannot be switched on because ${optIn.reason}: ${command}`
             : launch.runner
