@@ -223,7 +223,8 @@ export class PackReader {
     return this.bytes.get(full)!;
   }
 
-  // The length read would give, found without reading the file, or null where read would give null.
+  // A file's length, found without reading it, or null where read would give null. A length does not promise that
+  // read gives the bytes: a file this user may not open still has one.
   size(file: string): number | null {
     const full = path.resolve(file);
     const known = this.bytes.get(full);
@@ -613,26 +614,39 @@ const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIM
 
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
   const files = new Map<string, Buffer>();
-  // A file is counted by its size before it is read, so the file that would cross the root's limit, and every file
-  // after it, is refused unread; each answer stays the one reading first and counting after would give.
+  // A file counts against the root's limit once it is read, so one that cannot be read spends nothing. Its length is
+  // checked first: the file that would cross the limit is refused unread and closes the root, since reading it to
+  // learn whether it can be read is the work the limit is there to stop. Once the root is closed, no part opens a new
+  // file or folder, and only answers already worked out are reused.
   const add = (relative: string): string | null => {
     if (files.has(relative) || !context.keeps.takes(relative)) return null;
-    const full = path.join(context.root, relative);
-    const size = context.reader.size(full);
-    if (size === null) return `${relative} is not a regular file in the pack`;
-    if (!context.seen.has(relative)) {
-      context.seen.add(relative);
-      context.bytes += size;
-    }
     if (spent(context)) return TOO_MANY;
+    const full = path.join(context.root, relative);
+    const fresh = !context.seen.has(relative);
+    if (fresh) {
+      const size = context.reader.size(full);
+      if (size === null) return `${relative} is not a regular file in the pack`;
+      if (context.seen.size + 1 > SUPPORT_LIMITS.files || context.bytes + size > SUPPORT_LIMITS.bytes) {
+        context.seen.add(relative);
+        context.bytes += size;
+        return TOO_MANY;
+      }
+    }
     const read = context.reader.read(full);
     if (!read) return `${relative} is not a regular file in the pack`;
+    if (fresh) {
+      context.seen.add(relative);
+      // What was read, which differs from the length checked above only when the file changed in between.
+      context.bytes += read.length;
+      if (spent(context)) return TOO_MANY;
+    }
     files.set(relative, read);
     return null;
   };
   const listing = (folder: string): string[] | string => {
     const known = context.listings.get(folder);
     if (known !== undefined) return known;
+    if (spent(context)) return TOO_MANY;
     const found: string[] = [];
     const visit = (current: string): string | null => {
       // A folder that refuses listing refuses only the parts that bring it; every other part of the pack is still read.
@@ -645,11 +659,8 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
         if (entry.isDirectory()) {
           const problem = visit(relativeEntry);
           if (problem) return problem;
-        } else if (entry.isFile()) {
-          // Once the root's limit is spent, any file this folder brings is refused, so its listing stops at the first.
-          if (spent(context)) return TOO_MANY;
-          found.push(relativeEntry);
-        } else return `${relativeEntry} is not a regular file`;
+        } else if (entry.isFile()) found.push(relativeEntry);
+        else return `${relativeEntry} is not a regular file`;
         if (found.length > SUPPORT_LIMITS.files) return TOO_MANY;
       }
       return null;
