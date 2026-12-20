@@ -507,8 +507,13 @@ if ($LASTEXITCODE) { throw 'Unpacking the staged tree failed' }
 Remove-Item $in.archive
 $candidate = "$($in.trial)\candidate"
 if (Test-Path $candidate) {
-  & icacls $candidate /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($in.sid):(OI)(CI)RX" /T | Out-Null
+  # Apply (OI)(CI) only to the folder, then reset descendants so files inherit effective RX instead of inherit-only flags.
+  & icacls $candidate /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($in.sid):(OI)(CI)RX" | Out-Null
   if ($LASTEXITCODE) { throw 'Setting read-only access on the candidate folder failed' }
+  if (Get-ChildItem -LiteralPath $candidate -Force) {
+    & icacls "$candidate\*" /reset /T | Out-Null
+    if ($LASTEXITCODE) { throw 'Resetting inherited access inside the candidate folder failed' }
+  }
 }
 if ($in.runtime) {
   # Electron's installer loads a module built against the Visual C++ runtime, which Windows does not ship. Install it

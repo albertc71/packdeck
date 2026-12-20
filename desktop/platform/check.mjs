@@ -183,7 +183,8 @@ async function main() {
         }
         console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       }
-      run('dist', npm('run', 'dist'));
+      // On Windows electron-builder checks %LOCALAPPDATA%\electron\Cache for SHASUMS256.txt instead of electron_config_cache.
+      run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
     }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
