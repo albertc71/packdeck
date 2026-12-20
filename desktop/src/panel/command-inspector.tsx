@@ -124,6 +124,13 @@ export function CommandInspector({ commandId }: { commandId: string }) {
           <div data-testid="command-overview" className="flex flex-col gap-4">
             {cmd.description ? <p className="m-0 text-sm text-foreground">{cmd.description}</p> : null}
 
+            {cmd.states.filter((s) => !s.canToggle && s.detail && s.detail.startsWith("Conflict:")).map((s, idx) => (
+              <Alert key={`conflict-${idx}`} variant="destructive" className="py-2">
+                <TriangleAlertIcon className="size-3.5" />
+                <AlertDescription className="text-xs">{s.detail}</AlertDescription>
+              </Alert>
+            ))}
+
             {cmd.activeInProfiles?.length ? (
               <Alert className="py-2">
                 <AlertDescription className="text-xs">

@@ -1508,12 +1508,19 @@ export function openEngine(options: EngineOptions) {
       };
       let index = -1;
       if ((member?.kind === "command" || member?.kind === "mcp") && !member.memberId && member.memberName) {
-        const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
-        if (matches.length > 1) {
-          const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
-          throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
+        const exactIdx = profile.members.findIndex((item) =>
+          item.kind === member.kind && (!packId || item.packId === packId) && item.memberId === member.memberName,
+        );
+        if (exactIdx >= 0) {
+          index = exactIdx;
+        } else {
+          const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
+          if (matches.length > 1) {
+            const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
+            throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
+          }
+          index = matches[0] ?? -1;
         }
-        index = matches[0] ?? -1;
       } else {
         index = profile.members.findIndex(matchMember);
       }
@@ -2143,7 +2150,7 @@ export function openEngine(options: EngineOptions) {
         profile.on &&
         profile.members.some((member) =>
           (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
-          (member.kind === "hook" && member.memberId !== undefined && removedIds.has(member.memberId)),
+          ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
       const refreshed = refreshWithdrawnApprovals(
@@ -3479,15 +3486,20 @@ function resolveProfileMemberInput(
   if (item.kind === "mcp") {
     const query = item.memberId ?? item.memberName ?? item.packId;
     const servers = scanMcpServers(options.homes, options.home);
-    let found = servers.find((srv) => item.memberId && srv.id === item.memberId && (!item.packId || srv.packId === item.packId));
-    if (!found && item.packId && item.memberName) {
+    let found = item.memberId
+      ? servers.find((srv) => srv.id === item.memberId && (!item.packId || srv.packId === item.packId))
+      : undefined;
+    if (!found && !item.memberId && item.memberName) {
+      found = servers.find((srv) => srv.id === item.memberName && (!item.packId || srv.packId === item.packId));
+    }
+    if (!found && !item.memberId && item.packId && item.memberName) {
       const matches = servers.filter((srv) => srv.packId === item.packId && srv.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
         throw new PackdeckError(`multiple MCP servers match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact server id`);
       }
       found = matches[0];
     }
-    if (!found && !item.packId && item.memberName) {
+    if (!found && !item.memberId && !item.packId && item.memberName) {
       const matches = servers.filter((srv) => srv.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
         throw new PackdeckError(`multiple MCP servers match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact server id`);
@@ -3512,6 +3524,9 @@ function resolveProfileMemberInput(
     let found = item.memberId
       ? commands.find((cmd) => cmd.id === item.memberId && (!item.packId || cmd.packId === item.packId))
       : undefined;
+    if (!found && !item.memberId && item.memberName) {
+      found = commands.find((cmd) => cmd.id === item.memberName && (!item.packId || cmd.packId === item.packId));
+    }
     if (!found && !item.memberId && item.packId && item.memberName) {
       const matches = commands.filter((cmd) => cmd.packId === item.packId && cmd.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {

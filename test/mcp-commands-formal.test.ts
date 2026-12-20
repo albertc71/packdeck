@@ -150,7 +150,7 @@ test("formal rule 1: MCP scan and read always redact secrets and never execute s
   }
 });
 
-// Rule 2 (bounded exhaustive check): Library MCP server approval requires exact 64-char SHA-256 hash;
+// Rule 2 (bounded check over named cases): Library MCP server approval requires exact 64-char SHA-256 hash;
 // refused servers, empty/wrong hashes never approve; Deny always withdraws approval.
 test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tampered or refused MCP servers", () => {
   const { homes, agyLog, binDir, cleanup } = makeTempHomes();
@@ -770,7 +770,7 @@ test("recreated command while quarantined surfaces conflict and refuses another 
     const readBackup = engine.readCommand("claude:command:dup.md#quarantined");
     assert.equal(readBackup.command.id, "claude:command:dup.md#quarantined");
     assert.equal(readBackup.command.states[0].canToggle, false);
-    assert.throws(() => engine.toggleCommand("claude:command:dup.md", false), /quarantined backup already exists/i);
+    assert.throws(() => engine.toggleCommand("claude:command:dup.md", false), /Conflict: a quarantined backup also exists/i);
     assert.ok(fs.readFileSync(cmdPath, "utf8").includes("SECOND_VERSION"), "live file must remain untouched");
 
     // Ambiguous name-only profile removal refuses for commands
@@ -935,6 +935,195 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
       ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "CliIds", "--mcp", pinnedOn.id],
       { env: cliEnv, encoding: "utf8" },
     );
+    assert.equal(rmRes.status, 0, rmRes.stderr);
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-5: redactMcpUrl rejects non-web and hostless URLs fail-closed", () => {
+  for (const bad of ["data:text/plain,TOP_SECRET", "file:///etc/passwd", "mailto:alice@example.com", "http://", "https://", "custom://user:pass@host/secret"]) {
+    const out = redactMcpUrl(bad);
+    assert.equal(out.url, "(unparsed address hidden)", `expected ${bad} to be hidden`);
+    assert.equal(out.host, null);
+  }
+  const ok = redactMcpUrl("https://user:pass@example.com/mcp?api_key=SECRET&v=1");
+  assert.equal(ok.host, "example.com");
+  assert.equal(ok.url.includes("SECRET"), false);
+  assert.equal(ok.url.includes("pass"), false);
+});
+
+test("round-5: TOML indented and alternate-quoted subtable edits fail both Off check and drift Restore", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    const orig = `[mcp_servers.sub1]\ncommand = "echo"\nargs = ["ok"]\n  [mcp_servers."sub1".env]\n  TOKEN = "v1"\n`;
+    writeFile(codexToml, orig);
+    const engine = openTestEngine(homes, binDir);
+
+    // Disable once, then edit the indented quoted subtable while keeping enabled = false -> MUST refuse Restore.
+    engine.toggleMcpServer("codex:mcp:sub1", false);
+    const disabled = fs.readFileSync(codexToml, "utf8");
+    assert.ok(disabled.includes('TOKEN = "v1"'));
+    writeFile(codexToml, disabled.replace('TOKEN = "v1"', 'TOKEN = "v2"'));
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:sub1", true), /replaced|edited/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+
+    // Also test unrecognized subtable with alternate spacing/quotes caught on drift Restore.
+    const orig2 = `[mcp_servers.sub2]\ncommand = "echo"\n[ mcp_servers . "sub2" . custom ]\nflag = 1\n`;
+    writeFile(codexToml, orig2);
+    fs.unlinkSync(path.join(homes.packdeck, "disabled-mcp.json"));
+    engine.toggleMcpServer("codex:mcp:sub2", false);
+    const disabled2 = fs.readFileSync(codexToml, "utf8");
+    writeFile(codexToml, disabled2.replace("flag = 1", "flag = 2"));
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:sub2", true), /replaced|edited/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-5: invalid stash journal entries fail closed and mark installed switches read-only without crashing scan", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    writeFile(path.join(homes.cursor!, "mcp.json"), JSON.stringify({ mcpServers: { s1: { command: "echo" } } }, null, 2) + "\n");
+    writeFile(path.join(homes.codex, "config.toml"), `[mcp_servers.c1]\ncommand = "echo"\n`);
+    const badEntries = [
+      // inconsistent previousEnabled: existed: false with value: true
+      {
+        id: "codex:mcp:c1", harness: "codex", rootId: "codex", sourceFile: path.join(homes.codex, "config.toml"),
+        format: "toml", containerPath: ["mcp_servers"], serverKey: "c1", action: "set-enabled",
+        delta: { start: 0, removed: "", replaced: "enabled = false\n" },
+        previousEnabled: { existed: false, value: true },
+        beforeFileSha256: "a".repeat(64), afterFileSha256: "b".repeat(64),
+        serverSnapshot: { name: "c1", transport: "stdio" },
+      },
+      // negative delta.start
+      {
+        id: "cursor:mcp:s1", harness: "cursor", rootId: "cursor", sourceFile: path.join(homes.cursor!, "mcp.json"),
+        format: "json", containerPath: ["mcpServers"], serverKey: "s1", action: "stash",
+        delta: { start: -1, removed: "", replaced: "" },
+        beforeFileSha256: "a".repeat(64), afterFileSha256: "b".repeat(64),
+        serverSnapshot: { name: "s1", transport: "stdio" },
+      },
+      // invalid transport enum
+      {
+        id: "cursor:mcp:s1", harness: "cursor", rootId: "cursor", sourceFile: path.join(homes.cursor!, "mcp.json"),
+        format: "json", containerPath: ["mcpServers"], serverKey: "s1", action: "stash",
+        delta: { start: 0, removed: "x", replaced: "" },
+        beforeFileSha256: "a".repeat(64), afterFileSha256: "b".repeat(64),
+        serverSnapshot: { name: "s1", transport: "bogus" },
+      },
+    ];
+    const engine = openTestEngine(homes, binDir);
+    for (const bad of badEntries) {
+      writeFile(path.join(homes.packdeck, "disabled-mcp.json"), JSON.stringify({ version: 1, entries: [bad] }, null, 2) + "\n");
+      const list = engine.mcpServers();
+      const s1 = list.find((s) => s.id === "cursor:mcp:s1")!;
+      const c1 = list.find((s) => s.id === "codex:mcp:c1")!;
+      assert.equal(s1.states[0].canToggle, false, "cursor switch must be read-only on corrupt journal");
+      assert.equal(c1.states[0].canToggle, false, "codex switch must be read-only on corrupt journal");
+      assert.match(s1.readOnlyReason ?? "", /ownership record/i);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-5: package-runner withdrawal refreshes an enabled profile with an individually selected MCP member", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const fakeNpx = path.join(binDir, "npx");
+    writeFile(fakeNpx, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(fakeNpx, 0o755);
+
+    const packRoot = path.join(homes.packdeck, "library", "solo-mcp-pack");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "solo-mcp-pack" }));
+    writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({ mcpServers: { gh: { command: "npx", args: ["-y", "demo-mcp@1.2.3"] } } }, null, 2) + "\n");
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({ id: "solo-mcp-pack", source: filesRoot, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+
+    const engine = openTestEngine(homes, binDir);
+    engine.setPackageRunners(true);
+    const gh = engine.mcpServers().find((s) => s.name === "gh" && s.sourceKind === "library")!;
+    engine.allowPart(gh.id, gh.approvalHash!);
+
+    engine.createProfile("Solo");
+    engine.addToProfile("Solo", "", undefined, undefined, { kind: "mcp", memberId: gh.id, memberName: "gh" });
+    engine.on("Solo");
+
+    const generatedMcp = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("Solo"), ".mcp.json");
+    assert.equal(fs.existsSync(generatedMcp), true, "individual MCP member must emit .mcp.json when approved");
+
+    // Disable package runners -> must apply and remove from generated plugin (not skip apply!)
+    const off = engine.setPackageRunners(false) as { packageRunners: string; commands?: unknown[] };
+    assert.equal(off.packageRunners, "off");
+    assert.equal(Array.isArray(off.commands), true, "turning off package runners must invoke apply for individual MCP members");
+    assert.equal(fs.existsSync(generatedMcp), false, "generated .mcp.json must be removed when package runners turn off");
+    assert.equal(engine.mcpServers().find((s) => s.id === gh.id)!.approvalStatus, "refused");
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-5: command conflict read/toggle consistency, live-only duplicate overlap, and CLI colon-name lookup", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const claudeCmd = path.join(homes.claude, "commands", "dup.md");
+    const codexCmd = path.join(homes.codex, "prompts", "dup.md");
+    writeFile(claudeCmd, "---\ndescription: claude dup\n---\nbody\n");
+    const engine = openTestEngine(homes, binDir);
+
+    // Quarantine claude:command:dup.md then recreate it -> conflict on both scan & read & toggle!
+    engine.toggleCommand("claude:command:dup.md", false);
+    writeFile(claudeCmd, "---\ndescription: recreated dup\n---\nnew body\n");
+
+    const liveRead = engine.readCommand("claude:command:dup.md");
+    assert.equal(liveRead.command.states[0].canToggle, false);
+    assert.match(liveRead.command.states[0].detail ?? "", /Conflict:/);
+    assert.throws(() => engine.toggleCommand("claude:command:dup.md#quarantined", true), /Conflict:/);
+
+    // Live-only overlap: keep claude dup quarantined (no profile), add codex live dup AND grok live dup.
+    fs.unlinkSync(claudeCmd);
+    writeFile(codexCmd, "---\ndescription: codex dup\n---\nbody\n");
+    const grokCmd = path.join(homes.grok, "commands", "dup.md");
+    writeFile(grokCmd, "---\ndescription: grok dup\n---\nbody\n");
+    assert.equal(engine.commands().find((c) => c.id === "codex:command:dup.md")!.duplicateStatus.status, "shadowed");
+    assert.equal(engine.commands().find((c) => c.id === "claude:command:dup.md")!.duplicateStatus.status, "shadowed");
+
+    // Library command emitted check: matching bytes in profile claim active; mismatched bytes do not.
+    const liveDupPack = path.join(homes.packdeck, "library", "emit-check");
+    const emitFiles = path.join(liveDupPack, "files");
+    writeFile(path.join(emitFiles, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "emit-check" }));
+    writeFile(path.join(emitFiles, "commands", "same-out.md"), "---\ndescription: real\n---\nreal body\n");
+    writeFile(path.join(liveDupPack, "pack.json"), JSON.stringify({ id: "emit-check", source: emitFiles, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+    engine.createProfile("EmitProf");
+    engine.addToProfile("EmitProf", "emit-check", undefined, undefined, { kind: "command", memberId: "library:emit-check:.:commands/same-out.md", memberName: "same-out" });
+    engine.on("EmitProf");
+    assert.deepEqual(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, ["EmitProf"]);
+    writeFile(path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("EmitProf"), "commands", "same-out.md"), "different content\n");
+    assert.equal(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, undefined);
+
+    // CLI colon-containing MCP name resolves as a name when no exact ID matches.
+    const packRoot = path.join(homes.packdeck, "library", "colon-pack");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "colon-pack" }));
+    writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({ mcpServers: { "alpha:beta": { command: "echo", args: ["hi"] } } }, null, 2) + "\n");
+    writeFile(path.join(packRoot, "pack.json"), JSON.stringify({ id: "colon-pack", source: filesRoot, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+
+    engine.createProfile("ColonProf");
+    const cliEnv = {
+      ...process.env,
+      HOME: path.dirname(homes.packdeck),
+      PACKDECK_HOME: homes.packdeck,
+      PACKDECK_CLAUDE_HOME: homes.claude,
+      PACKDECK_CODEX_HOME: homes.codex,
+      PACKDECK_GROK_HOME: homes.grok,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    };
+    const addRes = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "profile", "add", "ColonProf", "--mcp", "alpha:beta"], { env: cliEnv, encoding: "utf8" });
+    assert.equal(addRes.status, 0, addRes.stderr);
+    const rmRes = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "ColonProf", "--mcp", "alpha:beta"], { env: cliEnv, encoding: "utf8" });
     assert.equal(rmRes.status, 0, rmRes.stderr);
   } finally {
     cleanup();

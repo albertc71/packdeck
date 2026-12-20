@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, discoverTakeovers, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { activeCopies, discoverTakeovers, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -11,7 +11,7 @@ import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
-import { findAssignments, findTables, formatTomlKey, parseTomlMcpServers } from "./toml-edit.ts";
+import { findAssignments, formatTomlKey, parseTomlMcpServers, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -178,6 +178,9 @@ export function redactMcpArgs(args: string[] | undefined): string[] | undefined 
 export function redactMcpUrl(raw: string): { url: string; host: string | null } {
   try {
     const parsed = new URL(raw);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host) {
+      return { url: "(unparsed address hidden)", host: null };
+    }
     if (parsed.username || parsed.password) {
       parsed.username = "hidden";
       parsed.password = "hidden";
@@ -187,7 +190,7 @@ export function redactMcpUrl(raw: string): { url: string; host: string | null } 
         parsed.searchParams.set(key, HIDDEN_VALUE);
       }
     }
-    return { url: parsed.toString(), host: parsed.host || null };
+    return { url: parsed.toString(), host: parsed.host };
   } catch {
     // Fail closed when a URL cannot be parsed cleanly so embedded credentials or tokens never leak.
     return { url: "(unparsed address hidden)", host: null };
@@ -289,35 +292,82 @@ function stashFilePath(home: string): string {
   return path.join(home, STASH_FILE);
 }
 
-function isValidStashEntry(value: unknown): value is StashedMcpEntry {
-  if (!isRecord(value)) return false;
-  if (
-    typeof value.id !== "string" ||
-    typeof value.harness !== "string" ||
-    typeof value.rootId !== "string" ||
-    typeof value.sourceFile !== "string" ||
-    typeof value.serverKey !== "string" ||
-    (value.action !== "stash" && value.action !== "set-enabled") ||
-    (value.format !== "json" && value.format !== "toml") ||
-    !Array.isArray(value.containerPath) ||
-    !value.containerPath.every((s) => typeof s === "string") ||
-    typeof value.beforeFileSha256 !== "string" ||
-    typeof value.afterFileSha256 !== "string" ||
-    !isRecord(value.serverSnapshot) ||
-    typeof value.serverSnapshot.name !== "string" ||
-    typeof value.serverSnapshot.transport !== "string"
-  ) {
-    return false;
-  }
-  if (value.delta !== undefined) {
-    if (!isRecord(value.delta)) return false;
-    if (typeof value.delta.start !== "number" || typeof value.delta.removed !== "string" || typeof value.delta.replaced !== "string") {
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const VALID_TRANSPORTS = new Set<string>(["stdio", "http", "sse", "unknown"]);
+const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
+
+function isValidDelta(delta: unknown): delta is NonNullable<StashedMcpEntry["delta"]> {
+  if (!isRecord(delta)) return false;
+  if (!Number.isInteger(delta.start) || (delta.start as number) < 0) return false;
+  if (typeof delta.removed !== "string" || typeof delta.replaced !== "string") return false;
+  if (delta.valueOffset !== undefined) {
+    if (!Number.isInteger(delta.valueOffset) || (delta.valueOffset as number) < 0 || (delta.valueOffset as number) > delta.removed.length) {
       return false;
     }
   }
-  if (value.previousEnabled !== undefined) {
+  if (delta.valueLength !== undefined) {
+    if (!Number.isInteger(delta.valueLength) || (delta.valueLength as number) < 0) return false;
+    const off = typeof delta.valueOffset === "number" ? delta.valueOffset : 0;
+    if (off + (delta.valueLength as number) > delta.removed.length) return false;
+  }
+  return true;
+}
+
+function isValidStashEntry(value: unknown): value is StashedMcpEntry {
+  if (!isRecord(value)) return false;
+  if (
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.harness) ||
+    !isNonEmptyString(value.rootId) ||
+    !isNonEmptyString(value.sourceFile) ||
+    !isNonEmptyString(value.serverKey) ||
+    (value.action !== "stash" && value.action !== "set-enabled") ||
+    (value.format !== "json" && value.format !== "toml") ||
+    !Array.isArray(value.containerPath) ||
+    value.containerPath.length === 0 ||
+    !value.containerPath.every(isNonEmptyString) ||
+    typeof value.beforeFileSha256 !== "string" ||
+    !SHA256_HEX_RE.test(value.beforeFileSha256) ||
+    typeof value.afterFileSha256 !== "string" ||
+    !SHA256_HEX_RE.test(value.afterFileSha256) ||
+    !isRecord(value.serverSnapshot) ||
+    !isNonEmptyString(value.serverSnapshot.name) ||
+    typeof value.serverSnapshot.transport !== "string" ||
+    !VALID_TRANSPORTS.has(value.serverSnapshot.transport)
+  ) {
+    return false;
+  }
+  if (value.harnesses !== undefined && (!Array.isArray(value.harnesses) || value.harnesses.length === 0 || !value.harnesses.every(isNonEmptyString))) {
+    return false;
+  }
+  const snap = value.serverSnapshot;
+  if (snap.command !== undefined && typeof snap.command !== "string") return false;
+  if (snap.args !== undefined && !isStringArray(snap.args)) return false;
+  if (snap.url !== undefined && typeof snap.url !== "string") return false;
+  if (snap.host !== undefined && snap.host !== null && typeof snap.host !== "string") return false;
+  if (snap.envKeys !== undefined && !isStringArray(snap.envKeys)) return false;
+  if (snap.headerKeys !== undefined && !isStringArray(snap.headerKeys)) return false;
+  if (snap.definitionHash !== undefined && (typeof snap.definitionHash !== "string" || !SHA256_HEX_RE.test(snap.definitionHash))) {
+    return false;
+  }
+  const pathKey = (value.containerPath as string[]).join(".");
+  if (value.format === "toml" && pathKey !== "mcp_servers") return false;
+  if (value.format === "json" && pathKey !== "mcp" && pathKey !== "mcpServers") return false;
+  if (value.delta !== undefined && !isValidDelta(value.delta)) return false;
+  if (value.action === "stash") {
+    if (value.format !== "json" || !isValidDelta(value.delta)) return false;
+    if (value.backup !== undefined && !isRecord(value.backup)) return false;
+  }
+  if (value.action === "set-enabled") {
+    if (!isValidDelta(value.delta)) return false;
     if (!isRecord(value.previousEnabled) || typeof value.previousEnabled.existed !== "boolean") return false;
-    if (value.previousEnabled.value !== null && typeof value.previousEnabled.value !== "boolean") return false;
+    if (!value.previousEnabled.existed && value.previousEnabled.value !== null) return false;
+    if (value.previousEnabled.existed && typeof value.previousEnabled.value !== "boolean") return false;
+  } else if (value.previousEnabled !== undefined) {
+    if (!isRecord(value.previousEnabled) || typeof value.previousEnabled.existed !== "boolean") return false;
+    if (!value.previousEnabled.existed && value.previousEnabled.value !== null) return false;
+    if (value.previousEnabled.existed && typeof value.previousEnabled.value !== "boolean") return false;
   }
   return true;
 }
@@ -382,25 +432,12 @@ export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
   }
 }
 
-// Hash the full TOML table body (and any direct subtables) with only the owned `enabled` assignment removed
-// so unrecognized keys/subtables are covered by drift ownership checks.
-function tomlNonFlagDefinitionHash(text: string, header: string): string {
-  const blocks = findTables(text, header);
-  if (blocks.length !== 1) return "";
-  const body = text.slice(blocks[0].headerEnd, blocks[0].end);
-  const matches = findAssignments(body, "enabled");
-  const stripped = matches.length === 1
-    ? body.slice(0, matches[0].start) + body.slice(matches[0].end)
-    : body;
-  const subPrefix = header.slice(0, -1) + ".";
-  const parts: string[] = [stripped.trim()];
-  for (const block of text.matchAll(/^(\[[^\]]+\])/gm)) {
-    const h = block[1];
-    if (h.startsWith(subPrefix)) {
-      for (const f of findTables(text, h)) parts.push(`${h}\n${text.slice(f.headerEnd, f.end).trim()}`);
-    }
-  }
-  return sha256Text(parts.join("\n---\n"));
+// Hash the full lexical TOML table body and all direct/nested subtables (with only the owned `enabled` assignment
+// removed) so unrecognized keys and indented/quoted/spaced subtables are covered identically.
+function tomlNonFlagDefinitionHash(text: string, serverName: string): string {
+  const def = tomlMcpServerDefinition(text, serverName);
+  if (!def || def.ambiguous) return "";
+  return sha256Text(def.nonFlagCanonical);
 }
 function definitionHashFromRaw(rawEntry: Record<string, unknown>, omitEnabled = true): string {
   const copy: Record<string, unknown> = {};
@@ -543,29 +580,55 @@ function activeProfilesForServer(profiles: ReturnType<typeof loadProfiles>, part
     .map((p) => p.name);
 }
 
-type GeneratedMcpIndex = Map<string, Array<{ profileName: string; claude: Record<string, unknown> | null; codex: Record<string, unknown> | null }>>;
+type GeneratedMcpIndex = Map<
+  string,
+  Array<{
+    profileName: string;
+    parts: Map<string, string>;
+    claude: Record<string, unknown> | null;
+    grok: Record<string, unknown> | null;
+    codex: Record<string, unknown> | null;
+  }>
+>;
 
-function buildGeneratedMcpIndex(home: string, profiles: ReturnType<typeof loadProfiles>): GeneratedMcpIndex {
+function parseMcpServersMap(raw: string | null): Record<string, unknown> | null {
+  const p = raw ? parseJsonOrJsonc(raw) : null;
+  return p && isRecord(p.value) && isRecord(p.value.mcpServers) ? (p.value.mcpServers as Record<string, unknown>) : null;
+}
+
+function buildGeneratedMcpIndex(home: string, homes: Homes, profiles: ReturnType<typeof loadProfiles>): GeneratedMcpIndex {
   const index: GeneratedMcpIndex = new Map();
+  const resolved = resolveHarnessHomes(homes);
   for (const profile of profiles) {
     if (!profile.on) continue;
-    const dir = path.join(home, "generated", "marketplace", "plugins", pluginSlug(profile.name));
+    const slug = pluginSlug(profile.name);
+    const dir = path.join(home, "generated", "marketplace", "plugins", slug);
     const claudeRaw = safeReadText(path.join(dir, ".mcp.json"));
     const codexRaw = safeReadText(path.join(dir, "codex-mcp.json"));
-    const claudeServers = (() => {
-      const p = claudeRaw ? parseJsonOrJsonc(claudeRaw) : null;
-      return p && isRecord(p.value) && isRecord(p.value.mcpServers) ? (p.value.mcpServers as Record<string, unknown>) : null;
-    })();
-    const codexServers = (() => {
-      const p = codexRaw ? parseJsonOrJsonc(codexRaw) : null;
-      return p && isRecord(p.value) && isRecord(p.value.mcpServers) ? (p.value.mcpServers as Record<string, unknown>) : null;
-    })();
-    const keys = new Set([...Object.keys(claudeServers ?? {}), ...Object.keys(codexServers ?? {})]);
+    const grokRaw = safeReadText(path.join(resolved.grok, "plugins", slug, ".mcp.json"));
+    const partsRaw = safeReadText(path.join(dir, PARTS_RECORD));
+    const partsMap = new Map<string, string>();
+    if (partsRaw) {
+      const parsedParts = parseJsonOrJsonc(partsRaw);
+      if (parsedParts && isRecord(parsedParts.value) && Array.isArray(parsedParts.value.parts)) {
+        for (const row of parsedParts.value.parts) {
+          if (isRecord(row) && typeof row.id === "string" && typeof row.hash === "string") {
+            partsMap.set(row.id, row.hash);
+          }
+        }
+      }
+    }
+    const claudeServers = parseMcpServersMap(claudeRaw);
+    const codexServers = parseMcpServersMap(codexRaw);
+    const grokServers = parseMcpServersMap(grokRaw);
+    const keys = new Set([...Object.keys(claudeServers ?? {}), ...Object.keys(codexServers ?? {}), ...Object.keys(grokServers ?? {})]);
     for (const key of keys) {
       const list = index.get(key) ?? [];
       list.push({
         profileName: profile.name,
+        parts: partsMap,
         claude: claudeServers && isRecord(claudeServers[key]) ? (claudeServers[key] as Record<string, unknown>) : null,
+        grok: grokServers && isRecord(grokServers[key]) ? (grokServers[key] as Record<string, unknown>) : null,
         codex: codexServers && isRecord(codexServers[key]) ? (codexServers[key] as Record<string, unknown>) : null,
       });
       index.set(key, list);
@@ -591,10 +654,15 @@ function generatedProfilesForServer(
   const entries = index.get(part.key) ?? [];
   for (const row of entries) {
     if (!candidateNames.has(row.profileName)) continue;
+    // Match exact winning part id + hash from .packdeck-parts.json so identical same-name declarations never both claim active.
+    if (row.parts.get(part.id) !== part.hash) continue;
     let foundAny = false;
     if (row.claude && entryMatchesPart(row.claude, part, "claude")) {
       foundAny = true;
       harnesses.add("claude");
+    }
+    if (row.grok && entryMatchesPart(row.grok, part, "claude")) {
+      foundAny = true;
       harnesses.add("grok");
     }
     if (row.codex && entryMatchesPart(row.codex, part, "codex")) {
@@ -798,10 +866,13 @@ export function scanMcpAndPartSummaries(
   const partSummaries: RedactedPartSummary[] = [];
   const resolved = resolveHarnessHomes(homes);
   const stashRead = safeLoadStashedMcpForScan(home);
+  const stashLockReason = stashRead.error
+    ? "MCP ownership record is unreadable or invalid; switches are disabled until repaired"
+    : undefined;
   const stashed = stashRead.entries;
   const stashedById = new Map(stashed.map((item) => [item.id, item]));
   const seenIds = new Set<string>();
-  const generatedIndex = buildGeneratedMcpIndex(home, audit.profiles);
+  const generatedIndex = buildGeneratedMcpIndex(home, homes, audit.profiles);
 
   for (const source of jsonMcpSources(homes)) {
     const raw = safeReadText(source.filePath);
@@ -849,6 +920,7 @@ export function scanMcpAndPartSummaries(
         : rawEntry.disabled === true || rawEntry.enabled === false;
       const hasStash = stashedById.has(id);
       const effectiveReadOnly =
+        stashLockReason ??
         readOnlyReason ??
         (isDisabledFlag && !hasStash ? "Disabled externally; Packdeck did not disable it and will not overwrite it" : undefined);
       records.push(
@@ -883,26 +955,32 @@ export function scanMcpAndPartSummaries(
       seenIds.add(id);
       const enabled = server.enabled !== false;
       const stashedEntry = stashedById.get(id);
-      const readOnlyReason = !server.canEditEnabled
-        ? server.readOnlyReason
-        : !enabled && !stashedEntry
-          ? "Disabled externally; Packdeck did not disable it and will not overwrite it"
-          : undefined;
-      records.push(
-        makeRedactedRecordFromEntry(server.rawValues, {
-          id,
-          name: server.name,
-          storage: "toml-mcp-servers",
-          rootId: source.rootId,
-          packId: source.packId,
-          sourceFile: source.filePath,
-          relativePath: "config.toml",
-          harnesses: [source.harness],
-          enabled,
-          stashed: Boolean(stashedEntry && !enabled),
-          readOnlyReason,
-        }),
-      );
+      const def = tomlMcpServerDefinition(raw, server.name);
+      const readOnlyReason = stashLockReason
+        ?? (!server.canEditEnabled
+          ? server.readOnlyReason
+          : !def
+            ? "TOML table could not be located lexically; left read-only"
+            : def.ambiguous
+              ? (def.ambiguousReason ?? "ambiguous TOML server definition; left read-only")
+              : !enabled && !stashedEntry
+                ? "Disabled externally; Packdeck did not disable it and will not overwrite it"
+                : undefined);
+      const rec = makeRedactedRecordFromEntry(server.rawValues, {
+        id,
+        name: server.name,
+        storage: "toml-mcp-servers",
+        rootId: source.rootId,
+        packId: source.packId,
+        sourceFile: source.filePath,
+        relativePath: "config.toml",
+        harnesses: [source.harness],
+        enabled,
+        stashed: Boolean(stashedEntry && !enabled),
+        readOnlyReason,
+      });
+      if (def) rec.sha256 = sha256Text(def.fullCanonical);
+      records.push(rec);
     }
   }
 
@@ -1363,11 +1441,11 @@ function setJsonEnabledWithDelta(
 }
 
 // Lexical TOML [mcp_servers.<name>] `enabled` edit using src/toml-edit.ts spans so multiline values and quoted keys stay safe.
-function tomlHeaderSpan(text: string, header: string): { headerEnd: number; bodyEnd: number } {
-  const blocks = findTables(text, header);
-  if (blocks.length === 0) throw new PackdeckError(`table ${header} was not found`);
-  if (blocks.length > 1) throw new PackdeckError(`duplicate table ${header} in TOML; refusing to edit`);
-  return { headerEnd: blocks[0].headerEnd, bodyEnd: blocks[0].end };
+function tomlHeaderSpan(text: string, serverName: string): { headerEnd: number; bodyEnd: number } {
+  const def = tomlMcpServerDefinition(text, serverName);
+  if (!def) throw new PackdeckError(`table [mcp_servers.${formatTomlKey(serverName)}] was not found`);
+  if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous table [mcp_servers.${formatTomlKey(serverName)}] in TOML; refusing to edit`);
+  return { headerEnd: def.mainBlock.headerEnd, bodyEnd: def.mainBlock.end };
 }
 
 function editTomlEnabledOnly(
@@ -1376,7 +1454,7 @@ function editTomlEnabledOnly(
   serverName: string,
   nextEnabled: boolean | "remove",
 ): string {
-  const span = tomlHeaderSpan(text, header);
+  const span = tomlHeaderSpan(text, serverName);
   const body = text.slice(span.headerEnd, span.bodyEnd);
   const nl = text.includes("\r\n") ? "\r\n" : "\n";
   const matches = findAssignments(body, "enabled");
@@ -1522,12 +1600,17 @@ export function toggleMcpServer(
   const beforeText = fs.readFileSync(place, "utf8");
 
   // Re-evaluate eligibility and server identity from the exact guarded read before mutating.
-  const freshSnapshotFromRead = (raw: string): { enabled: boolean; record: McpServerRecord; rawEntry: Record<string, unknown> } | null => {
+  const freshSnapshotFromRead = (raw: string): { enabled: boolean; record: McpServerRecord; rawEntry: Record<string, unknown>; fullHash: string; nonFlagHash: string } | null => {
     if (target.storage === "toml-mcp-servers") {
       const server = parseTomlMcpServers(raw).find((s) => s.name === target.name);
       if (!server) return null;
       if (!server.canEditEnabled) {
         throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${server.readOnlyReason ?? "TOML entry is read-only"}`);
+      }
+      const def = tomlMcpServerDefinition(raw, target.name);
+      if (!def) return null;
+      if (def.ambiguous) {
+        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${def.ambiguousReason ?? "ambiguous TOML server definition"}`);
       }
       const record = makeRedactedRecordFromEntry(server.rawValues, {
         id: target.id,
@@ -1540,7 +1623,9 @@ export function toggleMcpServer(
         harnesses: target.harnesses,
         enabled: server.enabled !== false,
       });
-      return { enabled: server.enabled !== false, record, rawEntry: server.rawValues };
+      const fullHash = sha256Text(def.fullCanonical);
+      record.sha256 = fullHash;
+      return { enabled: server.enabled !== false, record, rawEntry: server.rawValues, fullHash, nonFlagHash: sha256Text(def.nonFlagCanonical) };
     }
     const containerKey = target.storage === "json-opencode" ? "mcp" : "mcpServers";
     assertJsoncEditable(raw, [containerKey], target.name);
@@ -1561,7 +1646,7 @@ export function toggleMcpServer(
       enabled: !isDisabledFlag,
       opencodeStyle: target.storage === "json-opencode",
     });
-    return { enabled: !isDisabledFlag, record, rawEntry };
+    return { enabled: !isDisabledFlag, record, rawEntry, fullHash: record.sha256, nonFlagHash: definitionHashFromRaw(rawEntry) };
   };
 
   const fresh = freshSnapshotFromRead(beforeText);
@@ -1572,30 +1657,25 @@ export function toggleMcpServer(
     }
     if (!fresh) throw new PackdeckError(`MCP server "${target.name}" is no longer present in ${place}; rescan and try again`);
     if (!fresh.enabled) return { mcp: fresh.record, changed: false, effects: [] };
-    if (fresh.record.sha256 !== target.sha256) {
+    if (fresh.fullHash !== target.sha256) {
       throw new PackdeckError(`MCP server "${target.name}" changed since it was scanned; rescan and try again`);
     }
   }
   const activeTarget = fresh?.record ?? target;
-  const activeDefHash = fresh
-    ? target.storage === "toml-mcp-servers"
-      ? tomlNonFlagDefinitionHash(beforeText, `[mcp_servers.${formatTomlKey(target.name)}]`)
-      : definitionHashFromRaw(fresh.rawEntry)
-    : undefined;
+  const activeDefHash = fresh?.nonFlagHash;
 
   if (target.storage === "toml-mcp-servers") {
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
     if (!enabled) {
-      const blocks = findTables(beforeText, header);
-      if (blocks.length !== 1) throw new PackdeckError(`cannot toggle "${target.name}": expected exactly one ${header} table`);
-      const prevMatches = findAssignments(beforeText.slice(blocks[0].headerEnd, blocks[0].end), "enabled");
-      if (prevMatches.length > 1) throw new PackdeckError(`duplicate "enabled" key in ${header}; refusing to edit`);
-      const rawPrevToken = prevMatches[0] ? prevMatches[0].raw.replace(/[ \t]*#[^\r\n]*$/, "").trim() : "absent";
+      const def = tomlMcpServerDefinition(beforeText, target.name);
+      if (!def) throw new PackdeckError(`cannot toggle "${target.name}": expected exactly one ${header} table`);
+      if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous ${header} table; refusing to edit`);
+      const rawPrevToken = def.hasEnabled ? (def.enabledRaw ?? "") : "absent";
       if (rawPrevToken !== "absent" && rawPrevToken !== "true" && rawPrevToken !== "false") {
         throw new PackdeckError(`MCP server "${target.name}" has unsupported enabled value (${rawPrevToken}); leaving it untouched`);
       }
       const previousEnabled = {
-        existed: prevMatches.length === 1,
+        existed: def.hasEnabled,
         value: rawPrevToken === "true" ? true : rawPrevToken === "false" ? false : null,
       };
       const afterText = editTomlEnabledOnly(beforeText, header, target.name, false);
@@ -1786,19 +1866,20 @@ function restoreMcpInText(
   }
   if (kind === "toml") {
     const header = `[mcp_servers.${formatTomlKey(serverName)}]`;
-    const blocks = findTables(currentText, header);
-    if (blocks.length !== 1) {
-      throw new PackdeckError(`MCP server "${serverName}" table was removed or duplicated; leaving file untouched`);
+    const def = tomlMcpServerDefinition(currentText, serverName);
+    if (!def) {
+      throw new PackdeckError(`MCP server "${serverName}" table was removed or could not be parsed cleanly; leaving file untouched`);
     }
-    const matches = findAssignments(currentText.slice(blocks[0].headerEnd, blocks[0].end), "enabled");
-    const rawEnabledToken = matches[0] ? matches[0].raw.replace(/[ \t]*#[^\r\n]*$/, "").trim() : "";
-    if (matches.length !== 1 || rawEnabledToken !== "false") {
+    if (def.ambiguous) {
+      throw new PackdeckError(`MCP server "${serverName}" table is ambiguous (${def.ambiguousReason}); leaving file untouched`);
+    }
+    if (!def.hasEnabled || def.enabledRaw !== "false") {
       throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
     }
     if (!stash.serverSnapshot.definitionHash) {
       throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`);
     }
-    if (tomlNonFlagDefinitionHash(currentText, header) !== stash.serverSnapshot.definitionHash) {
+    if (tomlNonFlagDefinitionHash(currentText, serverName) !== stash.serverSnapshot.definitionHash) {
       throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
     }
     const parsed = parseTomlMcpServers(currentText).find((s) => s.name === serverName);
@@ -2073,7 +2154,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
     const packs = loadPacks(home);
     const profiles = loadProfiles(home);
     const approvals = loadApprovals(home);
-    const generatedIndex = buildGeneratedMcpIndex(home, profiles);
+    const generatedIndex = buildGeneratedMcpIndex(home, homes, profiles);
     const inventory: Inventory = new Map();
     const allowPackageRunners = packageRunnersAllowed(home);
     outer: for (const pack of packs) {
