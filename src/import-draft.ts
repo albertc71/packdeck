@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { checkImportSlot, checkPackSlot, describePack, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1389,6 +1389,9 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     pack.refresh = { kind: valid.parserSource ? "parser" : "import", digest: writeDigest(output), entry: valid.catalogEntry };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
+    if (!loadPacks(home).some((existing) => existing.id === valid.packId)) {
+      assertProfilesCompatibleWithPack(home, pack);
+    }
     replacePluginPath(target, temporary);
   } finally {
     removeTree(temporary, true);
