@@ -611,6 +611,8 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
 
 const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
 export const unlistedFolder = (folder: string): string => `${folder} is a folder in the pack that could not be listed`;
+// The words every notice of a search for plugin manifests that could not list some folders ends with.
+export const unsearchedFolders = (folders: readonly string[]): string => `could not list ${folders.join(", ")} while looking for plugins`;
 const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes;
 
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
@@ -1094,6 +1096,17 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
   };
   visit(reader.filesRoot);
   return [...roots].sort();
+}
+
+const MANIFEST_FOLDERS = MANIFESTS.filter((manifest) => manifest.includes("/")).map((manifest) => manifest.split("/")[0]);
+
+// Whether a folder manifestRoots could not list may hide a part, all three relative to the pack's files: the search
+// cannot find a plugin root at or under that folder, or one whose manifest folder it is, nor a config file in it. A
+// part elsewhere in the pack is found whatever that folder holds.
+export function unsearchedHides(folder: string, root: string, config: string): boolean {
+  const holds = (inner: string) => folder === "." || inner === folder || inner.startsWith(`${folder}/`);
+  const at = posix(root);
+  return holds(at) || holds(path.posix.join(at, posix(config))) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
 }
 
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
