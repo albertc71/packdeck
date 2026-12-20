@@ -174,16 +174,18 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
   };
 }
 
-// What Save keeps of the plugin parts of a draft's files as they stand, for its selection or every skill before one is
-// made. A build's files are in its revision folder, and it selects every skill.
 // During staging, an unreadable settings.json must not abort an in-flight import; fail closed to false
 // so package runners stay refused until settings can be read again.
 function importPackageRunnersAllowed(home: string): boolean {
   try { return packageRunnersAllowed(home); } catch { return false; }
 }
 
+// What Save keeps of the plugin parts of a draft's files as they stand, for its selection or every skill before one is
+// made. A build's files are in its revision folder, and it selects every skill. Judge opt-in runner parts as if the
+// switch were on so files they reference outside chosen skill folders are retained when importing while the switch is
+// off; keeping files runs nothing, and exact-byte yes approval still binds their hash once the switch is turned on.
 function retainedOf(home: string, draft: ImportDraft, step?: () => void): Retained {
-  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step, importPackageRunnersAllowed(home));
+  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step, true);
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
