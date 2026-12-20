@@ -1292,9 +1292,10 @@ test("a part member a folder Packdeck cannot list may hold is not called missing
   const targetEnv = makeTempEnv("packdeck-dst-");
   const locks = folderLocks();
   const suite: Array<[string, string, string]> = [["plugins/open", "Write", "lint.js"], ["plugins/locked", "Edit", "guard.js"]];
+  // The target keeps its lint command in the other plugin, which turning the profile on does not bring, since a command
+  // is picked by its id.
   const writeTexts = (files: string, withOpen: boolean) => {
-    for (const [folder, name] of [["plugins/open", "lint"], ["plugins/locked", "guard"]]) {
-      if (!withOpen && folder === "plugins/open") continue;
+    for (const [folder, name] of [[withOpen ? "plugins/open" : "plugins/locked", "lint"], ["plugins/locked", "guard"]]) {
       fs.mkdirSync(path.join(files, folder, "commands"), { recursive: true });
       fs.writeFileSync(path.join(files, folder, "commands", `${name}.md`), `---\ndescription: ${name}\n---\nRun the ${name} check.\n`);
     }
