@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-import { makeCli, recordedLaunch, standInTerminal, windows } from "./terminal-stand-ins.ts";
+import { assertLaunch, launchesIn, makeCli, recordedLaunches, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -195,9 +195,7 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
   await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
-  const recorded = await recordedLaunch(launchLog);
-  assert.equal(recorded.cwd, pickedWorkspace);
-  assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Verify ub-mode triggers cleanly'")));
+  assertLaunch(await recordedLaunches(launchLog), pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
@@ -243,6 +241,8 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "agent terminal closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "agent inspector closed", () => !doc.querySelector(".inspector-drawer") ? true : null);
+  // A second start would record after the first, so the count is read again once the later steps have run.
+  assert.equal(launchesIn(launchLog).length, 1, "the terminal was started again");
 });
 
 test("Unsaved staged draft opened in Skill Inspector hides Test in terminal button", async (t) => {

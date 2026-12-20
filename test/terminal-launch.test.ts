@@ -24,7 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { makeCli, makeExecutable, recordedLaunch, standInTerminal } from "./terminal-stand-ins.ts";
+import { assertLaunch, makeCli, makeExecutable, recordedLaunches, standInTerminal } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -490,10 +490,7 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(launchResult.launched, true);
   assert.equal(launchResult.binary, "agy");
 
-  const recorded = await recordedLaunch(launchLog);
-  assert.equal(recorded.cwd, workspace);
-  assert.ok(recorded.argv.includes("agy -i 'Custom test prompt'"));
-  assert.ok(recorded.argv.includes(workspace));
+  assertLaunch(await recordedLaunches(launchLog), workspace, "agy -i 'Custom test prompt'");
 });
 
 test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces hash, and launches", async (t) => {
@@ -563,9 +560,7 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   assert.equal(launched.launched, true);
   assert.equal(launched.binary, "agy");
 
-  const recorded = await recordedLaunch(launchLog);
-  assert.equal(recorded.cwd, workspace);
-  assert.ok(recorded.argv.includes(skillPreview.command));
+  assertLaunch(await recordedLaunches(launchLog), workspace, skillPreview.command);
 
   // 7. Sanitization of control chars in defaultTestPrompt
   const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });
