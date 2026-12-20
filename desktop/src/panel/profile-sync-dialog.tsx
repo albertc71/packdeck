@@ -428,6 +428,11 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                           Changed {ch.label}: <span className="font-mono text-[11px]">exported {ch.exportedHash.slice(0, 12)} vs local {ch.localHash.slice(0, 12)}</span>
                         </div>
                       ))}
+                      {diff.notCompared.map((item) => (
+                        <div key={item.id} className="text-warning-foreground">
+                          Not compared {item.label}: {item.reason}
+                        </div>
+                      ))}
                     </li>
                   ))}
                 </ul>

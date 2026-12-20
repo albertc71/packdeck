@@ -642,18 +642,41 @@ function unitDigest(unit: string, files: Map<string, Buffer>, context: RootConte
   return digest;
 }
 
-// The pack files a part's command names, digested by path and bytes whether or not this computer can switch the part
-// on: a refused part brings no support files, so its hash alone cannot tell two copies of the same pack bytes apart
-// from an edited one. Files that cannot be taken give the reason in place of a digest.
-export function namedFilesDigest(filesRoot: string, part: ExecPart): string {
+export type NamedFilesReading = { digest: string } | { unreadable: string };
+
+// The pack files each part's command names, digested by path and bytes whether or not this computer can switch the
+// part on: a refused part brings no support files, so its hash alone cannot tell two copies of the same pack bytes
+// apart from an edited one. One reader serves the pack and each plugin root spends one budget, as the parts reader
+// does, taking parts in id order so two computers holding the same parts spend it alike. Keyed by part id. A file or
+// folder that cannot be taken gives the reason in place of a digest.
+export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[]): Map<string, NamedFilesReading> {
   const reader = new PackReader(filesRoot);
-  const root = path.join(filesRoot, part.root);
-  const context: RootContext = { packId: part.packId, root, rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false };
-  const files = supportFiles(part.named, context);
-  if (typeof files === "string") return `unreadable\0${files}`;
+  const roots = new Map<string, RootContext>();
+  const readings = new Map<string, NamedFilesReading>();
+  for (const part of [...parts].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    let context = roots.get(part.root);
+    if (!context) {
+      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false };
+      roots.set(part.root, context);
+    }
+    readings.set(part.id, namedFilesReading(part, context));
+  }
+  return readings;
+}
+
+function namedFilesReading(part: ExecPart, context: RootContext): NamedFilesReading {
+  let files: ReturnType<typeof supportFiles>;
+  try {
+    files = supportFiles(part.named, context);
+  } catch {
+    // A folder found in the pack that then refuses listing throws; its error names this computer's path, so the
+    // reason names the pack files instead.
+    return { unreadable: `${part.named.join(", ")} could not be read` };
+  }
+  if (typeof files === "string") return { unreadable: files };
   const hash = createHash("sha256");
   for (const unit of files.units) hash.update(`${unit}\0${unitDigest(unit, files.files, context)}\0`);
-  return hash.digest("hex");
+  return { digest: hash.digest("hex") };
 }
 
 // A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs

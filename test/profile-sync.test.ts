@@ -17,7 +17,7 @@ import {
   exportPortableProfiles,
   isLocalMachinePath,
   parsePortableProfileBundle,
-  portablePartDigest,
+  portablePartDigests,
   previewPortableProfileImport,
   sanitizeRemoteSource,
 } from "../src/profile-sync.ts";
@@ -723,7 +723,7 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
   }
 });
 
-test("portablePartDigest matches the same pack bytes whatever node this computer finds, or none, and changes when a named file changes", { skip: process.platform === "win32" && "the node stand-ins are shell scripts" }, () => {
+test("portablePartDigests matches the same pack bytes whatever node this computer finds, or none, and changes when a named file changes", { skip: process.platform === "win32" && "the node stand-ins are shell scripts" }, () => {
   // Intent: identical pack bytes across computers with different node or python paths, or none installed, must not
   // report as changed, while an edit to a file the part runs must.
   const env = makeTempEnv("packdeck-digest-");
@@ -754,16 +754,128 @@ test("portablePartDigest matches the same pack bytes whatever node this computer
     assert.equal(elsewhere.program, path.join(env.root, "opt-homebrew-bin", "node"));
     assert.notEqual(here.hash, elsewhere.hash);
     assert.match(without.refused ?? "", /neither inside the pack nor installed on this computer/);
-    const original = portablePartDigest(here, filesRoot);
-    assert.equal(portablePartDigest(elsewhere, filesRoot), original);
-    assert.equal(portablePartDigest(without, filesRoot), original);
+    const digestOf = (part: typeof here) => {
+      const digest = portablePartDigests([part], filesRoot).get(part.id);
+      assert.ok(digest && "hash" in digest, `expected a digest, got ${JSON.stringify(digest)}`);
+      return digest.hash;
+    };
+    const original = digestOf(here);
+    assert.equal(digestOf(elsewhere), original);
+    assert.equal(digestOf(without), original);
 
     fs.writeFileSync(path.join(filesRoot, "check.js"), "console.log('changed');\n");
-    assert.notEqual(portablePartDigest(nodeAt(path.join(env.root, "usr-local-bin")), filesRoot), original);
-    assert.notEqual(portablePartDigest(nodeAt(null), filesRoot), original);
+    assert.notEqual(digestOf(nodeAt(path.join(env.root, "usr-local-bin"))), original);
+    assert.notEqual(digestOf(nodeAt(null)), original);
   } finally {
     process.env.PATH = previousPath;
     env.cleanup();
+  }
+});
+
+test("one plugin's parts share one bounded file budget in the content comparison, and export and import name the same part as too large to compare", () => {
+  // Intent: the content comparison reads a plugin's pack files under the same bound the parts reader keeps per plugin
+  // (SUPPORT_LIMITS: 1000 files), and VISION.md: "When a file cannot be read or matched to Packdeck's record,
+  // Packdeck leaves it alone and says so."
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  try {
+    const tooMany = "the files its plugin's hooks and tool servers bring are too many or too large";
+    for (const home of [sourceEnv.packdeckHome, targetEnv.packdeckHome]) {
+      writeHookPack(home, { id: "acme/wide", source: "https://github.com/acme/wide", commit: "6666666666666666666666666666666666666666", skills: ["wide-helper"] });
+      const files = packFilesRoot(home, "acme/wide");
+      const hooks = [];
+      // Three rule folders of 400 files each: any two fit in one plugin's 1000-file budget, all three do not.
+      for (const folder of ["lint", "format", "audit"]) {
+        fs.mkdirSync(path.join(files, folder));
+        for (let index = 0; index < 400; index += 1) fs.writeFileSync(path.join(files, folder, `rule-${index}.js`), `module.exports = ${index};\n`);
+        hooks.push({ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${folder}/rule-0.js` });
+      }
+      fs.mkdirSync(path.join(files, "hooks"), { recursive: true });
+      fs.writeFileSync(path.join(files, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks }] } }, null, 2) + "\n");
+    }
+    saveProfiles(sourceEnv.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/wide" }] }]);
+
+    const exported = sourceEnv.engine.exportProfiles().json;
+    const parts = (JSON.parse(exported) as { packs: Array<{ id: string; parts: Array<{ id: string; hash: string | null; unreadable?: string }> }> }).packs.find((pack) => pack.id === "acme/wide")!.parts;
+    assert.equal(parts.length, 3);
+    const uncompared = parts.filter((part) => part.hash === null);
+    assert.deepEqual(uncompared.map((part) => part.unreadable), [tooMany]);
+    for (const part of parts.filter((item) => item.hash !== null)) assert.match(part.hash!, /^[0-9a-f]{64}$/);
+
+    const preview = targetEnv.engine.previewProfileImport(exported);
+    assert.deepEqual(
+      preview.partDifferences.map((diff) => ({ packId: diff.packId, changed: diff.changedHash.map((item) => item.id), notCompared: diff.notCompared.map((item) => [item.id, item.reason]) })),
+      [{ packId: "acme/wide", changed: [], notCompared: [[uncompared[0].id, `this computer could not read its pack files: ${tooMany}; the exporting computer could not read its pack files: ${tooMany}`]] }],
+    );
+  } finally {
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
+test("a part whose named pack files cannot be read is not compared, on either computer, and every other part still is", {
+  skip: (process.platform === "win32" && "folder permissions and links work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+}, () => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so." A read failure is neither matching nor changed bytes, and it stops no other part's comparison.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locked: string[] = [];
+  const lock = (folder: string) => {
+    fs.chmodSync(folder, 0o000);
+    locked.push(folder);
+  };
+  const unlock = () => {
+    for (const folder of locked.splice(0)) fs.chmodSync(folder, 0o755);
+  };
+  try {
+    const server = { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8", "--config", "${CLAUDE_PLUGIN_ROOT}/conf/settings.json"] };
+    const writeConfPack = (home: string) => {
+      writeHookPack(home, { id: "acme/conf", source: "https://github.com/acme/conf", commit: "7777777777777777777777777777777777777777", skills: ["conf-helper"], hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js" });
+      const files = packFilesRoot(home, "acme/conf");
+      fs.writeFileSync(path.join(files, ".mcp.json"), JSON.stringify({ mcpServers: { github: server } }, null, 2) + "\n");
+      fs.mkdirSync(path.join(files, "conf"));
+      fs.writeFileSync(path.join(files, "conf", "settings.json"), JSON.stringify({ owner: "acme" }, null, 2) + "\n");
+      return files;
+    };
+    const sourceFiles = writeConfPack(sourceEnv.packdeckHome);
+    const targetFiles = writeConfPack(targetEnv.packdeckHome);
+    saveProfiles(sourceEnv.packdeckHome, [{ name: "Work", on: false, members: [{ packId: "acme/conf" }] }]);
+    type BundlePart = { kind: string; hash: string | null; unreadable?: string };
+    const bundleParts = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: BundlePart[] }> }).packs[0].parts;
+    const serverOf = (json: string) => bundleParts(json).find((part) => part.kind === "server")!;
+    const comparison = (json: string) =>
+      targetEnv.engine.previewProfileImport(json).partDifferences.map((diff) => ({ packId: diff.packId, changed: diff.changedHash.length, notCompared: diff.notCompared.map((item) => item.reason) }));
+
+    lock(path.join(sourceFiles, "conf"));
+    const unlisted = sourceEnv.engine.exportProfiles().json;
+    unlock();
+    assert.equal(bundleParts(unlisted).length, 2);
+    assert.deepEqual(serverOf(unlisted), { ...serverOf(unlisted), hash: null, unreadable: "conf/settings.json could not be read" });
+    assert.deepEqual(comparison(unlisted), [{ packId: "acme/conf", changed: 0, notCompared: ["the exporting computer could not read its pack files: conf/settings.json could not be read"] }]);
+
+    const readable = sourceEnv.engine.exportProfiles().json;
+    assert.match(serverOf(readable).hash ?? "", /^[0-9a-f]{64}$/);
+    assert.deepEqual(comparison(readable), []);
+    lock(path.join(targetFiles, "conf"));
+    assert.deepEqual(comparison(readable), [{ packId: "acme/conf", changed: 0, notCompared: ["this computer could not read its pack files: conf/settings.json could not be read"] }]);
+    unlock();
+
+    for (const files of [sourceFiles, targetFiles]) {
+      fs.renameSync(path.join(files, "conf", "settings.json"), path.join(files, "conf", "shared.json"));
+      fs.symlinkSync("shared.json", path.join(files, "conf", "settings.json"));
+    }
+    const linked = sourceEnv.engine.exportProfiles().json;
+    assert.equal(serverOf(linked).unreadable, "conf/settings.json is a link");
+    assert.deepEqual(comparison(linked), [{
+      packId: "acme/conf",
+      changed: 0,
+      notCompared: ["this computer could not read its pack files: conf/settings.json is a link; the exporting computer could not read its pack files: conf/settings.json is a link"],
+    }]);
+  } finally {
+    unlock();
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
   }
 });
 
