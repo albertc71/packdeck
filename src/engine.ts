@@ -26,8 +26,8 @@ import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { readMcpServerSource, restoreAllStashedMcpServers, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
-import { readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
+import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -1500,9 +1500,9 @@ export function openEngine(options: EngineOptions) {
         if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
           if (item.kind !== member.kind) return false;
           if (packId && item.packId !== packId) return false;
-          if (member.memberId && item.memberId === member.memberId) return true;
-          if (member.memberName && item.memberName?.toLowerCase() === member.memberName.toLowerCase()) return true;
-          return !member.memberId && !member.memberName;
+          if (member.memberId) return item.memberId === member.memberId;
+          if (member.memberName) return item.memberName?.toLowerCase() === member.memberName.toLowerCase();
+          return true;
         }
         return (item.kind === undefined || item.kind === "skill") && item.packId === packId && item.skillName === skillName;
       });
@@ -2257,6 +2257,10 @@ export function openEngine(options: EngineOptions) {
     instructions(): InstructionsDriftReport {
       return scanInstructionsAndRules(options.homes);
     },
+    mcpSnapshot() {
+      const ctx = createMcpAuditContext(options.homes, options.home);
+      return scanMcpAndPartSummaries(options.homes, options.home, ctx);
+    },
     mcpServers(filters?: { harness?: HarnessId; sourceKind?: McpServerRecord["sourceKind"]; transport?: McpServerRecord["transport"] }): McpServerRecord[] {
       const all = scanMcpServers(options.homes, options.home);
       if (!filters) return all;
@@ -2343,7 +2347,7 @@ export function openEngine(options: EngineOptions) {
       });
     },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
-    parts(profileName?: string) {
+    parts(profileName?: string, opts?: { summary?: boolean }) {
       const packs = loadPacks(options.home);
       let chosen = packs;
       let profileFilter: {
@@ -2384,18 +2388,18 @@ export function openEngine(options: EngineOptions) {
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
+          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
           const commands = isWhole
             ? parts.commands
             : parts.commands.filter((part) => {
                 const cmdName = part.name.replace(/\.md$/i, "");
+                const cmdId = libraryCommandId(pack.id, root, part.name);
                 return profileFilter!.selectedCommands.some(
                   (member) =>
                     member.packId === pack.id &&
-                    (member.memberId === `library:${pack.id}:command:${part.name}` ||
-                      member.memberId === part.name ||
-                      member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+                    (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
                 );
               });
           const agents = isWhole
@@ -2411,7 +2415,6 @@ export function openEngine(options: EngineOptions) {
                 );
               });
           for (const part of [...hooks, ...servers]) listed.add(part.id);
-          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const text = [...commands, ...agents].map((part) => ({
             kind: part.kind,
             packId: pack.id,
@@ -2422,7 +2425,7 @@ export function openEngine(options: EngineOptions) {
             ...(part.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : part.unreadable.length > 0 ? { leftOut: part.unreadable } : {}),
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
-          return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native))];
+          return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
@@ -3270,7 +3273,7 @@ function setProfile(options: EngineOptions, name: string, on: boolean): ApplyRep
   return report;
 }
 
-function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[]) {
+function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[], summary = false) {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
   // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
@@ -3282,11 +3285,11 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     root: part.root,
     label: part.label,
     config: part.config,
-    command: part.command,
-    ...(part.launch ? { launch: part.launch } : {}),
-    ...(part.program ? { program: part.program } : {}),
-    ...(part.runWith ? { runWith: part.runWith } : {}),
-    ...(part.refused ? {} : { writes: shownEntries(part) }),
+    ...(summary ? {} : { command: part.command }),
+    ...(!summary && part.launch ? { launch: part.launch } : {}),
+    ...(!summary && part.program ? { program: part.program } : {}),
+    ...(!summary && part.runWith ? { runWith: part.runWith } : {}),
+    ...(!summary && !part.refused ? { writes: shownEntries(part) } : {}),
     ...(part.host !== null ? { host: part.host } : {}),
     files: [...part.support.keys()],
     hash: part.hash,
@@ -3483,20 +3486,25 @@ function resolveProfileMemberInput(
     if (found.sourceKind !== "library") {
       throw new PackdeckError(`only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly`);
     }
+    if (found.declaredIn) {
+      throw new PackdeckError(`embedded MCP server ${found.id} cannot be added to a profile alone; add the whole pack or its declaring item instead`);
+    }
     return { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name };
   }
   if (item.kind === "command") {
     const query = item.memberId ?? item.memberName ?? item.packId;
     const commands = scanCommands(options.homes, options.home);
-    let found = commands.find((cmd) => item.memberId && cmd.id === item.memberId && (!item.packId || cmd.packId === item.packId));
-    if (!found && item.packId && item.memberName) {
+    let found = item.memberId
+      ? commands.find((cmd) => cmd.id === item.memberId && (!item.packId || cmd.packId === item.packId))
+      : undefined;
+    if (!found && !item.memberId && item.packId && item.memberName) {
       const matches = commands.filter((cmd) => cmd.packId === item.packId && cmd.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
         throw new PackdeckError(`multiple commands match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact command id`);
       }
       found = matches[0];
     }
-    if (!found && !item.packId && item.memberName) {
+    if (!found && !item.memberId && !item.packId && item.memberName) {
       const matches = commands.filter((cmd) => cmd.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
         throw new PackdeckError(`multiple commands match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact command id`);
@@ -3529,12 +3537,11 @@ function resolveProfileMemberInput(
 
 function hasProfileMember(profile: Profile, item: ProfileMember): boolean {
   if (item.kind === "hook" || item.kind === "agent" || item.kind === "mcp" || item.kind === "command") {
-    return profile.members.some(
-      (m) =>
-        m.kind === item.kind &&
-        ((item.memberId && m.memberId === item.memberId) ||
-          (m.packId === item.packId && item.memberName !== undefined && m.memberName === item.memberName)),
-    );
+    return profile.members.some((m) => {
+      if (m.kind !== item.kind) return false;
+      if (item.memberId) return m.memberId === item.memberId;
+      return m.packId === item.packId && item.memberName !== undefined && m.memberName === item.memberName;
+    });
   }
   if (item.skillName === undefined) {
     return profile.members.some(

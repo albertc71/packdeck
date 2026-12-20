@@ -285,12 +285,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
       const packs = engine.list().packs;
+      const { mcpServers, partSummaries } = engine.mcpSnapshot();
       return {
         packs,
         installed,
         hooks: engine.hooks(),
         subagents: engine.agents(),
-        mcpServers: engine.mcpServers(),
+        mcpServers,
+        partSummaries,
         commands: engine.commands(),
         dedupe: engine.dedupe(),
         crew: engine.crewPanel(installed, packs),
@@ -486,7 +488,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       }
       return engine.launchTerminalTest({ ...input, confirmed: true });
     },
-    "packdeck.parts": ({ profile }: { profile?: string } = {}) => engine.parts(profile),
+    "packdeck.parts": ({ profile, summary }: { profile?: string; summary?: boolean } = {}) => engine.parts(profile, { summary }),
     "packdeck.part.allow": ({ id, hash }: { id: string; hash: string }) => {
       if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
         throw new PackdeckError("packdeck.part.allow requires the exact 64-character SHA-256 hash shown to the user");

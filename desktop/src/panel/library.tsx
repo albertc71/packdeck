@@ -100,7 +100,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   skills: Skill[]
   switchInfo: { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string }
 }) {
-  const { state, set, run, profiles, target, memberSkills, enabled, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts } = usePanel()
+  const { state, set, run, profiles, target, memberSkills, enabled, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
@@ -173,6 +173,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         mcpServers={mcpServers.filter((m) => m.packId === p.id)}
         commands={commands.filter((c) => c.packId === p.id)}
         parts={parts.filter((part) => part.packId === p.id)}
+        partsError={partsError}
       />
       {skills.length !== p.skills.length ? (
         <span className="text-xs text-muted-foreground">{`Showing ${skills.length} of ${count(p.skills.length, "skill")}`}</span>

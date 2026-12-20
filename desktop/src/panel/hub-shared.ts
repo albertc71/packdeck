@@ -462,8 +462,8 @@ export function canDenyMcp(mcp: McpServerRecord, busy: boolean): boolean {
 }
 
 export function canAddMcpToProfile(mcp: McpServerRecord, profile: Profile | undefined): boolean {
-  if (!profile || mcp.sourceKind !== "library") return false
-  return !profile.members.some((m) => m.kind === "mcp" && (m.memberId === mcp.id || (m.packId === mcp.packId && m.memberName === mcp.name)))
+  if (!profile || mcp.sourceKind !== "library" || mcp.declaredIn) return false
+  return !profile.members.some((m) => m.kind === "mcp" && (m.memberId ? m.memberId === mcp.id : m.packId === mcp.packId && m.memberName === mcp.name))
 }
 
 export function commandIsOn(cmd: SlashCommandRecord): boolean {

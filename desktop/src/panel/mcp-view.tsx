@@ -72,7 +72,10 @@ function McpStatusBadge({ mcp }: { mcp: McpServerRecord }) {
     return <Badge variant="destructive" title={mcp.refused ?? "Refused by safety policy"}>Refused</Badge>
   }
   if (mcp.approvalStatus === "allowed") {
-    return <Badge variant="success" className="gap-1"><ShieldCheckIcon className="size-3" />Approved</Badge>
+    if (mcp.activeInProfiles?.length) {
+      return <Badge variant="success" className="gap-1" title={`Active in: ${mcp.activeInProfiles.join(", ")}`}><ShieldCheckIcon className="size-3" />Approved · active</Badge>
+    }
+    return <Badge variant="outline" className="gap-1 text-success-foreground border-success-border" title="Approved, not active in any enabled profile"><ShieldCheckIcon className="size-3" />Approved · inactive</Badge>
   }
   if (mcp.approvalStatus === "changed") {
     return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Changed · re-approve</Badge>

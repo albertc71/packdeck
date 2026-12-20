@@ -18,6 +18,7 @@ export function ContentsSummary({
   mcpServers,
   commands,
   parts,
+  partsError,
 }: {
   label: string
   focusKey: string
@@ -27,6 +28,7 @@ export function ContentsSummary({
   mcpServers: McpServerRecord[]
   commands: SlashCommandRecord[]
   parts?: PartItem[]
+  partsError?: string
 }) {
   const { actions } = usePanel()
   const [open, setOpen] = React.useState(false)
@@ -35,7 +37,7 @@ export function ContentsSummary({
     [skillsCount, hooks, agents.length, mcpServers, commands.length, parts],
   )
 
-  if (counts.hooks === 0 && counts.agents === 0 && counts.mcp === 0 && counts.commands === 0 && counts.needsApproval === 0 && counts.refused === 0) {
+  if (!partsError && counts.hooks === 0 && counts.agents === 0 && counts.mcp === 0 && counts.commands === 0 && counts.needsApproval === 0 && counts.refused === 0) {
     return null
   }
 
@@ -63,10 +65,18 @@ export function ContentsSummary({
         {counts.refused > 0 ? (
           <Badge variant="destructive" className="tabular-nums">{counts.refused} refused</Badge>
         ) : null}
+        {partsError ? (
+          <Badge variant="warning" className="gap-1" title={partsError}>Part status unavailable</Badge>
+        ) : null}
       </button>
 
       {open ? (
         <div className="flex flex-col gap-2 border-t bg-background p-3 text-xs">
+          {partsError ? (
+            <div className="rounded border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-warning-foreground">
+              Part status unavailable: {partsError}
+            </div>
+          ) : null}
           {mcpServers.length > 0 ? (
             <div className="flex flex-col gap-1">
               <div className="text-[11px] font-semibold text-muted-foreground uppercase">MCP servers</div>

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
+import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
@@ -119,7 +120,9 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
       const pack = packsById.get(packId);
       if (!pack || pack.libraryOnly) continue;
       const isWhole = wholePackIds.has(packId);
-      for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
+      const packRoot = packFilesRoot(home, pack.id);
+      for (const parts of packParts(packRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
+        const rootRel = path.relative(packRoot, parts.root).split(path.sep).join("/") || ".";
         for (const hook of parts.hooks) {
           if (hook.inText) continue;
           const explicitlyPicked = hookMembers.some((member) => member.packId === packId && member.memberId === hook.id);
@@ -150,12 +153,11 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
         }
         for (const command of parts.commands) {
           const cmdName = command.name.replace(/\.md$/i, "");
+          const cmdId = libraryCommandId(packId, rootRel, command.name);
           const explicitlyPicked = commandMembers.some(
             (member) =>
               member.packId === packId &&
-              (member.memberId === `library:${packId}:command:${command.name}` ||
-                member.memberId === command.name ||
-                member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
           );
           if (!isWhole && !explicitlyPicked) continue;
           recordHolder(commandHolders, cmdName.toLowerCase(), cmdName, profile.name);
@@ -1300,14 +1302,53 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const partSources = candidatePackIds
       .map((packId) => packs.find((pack) => pack.id === packId))
       .filter((pack): pack is PackRecord => Boolean(pack))
-      .map((pack) => ({ pack, isWhole: wholePackIds.has(pack.id), roots: packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) }));
+      .map((pack) => {
+        const filesRoot = packFilesRoot(home, pack.id);
+        return { pack, filesRoot, isWhole: wholePackIds.has(pack.id), roots: packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) };
+      });
     const whole = partSources.filter((entry) => entry.isWhole);
+    const selectedSkillDirs = new Set(profileSkills(profile, packs).map((skill) => path.resolve(skill.directory)));
+    const declaringFilesInProfile = new Set<string>();
+    for (const { pack, filesRoot, isWhole, roots } of partSources) {
+      for (const parts of roots) {
+        const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+        for (const text of parts.skills) {
+          const full = path.resolve(parts.root, text.file);
+          if (selectedSkillDirs.has(path.dirname(full))) declaringFilesInProfile.add(full);
+        }
+        for (const found of parts.commands) {
+          const cmdName = found.name.replace(/\.md$/i, "");
+          const cmdId = libraryCommandId(pack.id, rootRel, found.name);
+          const cmdSelected = isWhole || selectedCommandMembers.some(
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+          );
+          if (cmdSelected) declaringFilesInProfile.add(path.resolve(parts.root, found.file));
+        }
+        for (const agent of parts.agents) {
+          const agentName = frontmatter(agent.bytes.toString("utf8"), "name") ?? agent.name.replace(/\.md$/i, "");
+          const agentSelected = isWhole || selectedAgentMembers.some(
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId === `library:${pack.id}:agent:${agent.name}` ||
+                member.memberId === agent.name ||
+                member.memberName?.toLowerCase() === agentName.toLowerCase()),
+          );
+          if (agentSelected) declaringFilesInProfile.add(path.resolve(parts.root, agent.file));
+        }
+      }
+    }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
           if (!isWhole) {
             const picked = (part.kind === "hook" && selectedHookIds.has(part.id)) || (part.kind === "server" && selectedMcpIds.has(part.id));
             if (!picked) continue;
+            if (part.kind === "server" && part.inText && !declaringFilesInProfile.has(path.resolve(parts.root, part.config))) {
+              notices.push(`${profile.name}: left out the embedded ${part.label} from ${pack.id}; its declaring file is not in this profile (add the whole pack or that item instead)`);
+              continue;
+            }
             if (!approvedNow(approvals, part)) {
               notices.push(`${profile.name}: left out the ${part.label} from ${pack.id}; approve its current hash before it can run`);
               continue;
@@ -1472,8 +1513,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let claudeOmittedAnyAgent = false;
     const antigravityKeptAgents: string[] = [];
     let antigravityOmittedAnyAgent = false;
-    for (const { pack, isWhole, roots } of partSources) {
+    for (const { pack, filesRoot, isWhole, roots } of partSources) {
       for (const parts of roots) {
+        const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
         const claim = (kind: keyof typeof taken, key: string, what: string): boolean => {
           const holder = taken[kind].get(key.toLowerCase());
           if (holder !== undefined) {
@@ -1485,12 +1527,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         };
         for (const found of parts.commands) {
           const cmdName = found.name.replace(/\.md$/i, "");
+          const cmdId = libraryCommandId(pack.id, rootRel, found.name);
           const cmdSelected = isWhole || selectedCommandMembers.some(
             (member) =>
               member.packId === pack.id &&
-              (member.memberId === `library:${pack.id}:command:${found.name}` ||
-                member.memberId === found.name ||
-                member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
           );
           if (!cmdSelected) continue;
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);

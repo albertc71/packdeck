@@ -7,11 +7,10 @@ import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
-import { setJsonKey } from "./json-edit.ts";
 import { insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { loadPacks, PackdeckError } from "./store.ts";
-import { assignmentValue, formatTomlKey, parseTomlMcpServers, removeAssignment, upsertTable } from "./toml-edit.ts";
+import { isWholePackMember, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
+import { assignmentValue, formatTomlKey, parseTomlMcpServers } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -63,14 +62,8 @@ function safeReadText(filePath: string): string | null {
 }
 
 function writeSecretFile(filePath: string, content: string): void {
-  atomicWrite(filePath, content);
-  if (process.platform !== "win32") {
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      // Best-effort permission tightening on POSIX platforms that support chmod.
-    }
-  }
+  // Pass mode 0o600 directly to preparedWrite so the temporary file is private from its first write.
+  atomicWrite(filePath, content, undefined, undefined, process.platform === "win32" ? undefined : 0o600);
 }
 
 export function claudeJsonPath(homes: Homes): string {
@@ -109,7 +102,50 @@ export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots:
   return settingsPlace(target, allowRoots);
 }
 
-// Redacts sensitive values in CLI arguments without mutating non-secret flags such as --stdio or --readonly.
+function sameFileIdentity(before: fs.BigIntStats, now: fs.BigIntStats | undefined): boolean {
+  return Boolean(
+    now &&
+    !now.isSymbolicLink() &&
+    now.isFile() &&
+    before.ino !== 0n &&
+    before.dev === now.dev &&
+    before.ino === now.ino &&
+    before.mode === now.mode,
+  );
+}
+
+// Re-verifies path safety, inode identity, mode, and exact bytes right before atomic publication.
+function guardedWriteMcpFile(
+  sourceFile: string,
+  place: string,
+  homes: Homes,
+  allowRoots: string[],
+  expectedText: string,
+  expectedStat: fs.BigIntStats,
+  nextText: string,
+  beforeWrite?: (file: string) => void,
+): void {
+  const check = () => {
+    const nowPlace = resolveSafeMcpFile(sourceFile, homes, allowRoots);
+    if (normalizePath(nowPlace) !== normalizePath(place)) {
+      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
+    }
+    const nowStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+    if (!sameFileIdentity(expectedStat, nowStat)) {
+      throw new PackdeckError(`${path.basename(place)} was replaced while Packdeck was reading it; nothing was written`);
+    }
+    const nowText = fs.readFileSync(place, "utf8");
+    if (nowText !== expectedText) {
+      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
+    }
+  };
+  beforeWrite?.(place);
+  check();
+  if (nextText === expectedText) return;
+  const preserveMode = process.platform === "win32" ? undefined : Number(expectedStat.mode & 0o777n);
+  atomicWrite(place, nextText, check, undefined, preserveMode);
+}
+
 export function redactMcpArg(arg: string, prevArg?: string): string {
   if (prevArg && SENSITIVE_ARG_FLAG_RE.test(prevArg)) return HIDDEN_VALUE;
   const eqAt = arg.indexOf("=");
@@ -118,12 +154,12 @@ export function redactMcpArg(arg: string, prevArg?: string): string {
     if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left)) {
       return `${left}=${HIDDEN_VALUE}`;
     }
-    if (left.includes("://") || arg.slice(eqAt + 1).includes("://")) {
+    if (arg.slice(eqAt + 1).includes("://")) {
       return `${left}=${redactMcpUrl(arg.slice(eqAt + 1)).url}`;
     }
   }
   const colonAt = arg.indexOf(":");
-  if (/^authorization$/i.test(arg.slice(0, colonAt)) || /^x-api-key$/i.test(arg.slice(0, colonAt))) {
+  if (colonAt > 0 && (/^authorization$/i.test(arg.slice(0, colonAt)) || /^x-api-key$/i.test(arg.slice(0, colonAt)))) {
     return `${arg.slice(0, colonAt)}: ${HIDDEN_VALUE}`;
   }
   if (arg.includes("://")) {
@@ -140,8 +176,7 @@ export function redactMcpArgs(args: string[] | undefined): string[] | undefined 
 export function redactMcpUrl(raw: string): { url: string; host: string | null } {
   try {
     const parsed = new URL(raw);
-    const hadAuth = Boolean(parsed.username || parsed.password);
-    if (hadAuth) {
+    if (parsed.username || parsed.password) {
       parsed.username = "hidden";
       parsed.password = "hidden";
     }
@@ -170,7 +205,29 @@ export function redactMcpMap(value: unknown): { keys: string[]; redacted: Record
 function redactCommandString(command: string): string {
   const parts = command.trim().split(/\s+/).filter(Boolean);
   if (parts.length <= 1) return command.includes("://") ? redactMcpUrl(command).url : command;
-  return [parts[0], ...(redactMcpArgs(parts.slice(1)) ?? [])].join(" ");
+  return [redactMcpArg(parts[0]), ...(redactMcpArgs(parts.slice(1)) ?? [])].join(" ");
+}
+
+// Single renderer-facing redaction projection for library `writes` entries (masks URLs, args, commands, env, headers).
+export function redactShownEntry(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === "env" || k === "headers" || k === "http_headers" || k === "environment") {
+      out[k] = isRecord(v) ? redactMcpMap(v).redacted : HIDDEN_VALUE;
+    } else if (k === "url" || k === "serverUrl") {
+      out[k] = typeof v === "string" ? redactMcpUrl(v).url : v;
+    } else if (k === "command") {
+      if (typeof v === "string") out[k] = redactCommandString(v);
+      else if (Array.isArray(v) && v.every((item) => typeof item === "string")) {
+        out[k] = (v as string[]).map((arg, idx) => (idx === 0 ? redactCommandString(arg) : redactMcpArg(arg, (v as string[])[idx - 1])));
+      } else out[k] = v;
+    } else if (k === "args" && Array.isArray(v) && v.every((item) => typeof item === "string")) {
+      out[k] = redactMcpArgs(v as string[]);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function detectTransport(entry: Record<string, unknown>, url?: string, command?: string): McpTransportKind {
@@ -204,6 +261,16 @@ export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
   writeSecretFile(stashFilePath(home), JSON.stringify({ version: 1, entries }, null, 2) + "\n");
 }
 
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeysDeep);
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    out[key] = sortKeysDeep(value[key]);
+  }
+  return out;
+}
+
 function makeRedactedRecordFromEntry(
   entry: Record<string, unknown>,
   meta: {
@@ -225,7 +292,7 @@ function makeRedactedRecordFromEntry(
   let args: string[] | undefined;
   if (meta.opencodeStyle && Array.isArray(entry.command) && entry.command.every((v) => typeof v === "string")) {
     const cmdArr = entry.command as string[];
-    command = cmdArr[0];
+    command = cmdArr.length > 0 ? redactCommandString(cmdArr[0]) : undefined;
     args = redactMcpArgs(cmdArr.slice(1));
   } else {
     if (typeof entry.command === "string") {
@@ -256,7 +323,6 @@ function makeRedactedRecordFromEntry(
     ...(meta.readOnlyReason ? { detail: meta.readOnlyReason } : {}),
   }));
 
-  // Compute deterministic SHA-256 of the raw server config definition without executing or probing anything.
   const sha256 = sha256Text(JSON.stringify(sortKeysDeep(entry)));
 
   return {
@@ -278,21 +344,12 @@ function makeRedactedRecordFromEntry(
     harnesses: meta.harnesses,
     states,
     enabled: meta.enabled,
+    effectiveActive: meta.enabled,
     ...(meta.stashed ? { stashed: true } : {}),
     ...(meta.readOnlyReason ? { readOnlyReason: meta.readOnlyReason } : {}),
     sha256,
     duplicateStatus: { status: "unique" },
   };
-}
-
-function sortKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeysDeep);
-  if (!isRecord(value)) return value;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value).sort()) {
-    out[key] = sortKeysDeep(value[key]);
-  }
-  return out;
 }
 
 interface JsonMcpSource {
@@ -310,109 +367,30 @@ interface JsonMcpSource {
 function jsonMcpSources(homes: Homes): JsonMcpSource[] {
   const resolved = resolveHarnessHomes(homes);
   return [
-    {
-      idPrefix: "claude-json",
-      rootId: "claude",
-      packId: "installed:claude",
-      harnesses: ["claude"],
-      filePath: claudeJsonPath(homes),
-      relativePath: ".claude.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "claude-settings",
-      rootId: "claude",
-      packId: "installed:claude",
-      harnesses: ["claude"],
-      filePath: path.join(resolved.claude, "settings.json"),
-      relativePath: "settings.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "cursor",
-      rootId: "cursor",
-      packId: "installed:cursor",
-      harnesses: ["cursor"],
-      filePath: path.join(resolved.cursor, "mcp.json"),
-      relativePath: "mcp.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "gemini",
-      rootId: "gemini",
-      packId: "installed:gemini",
-      harnesses: ["antigravity"],
-      filePath: path.join(resolved.gemini, "mcp_config.json"),
-      relativePath: "mcp_config.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "opencode",
-      rootId: "opencode",
-      packId: "installed:opencode",
-      harnesses: ["opencode"],
-      filePath: path.join(resolved.opencode, "opencode.json"),
-      relativePath: "opencode.json",
-      containerKey: "mcp",
-      storage: "json-opencode",
-      opencodeStyle: true,
-    },
-    {
-      idPrefix: "opencode-jsonc",
-      rootId: "opencode",
-      packId: "installed:opencode",
-      harnesses: ["opencode"],
-      filePath: path.join(resolved.opencode, "opencode.jsonc"),
-      relativePath: "opencode.jsonc",
-      containerKey: "mcp",
-      storage: "json-opencode",
-      opencodeStyle: true,
-    },
-    {
-      idPrefix: "copilot",
-      rootId: "copilot",
-      packId: "installed:copilot",
-      harnesses: ["copilot"],
-      filePath: path.join(resolved.copilot, "mcp-config.json"),
-      relativePath: "mcp-config.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "copilot-mcp",
-      rootId: "copilot",
-      packId: "installed:copilot",
-      harnesses: ["copilot"],
-      filePath: path.join(resolved.copilot, "mcp.json"),
-      relativePath: "mcp.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "pi",
-      rootId: "pi",
-      packId: "installed:pi",
-      harnesses: ["pi"],
-      filePath: path.join(resolved.pi, "mcp.json"),
-      relativePath: "mcp.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
-    {
-      idPrefix: "pi-settings",
-      rootId: "pi",
-      packId: "installed:pi",
-      harnesses: ["pi"],
-      filePath: path.join(resolved.pi, "settings.json"),
-      relativePath: "settings.json",
-      containerKey: "mcpServers",
-      storage: "json-mcp-servers",
-    },
+    { idPrefix: "claude-json", rootId: "claude", packId: "installed:claude", harnesses: ["claude"], filePath: claudeJsonPath(homes), relativePath: ".claude.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "claude-settings", rootId: "claude", packId: "installed:claude", harnesses: ["claude"], filePath: path.join(resolved.claude, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "cursor", rootId: "cursor", packId: "installed:cursor", harnesses: ["cursor"], filePath: path.join(resolved.cursor, "mcp.json"), relativePath: "mcp.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "gemini", rootId: "gemini", packId: "installed:gemini", harnesses: ["antigravity"], filePath: path.join(resolved.gemini, "mcp_config.json"), relativePath: "mcp_config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "opencode", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.json"), relativePath: "opencode.json", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
+    { idPrefix: "opencode-jsonc", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.jsonc"), relativePath: "opencode.jsonc", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
+    { idPrefix: "copilot", rootId: "copilot", packId: "installed:copilot", harnesses: ["copilot"], filePath: path.join(resolved.copilot, "mcp-config.json"), relativePath: "mcp-config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "copilot-mcp", rootId: "copilot", packId: "installed:copilot", harnesses: ["copilot"], filePath: path.join(resolved.copilot, "mcp.json"), relativePath: "mcp.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "pi", rootId: "pi", packId: "installed:pi", harnesses: ["pi"], filePath: path.join(resolved.pi, "mcp.json"), relativePath: "mcp.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "pi-settings", rootId: "pi", packId: "installed:pi", harnesses: ["pi"], filePath: path.join(resolved.pi, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
   ];
+}
+
+function activeProfilesForServer(profiles: ReturnType<typeof loadProfiles>, part: ExecPart): string[] {
+  return profiles
+    .filter((p) => p.on)
+    .filter((p) =>
+      p.members.some(
+        (m) =>
+          (isWholePackMember(m) && m.packId === part.packId) ||
+          (m.kind === "mcp" && m.memberId === part.id),
+      ),
+    )
+    .map((p) => p.name);
 }
 
 function libraryServerRecord(
@@ -420,19 +398,23 @@ function libraryServerRecord(
   approvals: ReturnType<typeof loadApprovals>,
   active: { id: string; where: string }[],
   native: { agent: string; pluginId: string }[],
+  profiles: ReturnType<typeof loadProfiles>,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  const isApproved = approvedNow(approvals, part);
   const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> =
     activeIn.length > 0
       ? "still-active"
       : part.refused
         ? "refused"
-        : approvedNow(approvals, part)
+        : isApproved
           ? "allowed"
           : agreed
             ? "changed"
             : "needs-yes";
+  const activeInProfiles = isApproved ? activeProfilesForServer(profiles, part) : [];
+  const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
   const urlInfo = part.host !== null || /^https?:\/\//i.test(part.command) ? redactMcpUrl(part.command) : { url: undefined, host: part.host };
   const command = urlInfo.url ? undefined : redactCommandString(part.command);
   const args = part.launch && part.launch.length > 1 ? redactMcpArgs(part.launch.slice(1)) : undefined;
@@ -440,6 +422,10 @@ function libraryServerRecord(
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
   const harnesses: HarnessId[] = ["claude", "codex", "grok"];
+  const rawWrites = part.refused ? undefined : shownEntries(part);
+  const redactedWrites = rawWrites
+    ? Object.fromEntries(Object.entries(rawWrites).map(([agent, entry]) => [agent, redactShownEntry(entry)]))
+    : undefined;
   const states: HarnessEntityState[] = harnesses.map((harness) => ({
     harness,
     status: approvalStatus,
@@ -463,17 +449,19 @@ function libraryServerRecord(
     host: urlInfo.host ?? part.host,
     ...(envInfo.keys.length > 0 ? { envKeys: envInfo.keys, env: envInfo.redacted } : {}),
     ...(headerInfo.keys.length > 0 ? { headerKeys: headerInfo.keys, headers: headerInfo.redacted } : {}),
-    ...(part.refused ? {} : { writes: shownEntries(part) }),
+    ...(redactedWrites ? { writes: redactedWrites } : {}),
     files: [...part.support.keys()],
     ...(native.length > 0 ? { nativePlugins: native } : {}),
     ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
+    effectiveActive,
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.server,
     sourceFile: part.config,
     relativePath: part.config,
     harnesses,
     states,
-    enabled: approvalStatus === "allowed" || approvalStatus === "still-active",
+    enabled: effectiveActive,
     approvalHash: part.hash,
     approvalStatus,
     refused: part.refused,
@@ -500,39 +488,85 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
       const overlappingHarnesses = [...new Set(
         others.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
       )];
-      const bothEnabled = current.enabled && others.some((other) => other.enabled && other.harnesses.some((h) => current.harnesses.includes(h)));
+      // Only count copies an overlapping agent can actually load (installed enabled, or library actively deployed).
+      const currentLive = current.effectiveActive === true;
+      const otherLive = others.some((other) => other.effectiveActive === true && other.harnesses.some((h) => current.harnesses.includes(h)));
       if (sameReal) {
         current.duplicateStatus = {
           status: "symlink-alias",
           harnesses: overlappingHarnesses,
           detail: `Also reached through a linked config file (${others.map((o) => o.relativePath).join(", ")})`,
         };
-      } else if (bothEnabled && overlappingHarnesses.length > 0) {
+      } else if (currentLive && otherLive && overlappingHarnesses.length > 0) {
         current.duplicateStatus = {
           status: "active-duplicate",
           harnesses: overlappingHarnesses,
-          detail: `Active in ${group.length} sources for overlapping agents (${others.map((o) => `${o.harnesses.join("/")}: ${o.relativePath}`).join("; ")})`,
+          detail: `Active in ${group.filter((g) => g.effectiveActive).length} sources for overlapping agents (${others.filter((o) => o.effectiveActive).map((o) => `${o.harnesses.join("/")}: ${o.relativePath}`).join("; ")})`,
         };
       } else {
         const otherHarnesses = [...new Set(others.flatMap((o) => o.harnesses))];
+        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !currentLive;
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: overlappingHarnesses.length ? overlappingHarnesses : otherHarnesses,
-          detail: `Same server name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
+          detail: approvedInactive
+            ? `Approved in library (not active in any running profile); same name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
+            : `Same server name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
         };
       }
     }
   }
 }
 
-export function scanMcpServers(homes: Homes, home: string): McpServerRecord[] {
+export interface RedactedPartSummary {
+  id?: string;
+  kind: "hook" | "server" | "command" | "agent" | "unknown" | "kept";
+  packId?: string;
+  root?: string;
+  label?: string;
+  name?: string;
+  file?: string;
+  config?: string;
+  host?: string | null;
+  status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept";
+  refused?: string | null;
+  hash?: string;
+  declaredIn?: string;
+  loadedBy?: string[];
+  activeIn?: string[];
+  keptIn?: string[];
+  notWritten?: string;
+  leftOut?: string[];
+}
+
+export interface McpAuditContext {
+  packs: ReturnType<typeof loadPacks>;
+  profiles: ReturnType<typeof loadProfiles>;
+  approvals: ReturnType<typeof loadApprovals>;
+  inventory: Inventory;
+  audited: ReturnType<typeof activeCopies>;
+  takeovers: ReturnType<typeof discoverTakeovers>;
+}
+
+export function createMcpAuditContext(homes: Homes, home: string): McpAuditContext {
+  const packs = loadPacks(home);
+  const profiles = loadProfiles(home);
+  const approvals = loadApprovals(home);
+  const inventory: Inventory = new Map();
+  const audited = activeCopies(home, homes, approvals, inventory);
+  const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
+  return { packs, profiles, approvals, inventory, audited, takeovers };
+}
+
+export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAuditContext): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[] } {
+  const audit = ctx ?? createMcpAuditContext(homes, home);
   const records: McpServerRecord[] = [];
+  const partSummaries: RedactedPartSummary[] = [];
   const resolved = resolveHarnessHomes(homes);
   const stashed = loadStashedMcp(home);
   const stashedById = new Map(stashed.map((item) => [item.id, item]));
   const seenIds = new Set<string>();
 
-  // 1. JSON user MCP configs.
   for (const source of jsonMcpSources(homes)) {
     const raw = safeReadText(source.filePath);
     if (!raw) continue;
@@ -540,7 +574,17 @@ export function scanMcpServers(homes: Homes, home: string): McpServerRecord[] {
     if (!parsed || !isRecord(parsed.value)) continue;
     const container = parsed.value[source.containerKey];
     if (!isRecord(container)) continue;
-    const readOnlyReason = parsed.hasComments ? "JSONC file contains comments; left read-only to preserve formatting" : undefined;
+
+    let readOnlyReason: string | undefined;
+    try {
+      const span = findObjectSpanJsonc(raw, [source.containerKey]);
+      if (!span) readOnlyReason = `${source.containerKey} is not an editable object`;
+      else if (hasDuplicateKeysInObjectJsonc(raw, span)) {
+        readOnlyReason = `${source.containerKey} contains duplicate keys; left read-only`;
+      }
+    } catch {
+      readOnlyReason = "JSON/JSONC structure could not be edited safely";
+    }
 
     for (const [serverKey, rawEntry] of Object.entries(container)) {
       if (!isRecord(rawEntry)) continue;
@@ -569,7 +613,6 @@ export function scanMcpServers(homes: Homes, home: string): McpServerRecord[] {
     }
   }
 
-  // 2. TOML user MCP configs (~/.codex/config.toml, ~/.grok/config.toml).
   const tomlSources: Array<{ idPrefix: string; rootId: string; packId: string; harness: HarnessId; filePath: string }> = [
     { idPrefix: "codex", rootId: "codex", packId: "installed:codex", harness: "codex", filePath: path.join(resolved.codex, "config.toml") },
     { idPrefix: "grok", rootId: "grok", packId: "installed:grok", harness: "grok", filePath: path.join(resolved.grok, "config.toml") },
@@ -601,7 +644,6 @@ export function scanMcpServers(homes: Homes, home: string): McpServerRecord[] {
     }
   }
 
-  // 3. Re-surface stashed entries that were removed from their source JSON config so users can toggle them back on.
   for (const entry of stashed) {
     if (seenIds.has(entry.id) || entry.action !== "stash") continue;
     const harnesses = entry.harnesses?.length ? entry.harnesses : [entry.harness];
@@ -634,39 +676,135 @@ export function scanMcpServers(homes: Homes, home: string): McpServerRecord[] {
         detail: "Disabled by Packdeck; toggle on or run Restore to put back exact bytes",
       })),
       enabled: false,
+      effectiveActive: false,
       stashed: true,
       sha256: sha256Text(JSON.stringify(sortKeysDeep(snap))),
       duplicateStatus: { status: "unique" },
     });
   }
 
-  // 4. Library pack MCP servers (via packParts, keeping exact SHA-256 hash & approval state).
-  const packs = loadPacks(home);
-  const approvals = loadApprovals(home);
-  const inventory: Inventory = new Map();
-  const active = activeCopies(home, homes, approvals, inventory).filter((item) => !item.kept);
-  const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
-  for (const pack of packs) {
+  const active = audit.audited.filter((item) => !item.kept);
+  const listed = new Set<string>();
+  for (const pack of audit.packs) {
     const filesRoot = packFilesRoot(home, pack.id);
-    const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
-    for (const parts of packParts(filesRoot, pack, inventory)) {
+    const native = audit.takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
+    for (const parts of packParts(filesRoot, pack, audit.inventory)) {
+      const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
-        records.push(libraryServerRecord(server, approvals, active, native));
+        listed.add(server.id);
+        const rec = libraryServerRecord(server, audit.approvals, active, native, audit.profiles);
+        records.push(rec);
+        partSummaries.push({
+          id: server.id,
+          kind: "server",
+          packId: pack.id,
+          root,
+          label: server.label,
+          name: server.key,
+          config: server.config,
+          host: rec.host,
+          status: rec.approvalStatus,
+          refused: server.refused,
+          hash: server.hash,
+          ...(server.inText ? { declaredIn: server.config } : {}),
+          ...(rec.activeIn ? { activeIn: rec.activeIn } : {}),
+          loadedBy: rec.loadedBy,
+        });
+      }
+      for (const hook of parts.hooks) {
+        listed.add(hook.id);
+        const agreed = audit.approvals.some((a) => a.id === hook.id);
+        const activeIn = active.filter((item) => item.id === hook.id).map((item) => item.where);
+        const status: RedactedPartSummary["status"] =
+          activeIn.length > 0 ? "still-active" : hook.refused ? "refused" : approvedNow(audit.approvals, hook) ? "allowed" : agreed ? "changed" : "needs-yes";
+        partSummaries.push({
+          id: hook.id,
+          kind: "hook",
+          packId: pack.id,
+          root,
+          label: hook.label,
+          name: hook.key,
+          config: hook.config,
+          status,
+          refused: hook.refused,
+          hash: hook.hash,
+          ...(hook.inText ? { declaredIn: hook.config } : {}),
+          ...(activeIn.length > 0 ? { activeIn } : {}),
+          loadedBy: hook.ignored ? [] : hook.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.hook,
+        });
+      }
+      for (const cmd of parts.commands) {
+        partSummaries.push({
+          id: `library:${pack.id}:${root}:${cmd.name}`,
+          kind: "command",
+          packId: pack.id,
+          root,
+          name: cmd.name,
+          file: cmd.file,
+          loadedBy: PACKDECK_WRITES.command,
+          ...(cmd.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : cmd.unreadable.length > 0 ? { leftOut: cmd.unreadable } : {}),
+        });
+      }
+      for (const agent of parts.agents) {
+        partSummaries.push({
+          id: `library:${pack.id}:${root}:${agent.name}`,
+          kind: "agent",
+          packId: pack.id,
+          root,
+          name: agent.name,
+          file: agent.file,
+          loadedBy: PACKDECK_WRITES.agent,
+          ...(agent.written === null ? { notWritten: "its front matter is in a form Packdeck does not read" } : agent.unreadable.length > 0 ? { leftOut: agent.unreadable } : {}),
+        });
       }
     }
   }
 
-  // Sort deterministically: library servers needing approval first, then installed alphabetically.
+  const unknown = new Map<string, string[]>();
+  for (const { id, where } of active) {
+    if (listed.has(id)) continue;
+    unknown.set(id, [...(unknown.get(id) ?? []), where]);
+  }
+  for (const [id, activeIn] of unknown) {
+    partSummaries.push({ id, kind: "unknown", status: "still-active", activeIn });
+  }
+  for (const item of audit.audited) {
+    if (!item.kept) continue;
+    partSummaries.push({ id: item.id, kind: "kept", status: "kept", keptIn: [item.where] });
+  }
+
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
   assignDuplicateStatuses(records);
-  return records;
+  return { mcpServers: records, partSummaries };
 }
 
-// --- Surgical JSON span helpers (keeps every unrelated byte intact and avoids copying unrelated keys). ---
+export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext): McpServerRecord[] {
+  return scanMcpAndPartSummaries(homes, home, ctx).mcpServers;
+}
 
-function skipSpace(text: string, index: number): number {
-  while (index < text.length && /\s/.test(text[index])) index++;
-  return index;
+// --- Comment- and trailing-comma-aware JSON/JSONC span helpers (preserves comments & unrelated bytes verbatim). ---
+
+function skipSpaceAndComments(text: string, index: number): number {
+  let i = index;
+  while (i < text.length) {
+    if (/\s/.test(text[i])) {
+      i++;
+      continue;
+    }
+    if (text[i] === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) throw new PackdeckError("unterminated JSONC block comment");
+      i = end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
 }
 
 function readJsonStringEnd(text: string, start: number): { value: string; end: number } {
@@ -686,13 +824,24 @@ function readJsonStringEnd(text: string, start: number): { value: string; end: n
   throw new PackdeckError("unterminated JSON string");
 }
 
-function matchingBracket(text: string, start: number, open: string, close: string): number {
+function matchingBracketJsonc(text: string, start: number, open: string, close: string): number {
   let depth = 0;
   let index = start;
   while (index < text.length) {
     const ch = text[index];
     if (ch === '"') {
       index = readJsonStringEnd(text, index).end;
+      continue;
+    }
+    if (ch === "/" && text[index + 1] === "/") {
+      index += 2;
+      while (index < text.length && text[index] !== "\n") index++;
+      continue;
+    }
+    if (ch === "/" && text[index + 1] === "*") {
+      const end = text.indexOf("*/", index + 2);
+      if (end < 0) throw new PackdeckError("unterminated JSONC block comment");
+      index = end + 2;
       continue;
     }
     if (ch === open) depth++;
@@ -705,65 +854,117 @@ function matchingBracket(text: string, start: number, open: string, close: strin
   throw new PackdeckError(`unclosed ${open}`);
 }
 
-function skipJsonValue(text: string, start: number): number {
+function skipJsoncValue(text: string, start: number): number {
   const ch = text[start];
   if (ch === '"') return readJsonStringEnd(text, start).end;
-  if (ch === "{") return matchingBracket(text, start, "{", "}") + 1;
-  if (ch === "[") return matchingBracket(text, start, "[", "]") + 1;
+  if (ch === "{") return matchingBracketJsonc(text, start, "{", "}") + 1;
+  if (ch === "[") return matchingBracketJsonc(text, start, "[", "]") + 1;
   let index = start;
-  while (index < text.length && !/[\s,}\]]/.test(text[index])) index++;
+  while (index < text.length && !/[\s,}\]/]/.test(text[index])) index++;
   return index;
 }
 
-function findObjectSpan(text: string, pathSegments: string[]): { open: number; close: number } | null {
-  let index = skipSpace(text, 0);
+function findObjectSpanJsonc(text: string, pathSegments: string[]): { open: number; close: number } | null {
+  let index = skipSpaceAndComments(text, 0);
   if (text[index] !== "{") return null;
-  let span = { open: index, close: matchingBracket(text, index, "{", "}") };
+  let span = { open: index, close: matchingBracketJsonc(text, index, "{", "}") };
   for (const segment of pathSegments) {
-    const prop = findPropertyInObject(text, span, segment);
+    const prop = findPropertyInObjectJsonc(text, span, segment);
     if (!prop || text[prop.valueStart] !== "{") return null;
-    span = { open: prop.valueStart, close: matchingBracket(text, prop.valueStart, "{", "}") };
+    span = { open: prop.valueStart, close: matchingBracketJsonc(text, prop.valueStart, "{", "}") };
   }
   return span;
 }
 
-function findPropertyInObject(
+function listPropertiesInObjectJsonc(
+  text: string,
+  object: { open: number; close: number },
+): Array<{ key: string; keyStart: number; valueStart: number; valueEnd: number }> {
+  const props: Array<{ key: string; keyStart: number; valueStart: number; valueEnd: number }> = [];
+  let index = object.open + 1;
+  while (index < object.close) {
+    index = skipSpaceAndComments(text, index);
+    if (index >= object.close || text[index] === "}") break;
+    if (text[index] !== '"') throw new PackdeckError("expected JSON property key");
+    const keyStart = index;
+    const parsed = readJsonStringEnd(text, index);
+    index = skipSpaceAndComments(text, parsed.end);
+    if (text[index] !== ":") throw new PackdeckError("expected colon after JSON property key");
+    const valueStart = skipSpaceAndComments(text, index + 1);
+    const valueEnd = skipJsoncValue(text, valueStart);
+    props.push({ key: parsed.value, keyStart, valueStart, valueEnd });
+    index = skipSpaceAndComments(text, valueEnd);
+    if (text[index] === ",") index++;
+  }
+  return props;
+}
+
+function hasDuplicateKeysInObjectJsonc(text: string, object: { open: number; close: number }): boolean {
+  const seen = new Set<string>();
+  for (const prop of listPropertiesInObjectJsonc(text, object)) {
+    if (seen.has(prop.key)) return true;
+    seen.add(prop.key);
+  }
+  return false;
+}
+
+function findPropertyInObjectJsonc(
   text: string,
   object: { open: number; close: number },
   key: string,
 ): { keyStart: number; valueStart: number; valueEnd: number } | null {
-  let index = object.open + 1;
-  while (index < object.close) {
-    index = skipSpace(text, index);
-    if (index >= object.close || text[index] === "}") return null;
-    if (text[index] !== '"') throw new PackdeckError("expected JSON property key");
-    const keyStart = index;
-    const parsed = readJsonStringEnd(text, index);
-    index = skipSpace(text, parsed.end);
-    if (text[index] !== ":") throw new PackdeckError("expected colon after JSON property key");
-    const valueStart = skipSpace(text, index + 1);
-    const valueEnd = skipJsonValue(text, valueStart);
-    if (parsed.value === key) return { keyStart, valueStart, valueEnd };
-    index = skipSpace(text, valueEnd);
-    if (text[index] === ",") index++;
-  }
-  return null;
+  const found = listPropertiesInObjectJsonc(text, object).find((p) => p.key === key);
+  return found ?? null;
 }
 
-function removeJsonPropertyWithDelta(
-  text: string,
-  containerPath: string[],
-  key: string,
-): { afterText: string; delta: { start: number; removed: string; replaced: string }; entryValue: unknown } {
-  const object = findObjectSpan(text, containerPath);
-  if (!object) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
-  const prop = findPropertyInObject(text, object, key);
-  if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
-  const entryValue = JSON.parse(text.slice(prop.valueStart, prop.valueEnd)) as unknown;
+function assertValidJsonc(text: string): void {
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) {
+    throw new PackdeckError("edited JSON/JSONC file did not validate");
+  }
+}
 
+function setPropertyInObjectJsonc(text: string, objectPath: string[], key: string, value: unknown | undefined): string {
+  const object = findObjectSpanJsonc(text, objectPath);
+  if (!object) throw new PackdeckError(`missing ${objectPath.join(".")}`);
+  const existing = findPropertyInObjectJsonc(text, object, key);
+  if (value === undefined) {
+    if (!existing) return text;
+    return removeSpanForProperty(text, existing).afterText;
+  }
+  const rendered = JSON.stringify(value);
+  if (existing) {
+    const next = text.slice(0, existing.valueStart) + rendered + text.slice(existing.valueEnd);
+    assertValidJsonc(next);
+    return next;
+  }
+  const newline = text.match(/\r?\n/)?.[0] ?? "\n";
+  const inner = text.slice(object.open + 1, object.close);
+  const props = listPropertiesInObjectJsonc(text, object);
+  const line = `${newline}  ${JSON.stringify(key)}: ${rendered}`;
+  let next: string;
+  if (props.length === 0) {
+    next = inner.includes("\n")
+      ? text.slice(0, object.open + 1) + line + text.slice(object.open + 1)
+      : text.slice(0, object.open + 1) + ` ${JSON.stringify(key)}: ${rendered} ` + text.slice(object.close);
+  } else {
+    const afterLast = skipSpaceAndComments(text, props[props.length - 1].valueEnd);
+    const hasTrailingComma = text[afterLast] === ",";
+    const insertAt = hasTrailingComma ? afterLast + 1 : props[props.length - 1].valueEnd;
+    const prefix = hasTrailingComma ? "" : ",";
+    next = text.slice(0, insertAt) + prefix + line + text.slice(insertAt);
+  }
+  assertValidJsonc(next);
+  return next;
+}
+
+function removeSpanForProperty(
+  text: string,
+  prop: { keyStart: number; valueStart: number; valueEnd: number },
+): { afterText: string; delta: { start: number; removed: string; replaced: string } } {
   let start = prop.keyStart;
   let end = prop.valueEnd;
-  const after = skipSpace(text, end);
+  const after = skipSpaceAndComments(text, end);
   if (text[after] === ",") {
     end = after + 1;
     let lineStart = start;
@@ -788,8 +989,23 @@ function removeJsonPropertyWithDelta(
   }
   const removed = text.slice(start, end);
   const afterText = text.slice(0, start) + text.slice(end);
-  JSON.parse(afterText);
-  return { afterText, delta: { start, removed, replaced: "" }, entryValue };
+  assertValidJsonc(afterText);
+  return { afterText, delta: { start, removed, replaced: "" } };
+}
+
+function removeJsonPropertyWithDelta(
+  text: string,
+  containerPath: string[],
+  key: string,
+): { afterText: string; delta: { start: number; removed: string; replaced: string }; entryValue: unknown } {
+  const object = findObjectSpanJsonc(text, containerPath);
+  if (!object) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
+  const prop = findPropertyInObjectJsonc(text, object, key);
+  if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
+  const parsedProp = parseJsonOrJsonc(text.slice(prop.valueStart, prop.valueEnd));
+  if (!parsedProp) throw new PackdeckError(`MCP server "${key}" could not be parsed cleanly`);
+  const { afterText, delta } = removeSpanForProperty(text, prop);
+  return { afterText, delta, entryValue: parsedProp.value };
 }
 
 function setJsonEnabledWithDelta(
@@ -799,17 +1015,72 @@ function setJsonEnabledWithDelta(
   nextEnabled: boolean,
 ): { afterText: string; delta: { start: number; removed: string; replaced: string }; previousEnabled: { existed: boolean; value: boolean | null } } {
   const objPath = [...containerPath, key];
-  const object = findObjectSpan(text, objPath);
+  const object = findObjectSpanJsonc(text, objPath);
   if (!object) throw new PackdeckError(`MCP server "${key}" was not found`);
-  const existing = findPropertyInObject(text, object, "enabled");
-  const prevVal = existing ? (JSON.parse(text.slice(existing.valueStart, existing.valueEnd)) as unknown) : undefined;
+  const existing = findPropertyInObjectJsonc(text, object, "enabled");
+  const prevParsed = existing ? parseJsonOrJsonc(text.slice(existing.valueStart, existing.valueEnd)) : null;
   const previousEnabled = {
     existed: Boolean(existing),
-    value: typeof prevVal === "boolean" ? prevVal : null,
+    value: typeof prevParsed?.value === "boolean" ? prevParsed.value : null,
   };
-  const afterText = setJsonKey(text, objPath, "enabled", nextEnabled);
+  const afterText = setPropertyInObjectJsonc(text, objPath, "enabled", nextEnabled);
   const delta = computeMinimalDelta(text, afterText);
   return { afterText, delta, previousEnabled };
+}
+
+// Surgical TOML [mcp_servers.<name>] `enabled` edit that never touches trailing newlines or unrelated tables.
+function findTomlTableBodySpan(text: string, header: string): { headerEnd: number; bodyEnd: number } | null {
+  const lines = text.split("\n");
+  let offset = 0;
+  let foundHeaderEnd = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const lineEnd = offset + rawLine.length + (i < lines.length - 1 ? 1 : 0);
+    const trimmed = rawLine.replace(/#.*$/, "").trim();
+    if (foundHeaderEnd >= 0) {
+      if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        return { headerEnd: foundHeaderEnd, bodyEnd: offset };
+      }
+    } else if (trimmed === header) {
+      foundHeaderEnd = lineEnd;
+    }
+    offset = lineEnd;
+  }
+  if (foundHeaderEnd >= 0) {
+    return { headerEnd: foundHeaderEnd, bodyEnd: text.length };
+  }
+  return null;
+}
+
+function editTomlEnabledOnly(
+  text: string,
+  header: string,
+  nextEnabled: boolean | "remove",
+): string {
+  const span = findTomlTableBodySpan(text, header);
+  if (!span) throw new PackdeckError(`table ${header} was not found`);
+  const body = text.slice(span.headerEnd, span.bodyEnd);
+  const nl = text.includes("\r\n") ? "\r\n" : "\n";
+  const lineRe = /^([ \t]*enabled[ \t]*=[ \t]*)([^\r\n]*)(\r?\n|$)/m;
+  const match = lineRe.exec(body);
+
+  if (nextEnabled === "remove") {
+    if (!match) return text;
+    const nextBody = body.slice(0, match.index) + body.slice(match.index + match[0].length);
+    return text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+  }
+  if (match) {
+    const commentMatch = /([ \t]*#.*)$/.exec(match[2]);
+    const suffix = commentMatch ? commentMatch[1] : "";
+    const replacement = `${match[1]}${nextEnabled ? "true" : "false"}${suffix}${match[3]}`;
+    const nextBody = body.slice(0, match.index) + replacement + body.slice(match.index + match[0].length);
+    return text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+  }
+  // Header without trailing newline (end of file): add a single newline before `enabled = ...` and preserve EOF newline state.
+  const headerMissingNl = span.headerEnd === text.length && !text.endsWith("\n");
+  const prefix = headerMissingNl ? nl : "";
+  const insertion = `${prefix}enabled = ${nextEnabled ? "true" : "false"}${span.bodyEnd < text.length || text.endsWith("\n") ? nl : ""}`;
+  return text.slice(0, span.headerEnd) + insertion + body + text.slice(span.bodyEnd);
 }
 
 function computeMinimalDelta(before: string, after: string): { start: number; removed: string; replaced: string } {
@@ -862,7 +1133,6 @@ export function toggleMcpServer(
   const target = all.find((item) => item.id === id);
   if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
 
-  // Library pack MCP server: strictly hash-bound Approve / Deny.
   if (target.sourceKind === "library") {
     const partId = target.partId ?? target.id;
     if (enabled) {
@@ -873,16 +1143,12 @@ export function toggleMcpServer(
       if (!hash || !/^[0-9a-f]{64}$/.test(hash)) {
         throw new PackdeckError(`approving library MCP server ${target.name} requires the exact 64-character SHA-256 hash`);
       }
-      if (!partActions?.allowPart) {
-        throw new PackdeckError("approval handler unavailable");
-      }
+      if (!partActions?.allowPart) throw new PackdeckError("approval handler unavailable");
       const res = partActions.allowPart(partId, hash);
       const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
       return { mcp: updated, changed: true, effects: res.effects };
     }
-    if (!partActions?.denyPart) {
-      throw new PackdeckError("deny handler unavailable");
-    }
+    if (!partActions?.denyPart) throw new PackdeckError("deny handler unavailable");
     const res = partActions.denyPart(partId);
     const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
     return { mcp: updated, changed: true, effects: res.effects };
@@ -896,20 +1162,20 @@ export function toggleMcpServer(
   const stashedList = loadStashedMcp(home);
   const existingStash = stashedList.find((item) => item.id === target.id);
 
-  // Already in requested state?
-  if (enabled && target.enabled && !existingStash) {
-    return { mcp: target, changed: false, effects: [] };
-  }
-  if (!enabled && !target.enabled) {
-    return { mcp: target, changed: false, effects: [] };
-  }
+  if (enabled && target.enabled && !existingStash) return { mcp: target, changed: false, effects: [] };
+  if (!enabled && !target.enabled) return { mcp: target, changed: false, effects: [] };
 
   const effects: string[] = [];
+  if (!fs.existsSync(place)) {
+    throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`);
+  }
+  const beforeStat = fs.lstatSync(place, { bigint: true });
+  if (beforeStat.isSymbolicLink() || !beforeStat.isFile()) {
+    throw new PackdeckError(`${place} is not a regular file`);
+  }
+  const beforeText = fs.readFileSync(place, "utf8");
+
   if (target.storage === "toml-mcp-servers") {
-    if (!fs.existsSync(place)) {
-      throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`);
-    }
-    const beforeText = fs.readFileSync(place, "utf8");
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
     if (!enabled) {
       const rawPrev = assignmentValue(beforeText, header, "enabled");
@@ -917,7 +1183,7 @@ export function toggleMcpServer(
         existed: rawPrev !== "absent",
         value: rawPrev === "true" ? true : rawPrev === "false" ? false : null,
       };
-      const afterText = upsertTable(beforeText, header, { enabled: "false" });
+      const afterText = editTomlEnabledOnly(beforeText, header, false);
       const delta = computeMinimalDelta(beforeText, afterText);
       const entry: StashedMcpEntry = {
         id: target.id,
@@ -934,21 +1200,11 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: {
-          name: target.name,
-          transport: target.transport,
-          ...(target.command !== undefined ? { command: target.command } : {}),
-          ...(target.args !== undefined ? { args: target.args } : {}),
-          ...(target.url !== undefined ? { url: target.url } : {}),
-          host: target.host ?? null,
-          ...(target.envKeys ? { envKeys: target.envKeys } : {}),
-          ...(target.headerKeys ? { headerKeys: target.headerKeys } : {}),
-        },
+        serverSnapshot: makeServerSnapshot(target),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
-        options.beforeWrite?.(place);
-        atomicWrite(place, afterText);
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
       } catch (err) {
         saveStashedMcp(home, stashedList);
         throw err;
@@ -957,19 +1213,12 @@ export function toggleMcpServer(
       if (reload) effects.push(reload);
     } else {
       const afterText = restoreMcpInText(beforeText, existingStash, target.name, "toml");
-      options.beforeWrite?.(place);
-      atomicWrite(place, afterText);
-      if (existingStash) {
-        saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
-      }
+      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
+      if (existingStash) saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(target.harnesses[0] ?? "codex");
       if (reload) effects.push(reload);
     }
   } else if (target.storage === "json-opencode") {
-    if (!fs.existsSync(place)) {
-      throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`);
-    }
-    const beforeText = fs.readFileSync(place, "utf8");
     if (!enabled) {
       const edited = setJsonEnabledWithDelta(beforeText, ["mcp"], target.name, false);
       const entry: StashedMcpEntry = {
@@ -987,21 +1236,11 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: {
-          name: target.name,
-          transport: target.transport,
-          ...(target.command !== undefined ? { command: target.command } : {}),
-          ...(target.args !== undefined ? { args: target.args } : {}),
-          ...(target.url !== undefined ? { url: target.url } : {}),
-          host: target.host ?? null,
-          ...(target.envKeys ? { envKeys: target.envKeys } : {}),
-          ...(target.headerKeys ? { headerKeys: target.headerKeys } : {}),
-        },
+        serverSnapshot: makeServerSnapshot(target),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
-        options.beforeWrite?.(place);
-        atomicWrite(place, edited.afterText);
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, edited.afterText, options.beforeWrite);
       } catch (err) {
         saveStashedMcp(home, stashedList);
         throw err;
@@ -1010,21 +1249,13 @@ export function toggleMcpServer(
       if (reload) effects.push(reload);
     } else {
       const afterText = restoreMcpInText(beforeText, existingStash, target.name, "json-opencode");
-      options.beforeWrite?.(place);
-      atomicWrite(place, afterText);
-      if (existingStash) {
-        saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
-      }
+      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
+      if (existingStash) saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine("opencode");
       if (reload) effects.push(reload);
     }
   } else {
-    // json-mcp-servers: reversible surgical stash keeping ONLY the removed entry delta.
     if (!enabled) {
-      if (!fs.existsSync(place)) {
-        throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`);
-      }
-      const beforeText = fs.readFileSync(place, "utf8");
       const edited = removeJsonPropertyWithDelta(beforeText, ["mcpServers"], target.name);
       const entry: StashedMcpEntry = {
         id: target.id,
@@ -1041,21 +1272,11 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: {
-          name: target.name,
-          transport: target.transport,
-          ...(target.command !== undefined ? { command: target.command } : {}),
-          ...(target.args !== undefined ? { args: target.args } : {}),
-          ...(target.url !== undefined ? { url: target.url } : {}),
-          host: target.host ?? null,
-          ...(target.envKeys ? { envKeys: target.envKeys } : {}),
-          ...(target.headerKeys ? { headerKeys: target.headerKeys } : {}),
-        },
+        serverSnapshot: makeServerSnapshot(target),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
-        options.beforeWrite?.(place);
-        atomicWrite(place, edited.afterText);
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, edited.afterText, options.beforeWrite);
       } catch (err) {
         saveStashedMcp(home, stashedList);
         throw err;
@@ -1066,13 +1287,8 @@ export function toggleMcpServer(
       if (!existingStash) {
         throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
       }
-      if (!fs.existsSync(place)) {
-        throw new PackdeckError(`${place} no longer exists; cannot restore ${target.name}`);
-      }
-      const currentText = fs.readFileSync(place, "utf8");
-      const afterText = restoreMcpEntryInJson(currentText, existingStash);
-      options.beforeWrite?.(place);
-      atomicWrite(place, afterText);
+      const afterText = restoreMcpEntryInJson(beforeText, existingStash);
+      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
       saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(existingStash.harness);
       if (reload) effects.push(reload);
@@ -1081,6 +1297,19 @@ export function toggleMcpServer(
 
   const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
   return { mcp: updated, changed: true, effects: [...new Set(effects)] };
+}
+
+function makeServerSnapshot(target: McpServerRecord): StashedMcpEntry["serverSnapshot"] {
+  return {
+    name: target.name,
+    transport: target.transport,
+    ...(target.command !== undefined ? { command: target.command } : {}),
+    ...(target.args !== undefined ? { args: target.args } : {}),
+    ...(target.url !== undefined ? { url: target.url } : {}),
+    host: target.host ?? null,
+    ...(target.envKeys ? { envKeys: target.envKeys } : {}),
+    ...(target.headerKeys ? { headerKeys: target.headerKeys } : {}),
+  };
 }
 
 function restoreMcpInText(
@@ -1097,42 +1326,57 @@ function restoreMcpInText(
   }
   if (kind === "toml") {
     const header = `[mcp_servers.${formatTomlKey(serverName)}]`;
+    if (!findTomlTableBodySpan(currentText, header)) {
+      throw new PackdeckError(`MCP server "${serverName}" table was removed; leaving file untouched`);
+    }
+    const currentVal = assignmentValue(currentText, header, "enabled");
+    if (currentVal !== "false") {
+      throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand (now ${currentVal}); leaving it untouched`);
+    }
     if (stash?.previousEnabled && !stash.previousEnabled.existed) {
-      const currentVal = assignmentValue(currentText, header, "enabled");
-      if (currentVal !== "false") {
-        throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
-      }
-      return removeAssignment(currentText, header, "enabled");
+      return editTomlEnabledOnly(currentText, header, "remove");
     }
     if (stash?.previousEnabled?.value === false) {
-      return upsertTable(currentText, header, { enabled: "false" });
+      return currentText;
     }
-    return upsertTable(currentText, header, { enabled: "true" });
+    return editTomlEnabledOnly(currentText, header, true);
+  }
+  // OpenCode JSON/JSONC: verify server object still exists AND enabled is still false (what Packdeck wrote).
+  const span = findObjectSpanJsonc(currentText, ["mcp", serverName]);
+  if (!span) {
+    throw new PackdeckError(`MCP server "${serverName}" was removed from OpenCode config; leaving file untouched`);
+  }
+  const existing = findPropertyInObjectJsonc(currentText, span, "enabled");
+  const parsedVal = existing ? parseJsonOrJsonc(currentText.slice(existing.valueStart, existing.valueEnd)) : null;
+  if (!existing || parsedVal?.value !== false) {
+    throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
   }
   if (stash?.previousEnabled && !stash.previousEnabled.existed) {
-    return setJsonKey(currentText, ["mcp", serverName], "enabled", undefined);
+    return setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", undefined);
   }
-  return setJsonKey(currentText, ["mcp", serverName], "enabled", stash?.previousEnabled?.value ?? true);
+  if (stash?.previousEnabled?.value === false) {
+    return currentText;
+  }
+  return setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", stash?.previousEnabled?.value ?? true);
 }
 
 function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry): string {
   if (stash.delta && sha256Text(currentText) === stash.afterFileSha256) {
     const exact = applyReverseDelta(currentText, stash.delta);
     if (exact !== null && sha256Text(exact) === stash.beforeFileSha256) {
-      JSON.parse(exact);
+      assertValidJsonc(exact);
       return exact;
     }
   }
-  // File changed outside Packdeck: only re-insert if the key is still absent, never overwrite a hand-edited entry!
-  const object = findObjectSpan(currentText, stash.containerPath);
+  const object = findObjectSpanJsonc(currentText, stash.containerPath);
   if (!object) {
     throw new PackdeckError(`cannot restore ${stash.serverKey}: ${stash.containerPath.join(".")} no longer exists in ${stash.sourceFile}`);
   }
-  const existing = findPropertyInObject(currentText, object, stash.serverKey);
+  const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
   if (existing) {
     throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
   }
-  return setJsonKey(currentText, stash.containerPath, stash.serverKey, stash.entryValue);
+  return setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, stash.entryValue);
 }
 
 export function toggleMcpServersMany(
@@ -1168,7 +1412,6 @@ export function restoreAllStashedMcpServers(
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
 ): { restored: StashedMcpEntry[]; notices: string[]; effects: string[] } {
-  // LIFO order lets sequential edits on the same file hit the exact byte-for-byte restore path.
   const entries = [...loadStashedMcp(home)].reverse();
   const restored: StashedMcpEntry[] = [];
   const notices: string[] = [];
@@ -1181,13 +1424,17 @@ export function restoreAllStashedMcpServers(
         notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} no longer exists`);
         continue;
       }
+      const beforeStat = fs.lstatSync(place, { bigint: true });
+      if (beforeStat.isSymbolicLink() || !beforeStat.isFile()) {
+        notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} is not a regular file`);
+        continue;
+      }
       const currentText = fs.readFileSync(place, "utf8");
       const nextText =
         entry.action === "set-enabled"
           ? restoreMcpInText(currentText, entry, entry.serverKey, entry.format === "toml" ? "toml" : "json-opencode")
           : restoreMcpEntryInJson(currentText, entry);
-      beforeWrite?.(place);
-      atomicWrite(place, nextText);
+      guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, nextText, beforeWrite);
       const remaining = loadStashedMcp(home).filter((item) => item.id !== entry.id);
       saveStashedMcp(home, remaining);
       restored.push(entry);

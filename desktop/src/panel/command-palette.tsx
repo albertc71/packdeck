@@ -336,11 +336,21 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     const harnessNames = mcp.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = mcpStatusLabel(mcp)
     const where = mcp.host ? mcp.host : mcp.sourceKind === "library" ? mcp.packId : mcp.relativePath
+    const flags = [
+      status,
+      mcp.refused ? "refused" : "",
+      mcp.approvalStatus === "needs-yes" ? "needs approval" : "",
+      mcp.approvalStatus === "changed" ? "changed re-approve" : "",
+      mcp.approvalStatus === "still-active" ? "still active" : "",
+      mcp.stashed ? "stashed" : "",
+      mcp.duplicateStatus.status !== "unique" ? "duplicate" : "",
+      mcp.declaredIn ? "embedded" : "",
+    ].filter(Boolean)
     allItems.push({
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames}${mcp.refused ? " · refused" : ""}${mcp.approvalStatus === "needs-yes" ? " · needs approval" : ""}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       badge: `MCP · ${status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
@@ -350,12 +360,20 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
   for (const cmd of commands) {
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
     const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const status = commandStatusLabel(cmd)
+    const flags = [
+      status,
+      cmd.quarantined ? "quarantined" : "",
+      cmd.deprecated ? "deprecated" : "",
+      cmd.skillCollision ? "collides with skill" : "",
+      cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
+    ].filter(Boolean)
     allItems.push({
       id: `command:${cmd.id}`,
       kind: "command",
       title: cmd.slashName,
-      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames}${cmd.skillCollision ? " · collides with skill" : ""}${cmd.duplicateStatus.status !== "unique" ? " · duplicate" : ""}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
-      badge: `Cmd · ${commandStatusLabel(cmd)}`,
+      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
+      badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },
     })
