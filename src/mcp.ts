@@ -174,7 +174,7 @@ function guardedWriteMcpFile(
 ): void {
   const check = () => {
     const nowPlace = resolveSafeMcpFile(sourceFile, homes, allowRoots);
-    if (checkedLocation(nowPlace) !== checkedLocation(place)) {
+    if (nowPlace !== place) {
       throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
     }
     const nowStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
@@ -379,7 +379,7 @@ function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, 
     throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
   }
   const checkedExpected = resolveSafeMcpFile(expected, homes, allowRoots);
-  if (checkedLocation(entry.sourceFile) !== checkedLocation(checkedExpected)) {
+  if (entry.sourceFile !== checkedExpected) {
     throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${checkedExpected}; leaving file and stash untouched`);
   }
 }
@@ -1864,7 +1864,7 @@ export function toggleMcpServer(
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
         // Bind the entire removed JSON value (including any `enabled` property), unlike OpenCode's flag-only hash.
-        serverSnapshot: makeServerSnapshot(activeTarget, activeDefHash),
+        serverSnapshot: makeServerSnapshot(activeTarget, definitionHashFromRaw(fresh!.rawEntry, false)),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
@@ -1912,7 +1912,7 @@ function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): S
 type RestoreOutcome = { kind: "write"; nextText: string } | { kind: "drop-stale-stash"; notice: string };
 
 function assertSameDestination(stash: StashedMcpEntry, place: string): void {
-  if (checkedLocation(stash.sourceFile) !== checkedLocation(place)) {
+  if (stash.sourceFile !== place) {
     throw new PackdeckError(`destination changed (${place} vs recorded ${stash.sourceFile}); leaving file and stash untouched`);
   }
 }
@@ -2110,7 +2110,7 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
   if (!stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" ownership record lacks a full definition hash; leaving file and stash untouched`);
   }
-  if (definitionHashFromRaw(entryValue, true) !== stash.serverSnapshot.definitionHash) {
+  if (definitionHashFromRaw(entryValue, false) !== stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
   }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
