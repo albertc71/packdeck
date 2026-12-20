@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
-import { assertUniqueNames, isSkillMember, isWholePackMember, packStorage, loadPacks, loadProfiles, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
+import { assertUniqueNames, isSkillMember, isWholePackMember, packStorage, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
@@ -76,7 +76,7 @@ function runChecks(home: string, roots: Roots, draft: MixDraft): CheckReport {
     // A skill at the top of its pack's files has no folder of its own to match, under any plain spelling of it.
     const filesRoot = path.resolve(packFilesRoot(home, skill.packId));
     const folderName = directory === filesRoot || sameFolderSpelledPlainly(directory, filesRoot) ? null : path.basename(directory);
-    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: within(skill.packId) });
+    scanTree(skill.directory, [{ key, folder: "", folderName }], { out, prefix: `${key}/`, within: within(skill.packId), allowPackageRunners: packageRunnersAllowed(home) });
     return key;
   };
   for (const choice of draft.choices) {

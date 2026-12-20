@@ -490,6 +490,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.update": ({ id }: { id: string }) => engine.update(id),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
+    "packdeck.setting.packageRunners": ({ enabled }: { enabled: boolean }) => engine.setPackageRunners(enabled === true),
     "packdeck.setting.liveReply": ({ place }: { place: "thread" | "tab" }) => engine.setLiveReply(place),
     "packdeck.setting.agentDraftSave": ({ mode }: { mode: "app" | "typed-name" }) => engine.setAgentDraftSave(mode),
     "packdeck.setting.askPanel": ({ place }: { place: "dock" | "studio" }) => engine.setAskPanel(place),
