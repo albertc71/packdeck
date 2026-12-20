@@ -347,9 +347,10 @@ function normalizeHookTarget(hookType: string, target: string): string {
 // The words of a hook command as a POSIX shell gives them, spaces inside quotes and the bounds between words kept, with
 // the program path in the forward-slash spelling Packdeck's emitter writes on Windows, which reads either separator.
 // Null unless the whole command is literal: shell syntax such as a glob, a variable or an escape gives words that cannot
-// be read from here, so the hook is compared as written.
+// be read from here, so the hook is compared as written. A shell splits words only at spaces and tabs, so any other
+// space outside quotes, such as a no-break space, stays inside a written word, which the literal check then refuses.
 function windowsComparisonWords(target: string): string | null {
-  const written = target.trim().match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g);
+  const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t"'])+/g);
   if (!written || needsShellExecution(target, "win32") || !written.every(literalShellWord)) return null;
   const [first, ...rest] = splitShellWords(target.trim());
   const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
