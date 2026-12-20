@@ -166,8 +166,11 @@ test("property check: prompt vs config totals stay separated, hooks never shadow
   }
 });
 
-test("property check: profile flip matches independent recomputation, shared same-content profile skill stays loaded when one profile flips off, and hooks combine (100 seeded cases)", () => {
+test("property check: profile flip matches independent recomputation, respects lower-precedence same-hash vs different-hash roots, and combines hooks (100 seeded cases)", () => {
   const rand = rng(0x4c4f4144); // "LOAD"
+  let seenNone = 0;
+  let seenSameHash = 0;
+  let seenDiffHash = 0;
   for (let trial = 0; trial < 100; trial++) {
     const base: RawLoadoutEntry[] = [];
     const baseCount = Math.floor(rand() * 4);
@@ -244,25 +247,41 @@ test("property check: profile flip matches independent recomputation, shared sam
     };
 
     const sameHash = rand() > 0.5;
+    const includeBaseHook = rand() > 0.5;
+    const lowerMode = trial % 3;
+    const lowerShared: RawLoadoutEntry | undefined =
+      lowerMode === 0
+        ? undefined
+        : {
+            ...sharedSkill("base", lowerMode === 1 ? "shared-hash" : "base-other-hash"),
+            id: "base:shared",
+            scope: "installed",
+            sourceLabel: "claude/shared",
+            sourcePath: "/home/.claude/skills/shared",
+            rootId: "claude",
+            precedenceRank: 15,
+          };
     const profA = [sharedSkill("A", "shared-hash"), uniqueSkillA, hookA];
     const profB = [sharedSkill("B", sameHash ? "shared-hash" : "other-shared-hash")];
-    const baseWithHook = rand() > 0.5 ? [...base, baseHook] : base;
+    const baseEntries = [
+      ...base,
+      ...(includeBaseHook ? [baseHook] : []),
+      ...(lowerShared ? [lowerShared] : []),
+    ];
 
-    const withEntries = resolveLoadoutEntries([...baseWithHook, ...profB, ...profA]);
-    const withoutEntries = resolveLoadoutEntries([...baseWithHook, ...profB]);
+    const withEntries = resolveLoadoutEntries([...baseEntries, ...profB, ...profA]);
+    const withoutEntries = resolveLoadoutEntries([...baseEntries, ...profB]);
     const withTotals = summarizeLoadoutEntries(withEntries);
     const withoutTotals = summarizeLoadoutEntries(withoutEntries);
 
     const turnOffA = computeProfileImpact("A", true, withEntries, withTotals, withoutEntries, withoutTotals);
 
-    // Turning A off must keep profile B's shared skill loaded on session.
-    const survivingShared = withoutEntries.find((e) => e.id === "B:shared");
-    assert.ok(survivingShared && survivingShared.activeOnSession, "Profile B shared skill must remain active after A turns off");
-
-    // Unique skill A (80 B / 20 tok) and hook A (config-only, 0 prompt tok) both leave; hook never shadows base hook.
-    assert.equal(withoutEntries.some((e) => e.id === "A:unique"), false);
-    assert.equal(withoutEntries.some((e) => e.id === "A:hook"), false);
+    // Hook A loads when profile A is on and combines with any base hook instead of shadowing it.
     assert.equal(withEntries.find((e) => e.id === "A:hook")?.activeOnSession, true);
+    if (includeBaseHook) {
+      assert.equal(withEntries.find((e) => e.id === "base:hook")?.activeOnSession, true);
+      assert.equal(withEntries.find((e) => e.id === "A:hook")?.resolution, "duplicate");
+    }
 
     // Independent expected active count from entry list (never repeating computeProfileImpact's subtraction).
     const activeBefore = withEntries.filter((e) => e.activeOnSession).length;
@@ -270,18 +289,34 @@ test("property check: profile flip matches independent recomputation, shared sam
     assert.equal(turnOffA.projectedLoadedCount, activeAfter);
     assert.equal(turnOffA.deltaLoadedCount, activeAfter - activeBefore);
 
-    // Both profiles sit at rank 40 (separate staged plugins), so both count as loaded duplicates until one turns off;
-    // when a lower-precedence root holds the same hash, A's copy is shadowed so turning A off removes only unique-a + hook-a.
-    const lowerShared = baseWithHook.find((e) => e.identityKey === "skill:shared-across-profiles" && e.eligible && e.precedenceRank < 40);
-    if (!lowerShared) {
+    const survivingShared = withoutEntries.find((e) => e.id === "B:shared");
+    assert.ok(survivingShared);
+    if (lowerMode === 0) {
+      seenNone++;
+      assert.equal(survivingShared.resolution, "active");
+      assert.equal(survivingShared.activeOnSession, true);
       assert.equal(turnOffA.deltaDescriptionBytes, -140);
       assert.equal(turnOffA.deltaLoadedCount, -3);
-      assert.equal(survivingShared?.resolution, "active");
-    } else if (lowerShared.contentHash === "shared-hash") {
+      assert.equal(turnOffA.removedItems, 3);
+    } else if (lowerMode === 1) {
+      seenSameHash++;
+      assert.equal(withEntries.find((e) => e.id === "A:shared")?.resolution, "shadowed");
+      assert.equal(survivingShared.resolution, sameHash ? "shadowed" : "duplicate");
+      assert.equal(survivingShared.activeOnSession, !sameHash);
       assert.equal(turnOffA.deltaDescriptionBytes, -80);
       assert.equal(turnOffA.deltaLoadedCount, -2);
+      assert.equal(turnOffA.removedItems, 2);
+    } else {
+      seenDiffHash++;
+      assert.equal(withEntries.find((e) => e.id === "A:shared")?.resolution, "duplicate");
+      assert.equal(survivingShared.resolution, "duplicate");
+      assert.equal(survivingShared.activeOnSession, true);
+      assert.equal(turnOffA.deltaDescriptionBytes, -140);
+      assert.equal(turnOffA.deltaLoadedCount, -3);
+      assert.equal(turnOffA.removedItems, 3);
     }
   }
+  assert.ok(seenNone > 0 && seenSameHash > 0 && seenDiffHash > 0);
 });
 
 test("different-content profile skill sharing a name with an installed skill stays duplicate and active", () => {
