@@ -37,7 +37,13 @@ test('Windows signing accepts only the next allowlisted executable and skips kno
     }
     assert.equal(classify(path.join(output, 'win-unpacked', 'ffmpeg.dll'), output, '0.2.0', next), 'skip');
     assert.throws(() => classify(path.join(output, 'win-unpacked', 'other.dll'), output, '0.2.0', next), /Unlisted/);
+    assert.throws(() => classify(path.join(tmpdir(), 'elevate-staging-abcd', 'resources', 'elevate.exe'), output, '0.2.0', next), /Unlisted/);
   }
+});
+
+test('PACK-391 release build does not package the third-party elevation helper', async () => {
+  const config = JSON.parse(await readFile(new URL('../desktop/release-sign-win.json', import.meta.url), 'utf8'));
+  assert.equal(config.nsis.packElevateHelper, false);
 });
 
 test('PACK-391 signing bridge waits for the pre-sign check and each matching result', async t => {
@@ -54,7 +60,7 @@ test('PACK-391 signing bridge waits for the pre-sign check and each matching res
   for (const file of files) await writeFile(file, fixture);
   const events = [];
   const services = await preparedServices();
-  const sign = createSigner({ root, version: '0.2.0', output, verifyApp: async file => { await verifyPreparedApp(file, services); events.push('fuses-and-asar'); }, onRequest: async request => {
+  const sign = createSigner({ root, version: '0.2.0', output, prepareVersion: async () => {}, verifyApp: async file => { await verifyPreparedApp(file, services); events.push('fuses-and-asar'); }, onRequest: async request => {
     events.push(request.role);
     await writeFile(path.join(request.directory, 'signed.exe'), signed);
     await writeFile(path.join(request.directory, 'response.json'), JSON.stringify({ ...request, signedHash, authenticodeHash: 'a'.repeat(64) }));
@@ -80,7 +86,7 @@ test('PACK-391 batches only explicitly allowlisted owned DLLs after fuse and ASA
   await writeFile(app, fixture);
   await writeFile(dll, fixture);
   const events = [];
-  const sign = createSigner({ root, version: '0.2.0', output, ownedDlls: ['resources/packdeck-core.dll'], verifyApp: async () => { events.push('fuses-and-asar'); }, onRequest: async request => {
+  const sign = createSigner({ root, version: '0.2.0', output, ownedDlls: ['resources/packdeck-core.dll'], prepareVersion: async () => {}, verifyApp: async () => { events.push('fuses-and-asar'); }, onRequest: async request => {
     events.push(request.role);
     await writeFile(path.join(request.directory, 'signed.exe'), signed);
     const signedDllDirectory = path.join(request.directory, 'signed', 'dlls');
@@ -124,7 +130,7 @@ test('PACK-391 signing bridge rejects a changed input or mismatched result', asy
     await mkdir(path.dirname(file), { recursive: true });
     await mkdir(root, { recursive: true });
     await writeFile(file, fixture);
-    const sign = createSigner({ root, version: '0.2.0', output, verifyApp: async () => {}, onRequest: async request => {
+    const sign = createSigner({ root, version: '0.2.0', output, prepareVersion: async () => {}, verifyApp: async () => {}, onRequest: async request => {
       const signed = Buffer.concat([fixture, Buffer.from('keyless stand-in')]);
       await writeFile(path.join(request.directory, 'signed.exe'), signed);
       if (fault === 'changed-input') await writeFile(file, 'changed after request');
