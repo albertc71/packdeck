@@ -24,6 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
+import { makeCli, makeExecutable, noStandInTerminal, windows } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -31,19 +32,12 @@ function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   return dir;
 }
 
-function makeExecutable(dir: string, name: string, body = "#!/bin/sh\nexit 0\n"): string {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, name);
-  fs.writeFileSync(file, body, { mode: 0o755 });
-  return file;
-}
-
 function setupFixtureEnv(t: test.TestContext, detectedClis: string[] = ["grok", "claude", "codex", "agy", "pi"]) {
   const root = makeTempDir(t);
   const binDir = path.join(root, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const bin of detectedClis) {
-    makeExecutable(binDir, bin);
+    makeCli(binDir, bin);
   }
   const launchLog = path.join(root, "terminal-launch.json");
   const fakeTerminal = makeExecutable(
@@ -148,18 +142,18 @@ test("normalizeTerminalHarnessId covers all 8 Infinitary CLIs including agy alia
 test("detectHarnessClis finds binaries on PATH, ignores relative entries, and handles Windows LocalAppData agy", (t) => {
   const root = makeTempDir(t);
   const binDir = path.join(root, "bin");
-  makeExecutable(binDir, "claude");
-  makeExecutable(binDir, "agy");
-  makeExecutable(binDir, "grok");
+  const claude = makeCli(binDir, "claude");
+  makeCli(binDir, "agy");
+  makeCli(binDir, "grok");
 
-  const posixFound = detectHarnessClis({
-    platform: "linux",
-    env: { PATH: `.:relative/path:${binDir}` },
+  const hostFound = detectHarnessClis({
+    platform: process.platform,
+    env: { PATH: [".", "relative/path", binDir].join(path.delimiter) },
   });
-  assert.equal(posixFound.length, TERMINAL_HARNESS_IDS.length);
-  const byId = Object.fromEntries(posixFound.map((h) => [h.id, h]));
+  assert.equal(hostFound.length, TERMINAL_HARNESS_IDS.length);
+  const byId = Object.fromEntries(hostFound.map((h) => [h.id, h]));
   assert.equal(byId.claude.detected, true);
-  assert.equal(byId.claude.binaryPath, path.join(binDir, "claude"));
+  assert.equal(byId.claude.binaryPath, claude);
   assert.equal(byId.antigravity.detected, true);
   assert.equal(byId.antigravity.binary, "agy");
   assert.equal(byId.grok.detected, true);
@@ -424,7 +418,7 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(envInfo.harnesses.length, 8);
   assert.equal(envInfo.harnesses.find((h) => h.id === "antigravity")?.detected, true);
   assert.equal(envInfo.harnesses.find((h) => h.id === "copilot")?.detected, false);
-  assert.equal(envInfo.defaultTerminalId, "packdeck-terminal");
+  assert.equal(envInfo.defaultTerminalId, windows ? "powershell" : "packdeck-terminal");
 
   // Async rejection (never synchronous throw) when target does not exist
   const badPromise = engine.launchTerminalTest({ target: { kind: "agent", id: "missing:agent" }, confirmed: true, previewHash: "0".repeat(64) });
@@ -492,6 +486,10 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(editedPreview.harness.id, "antigravity");
   assert.equal(editedPreview.commandCustomized, true);
   assert.equal(editedPreview.canLaunch, true);
+  if (windows) {
+    t.diagnostic(noStandInTerminal);
+    return;
+  }
 
   const launchResult = await handlers["packdeck.terminal.launch"]({
     target: { kind: "skill", packId: "installed:claude", name: "ub-mode", relativePath: "ub-mode" },
@@ -566,7 +564,16 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
     /requires --preview-hash/,
   );
 
-  // 6. --launch with exact --preview-hash launches detached stand-in terminal
+  // 6. Sanitization of control chars in defaultTestPrompt
+  const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });
+  assert.ok(!/[\r\n\t\0]/.test(cleanPrompt));
+  assert.ok(cleanPrompt.includes("evil name with chars"));
+
+  // 7. --launch with exact --preview-hash launches detached stand-in terminal
+  if (windows) {
+    t.diagnostic(noStandInTerminal);
+    return;
+  }
   const launched = JSON.parse(
     runCli([
       "launch-cmd",
@@ -596,11 +603,6 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   assert.ok(recorded);
   assert.equal(recorded.cwd, workspace);
   assert.ok(recorded.argv.includes(skillPreview.command));
-
-  // 7. Sanitization of control chars in defaultTestPrompt
-  const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });
-  assert.ok(!/[\r\n\t\0]/.test(cleanPrompt));
-  assert.ok(cleanPrompt.includes("evil name with chars"));
 });
 
 test("computeLaunchPreviewHash changes whenever any bound launch field changes", () => {

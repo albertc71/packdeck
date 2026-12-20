@@ -233,9 +233,12 @@ function normalizeHookTarget(hookType: string, target: string): string {
   if (tokens.length === 0) return collapsed;
   // Packdeck's hook emitter resolves bare commands on PATH to their full executable path; normalize
   // bare program names the same way so a user hook like "echo hi" matches "/usr/bin/echo hi".
+  // On Windows the emitter writes that path with forward slashes, and Windows reads either separator, so a
+  // program path is compared in that spelling.
   const first = tokens[0];
   const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
-  const normalizedFirst = resolved ?? first;
+  const program = resolved ?? first;
+  const normalizedFirst = process.platform === "win32" ? program.replaceAll("\\", "/") : program;
   return [normalizedFirst, ...tokens.slice(1)].join(" ");
 }
 
