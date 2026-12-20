@@ -1358,3 +1358,64 @@ test("round-7: exact stash source path, JSON delta property key, invalid TOML sc
     cleanup();
   }
 });
+
+test("round-8: aliased home stash restore, JSONC comments beside separator on drift, unavailable publication record notice, and unverified ancestor route", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    // 1. Directory alias for cursor home: Off records checked destination; On and Restore both succeed.
+    const realCursor = path.join(root, "real-cursor");
+    const aliasCursor = path.join(root, "alias-cursor");
+    writeFile(path.join(realCursor, "mcp.json"), JSON.stringify({ mcpServers: { aliased: { command: "echo" } } }, null, 2) + "\n");
+    fs.symlinkSync(realCursor, aliasCursor);
+    const aliasHomes: Homes = { ...homes, cursor: aliasCursor };
+    const aliasEngine = openTestEngine(aliasHomes, binDir);
+    aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    aliasEngine.toggleMcpServer("cursor:mcp:aliased", true);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+    aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
+    aliasEngine.restore(false);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+
+    // 2. JSONC comments before and after `:` succeed on real Off-then-drift Restore.
+    const cursorFile = path.join(homes.cursor!, "mcp.json");
+    const jsoncOrig = `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    "csep" /* before */ : /* after */ { "command": "echo", "args": ["ok"] }\n  }\n}\n`;
+    writeFile(cursorFile, jsoncOrig);
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:csep", false);
+    const afterOff = fs.readFileSync(cursorFile, "utf8");
+    const drifted = afterOff.replace('"command": "true"', '"command": "true", "note": "unrelated"');
+    writeFile(cursorFile, drifted);
+    const restored = engine.toggleMcpServer("cursor:mcp:csep", true);
+    assert.equal(restored.changed, true);
+    const finalParsed = parseJsonOrJsonc(fs.readFileSync(cursorFile, "utf8"))!.value as { mcpServers: Record<string, unknown> };
+    assert.deepEqual(finalParsed.mcpServers.csep, { command: "echo", args: ["ok"] });
+
+    // 3. Corrupt publication record on an enabled profile surfaces "Publication status unverified" on quarantined command member.
+    const claudeCmd = path.join(homes.claude, "commands", "pub-warn.md");
+    writeFile(claudeCmd, "---\ndescription: pw\n---\nbody\n");
+    engine.createProfile("PubWarn");
+    engine.addToProfile("PubWarn", "installed:claude", undefined, undefined, { kind: "command", memberId: "claude:command:pub-warn.md", memberName: "pub-warn" });
+    engine.on("PubWarn");
+    engine.toggleCommand("claude:command:pub-warn.md", false);
+    const recPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubWarn"), ".packdeck-commands.json");
+    writeFile(recPath, "{corrupt");
+    const qRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
+    assert.match(qRec.states[0].detail ?? "", /Publication status unverified/i);
+
+    // 4. Linked parent folder after quarantine marks backup read-only with unverified route (never offers On).
+    const commandsDir = path.join(homes.claude, "commands");
+    const movedDir = path.join(root, "real-commands");
+    fs.renameSync(commandsDir, movedDir);
+    fs.symlinkSync(movedDir, commandsDir);
+    const unvScan = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
+    assert.equal(unvScan.states[0].canToggle, false);
+    assert.match(unvScan.states[0].detail ?? "", /Cannot verify restore route/i);
+    const unvRead = engine.readCommand("claude:command:pub-warn.md").command;
+    assert.equal(unvRead.states[0].canToggle, false);
+    assert.match(unvRead.states[0].detail ?? "", /Cannot verify restore route/i);
+    assert.throws(() => engine.toggleCommand("claude:command:pub-warn.md", true), /cannot verify restore route/i);
+  } finally {
+    cleanup();
+  }
+});

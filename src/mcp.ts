@@ -370,13 +370,14 @@ function resolvedSourceFileForId(id: string, homes: Homes): string | null {
   return jsonSource ? jsonSource.filePath : null;
 }
 
-function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes): void {
+function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, allowRoots: string[]): void {
   const expected = resolvedSourceFileForId(entry.id, homes);
   if (!expected) {
     throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
   }
-  if (normalizePath(entry.sourceFile) !== normalizePath(expected)) {
-    throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${expected}; leaving file and stash untouched`);
+  const checkedExpected = resolveSafeMcpFile(expected, homes, allowRoots);
+  if (normalizePath(entry.sourceFile) !== normalizePath(checkedExpected)) {
+    throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${checkedExpected}; leaving file and stash untouched`);
   }
 }
 
@@ -1665,7 +1666,7 @@ export function toggleMcpServer(
   const place = resolveSafeMcpFile(target.sourceFile, options.homes, options.allowRoots);
   const stashedList = loadStashedMcp(home);
   const existingStash = stashedList.find((item) => item.id === target.id);
-  if (existingStash) assertStashMatchesResolvedSource(existingStash, options.homes);
+  if (existingStash) assertStashMatchesResolvedSource(existingStash, options.homes, options.allowRoots);
 
   const effects: string[] = [];
   if (!fs.existsSync(place)) {
@@ -2001,38 +2002,18 @@ function restoreMcpInText(
 }
 
 function parseDeltaPropertyKey(removed: string, valueOffset?: number): string | null {
-  if (typeof valueOffset === "number" && valueOffset > 0 && valueOffset <= removed.length) {
-    const beforeValue = removed.slice(0, valueOffset).replace(/[\s,]+$/, "");
-    if (!beforeValue.endsWith(":")) return null;
-    const beforeColon = beforeValue.slice(0, -1).trimEnd();
-    if (!beforeColon.endsWith('"')) return null;
-    let i = beforeColon.length - 2;
-    while (i >= 0) {
-      if (beforeColon[i] === '"') {
-        let bs = 0;
-        for (let j = i - 1; j >= 0 && beforeColon[j] === "\\"; j--) bs++;
-        if (bs % 2 === 0) {
-          try {
-            const key = JSON.parse(beforeColon.slice(i));
-            return typeof key === "string" ? key : null;
-          } catch {
-            return null;
-          }
-        }
-      }
-      i--;
-    }
-    return null;
-  }
-  const cleaned = removed.replace(/^[\s,]*/, "").replace(/[\s,]*$/, "");
-  const start = cleaned.indexOf('"');
-  if (start < 0) return null;
-  const keyStr = readJsonStringEnd(cleaned, start);
-  const afterKey = skipSpaceAndComments(cleaned, keyStr.end);
-  if (cleaned[afterKey] !== ":") return null;
   try {
-    const key = JSON.parse(cleaned.slice(start, keyStr.end));
-    return typeof key === "string" ? key : null;
+    let i = skipSpaceAndComments(removed, 0);
+    if (removed[i] === ",") i = skipSpaceAndComments(removed, i + 1);
+    if (removed[i] !== '"') return null;
+    const keySpan = readJsonStringEnd(removed, i);
+    const key = JSON.parse(removed.slice(i, keySpan.end));
+    if (typeof key !== "string") return null;
+    const afterKey = skipSpaceAndComments(removed, keySpan.end);
+    if (removed[afterKey] !== ":") return null;
+    const valueStart = skipSpaceAndComments(removed, afterKey + 1);
+    if (typeof valueOffset === "number" && valueStart !== valueOffset) return null;
+    return key;
   } catch {
     return null;
   }
@@ -2160,7 +2141,7 @@ export function restoreAllStashedMcpServers(
 
   for (const entry of entries) {
     try {
-      assertStashMatchesResolvedSource(entry, homes);
+      assertStashMatchesResolvedSource(entry, homes, allowRoots);
       const place = resolveSafeMcpFile(entry.sourceFile, homes, allowRoots);
       if (!fs.existsSync(place)) {
         notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} no longer exists`);
