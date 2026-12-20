@@ -132,3 +132,59 @@ test("a folder moved for an agent that has since gone is switched back on by its
   toggle()!.click();
   await back();
 });
+
+// Grok Build's folder, which an added Agent also read and moved review-pr out of, before both of their folders went.
+test("a folder moved out of Grok Build's folder is switched back on from By agent / pack after Grok Build has gone", async (t) => {
+  let folder = "";
+  const { doc, nav, row, until } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    folder = path.join(homes.skillRoots.find((root) => root.id === "grok")!.path, "review-pr");
+    fs.cpSync(path.join(fixtures, "toolkit", "skills", "review-pr"), folder, { recursive: true });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+    engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: {
+      id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.grok/skills", switch: "quarantine" }],
+    } }] });
+    engine.installed();
+    engine.skillSwitch("review-pr", false, "installed:grok", { harness: "deepseek" });
+    fs.rmSync(homes.grok, { recursive: true });
+    assert.equal(fs.existsSync(folder), false, "the folder was moved for the added Agent");
+    return { homes };
+  });
+  nav("library");
+  row(HARNESSES.find((spec) => spec.id === "grok")!.display).click();
+  const line = () => [...doc.querySelectorAll("tr")].find((node) => node.querySelector("button")?.textContent === "review-pr");
+  await waitForDom(doc, "the moved folder's row", line);
+  assert.match(line()!.textContent!, /No agent/);
+  line()!.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await until("the folder is back", () => fs.existsSync(path.join(folder, "SKILL.md")));
+});
+
+test("of two folders named review-pr moved for an agent that has since gone, a pack row's switch puts back its own alone", async (t) => {
+  const folders: string[] = [];
+  const { doc, nav, row, until } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    for (const relativePath of ["review-pr", "team/review-pr"]) {
+      folders.push(path.join(homes.agents!, "skills", relativePath));
+      fs.cpSync(path.join(fixtures, "toolkit", "skills", "review-pr"), folders.at(-1)!, { recursive: true });
+    }
+    fs.mkdirSync(homes.kimi!, { recursive: true });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+    engine.installed();
+    for (const relativePath of ["review-pr", "team/review-pr"]) engine.toggleInstalledSkill({ packId: "installed:agents", relativePath, harness: "kimi", enabled: false });
+    fs.rmSync(homes.kimi!, { recursive: true });
+    assert.deepEqual(folders.filter((folder) => fs.existsSync(folder)), [], "both folders were moved for Kimi Code CLI");
+    return { homes };
+  });
+  nav("library");
+  row("Shared agents").click();
+  const lines = () => [...doc.querySelectorAll("tr")].filter((node) => node.querySelector("button")?.textContent === "review-pr");
+  await waitForDom(doc, "both moved folders' rows", () => lines().length === 2);
+  lines()[0].querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  // The engine answers a request in one turn, so a switch that named the skill would have put both back by now.
+  await until("a folder is back", () => folders.some((folder) => fs.existsSync(path.join(folder, "SKILL.md"))));
+  assert.equal(folders.filter((folder) => fs.existsSync(folder)).length, 1, "the other folder stays where Packdeck moved it");
+});
