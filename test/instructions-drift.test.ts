@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import {
   compareInstructionPair,
-  estimateTokensFromBytes,
   MAX_INSTRUCTION_BYTES,
   scanInstructionsAndRules,
   splitRuleFrontmatter,
@@ -86,9 +85,8 @@ test("scanInstructionsAndRules reports tool mapping, UTF-8 byte/token weights, a
 
   const claudeRec = report.files.find((f) => f.id === "global:claude:CLAUDE.md");
   assert.ok(claudeRec);
-  const expectedClaudeBytes = Buffer.byteLength(claudeText, "utf8");
-  assert.equal(claudeRec.bytes, expectedClaudeBytes);
-  assert.equal(claudeRec.estimatedTokens, estimateTokensFromBytes(expectedClaudeBytes));
+  assert.equal(claudeRec.bytes, 52);
+  assert.equal(claudeRec.estimatedTokens, 13);
   assert.deepEqual(claudeRec.loadedBy.map((t) => t.id), ["claude"]);
 
   const cursorRule = report.files.find((f) => f.id === "rule:cursor:security.mdc");
@@ -166,10 +164,56 @@ test("scanInstructionsAndRules handles missing, broken symlink, outside-home sym
   assert.ok(grokRec.warnings.some((w) => /exceeds/i.test(w)));
 });
 
-test("compareInstructionPair is symmetric and deterministic", () => {
+test("compareInstructionPair is symmetric, flags final-newline-only as endings-only, and keeps full fallback text", () => {
   const a = { id: "a", displayPath: "~/a.md", sha256: "1", text: "line 1\nline 2\n" };
   const b = { id: "b", displayPath: "~/b.md", sha256: "2", text: "line 1\nline 3\nline 4\n" };
   assert.deepEqual(compareInstructionPair(a, b, "global"), compareInstructionPair(b, a, "global"));
+
+  const withNl = { id: "nl1", displayPath: "~/with.md", sha256: "a", text: "alpha\nbeta\n" };
+  const noNl = { id: "nl2", displayPath: "~/without.md", sha256: "b", text: "alpha\nbeta" };
+  const nlDiff = compareInstructionPair(withNl, noNl, "global");
+  assert.equal(nlDiff.status, "endings-only");
+  assert.equal(nlDiff.endingsOnly, true);
+  assert.equal(nlDiff.removedLines, 0);
+  assert.equal(nlDiff.addedLines, 0);
+  assert.equal(nlDiff.similarity, 100);
+
+  // Over DIFF_MAX_LINES (3000): fallback keeps full text past 64 KiB without silent truncation.
+  const longText = Array.from({ length: 3100 }, (_, i) => `row-${i.toString().padStart(4, "0")}-padding-text`).join("\n") + "\n";
+  assert.ok(longText.length > 64 * 1024);
+  const longPair = compareInstructionPair(
+    { id: "l1", displayPath: "~/l1.md", sha256: "x", text: longText },
+    { id: "l2", displayPath: "~/l2.md", sha256: "y", text: longText + "tail\n" },
+    "global",
+  );
+  assert.equal(longPair.rows, null);
+  assert.equal(longPair.leftText?.length, longText.length);
+  assert.equal(longPair.rightText?.length, longText.length + 5);
+
+  // Rule-stem pair without frontmatter differing only in EOLs must be endings-only, not frontmatterOnly.
+  const eolRule = compareInstructionPair(
+    { id: "r1", displayPath: "~/r1.md", sha256: "1", text: "café\nalpha\r" },
+    { id: "r2", displayPath: "~/r2.mdc", sha256: "2", text: "café\r\nalpha\r\n" },
+    "rule-stem",
+  );
+  assert.equal(eolRule.status, "endings-only");
+  assert.equal(eolRule.endingsOnly, true);
+  assert.equal(eolRule.frontmatterOnly, undefined);
+});
+
+test("scanInstructionsAndRules detects ~/.codex/AGENTS.override.md and does not credit ~/AGENTS.md to Codex or Grok Build", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  writeText(path.join(root, "AGENTS.md"), "# Home file\n");
+  writeText(path.join(homes.codex, "AGENTS.override.md"), "# Override\n");
+
+  const report = scanInstructionsAndRules(homes);
+  assert.equal(report.files.find((f) => f.displayPath === "~/AGENTS.md"), undefined);
+  const override = report.files.find((f) => f.id === "global:codex:AGENTS.override.md");
+  assert.ok(override);
+  assert.equal(override.loadedBy[0]?.id, "codex");
+  assert.equal(report.toolWeights.find((w) => w.id === "codex")?.globalCount, 1);
+  assert.equal(report.toolWeights.find((w) => w.id === "grok")?.globalCount, 0);
 });
 
 test("instructions CLI output matches panel IPC", (t) => {

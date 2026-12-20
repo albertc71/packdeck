@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { setup, waitForDom } from "./panel-setup.ts";
 
-test("Agent plugins and Instructions tabs render read-only data, drift diffs, and palette links", async (t) => {
+test("Third-party plugins and Instructions tabs render read-only data, drift diffs, and palette links", async (t) => {
   const secret = "TOP_SECRET_UI_SENTINEL_12345";
   const { doc, nav } = await setup(
     t,
@@ -51,16 +51,19 @@ test("Agent plugins and Instructions tabs render read-only data, drift diffs, an
     },
   );
 
-  // Navigate to Skills hub, then Agent plugins tab
+  // Navigate to Skills hub, then Third-party plugins tab
   nav("skills");
 
-  await waitForDom(doc, "Agent plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+  await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+  const pluginsTabBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!;
+  assert.match(pluginsTabBtn.textContent ?? "", /Third-party plugins/);
+  pluginsTabBtn.click();
 
   await waitForDom(doc, "Plugin card", () => doc.querySelector('[data-native-plugin="claude:ui-helper@acme"]'));
   const pluginsText = doc.body.textContent ?? "";
   assert.match(pluginsText, /Read-only/);
   assert.match(pluginsText, /helper-mcp/);
+  assert.match(pluginsText, /never shows or returns/i);
   assert.equal(pluginsText.includes(secret), false, "UI must never render secret values");
   assert.equal(doc.querySelector('[data-native-plugin="claude:pd-demo@packdeck"]'), null, "Packdeck-generated plugins hidden by default");
 
@@ -94,4 +97,37 @@ test("Agent plugins and Instructions tabs render read-only data, drift diffs, an
   paletteBtn.click();
   await waitForDom(doc, "Palette entries", () => /Third-Party Agent Plugins/.test(doc.body.textContent ?? ""));
   assert.match(doc.body.textContent ?? "", /Global Instructions & Rules/);
+});
+
+test("Third-party plugins tab shows clear empty state when only Packdeck-generated plugins exist", async (t) => {
+  const { doc, nav } = await setup(
+    t,
+    (_name, result) => result,
+    (dir) => {
+      const homes = {
+        packdeck: path.join(dir, "packdeck"),
+        claude: path.join(dir, "claude"),
+        codex: path.join(dir, "codex"),
+        gemini: path.join(dir, "gemini"),
+        grok: path.join(dir, "grok"),
+        userHome: dir,
+        skillRoots: [],
+      };
+      fs.writeFileSync(
+        path.join(homes.claude, "settings.json"),
+        JSON.stringify({ enabledPlugins: { "pd-only@packdeck": true } }),
+      );
+      fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+      fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+      return { homes };
+    },
+  );
+  nav("skills");
+  await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+  await waitForDom(doc, "Only Packdeck-generated empty state", () => /No third-party plugins found/.test(doc.body.textContent ?? ""));
+  const revealBtn = [...doc.querySelectorAll("button")].find((b) => /Show Packdeck-generated \(1\)/.test(b.textContent ?? ""));
+  assert.ok(revealBtn, "Expected button to show Packdeck-generated plugins");
+  revealBtn.click();
+  await waitForDom(doc, "Revealed Packdeck-generated card", () => doc.querySelector('[data-native-plugin="claude:pd-only@packdeck"]'));
 });

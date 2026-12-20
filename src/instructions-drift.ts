@@ -11,7 +11,6 @@ import type { HarnessId, Homes } from "./types.ts";
 
 export const MAX_INSTRUCTION_BYTES = 512 * 1024;
 const MAX_RULE_FILES = 200;
-const MAX_FALLBACK_TEXT_BYTES = 64 * 1024;
 
 export interface InstructionToolRef {
   id: HarnessId;
@@ -377,28 +376,37 @@ export function compareInstructionPair(
   const [a, b] = left.id.localeCompare(right.id) <= 0 ? [left, right] : [right, left];
   const sharedSymlink = Boolean(a.canonicalPath && b.canonicalPath && a.canonicalPath === b.canonicalPath);
   const rawIdentical = a.sha256 !== null && a.sha256 === b.sha256;
-  const eolIdentical = !rawIdentical && normalizeEol(a.text) === normalizeEol(b.text);
 
   let frontmatterOnly = false;
   let compareLeft = a.text;
   let compareRight = b.text;
   if (scope === "rule-stem" && !sharedSymlink && !rawIdentical) {
-    const aBody = splitRuleFrontmatter(a.text).body;
-    const bBody = splitRuleFrontmatter(b.text).body;
-    if (normalizeEol(aBody) === normalizeEol(bBody)) {
-      frontmatterOnly = true;
-    } else {
-      compareLeft = aBody;
-      compareRight = bBody;
+    const aSplit = splitRuleFrontmatter(a.text);
+    const bSplit = splitRuleFrontmatter(b.text);
+    const hasFrontmatter = aSplit.body !== a.text || bSplit.body !== b.text;
+    if (hasFrontmatter) {
+      const bodyRows = lineDiff(aSplit.body, bSplit.body);
+      const bodiesSameText = bodyRows !== null && bodyRows.every((row) => row.kind === "same");
+      if (bodiesSameText) {
+        const fullRows = lineDiff(a.text, b.text);
+        if (fullRows === null || fullRows.some((row) => row.kind !== "same")) frontmatterOnly = true;
+      } else {
+        compareLeft = aSplit.body;
+        compareRight = bSplit.body;
+      }
     }
   }
+
+  const rows = sharedSymlink || rawIdentical ? [] : lineDiff(compareLeft, compareRight);
+  // Match improveDiff (src/build-draft.ts): differing raw text where every aligned line row is
+  // "same" means only line endings or the final line break differ.
+  const endingsOnly = !sharedSymlink && !rawIdentical && !frontmatterOnly && rows !== null && rows.every((row) => row.kind === "same");
 
   let status: DriftStatus = "drifted";
   if (sharedSymlink) status = "shared-symlink";
   else if (rawIdentical) status = "identical";
-  else if (eolIdentical) status = "endings-only";
+  else if (endingsOnly) status = "endings-only";
 
-  const rows = sharedSymlink || rawIdentical ? [] : lineDiff(compareLeft, compareRight);
   let sameLines = 0;
   let removedLines = 0;
   let addedLines = 0;
@@ -431,13 +439,13 @@ export function compareInstructionPair(
     removedLines,
     addedLines,
     similarity,
-    endingsOnly: eolIdentical,
+    endingsOnly,
     ...(frontmatterOnly ? { frontmatterOnly: true } : {}),
     rows,
     ...(rows === null
       ? {
-          leftText: compareLeft.slice(0, MAX_FALLBACK_TEXT_BYTES),
-          rightText: compareRight.slice(0, MAX_FALLBACK_TEXT_BYTES),
+          leftText: compareLeft,
+          rightText: compareRight,
         }
       : {}),
   };
@@ -528,13 +536,10 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
       optional: true,
     },
     {
-      id: "global:home:AGENTS.md",
-      fileName: "AGENTS.md",
-      fullPath: path.join(userHome, "AGENTS.md"),
-      loadedBy: [
-        { id: "codex", label: "Codex", note: "home fallback" },
-        { id: "grok", label: "Grok Build", note: "home fallback" },
-      ],
+      id: "global:codex:AGENTS.override.md",
+      fileName: "AGENTS.override.md",
+      fullPath: path.join(resolved.codex, "AGENTS.override.md"),
+      loadedBy: [{ id: "codex", label: "Codex", note: "overrides ~/.codex/AGENTS.md when present" }],
       optional: true,
     },
   ];

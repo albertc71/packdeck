@@ -1,11 +1,13 @@
 // Strictly read-only scanner for installed third-party native agent plugins across
 // Claude Code, Codex, Grok Build, and Antigravity. Never invokes any agent CLI or
-// writes any file, and never reads or returns credentials, tokens, env values, or headers.
+// writes any file. Config files are parsed locally to locate plugins and MCP server
+// names; credentials, tokens, env values, headers, commands, args, and URLs are never
+// returned or shown.
 import fs from "node:fs";
 import path from "node:path";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
-import { assignmentValue, tomlArrayValueItems, tomlTableHeaders } from "./toml-edit.ts";
+import { assignmentValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type { AgentId, Homes, PackRecord, Profile, StateFile } from "./types.ts";
 
 export type NativePluginAgent = AgentId;
@@ -129,14 +131,16 @@ function safeReadDir(dir: string): fs.Dirent[] {
   }
 }
 
-function insideBoundary(target: string, boundary: string): boolean {
+function insideBoundary(target: string, boundary: string | string[]): boolean {
   const realTarget = safeRealPath(target);
-  const realBoundary = safeRealPath(boundary);
-  if (!realTarget || !realBoundary) return false;
-  return insideRoot(realTarget, [realBoundary]);
+  if (!realTarget) return false;
+  const list = Array.isArray(boundary) ? boundary : [boundary];
+  const realBoundaries = list.map((b) => safeRealPath(b)).filter((b): b is string => b !== null);
+  if (realBoundaries.length === 0) return false;
+  return insideRoot(realTarget, realBoundaries);
 }
 
-function safeReadText(file: string, boundary: string, maxBytes: number, warnings: string[], label: string): string | null {
+function safeReadText(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string): string | null {
   const stat = safeLstat(file);
   if (!stat) return null;
   if (stat.isSymbolicLink() && !insideBoundary(file, boundary)) {
@@ -161,7 +165,7 @@ function safeReadText(file: string, boundary: string, maxBytes: number, warnings
   }
 }
 
-function safeReadJson(file: string, boundary: string, warnings: string[], label: string): Record<string, unknown> | null {
+function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string): Record<string, unknown> | null {
   const text = safeReadText(file, boundary, MAX_JSON_BYTES, warnings, label);
   if (text === null) return null;
   try {
@@ -177,7 +181,7 @@ function safeReadJson(file: string, boundary: string, warnings: string[], label:
   }
 }
 
-function safeReadToml(file: string, boundary: string, warnings: string[], label: string): string | null {
+function safeReadToml(file: string, boundary: string | string[], warnings: string[], label: string): string | null {
   return safeReadText(file, boundary, MAX_TOML_BYTES, warnings, label);
 }
 
@@ -196,8 +200,8 @@ function parsePluginRef(id: string): { name: string; marketplace?: string } {
   return { name: id };
 }
 
-function parseTomlPluginTables(toml: string): Map<string, { enabled?: boolean; rawHeader: string }> {
-  const map = new Map<string, { enabled?: boolean; rawHeader: string }>();
+function parseTomlPluginTables(toml: string): Map<string, { enabled?: boolean }> {
+  const map = new Map<string, { enabled?: boolean }>();
   for (const header of tomlTableHeaders(toml)) {
     const quoted = /^\[plugins\."([^"]+)"\]$/.exec(header);
     const literal = quoted ? null : /^\[plugins\.'([^']+)'\]$/.exec(header);
@@ -206,37 +210,9 @@ function parseTomlPluginTables(toml: string): Map<string, { enabled?: boolean; r
     if (!pluginId) continue;
     const rawEnabled = assignmentValue(toml, header, "enabled");
     const enabled = rawEnabled === "true" ? true : rawEnabled === "false" ? false : undefined;
-    map.set(pluginId, { enabled, rawHeader: header });
+    map.set(pluginId, { enabled });
   }
   return map;
-}
-
-function parseTomlStringList(toml: string, keys: string[]): Set<string> {
-  const result = new Set<string>();
-  const headers = ["", ...tomlTableHeaders(toml)];
-  for (const header of headers) {
-    if (header !== "" && header !== "[plugins]") continue;
-    for (const key of keys) {
-      const raw = header === "" ? topLevelValue(toml, key) : assignmentValue(toml, header, key);
-      if (raw && raw.startsWith("[")) {
-        for (const item of tomlArrayValueItems(raw)) result.add(item);
-      }
-    }
-  }
-  return result;
-}
-
-function topLevelValue(toml: string, key: string): string | null {
-  const lines = toml.split(/\r?\n/);
-  const re = new RegExp(`^\\s*${key}\\s*=\\s*(.+)$`);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("[")) break;
-    if (trimmed.startsWith("#")) continue;
-    const match = re.exec(line);
-    if (match) return match[1].trim();
-  }
-  return null;
 }
 
 function countHooksObject(value: unknown, events: Set<string>): number {
@@ -277,7 +253,7 @@ function collectMcpNames(value: unknown, target: Set<string>): void {
   }
 }
 
-function inspectManifestAt(root: string, boundary: string, warnings: string[]): { manifest: Record<string, unknown> | null; file: string | null } {
+function inspectManifestAt(root: string, boundary: string, warnings: string[]): Record<string, unknown> | null {
   const candidates = [
     path.join(root, ".claude-plugin", "plugin.json"),
     path.join(root, ".grok-plugin", "plugin.json"),
@@ -288,10 +264,9 @@ function inspectManifestAt(root: string, boundary: string, warnings: string[]): 
     const stat = safeLstat(candidate);
     if (!stat) continue;
     const rel = path.relative(root, candidate).replaceAll("\\", "/");
-    const parsed = safeReadJson(candidate, boundary, warnings, rel);
-    return { manifest: parsed, file: candidate };
+    return safeReadJson(candidate, boundary, warnings, rel);
   }
-  return { manifest: null, file: null };
+  return null;
 }
 
 function safeRelativeSubpath(root: string, rel: string, boundary: string): string | null {
@@ -556,9 +531,10 @@ function scanClaudePlugins(
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   if (!safeLstat(claudeHome)) return results;
 
+  const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
   const settingsWarnings: string[] = [];
-  const settingsJson = safeLstat(settingsFile) ? safeReadJson(settingsFile, claudeHome, settingsWarnings, "settings.json") : null;
+  const settingsJson = safeLstat(settingsFile) ? safeReadJson(settingsFile, settingsBoundary, settingsWarnings, "settings.json") : null;
   globalWarnings.push(...settingsWarnings.map((w) => `Claude Code: ${w}`));
   const enabledMap = isRecord(settingsJson?.enabledPlugins) ? settingsJson.enabledPlugins : {};
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
@@ -566,7 +542,7 @@ function scanClaudePlugins(
 
   const installedFile = path.join(claudeHome, "plugins", "installed_plugins.json");
   const installedWarnings: string[] = [];
-  const installedJson = safeLstat(installedFile) ? safeReadJson(installedFile, claudeHome, installedWarnings, "plugins/installed_plugins.json") : null;
+  const installedJson = safeLstat(installedFile) ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json") : null;
   globalWarnings.push(...installedWarnings.map((w) => `Claude Code: ${w}`));
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
@@ -620,8 +596,7 @@ function scanClaudePlugins(
         if (!allowedRoot) {
           warnings.push("Skipped installPath outside user home directory");
         } else {
-          const found = inspectManifestAt(installPath, installPath, warnings);
-          manifest = found.manifest;
+          manifest = inspectManifestAt(installPath, installPath, warnings);
           parts = inspectPluginParts(installPath, installPath, manifest, warnings);
         }
       }
@@ -721,23 +696,23 @@ function scanClaudePlugins(
 
 function scanCodexPlugins(
   codexHome: string,
+  userHome: string,
   state: StateFile,
   globalWarnings: string[],
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   if (!safeLstat(codexHome)) return results;
 
+  const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
   const configWarnings: string[] = [];
-  const toml = safeLstat(configFile) ? safeReadToml(configFile, codexHome, configWarnings, "config.toml") : null;
+  const toml = safeLstat(configFile) ? safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml") : null;
   globalWarnings.push(...configWarnings.map((w) => `Codex: ${w}`));
-  const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean; rawHeader: string }>();
+  const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
 
   const ownedInstalls = new Set<string>();
-  const ownedCopyKeys = new Set<string>();
   for (const journal of Object.values(state.files)) {
     for (const id of journal.codexInstalls ?? []) ownedInstalls.add(id);
-    for (const copyPath of Object.keys(journal.codexCopies ?? {})) ownedCopyKeys.add(normalizeKeyPath(copyPath));
   }
 
   const cachedMap = new Map<string, { marketplace?: string; pluginName: string; version?: string; installPath: string }>();
@@ -771,7 +746,9 @@ function scanCodexPlugins(
             cachedMap.set(pluginId, { marketplace: marketEntry.name, pluginName: pluginEntry.name, installPath: pluginDir });
             continue;
           }
-          const versions = safeReadDir(pluginDir).filter((v) => !v.name.startsWith(".") && (v.isDirectory() || v.isSymbolicLink()));
+          const versions = safeReadDir(pluginDir)
+            .filter((v) => !v.name.startsWith(".") && (v.isDirectory() || v.isSymbolicLink()))
+            .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
           if (versions.length === 0) {
             cachedMap.set(pluginId, { marketplace: marketEntry.name, pluginName: pluginEntry.name, installPath: pluginDir });
             continue;
@@ -797,8 +774,7 @@ function scanCodexPlugins(
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     if (cached) {
-      const found = inspectManifestAt(cached.installPath, cached.installPath, warnings);
-      manifest = found.manifest;
+      manifest = inspectManifestAt(cached.installPath, cached.installPath, warnings);
       parts = inspectPluginParts(cached.installPath, cached.installPath, manifest, warnings);
     } else if (configEntry) {
       warnings.push("Configured in config.toml without a cached plugin folder");
@@ -817,11 +793,8 @@ function scanCodexPlugins(
       stateDetail = "Present in config.toml without enabled = false";
     }
 
-    const isOwnedCopy = cached
-      ? ownedCopyKeys.has(normalizeKeyPath(cached.installPath)) || ownedCopyKeys.has(normalizeKeyPath(path.dirname(cached.installPath)))
-      : false;
     const origin: NativePluginOrigin =
-      ownedInstalls.has(pluginId) || isOwnedCopy || (marketplace === "packdeck" && isPluginSlug(name))
+      ownedInstalls.has(pluginId) || (marketplace === "packdeck" && isPluginSlug(name))
         ? "packdeck-generated"
         : "third-party";
 
@@ -850,19 +823,21 @@ function scanCodexPlugins(
 
 function scanGrokPlugins(
   grokHome: string,
+  userHome: string,
   state: StateFile,
   globalWarnings: string[],
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   if (!safeLstat(grokHome)) return results;
 
+  const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
   const configWarnings: string[] = [];
-  const toml = safeLstat(configFile) ? safeReadToml(configFile, grokHome, configWarnings, "config.toml") : null;
+  const toml = safeLstat(configFile) ? safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml") : null;
   globalWarnings.push(...configWarnings.map((w) => `Grok Build: ${w}`));
-  const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean; rawHeader: string }>();
-  const disabledList = toml ? parseTomlStringList(toml, ["disabled_plugins"]) : new Set<string>();
-  const enabledList = toml ? parseTomlStringList(toml, ["enabled_plugins"]) : new Set<string>();
+  const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
+  const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
+  const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
 
   const ownedGrok = new Set(Object.keys(state.grokPlugins ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(grokHome, "plugins");
@@ -891,8 +866,7 @@ function scanGrokPlugins(
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     if (folder) {
-      const found = inspectManifestAt(folder, folder, warnings);
-      manifest = found.manifest;
+      manifest = inspectManifestAt(folder, folder, warnings);
       parts = inspectPluginParts(folder, folder, manifest, warnings);
     } else {
       warnings.push("Referenced in config.toml without a folder in $GROK_HOME/plugins");
@@ -902,10 +876,10 @@ function scanGrokPlugins(
     let stateDetail = "Listed in $GROK_HOME/plugins";
     if (disabledList.has(pluginId) || configEntry?.enabled === false) {
       stateKind = "off";
-      stateDetail = disabledList.has(pluginId) ? "Disabled in config.toml disabled_plugins" : "Disabled in config.toml";
+      stateDetail = disabledList.has(pluginId) ? "Disabled in config.toml [plugins].disabled" : "Disabled in config.toml";
     } else if (enabledList.has(pluginId) || configEntry?.enabled === true) {
       stateKind = "on";
-      stateDetail = enabledList.has(pluginId) ? "Enabled in config.toml enabled_plugins" : "Enabled in config.toml";
+      stateDetail = enabledList.has(pluginId) ? "Enabled in config.toml [plugins].enabled" : "Enabled in config.toml";
     } else if (folder) {
       stateKind = "on";
       stateDetail = "Present in $GROK_HOME/plugins (not disabled in config.toml)";
@@ -938,19 +912,20 @@ function scanGrokPlugins(
   return results;
 }
 
-// Strict d:d-xr0rjz compliance: never runs agy and never reads credentials or tokens;
-// reads only plugin metadata files inside homes.gemini.
+// Never runs agy; reads only plugin metadata files in the Antigravity config folder.
 function scanAntigravityPlugins(
   geminiHome: string,
+  userHome: string,
   state: StateFile,
   globalWarnings: string[],
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   if (!safeLstat(geminiHome)) return results;
 
+  const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
   const configWarnings: string[] = [];
-  const configJson = safeLstat(configFile) ? safeReadJson(configFile, geminiHome, configWarnings, "config.json") : null;
+  const configJson = safeLstat(configFile) ? safeReadJson(configFile, settingsBoundary, configWarnings, "config.json") : null;
   globalWarnings.push(...configWarnings.map((w) => `Antigravity: ${w}`));
   const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
 
@@ -981,8 +956,7 @@ function scanAntigravityPlugins(
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     if (folder) {
-      const found = inspectManifestAt(folder, folder, warnings);
-      manifest = found.manifest;
+      manifest = inspectManifestAt(folder, folder, warnings);
       parts = inspectPluginParts(folder, folder, manifest, warnings);
     } else if (rawSetting !== undefined) {
       warnings.push("Listed in config.json plugins without a folder in plugins/");
@@ -1042,9 +1016,9 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
 
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, warnings),
-    ...scanCodexPlugins(resolved.codex, state, warnings),
-    ...scanGrokPlugins(resolved.grok, state, warnings),
-    ...scanAntigravityPlugins(resolved.gemini, state, warnings),
+    ...scanCodexPlugins(resolved.codex, resolved.userHome, state, warnings),
+    ...scanGrokPlugins(resolved.grok, resolved.userHome, state, warnings),
+    ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, warnings),
   ];
 
   const plugins: NativePluginRecord[] = rawPlugins.map((plugin) => {

@@ -129,7 +129,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
             <Badge
               key={part.kind + ":" + part.label}
               variant={part.kind === "mcp" ? "outline" : "secondary"}
-              title={part.kind === "mcp" ? `Server names only (secrets never read): ${part.detail}` : part.detail}
+              title={part.kind === "mcp" ? `Server names only (env and secrets are never shown): ${part.detail}` : part.detail}
               className="h-5 px-2 text-[11px] font-normal"
             >
               {part.kind === "mcp" ? `${part.label}: ${part.detail}` : part.label}
@@ -272,7 +272,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           Read-only
         </Badge>
         <div className="min-w-0 flex-1 text-xs text-muted-foreground">
-          Lists installed native plugins across Claude Code, Codex, Grok Build, and Antigravity. Packdeck never runs any agent install command or reads MCP secrets.
+          Lists installed native plugins across Claude Code, Codex, Grok Build, and Antigravity. Packdeck never runs any agent install command and never shows or returns MCP secret values.
         </div>
       </div>
 
@@ -358,26 +358,40 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
             </Alert>
           ) : null}
 
-          {filtered.length === 0 ? (
-            <Empty className="my-6 max-w-[420px] self-center">
-              <EmptyHeader>
-                <EmptyMedia variant="icon" className="size-10 rounded-xl bg-brand-soft text-brand-foreground">
-                  <PuzzleIcon />
-                </EmptyMedia>
-                <EmptyTitle className="text-[14px] font-semibold">
-                  {data.plugins.length === 0 ? "No native agent plugins found" : "No plugins match the current filters"}
-                </EmptyTitle>
-                <EmptyDescription>
-                  {data.plugins.length === 0
-                    ? "Packdeck scanned Claude Code, Codex, Grok Build, and Antigravity plugin folders and settings without making any changes."
-                    : "Adjust your search or filters to see other installed plugins."}
-                </EmptyDescription>
-              </EmptyHeader>
-              {data.plugins.length > 0 ? (
-                <Button variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button>
-              ) : null}
-            </Empty>
-          ) : (
+          {filtered.length === 0 ? (() => {
+            const noOtherFilters = agentFilter === "all" && stateFilter === "all" && !onlyOverlaps && !search.trim()
+            const onlyPackdeckExists = data.summary.thirdParty === 0 && data.summary.packdeckGenerated > 0 && !showPackdeck && noOtherFilters
+            return (
+              <Empty className="my-6 max-w-[420px] self-center">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" className="size-10 rounded-xl bg-brand-soft text-brand-foreground">
+                    <PuzzleIcon />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-[14px] font-semibold">
+                    {data.plugins.length === 0
+                      ? "No native agent plugins found"
+                      : onlyPackdeckExists
+                        ? "No third-party plugins found"
+                        : "No plugins match the current filters"}
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    {data.plugins.length === 0
+                      ? "Packdeck scanned Claude Code, Codex, Grok Build, and Antigravity plugin folders and settings without making any changes."
+                      : onlyPackdeckExists
+                        ? `Only ${data.summary.packdeckGenerated} Packdeck-generated plugin${data.summary.packdeckGenerated === 1 ? " was" : "s were"} found. Toggle below to view them.`
+                        : "Adjust your search or filters to see other installed plugins."}
+                  </EmptyDescription>
+                </EmptyHeader>
+                {onlyPackdeckExists ? (
+                  <Button variant="outline" size="sm" onClick={() => setShowPackdeck(true)}>
+                    {`Show Packdeck-generated (${data.summary.packdeckGenerated})`}
+                  </Button>
+                ) : data.plugins.length > 0 ? (
+                  <Button variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button>
+                ) : null}
+              </Empty>
+            )
+          })() : (
             <div className="flex flex-col gap-2.5 pb-4">
               {filtered.map((plugin) => (
                 <PluginCard key={plugin.id} plugin={plugin} />

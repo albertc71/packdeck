@@ -128,7 +128,7 @@ export function Skills() {
     ["skills", "Skills", LibraryIcon, totalSkills, false],
     ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0],
     ["agents", "Agents", BotIcon, subagents.length, false],
-    ["native-plugins", "Agent plugins", PuzzleIcon, null, false],
+    ["native-plugins", "Third-party plugins", PuzzleIcon, null, false],
     ["instructions", "Instructions", FileIcon, null, false],
   ]
 
