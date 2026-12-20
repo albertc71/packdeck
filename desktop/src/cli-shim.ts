@@ -1,8 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { DesktopTarget } from "./cli-mode.ts";
+
+const execFileAsync = promisify(execFile);
+const WIN_PATH_TIMEOUT_MS = 15_000;
 
 export const POSIX_SHIM_MARKER = "# Packdeck managed CLI shim (do not edit)";
 export const WIN_SHIM_MARKER = "rem Packdeck managed CLI shim (do not edit)";
@@ -43,8 +47,8 @@ export interface CliShimStatus {
 }
 
 export interface WinUserPathAdapter {
-  read(): string;
-  write(next: string): void;
+  read(): Promise<string>;
+  write(next: string): Promise<void>;
 }
 
 export interface CliShimOptions {
@@ -92,7 +96,7 @@ function quotePosix(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-// cmd.exe expands %VAR% even inside double quotes; setlocal keeps ! literal without DelayedExpansion.
+// cmd.exe expands %VAR% even inside double quotes; DisableDelayedExpansion overrides registry defaults so ! stays literal.
 function quoteWindowsCmd(value: string): string {
   return `"${value.replaceAll("%", "%%")}"`;
 }
@@ -105,7 +109,7 @@ export function buildShimContent(target: DesktopTarget, platform: NodeJS.Platfor
     return [
       "@echo off",
       WIN_SHIM_MARKER,
-      "setlocal",
+      "setlocal DisableDelayedExpansion",
       'set "ELECTRON_RUN_AS_NODE="',
       `${command} --cli %*`,
       "exit /b %ERRORLEVEL%",
@@ -147,30 +151,28 @@ export function isDirInPath(dir: string, pathValue: string | undefined, platform
   return splitPathEntries(pathValue, platform).some((entry) => normalizePathEntry(entry, platform) === wanted);
 }
 
+// Preserves empty segments and a trailing separator so removing the appended entry restores the exact prior string.
 export function addDirToPathValue(current: string, dir: string, platform: NodeJS.Platform = "win32"): { next: string; added: boolean } {
   const sep = platform === "win32" ? ";" : ":";
   if (isDirInPath(dir, current, platform)) return { next: current, added: false };
-  const trimmed = current.trimEnd();
-  if (!trimmed) return { next: dir, added: true };
-  const next = trimmed.endsWith(sep) ? `${trimmed}${dir}` : `${trimmed}${sep}${dir}`;
-  return { next, added: true };
+  if (!current.trim()) return { next: dir, added: true };
+  if (current.endsWith(sep)) return { next: `${current}${dir}${sep}`, added: true };
+  return { next: `${current}${sep}${dir}`, added: true };
 }
 
+// Removes only the last matching entry (where Packdeck appends), keeping every empty segment and trailing separator intact.
 export function removeDirFromPathValue(current: string, dir: string, platform: NodeJS.Platform = "win32"): { next: string; removed: boolean } {
   const sep = platform === "win32" ? ";" : ":";
   const wanted = normalizePathEntry(dir, platform);
   if (!wanted) return { next: current, removed: false };
   const parts = current.split(sep);
-  let removed = false;
-  const kept = parts.filter((part) => {
-    if (part.trim().length === 0) return false;
-    if (normalizePathEntry(part, platform) === wanted) {
-      removed = true;
-      return false;
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    if (parts[i].trim().length > 0 && normalizePathEntry(parts[i], platform) === wanted) {
+      parts.splice(i, 1);
+      return { next: parts.join(sep), removed: true };
     }
-    return true;
-  });
-  return removed ? { next: kept.join(sep), removed: true } : { next: current, removed: false };
+  }
+  return { next: current, removed: false };
 }
 
 export function posixPathHint(shimDir: string, home: string): string {
@@ -255,8 +257,29 @@ function refusalMessage(action: "install" | "remove", shimPath: string, inspecti
   }
 }
 
-// Updates only HKCU\Environment\Path via PowerShell reading the target path from an env var (no string interpolation).
-export function defaultWinPathAdapter(): WinUserPathAdapter {
+// Updates only HKCU\Environment\Path asynchronously via PowerShell reading the path from an env var (no interpolation).
+// The WM_SETTINGCHANGE broadcast is best-effort so a broadcast error never rolls back a succeeded registry write.
+// PACKDECK_WIN_PATH_FILE directs reads/writes to a scratch file so automated tests never touch the runner's registry.
+export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env): WinUserPathAdapter {
+  const file = env.PACKDECK_WIN_PATH_FILE?.trim();
+  if (file) {
+    return {
+      async read(): Promise<string> {
+        try {
+          return await fs.promises.readFile(file, "utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+          throw error;
+        }
+      },
+      async write(next: string): Promise<void> {
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${randomUUID()}.tmp`;
+        await fs.promises.writeFile(tmp, next, "utf8");
+        await fs.promises.rename(tmp, file);
+      },
+    };
+  }
   const readScript = [
     "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)",
     "if ($null -eq $key) { exit 0 }",
@@ -266,22 +289,23 @@ export function defaultWinPathAdapter(): WinUserPathAdapter {
     "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)",
     "if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }",
     "try { $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }; $key.SetValue('Path', $env:PACKDECK_NEXT_USER_PATH, $kind) } finally { $key.Close() }",
-    "Add-Type -Namespace Packdeck -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue",
-    "$result = [UIntPtr]::Zero",
-    "[void][Packdeck.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result)",
+    "try { Add-Type -Namespace Packdeck -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction Stop; $result = [UIntPtr]::Zero; [void][Packdeck.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result) } catch {}",
   ].join("; ");
   return {
-    read(): string {
-      return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", readScript], {
+    async read(): Promise<string> {
+      const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", readScript], {
         encoding: "utf8",
         windowsHide: true,
+        timeout: WIN_PATH_TIMEOUT_MS,
       });
+      return stdout;
     },
-    write(next: string): void {
-      execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", writeScript], {
-        env: { ...process.env, PACKDECK_NEXT_USER_PATH: next },
+    async write(next: string): Promise<void> {
+      await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", writeScript], {
+        env: { ...env, PACKDECK_NEXT_USER_PATH: next },
         encoding: "utf8",
         windowsHide: true,
+        timeout: WIN_PATH_TIMEOUT_MS,
       });
     },
   };
@@ -289,10 +313,10 @@ export function defaultWinPathAdapter(): WinUserPathAdapter {
 
 function getWinPathAdapter(options: CliShimOptions, platform: NodeJS.Platform): WinUserPathAdapter | undefined {
   if (platform !== "win32") return undefined;
-  return options.winPathAdapter ?? defaultWinPathAdapter();
+  return options.winPathAdapter ?? defaultWinPathAdapter(options.env);
 }
 
-export function cliShimStatus(options: CliShimOptions): CliShimStatus {
+export async function cliShimStatus(options: CliShimOptions): Promise<CliShimStatus> {
   const platform = options.platform ?? process.platform;
   const { shimDir, shimPath } = defaultShimLocation(platform, options.env, options.home);
   const record = loadRecord(options.recordPath);
@@ -301,8 +325,7 @@ export function cliShimStatus(options: CliShimOptions): CliShimStatus {
   let pathValue = options.pathEnv ?? options.env.PATH ?? options.env.Path ?? "";
   if (winPath) {
     try {
-      const userPath = winPath.read();
-      pathValue = userPath;
+      pathValue = await winPath.read();
     } catch {
       // Fall back to process PATH when the registry read is unavailable.
     }
@@ -340,14 +363,22 @@ export function cliShimStatus(options: CliShimOptions): CliShimStatus {
     } catch {
       expectedHash = "";
     }
-    const current = targetMatches && inspection.sha256 === expectedHash;
+    const targetCurrent = targetMatches && inspection.sha256 === expectedHash;
+    const missingWinPath = platform === "win32" && !inPath;
+    const current = targetCurrent && !missingWinPath;
     return {
       ...base,
       state: current ? "installed" : "installed-stale",
       canInstall: !current,
       canRemove: true,
       ...(!inPath && platform !== "win32" ? { pathHint: posixPathHint(shimDir, options.home) } : {}),
-      ...(current ? {} : { message: "The Packdeck executable moved or changed. Update the shim to point at this app." }),
+      ...(current
+        ? {}
+        : {
+          message: !targetCurrent
+            ? "The Packdeck executable moved or changed. Update the shim to point at this app."
+            : "Packdeck's folder is no longer on your Windows user PATH. Update the command to add it again.",
+        }),
     };
   }
   if (inspection.kind === "owned-modified") {
@@ -375,7 +406,7 @@ function writeShimAtomic(shimPath: string, content: string, platform: NodeJS.Pla
   fs.renameSync(tmp, shimPath);
 }
 
-export function installCliShim(options: CliShimOptions): CliShimStatus {
+export async function installCliShim(options: CliShimOptions): Promise<CliShimStatus> {
   const platform = options.platform ?? process.platform;
   const { shimDir, shimPath } = defaultShimLocation(platform, options.env, options.home);
   const record = loadRecord(options.recordPath);
@@ -386,29 +417,25 @@ export function installCliShim(options: CliShimOptions): CliShimStatus {
   const content = buildShimContent(options.target, platform);
   const shimSha256 = sha256Hex(content);
   fs.mkdirSync(shimDir, { recursive: true });
-  const beforeRename = inspectShimFile(shimPath, record);
-  if (beforeRename.kind !== "missing" && beforeRename.kind !== "owned-intact") {
-    throw new CliShimError(refusalMessage("install", shimPath, beforeRename));
-  }
   writeShimAtomic(shimPath, content, platform);
 
   let addedToUserPath = Boolean(record?.addedToUserPath && record.shimPath === shimPath);
   let addedPathEntry = addedToUserPath ? record?.addedPathEntry : undefined;
   const winPath = getWinPathAdapter(options, platform);
-  if (winPath && !addedToUserPath) {
+  if (winPath) {
     try {
-      const currentPath = winPath.read();
+      const currentPath = await winPath.read();
       const updated = addDirToPathValue(currentPath, shimDir, "win32");
       if (updated.added) {
-        winPath.write(updated.next);
+        await winPath.write(updated.next);
         addedToUserPath = true;
         addedPathEntry = shimDir;
       }
     } catch (error) {
       // Undo the shim write we just made so a failed PATH update leaves no partial install.
       try {
-        if (beforeRename.kind === "missing") fs.rmSync(shimPath, { force: true });
-        else writeShimAtomic(shimPath, beforeRename.bytes.toString("utf8"), platform);
+        if (inspection.kind === "missing") fs.rmSync(shimPath, { force: true });
+        else writeShimAtomic(shimPath, inspection.bytes.toString("utf8"), platform);
       } catch {
         // Report the original PATH failure below.
       }
@@ -431,7 +458,7 @@ export function installCliShim(options: CliShimOptions): CliShimStatus {
   return cliShimStatus(options);
 }
 
-export function removeCliShim(options: CliShimOptions): CliShimStatus {
+export async function removeCliShim(options: CliShimOptions): Promise<CliShimStatus> {
   const platform = options.platform ?? process.platform;
   const { shimPath } = defaultShimLocation(platform, options.env, options.home);
   const record = loadRecord(options.recordPath);
@@ -441,9 +468,9 @@ export function removeCliShim(options: CliShimOptions): CliShimStatus {
   }
   const winPath = getWinPathAdapter(options, platform);
   if (winPath && record?.addedToUserPath && record.addedPathEntry) {
-    const currentPath = winPath.read();
+    const currentPath = await winPath.read();
     const updated = removeDirFromPathValue(currentPath, record.addedPathEntry, "win32");
-    if (updated.removed) winPath.write(updated.next);
+    if (updated.removed) await winPath.write(updated.next);
   }
   if (inspection.kind === "owned-intact") {
     fs.unlinkSync(shimPath);

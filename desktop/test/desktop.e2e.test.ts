@@ -3395,7 +3395,10 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
 // refuses foreign or hand-edited files, and runs packdeck-build and packdeck-change without Node.js or a repo clone.
 journey("Settings packdeck command installs a working headless shim, runs built-in skills without Node, and protects unowned files", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-cli-shim-");
-  const env = scratch(root);
+  const winPathFile = path.join(root, "win-user-path.txt");
+  const initialWinPath = "C:\\Windows\\System32;";
+  if (windows) fs.writeFileSync(winPathFile, initialWinPath, "utf8");
+  const env = { ...scratch(root), ...(windows ? { PACKDECK_WIN_PATH_FILE: winPathFile } : {}) };
   const app = await launch(root, env);
   const { page } = app;
 
@@ -3414,7 +3417,9 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   await section.getByRole("button", { name: "Remove command" }).waitFor();
   assert.equal(fs.existsSync(shimPath), true);
   const ownedBytes = fs.readFileSync(shimPath);
-  if (!windows) {
+  if (windows) {
+    assert.equal(fs.readFileSync(winPathFile, "utf8"), `${initialWinPath}${shimDir};`);
+  } else {
     assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111);
   }
   if (shots) {
@@ -3513,6 +3518,9 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   await section.getByRole("button", { name: "Remove command" }).click();
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Not installed" }).waitFor();
   assert.equal(fs.existsSync(shimPath), false);
+  if (windows) {
+    assert.equal(fs.readFileSync(winPathFile, "utf8"), initialWinPath);
+  }
 
   // Foreign file must never be replaced.
   const foreign = Buffer.from(windows ? "@echo off\r\necho foreign\r\n" : "#!/bin/sh\necho foreign\n");

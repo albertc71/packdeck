@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import type { CliShimStatus } from "../cli-shim"
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
@@ -137,20 +138,7 @@ declare global {
   }
 }
 
-export type CliShimStatus = {
-  state: "not-installed" | "installed" | "installed-stale" | "modified" | "conflict"
-  platform: string
-  shimPath: string
-  shimDir: string
-  inPath: boolean
-  pathHint?: string
-  targetExecutable: string
-  targetArgs: string[]
-  canInstall: boolean
-  canRemove: boolean
-  addedToUserPath: boolean
-  message?: string
-}
+export type { CliShimStatus }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.
