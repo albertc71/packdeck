@@ -140,9 +140,6 @@ export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots:
     }
     return target;
   }
-  if (!insideRoot(target, allowRoots)) {
-    throw new PackdeckError(`refusing to edit MCP config outside allowed roots: ${target}`);
-  }
   return settingsPlace(target, allowRoots);
 }
 
@@ -1663,10 +1660,10 @@ export function toggleMcpServer(
     return { mcp: updated, changed: true, effects: res.effects };
   }
 
-  const place = resolveSafeMcpFile(target.sourceFile, options.homes, options.allowRoots);
   const stashedList = loadStashedMcp(home);
   const existingStash = stashedList.find((item) => item.id === target.id);
   if (existingStash) assertStashMatchesResolvedSource(existingStash, options.homes, options.allowRoots);
+  const place = resolveSafeMcpFile(target.sourceFile, options.homes, options.allowRoots);
 
   const effects: string[] = [];
   if (!fs.existsSync(place)) {
@@ -2001,7 +1998,10 @@ function restoreMcpInText(
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", true) };
 }
 
-function parseDeltaPropertyKey(removed: string, valueOffset?: number): string | null {
+function parseDeltaProperty(
+  removed: string,
+  expectedSpan?: { offset: number; length: number },
+): { key: string; valueStart: number; valueEnd: number } | null {
   try {
     let i = skipSpaceAndComments(removed, 0);
     if (removed[i] === ",") i = skipSpaceAndComments(removed, i + 1);
@@ -2012,8 +2012,15 @@ function parseDeltaPropertyKey(removed: string, valueOffset?: number): string | 
     const afterKey = skipSpaceAndComments(removed, keySpan.end);
     if (removed[afterKey] !== ":") return null;
     const valueStart = skipSpaceAndComments(removed, afterKey + 1);
-    if (typeof valueOffset === "number" && valueStart !== valueOffset) return null;
-    return key;
+    const valueEnd = skipJsoncValue(removed, valueStart);
+    if (valueEnd <= valueStart) return null;
+    if (expectedSpan && (valueStart !== expectedSpan.offset || valueEnd !== expectedSpan.offset + expectedSpan.length)) {
+      return null;
+    }
+    let tail = skipSpaceAndComments(removed, valueEnd);
+    if (removed[tail] === ",") tail = skipSpaceAndComments(removed, tail + 1);
+    if (tail !== removed.length) return null;
+    return { key, valueStart, valueEnd };
   } catch {
     return null;
   }
@@ -2022,35 +2029,30 @@ function parseDeltaPropertyKey(removed: string, valueOffset?: number): string | 
 function parseDeltaEntryValue(stash: StashedMcpEntry, verifyKey = false): unknown {
   const delta = stash.delta;
   if (!delta?.removed) throw new PackdeckError(`stash record for ${stash.serverKey} is missing backup data`);
+  const hasOffset = typeof delta.valueOffset === "number";
+  const hasLength = typeof delta.valueLength === "number";
+  if (verifyKey && hasOffset !== hasLength) {
+    throw new PackdeckError(`stash record for ${stash.serverKey} has an incomplete value span; refusing to restore`);
+  }
   // Use the recorded lexical value span when present so quoted text inside preceding comments cannot mislead parsing.
-  if (typeof delta.valueOffset === "number" && typeof delta.valueLength === "number" && delta.valueOffset >= 0 && delta.valueOffset + delta.valueLength <= delta.removed.length) {
+  if (hasOffset && hasLength && delta.valueOffset! >= 0 && delta.valueOffset! + delta.valueLength! <= delta.removed.length) {
     if (verifyKey) {
-      const propKey = parseDeltaPropertyKey(delta.removed, delta.valueOffset);
-      if (propKey !== stash.serverKey) {
-        throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
+      const prop = parseDeltaProperty(delta.removed, { offset: delta.valueOffset!, length: delta.valueLength! });
+      if (!prop || prop.key !== stash.serverKey) {
+        throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name or value span; refusing to restore`);
       }
     }
-    const rawValue = delta.removed.slice(delta.valueOffset, delta.valueOffset + delta.valueLength);
+    const rawValue = delta.removed.slice(delta.valueOffset!, delta.valueOffset! + delta.valueLength!);
     const parsed = parseJsonOrJsonc(rawValue);
     if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from recorded span`);
     return parsed.value;
   }
-  if (verifyKey) {
-    const propKey = parseDeltaPropertyKey(delta.removed);
-    if (propKey !== stash.serverKey) {
-      throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
-    }
+  const prop = parseDeltaProperty(delta.removed);
+  if (!prop) throw new PackdeckError(`could not reconstruct backup for ${stash.serverKey} from delta`);
+  if (verifyKey && prop.key !== stash.serverKey) {
+    throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
   }
-  const cleaned = delta.removed.replace(/^[\s,]*/, "").replace(/[\s,]*$/, "");
-  const colonAt = (() => {
-    const start = cleaned.indexOf('"');
-    if (start < 0) return -1;
-    const keyEnd = readJsonStringEnd(cleaned, start).end;
-    const afterKey = skipSpaceAndComments(cleaned, keyEnd);
-    return cleaned[afterKey] === ":" ? afterKey : -1;
-  })();
-  if (colonAt < 0) throw new PackdeckError(`could not reconstruct backup for ${stash.serverKey} from delta`);
-  const parsed = parseJsonOrJsonc(cleaned.slice(colonAt + 1));
+  const parsed = parseJsonOrJsonc(delta.removed.slice(prop.valueStart, prop.valueEnd));
   if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from delta`);
   return parsed.value;
 }
@@ -2098,6 +2100,12 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
     throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
   }
   const entryValue = extractEntryValueFromStash(stash, true);
+  if (!stash.serverSnapshot.definitionHash) {
+    throw new PackdeckError(`MCP server "${stash.serverKey}" ownership record lacks a full definition hash; leaving file and stash untouched`);
+  }
+  if (definitionHashFromRaw(entryValue) !== stash.serverSnapshot.definitionHash) {
+    throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
+  }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
 }
 

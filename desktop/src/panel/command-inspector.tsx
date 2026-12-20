@@ -124,10 +124,14 @@ export function CommandInspector({ commandId }: { commandId: string }) {
           <div data-testid="command-overview" className="flex flex-col gap-4">
             {cmd.description ? <p className="m-0 text-sm text-foreground">{cmd.description}</p> : null}
 
-            {cmd.states.filter((s) => !s.canToggle && s.detail && s.detail.startsWith("Conflict:")).map((s, idx) => (
-              <Alert key={`conflict-${idx}`} variant="destructive" className="py-2">
-                <TriangleAlertIcon className="size-3.5" />
-                <AlertDescription className="text-xs">{s.detail}</AlertDescription>
+            {[...new Set(cmd.states.filter((s) => s.detail && (!s.canToggle || s.detail.includes("Publication status unverified"))).map((s) => s.detail!))].map((detail, idx) => (
+              <Alert
+                key={`state-detail-${idx}`}
+                variant={detail.startsWith("Conflict:") ? "destructive" : "default"}
+                className={detail.startsWith("Conflict:") ? "py-2" : "border-warning-border bg-warning-soft/60 py-2"}
+              >
+                <TriangleAlertIcon className={detail.startsWith("Conflict:") ? "size-3.5" : "size-3.5 text-warning-foreground"} />
+                <AlertDescription className={detail.startsWith("Conflict:") ? "text-xs" : "text-xs text-warning-foreground"}>{detail}</AlertDescription>
               </Alert>
             ))}
 
