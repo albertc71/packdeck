@@ -6,6 +6,7 @@ import {
   BotIcon,
   CommandIcon,
   FileIcon,
+  InfoIcon,
   LayoutGridIcon,
   LibraryIcon,
   ListIcon,
@@ -44,6 +45,7 @@ import {
   agentStatusText,
   count,
   packSwitchState,
+  NO_READER_NOTE,
   SHARED_FOLDER_WARNING,
   skillSwitchText,
   tagBadgeClass,
@@ -852,6 +854,11 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
         </Badge>
       ) : null}
       {footerAction}
+      {item.installed && !item.states.length ? (
+        <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-muted-foreground">
+          <InfoIcon className="size-3 shrink-0" />{NO_READER_NOTE}
+        </span>
+      ) : null}
       {item.states.some(movesSharedFolder) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
           <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}

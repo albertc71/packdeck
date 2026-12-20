@@ -377,6 +377,7 @@ export type CatalogSkill = {
 
 // Row sizing and rendering must agree on the exact labels that take up space.
 export function skillSwitchText(item: CatalogSkill) {
+  if (item.installed && !item.states.length) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"
   const toggleable = item.states.filter((s) => s.canToggle)
   const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
@@ -399,6 +400,7 @@ export function agentStatusText(status: HarnessSkillStateKind) {
 }
 
 export const SHARED_FOLDER_WARNING = "Disabling marked agents moves a shared folder."
+export const NO_READER_NOTE = "No agent found on this computer reads this folder."
 
 export function skillTagKey(packId: string, name: string, relativePath?: string): string {
   return `${packId}:${relativePath ?? name}`
@@ -451,7 +453,7 @@ export function buildCatalogSkills(
     const toggleable = item.states.filter((s) => s.canToggle)
     const isOn = toggleable.length > 0
       ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
-      : item.states.some((s) => s.status === "on")
+      : item.states.length ? item.states.some((s) => s.status === "on") : !item.quarantined
     add({
       key: item.key,
       name: item.name,
@@ -468,7 +470,8 @@ export function buildCatalogSkills(
       system: Boolean(item.system),
       quarantined: item.quarantined,
       isSymlink: Boolean(item.isSymlink),
-      canToggle: toggleable.length > 0,
+      // A folder no found agent reads has nothing to switch off, but one Packdeck moved can still go back.
+      canToggle: toggleable.length > 0 || (!item.states.length && item.quarantined),
       isOn,
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],

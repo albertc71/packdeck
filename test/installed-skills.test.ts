@@ -17,6 +17,8 @@ function setup(t: import("node:test").TestContext) {
   fs.mkdirSync(homes.codex, { recursive: true });
   fs.mkdirSync(homes.gemini, { recursive: true });
   fs.mkdirSync(homes.grok, { recursive: true });
+  // Kimi Code CLI is found here, so the Claude Code and shared folders it reads can be switched for it by moving them.
+  fs.mkdirSync(homes.kimi!, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   return { root, homes, engine };
 }

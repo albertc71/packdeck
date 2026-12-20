@@ -76,6 +76,10 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 // A lookup without a path stands for the first copy of that name in the pack, as the inspector opens it.
 export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<string, Pack>): SwitchIndex {
   const active = LIBRARY_AGENTS.filter((id) => !data?.pluginsOff?.includes(`agent:${id}`))
+  // A library switch is saved for every active agent but written only for those whose folder Packdeck found, so a skill
+  // shows, and its main switch reads, only those. With none found, the main switch still shows the saved switch.
+  const found = active.filter((id) => data?.agents?.find((agent) => agent.id === id)?.folderFound !== false)
+  const shown = found.length ? found : active
   const copiesOff = new Set(data?.packs?.flatMap((p) => (p.disabledOnSave ?? []).map((name) => identity(p.id, name))))
   const installed = new Map<string, Map<string, boolean>>()
   for (const item of data?.installed ?? []) {
@@ -170,7 +174,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
-    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : active).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
+    if (copiesOff.has(identity(pack, name))) return (harness ? [harness] : shown).some((agent) => savedCopyEnabled(data?.switches ?? [], pack, name, agent))
     const fromInstalled = installed.get(pack)?.get(name)
     if (fromInstalled !== undefined) return fromInstalled
     if (pack.startsWith("installed:"))
@@ -180,7 +184,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     if (harness) return !off.get(harness)?.length && !(harness === "grok" && grokSettingsOff(pack, name))
     // The main switch shows Packdeck's own switch: on while some agent has the skill on that no switch asked to turn
     // off, so an agent the engine kept on does not hold it on.
-    return active.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
+    return shown.some((agent) => !off.get(agent)?.length && !(agent === "grok" && grokOff))
   }
 
   const offElsewhere = (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) =>
@@ -207,5 +211,5 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     return bySkill(reached).map((where) => ({ ...where, pack: packs?.get(where.packId) }))
   }
 
-  return Object.assign(lookup, { agents: active, kept, grokSettingsOff, offElsewhere, reach })
+  return Object.assign(lookup, { agents: found, kept, grokSettingsOff, offElsewhere, reach })
 }
