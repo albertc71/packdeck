@@ -2433,6 +2433,20 @@ test("the import preview asks which pack goes first where a pack this computer l
     assert.deepEqual(result.updatedProfiles, ["Work"]);
     assert.ok(result.effects.includes("Work reads acme/here first for MCP server issues, slash command review: Work cannot be turned on until acme/far is on this computer, and then acme/here's MCP server issues loads once it has a yes on this computer"), result.effects.join("\n"));
     assert.deepEqual(orderOf(), ["acme/here", "acme/away", "acme/far", "acme/near"]);
+
+    // Once acme/far is here with the same triage, the choice names the same packs and part, but neither pack waits any
+    // more: a pick made while acme/far was not here is refused until the person previews again, and nothing is written.
+    writeNamedPartsPack(target.packdeckHome, "acme/far", { commands: ["triage"] });
+    const saved = fs.readFileSync(path.join(target.packdeckHome, "profiles.json"), "utf8");
+    assert.throws(
+      () => target.engine.importProfiles(json, { digest: later.digest, picks: { [later.packChoices[0].id]: "acme/here", [triage]: "acme/far" } }),
+      new RegExp(`this import has no pack choice ${triage}; preview it again`),
+    );
+    assert.equal(fs.readFileSync(path.join(target.packdeckHome, "profiles.json"), "utf8"), saved);
+    const fresh = target.engine.previewProfileImport(json);
+    assert.deepEqual(fresh.packChoices.map(({ id, packs, names, waiting }) => ({ same: id === triage, packs, names, waiting })).filter((choice) => choice.names.includes("slash command triage")), [
+      { same: false, packs: ["acme/far", "acme/near"], names: ["slash command triage"], waiting: [] },
+    ]);
   } finally {
     source.cleanup();
     target.cleanup();
