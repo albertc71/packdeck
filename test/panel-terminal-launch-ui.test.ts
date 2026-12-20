@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-import { assertLaunch, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
+import { assertLaunch, launchFolder, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -20,15 +20,17 @@ async function setupTerminalPanel(
   const detectedClis = opts.detectedClis ?? ["grok", "claude", "codex", "agy", "pi"];
   const includeTerminal = opts.includeTerminal ?? true;
 
-  const binDir = path.join(dir, "bin");
+  // Apart from the panel's folder, whose removal does not wait for Windows to let go of what a launch touched.
+  const launches = launchFolder(t, "packdeck-panel-launch-");
+  const binDir = path.join(launches, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const bin of detectedClis) makeCli(binDir, bin);
 
-  const launchLog = path.join(dir, "launch-log.json");
+  const launchLog = path.join(launches, "launch-log.json");
   const terminalEnv = includeTerminal ? standInTerminal(binDir, launchLog) : {};
 
-  const workspace = path.join(dir, "my-workspace");
-  const pickedWorkspace = path.join(dir, "picked-workspace");
+  const workspace = path.join(launches, "my-workspace");
+  const pickedWorkspace = path.join(launches, "picked-workspace");
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(pickedWorkspace, { recursive: true });
 

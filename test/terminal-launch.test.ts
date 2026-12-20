@@ -24,7 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { assertLaunch, makeCli, makeExecutable, standInTerminal, windowsLaunchScript } from "./terminal-stand-ins.ts";
+import { assertLaunch, launchFolder, makeCli, makeExecutable, standInTerminal, windowsLaunchScript } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -33,7 +33,7 @@ function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
 }
 
 function setupFixtureEnv(t: test.TestContext, detectedClis: string[] = ["grok", "claude", "codex", "agy", "pi"]) {
-  const root = makeTempDir(t);
+  const root = launchFolder(t, "packdeck-term-");
   const binDir = path.join(root, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const bin of detectedClis) {
