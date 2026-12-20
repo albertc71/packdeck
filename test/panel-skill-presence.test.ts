@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { HARNESSES } from "../src/harness-registry.ts";
+import { LIBRARY_AGENTS } from "../desktop/src/panel/skill-switches.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
 
@@ -163,7 +164,12 @@ test("a folder moved out of Grok Build's folder is switched back on from By agen
 
 test("of two folders named review-pr moved for an agent that has since gone, a pack row's switch puts back its own alone", async (t) => {
   const folders: string[] = [];
-  const { doc, nav, row, until } = await setup(t, undefined, (dir) => {
+  const sent: string[] = [];
+  const answer = (name: string, result: unknown, input: { path: string }) => {
+    if (name === "packdeck.installed.toggle") sent.push(input.path);
+    return result;
+  };
+  const { doc, nav, row, until } = await setup(t, answer, (dir) => {
     const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
     fs.mkdirSync(homes.claude, { recursive: true });
     fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
@@ -183,10 +189,19 @@ test("of two folders named review-pr moved for an agent that has since gone, a p
   row("Shared agents").click();
   const lines = () => [...doc.querySelectorAll("tr")].filter((node) => node.querySelector("button")?.textContent === "review-pr");
   await waitForDom(doc, "both moved folders' rows", () => lines().length === 2);
-  lines()[0].querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  const switches = () => lines().map((line) => line.querySelector<HTMLButtonElement>('button[role="switch"]')!);
+  switches()[0].click();
   // The engine answers a request in one turn, so a switch that named the skill would have put both back by now.
   await until("a folder is back", () => folders.some((folder) => fs.existsSync(path.join(folder, "SKILL.md"))));
-  assert.equal(folders.filter((folder) => fs.existsSync(folder)).length, 1, "the other folder stays where Packdeck moved it");
+  assert.equal(sent.length, 1);
+  const [chosen, other] = sent[0] === "review-pr" ? folders : [...folders].reverse();
+  assert.ok(fs.existsSync(path.join(chosen, "SKILL.md")), `${sent[0]} is back`);
+  assert.equal(fs.existsSync(other), false, "the other folder stays where Packdeck moved it");
+  await until("the row reads on", () => switches()[0].getAttribute("aria-checked") === "true");
+  assert.equal(switches()[1].getAttribute("aria-checked"), "false");
+  lines()[0].querySelector("button")!.click();
+  const inspector = () => doc.querySelector<HTMLButtonElement>('[aria-label="Inspect review-pr"] button[role="switch"]');
+  await until("the inspector reads it on", () => inspector()?.getAttribute("aria-checked") === "true");
 });
 
 test("with no agent found, a library skill switched off for every agent is listed under Overrides", async (t) => {
