@@ -494,13 +494,17 @@ export function quarantineEntity(
   return entry;
 }
 
-export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[]): void {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
   assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
+}
+
+export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+  assertEntityRestoreRoute(entry, allowRoots);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }

@@ -115,9 +115,15 @@ export function claudeJsonPath(homes: Homes): string {
   return path.join(resolved.userHome, ".claude.json");
 }
 
-function normalizePath(target: string): string {
-  const resolved = path.resolve(target);
-  return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+// Resolves parent directory aliases without following a symlink leaf and without lowercasing case-distinct paths.
+function checkedLocation(target: string): string {
+  const abs = path.resolve(target);
+  const dir = path.dirname(abs);
+  try {
+    return path.join(fs.realpathSync.native(dir), path.basename(abs));
+  } catch {
+    return abs;
+  }
 }
 
 // Permits writes either inside allowRoots (via settingsPlace) OR strictly to the single user ~/.claude.json file
@@ -125,7 +131,7 @@ function normalizePath(target: string): string {
 export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots: string[]): string {
   const target = path.resolve(sourceFile);
   const claudeJson = path.resolve(claudeJsonPath(homes));
-  if (normalizePath(target) === normalizePath(claudeJson)) {
+  if (checkedLocation(target) === checkedLocation(claudeJson)) {
     const resolved = resolveHarnessHomes(homes);
     const parentStat = fs.lstatSync(resolved.userHome, { throwIfNoEntry: false });
     if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
@@ -138,7 +144,7 @@ export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots:
     if (leafStat && !leafStat.isFile()) {
       throw new PackdeckError(`refusing to edit ${target}: it is not a regular file`);
     }
-    return target;
+    return checkedLocation(target);
   }
   return settingsPlace(target, allowRoots);
 }
@@ -168,7 +174,7 @@ function guardedWriteMcpFile(
 ): void {
   const check = () => {
     const nowPlace = resolveSafeMcpFile(sourceFile, homes, allowRoots);
-    if (normalizePath(nowPlace) !== normalizePath(place)) {
+    if (checkedLocation(nowPlace) !== checkedLocation(place)) {
       throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
     }
     const nowStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
@@ -373,7 +379,7 @@ function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, 
     throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
   }
   const checkedExpected = resolveSafeMcpFile(expected, homes, allowRoots);
-  if (normalizePath(entry.sourceFile) !== normalizePath(checkedExpected)) {
+  if (checkedLocation(entry.sourceFile) !== checkedLocation(checkedExpected)) {
     throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${checkedExpected}; leaving file and stash untouched`);
   }
 }
@@ -1857,6 +1863,7 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
+        // Bind the entire removed JSON value (including any `enabled` property), unlike OpenCode's flag-only hash.
         serverSnapshot: makeServerSnapshot(activeTarget, activeDefHash),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
@@ -1905,7 +1912,7 @@ function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): S
 type RestoreOutcome = { kind: "write"; nextText: string } | { kind: "drop-stale-stash"; notice: string };
 
 function assertSameDestination(stash: StashedMcpEntry, place: string): void {
-  if (normalizePath(stash.sourceFile) !== normalizePath(place)) {
+  if (checkedLocation(stash.sourceFile) !== checkedLocation(place)) {
     throw new PackdeckError(`destination changed (${place} vs recorded ${stash.sourceFile}); leaving file and stash untouched`);
   }
 }
@@ -2103,7 +2110,7 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
   if (!stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" ownership record lacks a full definition hash; leaving file and stash untouched`);
   }
-  if (definitionHashFromRaw(entryValue) !== stash.serverSnapshot.definitionHash) {
+  if (definitionHashFromRaw(entryValue, true) !== stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
   }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
