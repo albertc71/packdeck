@@ -1,0 +1,632 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { saveApprovals } from "../src/approvals.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import {
+  PORTABLE_PROFILE_FORMAT,
+  PORTABLE_PROFILE_VERSION,
+  applyPortableProfileImport,
+  exportPortableProfiles,
+  isLocalMachinePath,
+  parsePortableProfileBundle,
+  previewPortableProfileImport,
+  sanitizeRemoteSource,
+} from "../src/profile-sync.ts";
+import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
+import type { PackRecord } from "../src/types.ts";
+
+function makeTempEnv(prefix = "packdeck-sync-") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const userHome = path.join(root, "home");
+  const packdeckHome = path.join(root, "packdeck");
+  const accountsHome = path.join(root, "accounts");
+  fs.mkdirSync(userHome, { recursive: true });
+  fs.mkdirSync(accountsHome, { recursive: true });
+  ensureHome(packdeckHome);
+  const homes = defaultHomes(userHome, packdeckHome);
+  homes.userHome = userHome;
+  const engine = openEngine({
+    home: packdeckHome,
+    homes,
+    accountsHome,
+    allowRoots: [userHome, packdeckHome],
+  });
+  return {
+    root,
+    userHome,
+    packdeckHome,
+    accountsHome,
+    homes,
+    engine,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function writeSkill(packFilesDir: string, skillName: string, body = "Test skill") {
+  const dir = path.join(packFilesDir, skillName);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${skillName}\ndescription: ${body}\n---\n# ${skillName}\n`);
+  return dir;
+}
+
+function writeHookPack(
+  packdeckHome: string,
+  opts: {
+    id: string;
+    source: string;
+    commit: string | null;
+    branch?: string | null;
+    skills: string[];
+    hookCommand?: string;
+    hookEvent?: string;
+    extraServer?: boolean;
+  },
+): PackRecord {
+  const filesDir = packFilesRoot(packdeckHome, opts.id);
+  fs.mkdirSync(path.join(filesDir, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(filesDir, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: opts.id.split("/").pop() ?? opts.id, author: { name: "acme" } }, null, 2) + "\n",
+  );
+  const skills = opts.skills.map((name) => {
+    const directory = writeSkill(filesDir, name);
+    return { packId: opts.id, name, author: "acme", directory, relativePath: name };
+  });
+  if (opts.hookCommand) {
+    const hooksDir = path.join(filesDir, "hooks");
+    fs.mkdirSync(hooksDir, { recursive: true });
+    fs.writeFileSync(path.join(filesDir, "check.js"), `// ${opts.hookCommand}\nconsole.log("ok");\n`);
+    fs.writeFileSync(
+      path.join(hooksDir, "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          [opts.hookEvent ?? "PostToolUse"]: [
+            {
+              matcher: "Write",
+              hooks: [{ type: "command", command: opts.hookCommand }],
+            },
+          ],
+        },
+      }, null, 2) + "\n",
+    );
+  }
+  if (opts.extraServer) {
+    fs.writeFileSync(
+      path.join(filesDir, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          helper: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/check.js"] },
+        },
+      }, null, 2) + "\n",
+    );
+  }
+  const pack: PackRecord = {
+    id: opts.id,
+    source: opts.source,
+    author: "acme",
+    commit: opts.commit,
+    branch: opts.branch ?? (opts.commit ? "main" : null),
+    defaultBranch: opts.commit ? "main" : null,
+    skills,
+    installedPluginNames: [opts.id.split("/").pop() ?? opts.id],
+  };
+  savePack(packdeckHome, pack);
+  return pack;
+}
+
+function runCli(args: string[], env: { userHome: string; packdeckHome: string; accountsHome: string }, input?: string) {
+  return spawnSync(process.execPath, ["--experimental-strip-types", path.resolve("src/cli.ts"), ...args], {
+    encoding: "utf8",
+    input,
+    env: {
+      ...process.env,
+      HOME: env.userHome,
+      USERPROFILE: env.userHome,
+      PACKDECK_HOME: env.packdeckHome,
+      PACKDECK_ACCOUNTS_HOME: env.accountsHome,
+    },
+  });
+}
+
+test("portable profile export excludes approvals, plugin history, state, .code-views, local paths, credentials, and accounts", () => {
+  // Intent: goal negative leakage assertions for VISION.md multi-machine profile sync.
+  const env = makeTempEnv();
+  try {
+    const canaries = {
+      approvalHash: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333",
+      approvalCommand: "CANARY_APPROVAL_CMD_9f8e7d",
+      historyToken: "CANARY_PLUGIN_HISTORY_3c2b1a",
+      stateBackup: "/home/alice/CANARY_STATE_PATH_7766",
+      codeViewSecret: "CANARY_CODE_VIEW_SOURCE_5544",
+      accountAccess: "CANARY_ACCOUNT_ACCESS_TOKEN_8899",
+      accountRefresh: "CANARY_ACCOUNT_REFRESH_TOKEN_1122",
+      accountEmail: "alice-canary@example.invalid",
+      urlPassword: "CANARY_URL_TOKEN_4455",
+      queryToken: "CANARY_QUERY_TOKEN_6677",
+      localPackPath: path.join(env.userHome, "CANARY_LOCAL_PACK_DIR"),
+      installedSkillName: "CANARY_INSTALLED_SKILL",
+      customRootSlug: "custom-canary-private-root",
+      tagSecretPath: "/Users/alice/CANARY_TAG_PATH_9900",
+    };
+
+    writeHookPack(env.packdeckHome, {
+      id: "acme/starter",
+      source: `https://alice:${canaries.urlPassword}@github.com/acme/starter?token=${canaries.queryToken}`,
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      skills: ["alpha", "beta"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    });
+    writeHookPack(env.packdeckHome, {
+      id: "my-local-pack",
+      source: canaries.localPackPath,
+      commit: null,
+      skills: ["local-helper"],
+    });
+    savePack(env.packdeckHome, {
+      id: "installed:claude",
+      source: path.join(env.userHome, ".claude", "skills"),
+      author: "already on this computer",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      origin: "installed",
+      skills: [{
+        packId: "installed:claude",
+        name: canaries.installedSkillName,
+        author: "already on this computer",
+        directory: path.join(env.userHome, ".claude", "skills", canaries.installedSkillName),
+        relativePath: canaries.installedSkillName,
+      }],
+      installedPluginNames: [],
+    });
+    savePack(env.packdeckHome, {
+      id: `installed:${canaries.customRootSlug}`,
+      source: path.join(env.userHome, "private-skills"),
+      author: "already on this computer",
+      commit: null,
+      branch: null,
+      defaultBranch: null,
+      origin: "installed",
+      skills: [],
+      installedPluginNames: [],
+    });
+
+    // Seed every local-only store that must never leak.
+    saveApprovals(env.packdeckHome, [{
+      id: "acme/starter:.:hook:hooks/hooks.json:PostToolUse:0:0",
+      packId: "acme/starter",
+      kind: "hook",
+      config: "hooks/hooks.json",
+      key: "PostToolUse:0:0",
+      hash: canaries.approvalHash,
+      command: canaries.approvalCommand,
+      at: "2026-01-01T00:00:00.000Z",
+    }]);
+    fs.writeFileSync(
+      path.join(env.packdeckHome, "plugin-history.json"),
+      JSON.stringify({ version: 1, keep: 20, sets: [{ id: canaries.historyToken, targets: [] }] }),
+    );
+    saveState(env.packdeckHome, {
+      version: 1,
+      files: {
+        [canaries.stateBackup]: { path: canaries.stateBackup, backup: canaries.stateBackup, created: false, entries: [] },
+      },
+      takeovers: [],
+    });
+    fs.mkdirSync(path.join(env.packdeckHome, ".code-views", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(env.packdeckHome, ".code-views", "pkg", "index.js"), `export const s = "${canaries.codeViewSecret}";\n`);
+    fs.writeFileSync(
+      path.join(env.accountsHome, "accounts.json"),
+      JSON.stringify({
+        codex: {
+          route: "codex",
+          access: canaries.accountAccess,
+          refresh: canaries.accountRefresh,
+          label: canaries.accountEmail,
+          expires: 9999999999999,
+          connectedAt: 1,
+        },
+      }),
+    );
+
+    saveProfiles(env.packdeckHome, [
+      {
+        name: "Daily",
+        on: true,
+        members: [
+          { packId: "acme/starter" },
+          { packId: "my-local-pack", skillName: "local-helper" },
+          { packId: "installed:claude", skillName: canaries.installedSkillName },
+          { packId: `installed:${canaries.customRootSlug}`, skillName: "private-skill" },
+        ],
+      },
+    ]);
+    saveTags(env.packdeckHome, {
+      "acme/starter:alpha": ["Writing", "core", "writing"],
+      "installed:claude:secret": ["local"],
+      [canaries.tagSecretPath]: ["secret-tag"],
+      "acme/starter:beta": ["safe", canaries.tagSecretPath],
+    });
+
+    const exported = env.engine.exportProfiles();
+    for (const [label, canary] of Object.entries(canaries)) {
+      assert.equal(exported.json.includes(canary), false, `export leaked ${label}`);
+    }
+    assert.equal(exported.json.includes(env.userHome), false, "export leaked userHome");
+    assert.equal(exported.json.includes(env.packdeckHome), false, "export leaked packdeckHome");
+    assert.equal(exported.json.includes(env.accountsHome), false, "export leaked accountsHome");
+    assert.equal(exported.json.includes("plugin-history.json"), false, "export leaked plugin-history filename");
+    assert.equal(exported.json.includes("approvals.json"), false, "export leaked approvals filename");
+    assert.equal(exported.json.includes("state.json"), false, "export leaked state filename");
+    assert.equal(exported.json.includes(".code-views"), false, "export leaked .code-views path");
+    assert.equal(exported.json.includes("accounts.json"), false, "export leaked accounts filename");
+    assert.equal(exported.json.includes("command"), false, "export must not include raw executable command strings");
+
+    assert.equal(exported.bundle.format, PORTABLE_PROFILE_FORMAT);
+    assert.equal(exported.bundle.version, PORTABLE_PROFILE_VERSION);
+    const starter = exported.bundle.packs.find((pack) => pack.id === "acme/starter");
+    assert.ok(starter);
+    assert.equal(starter.source, "https://github.com/acme/starter");
+    assert.equal(starter.commit, "0123456789abcdef0123456789abcdef01234567");
+    assert.equal(starter.parts.length, 1);
+    assert.notEqual(starter.parts[0].hash, canaries.approvalHash);
+
+    const localPack = exported.bundle.packs.find((pack) => pack.id === "my-local-pack");
+    assert.ok(localPack);
+    assert.equal(localPack.source, null);
+    assert.equal(localPack.sourceKind, "local");
+
+    assert.deepEqual(exported.bundle.tags, {
+      "acme/starter:alpha": ["core", "Writing"],
+      "acme/starter:beta": ["safe"],
+    });
+    assert.deepEqual(exported.bundle.omitted, {
+      installedPackCount: 2,
+      installedMembers: 2,
+      localPackSources: ["my-local-pack"],
+      localTagKeys: 2,
+      localTagValues: 1,
+    });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("export is deterministic across insertion orders of profiles, members, and tags", () => {
+  // Intent: goal deterministic portable JSON export.
+  const first = makeTempEnv("packdeck-det-a-");
+  const second = makeTempEnv("packdeck-det-b-");
+  try {
+    for (const env of [first, second]) {
+      writeHookPack(env.packdeckHome, {
+        id: "acme/alpha",
+        source: "https://github.com/acme/alpha",
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        skills: ["one", "two"],
+      });
+      writeHookPack(env.packdeckHome, {
+        id: "acme/beta",
+        source: "https://github.com/acme/beta",
+        commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        skills: ["three"],
+      });
+    }
+
+    saveProfiles(first.packdeckHome, [
+      { name: "Zebra", on: true, members: [{ packId: "acme/beta" }, { packId: "acme/alpha", skillName: "two" }] },
+      { name: "Alpha", on: false, members: [{ packId: "acme/alpha", skillName: "one" }] },
+    ]);
+    fs.writeFileSync(
+      path.join(first.packdeckHome, "tags.json"),
+      JSON.stringify({
+        "acme/beta:three": ["zeta", "alpha"],
+        "acme/alpha:one": ["Beta", "alpha", "core", "Core"],
+      }, null, 2) + "\n",
+    );
+
+    saveProfiles(second.packdeckHome, [
+      { name: "Alpha", on: true, members: [{ packId: "acme/alpha", skillName: "one" }, { packId: "acme/alpha", skillName: "one" }] },
+      { name: "Zebra", on: false, members: [{ packId: "acme/alpha", skillName: "two" }, { packId: "acme/beta" }] },
+    ]);
+    fs.writeFileSync(
+      path.join(second.packdeckHome, "tags.json"),
+      JSON.stringify({
+        "acme/alpha:one": ["alpha", "Core", "core", "Beta"],
+        "acme/beta:three": ["alpha", "zeta"],
+      }, null, 2) + "\n",
+    );
+
+    const a = first.engine.exportProfiles();
+    const b = second.engine.exportProfiles();
+    assert.equal(a.json, b.json);
+    assert.equal(a.digest, b.digest);
+  } finally {
+    first.cleanup();
+    second.cleanup();
+  }
+});
+
+test("sanitizeRemoteSource and isLocalMachinePath block local paths and strip credentials", () => {
+  // Intent: VISION.md nothing leaves the computer / no local paths or credentials leaked.
+  assert.equal(isLocalMachinePath("/home/alice/skills"), true);
+  assert.equal(isLocalMachinePath("/Users/alice/skills"), true);
+  assert.equal(isLocalMachinePath("C:\\Users\\alice\\skills"), true);
+  assert.equal(isLocalMachinePath("\\\\server\\share\\skills"), true);
+  assert.equal(isLocalMachinePath("file:///home/alice/skills"), true);
+  assert.equal(isLocalMachinePath("~/skills"), true);
+  assert.equal(isLocalMachinePath("https://github.com/acme/repo"), false);
+  assert.equal(isLocalMachinePath("acme/repo"), false);
+
+  assert.equal(sanitizeRemoteSource("file:///tmp/repo"), null);
+  assert.equal(sanitizeRemoteSource("/tmp/repo"), null);
+  assert.equal(sanitizeRemoteSource("C:\\repo"), null);
+  assert.deepEqual(
+    sanitizeRemoteSource("https://user:secret@github.com/acme/repo?token=xyz#frag"),
+    { source: "https://github.com/acme/repo", sourceKind: "github" },
+  );
+  assert.deepEqual(
+    sanitizeRemoteSource("git@gitlab.com:acme/tools.git"),
+    { source: "git@gitlab.com:acme/tools.git", sourceKind: "git" },
+  );
+  assert.deepEqual(
+    sanitizeRemoteSource("acme/tools"),
+    { source: "acme/tools", sourceKind: "github" },
+  );
+});
+
+test("import preview reports missing packs, commit/skill/part differences, and fresh approval requirements without fetching or approving", () => {
+  // Intent: goal import preview and never auto-fetch / never auto-approve.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  try {
+    writeHookPack(sourceEnv.packdeckHome, {
+      id: "acme/missing",
+      source: "https://github.com/acme/missing",
+      commit: "1111111111111111111111111111111111111111",
+      skills: ["remote-skill"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    });
+    writeHookPack(sourceEnv.packdeckHome, {
+      id: "acme/drifted",
+      source: "https://github.com/acme/drifted",
+      commit: "2222222222222222222222222222222222222222",
+      skills: ["shared", "source-only"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    });
+    writeHookPack(sourceEnv.packdeckHome, {
+      id: "local-only",
+      source: path.join(sourceEnv.userHome, "local-only"),
+      commit: null,
+      skills: ["local-skill"],
+    });
+    saveProfiles(sourceEnv.packdeckHome, [{
+      name: "Work",
+      on: true,
+      members: [
+        { packId: "acme/missing" },
+        { packId: "acme/drifted", skillName: "source-only" },
+        { packId: "local-only", skillName: "local-skill" },
+      ],
+    }]);
+    saveTags(sourceEnv.packdeckHome, { "acme/drifted:shared": ["review"] });
+
+    // Target has acme/drifted at a different commit, different skills, modified hook bytes, and an extra MCP server.
+    writeHookPack(targetEnv.packdeckHome, {
+      id: "acme/drifted",
+      source: "https://github.com/acme/drifted",
+      commit: "3333333333333333333333333333333333333333",
+      skills: ["shared", "local-extra"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+      extraServer: true,
+    });
+    fs.writeFileSync(
+      path.join(packFilesRoot(targetEnv.packdeckHome, "acme/drifted"), "check.js"),
+      "// modified bytes on target machine\nconsole.log('changed');\n",
+    );
+
+    const exported = sourceEnv.engine.exportProfiles();
+    const preview = targetEnv.engine.previewProfileImport(exported.json);
+
+    assert.equal(preview.canApply, true);
+    assert.deepEqual(
+      preview.missingPacks.map((p) => ({ id: p.id, reason: p.reason })),
+      [
+        { id: "acme/missing", reason: "not-installed" },
+        { id: "local-only", reason: "local-source-omitted" },
+      ],
+    );
+    assert.equal(preview.commitDifferences.length, 1);
+    assert.equal(preview.commitDifferences[0].exportedCommit, "2222222222222222222222222222222222222222");
+    assert.equal(preview.commitDifferences[0].localCommit, "3333333333333333333333333333333333333333");
+    assert.deepEqual(preview.skillDifferences, [{
+      packId: "acme/drifted",
+      missingLocally: ["source-only (source-only)"],
+      extraLocally: ["local-extra (local-extra)"],
+    }]);
+    assert.equal(preview.partDifferences.length, 1);
+    assert.equal(preview.partDifferences[0].changedHash.length, 1);
+    assert.equal(preview.partDifferences[0].extraLocally.length, 1);
+    assert.equal(preview.executablePartsNeedingApproval.length, 3);
+    assert.ok(preview.executablePartsNeedingApproval.every((part) => part.requiresFreshApproval));
+    assert.equal(preview.profiles[0].action, "create");
+    assert.deepEqual(preview.profiles[0].missingPackRefs, ["acme/missing", "local-only"]);
+    assert.deepEqual(preview.profiles[0].missingSkillRefs, ["acme/drifted:source-only"]);
+
+    // Preview must touch nothing on disk.
+    assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
+    assert.equal(loadProfiles(targetEnv.packdeckHome).length, 0);
+
+    // Apply writes only profiles (off) and tags; never fetches or approves.
+    const applied = targetEnv.engine.importProfiles(exported.json, { digest: preview.digest });
+    assert.equal(applied.applied, true);
+    assert.deepEqual(applied.createdProfiles, ["Work"]);
+    const savedProfiles = loadProfiles(targetEnv.packdeckHome);
+    assert.equal(savedProfiles.length, 1);
+    assert.equal(savedProfiles[0].on, false);
+    assert.deepEqual(loadTags(targetEnv.packdeckHome), { "acme/drifted:shared": ["review"] });
+    assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
+    assert.equal(fs.existsSync(packDir(targetEnv.packdeckHome, "acme/missing")), false);
+    assert.equal(fs.existsSync(packDir(targetEnv.packdeckHome, "local-only")), false);
+  } finally {
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
+test("import rejects smuggled local-only fields, stale digests, active profile mutations, and slug collisions", () => {
+  // Intent: VISION.md code runs only on local exact-byte yes; no silent overwrite of active profiles.
+  const env = makeTempEnv();
+  try {
+    assert.throws(
+      () => parsePortableProfileBundle(JSON.stringify({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [],
+        profiles: [],
+        tags: {},
+        approvals: [],
+      })),
+      /must not include local-only fields: approvals/,
+    );
+    assert.throws(
+      () => parsePortableProfileBundle(JSON.stringify({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [],
+        profiles: [{ name: "Bad", on: true, members: [] }],
+        tags: {},
+      })),
+      /unexpected fields: on/,
+    );
+
+    const bundleJson = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [{
+        id: "acme/x",
+        source: "https://github.com/acme/x",
+        sourceKind: "github",
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [],
+        parts: [],
+      }],
+      profiles: [{ name: "Daily", members: [{ packId: "acme/x", kind: "skill" }] }],
+      tags: {},
+    });
+
+    assert.throws(
+      () => env.engine.importProfiles(bundleJson, { digest: "0".repeat(64) }),
+      /changed since the preview/,
+    );
+
+    saveProfiles(env.packdeckHome, [{ name: "Daily", on: true, members: [] }]);
+    const activePreview = env.engine.previewProfileImport(bundleJson);
+    assert.equal(activePreview.canApply, false);
+    assert.deepEqual(activePreview.blockedProfiles, ["Daily"]);
+    assert.throws(
+      () => env.engine.importProfiles(bundleJson, { digest: activePreview.digest }),
+      /turn off active profile/,
+    );
+
+    saveProfiles(env.packdeckHome, [{ name: "My Daily", on: false, members: [] }]);
+    const slugBundle = bundleJson.replace('"Daily"', '"my-daily"');
+    const slugPreview = env.engine.previewProfileImport(slugBundle);
+    assert.equal(slugPreview.canApply, false);
+    assert.deepEqual(slugPreview.blockedProfiles, ["my-daily"]);
+    assert.throws(
+      () => env.engine.importProfiles(slugBundle, { digest: slugPreview.digest }),
+      /same plugin|conflict/,
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("CLI profile export and import plus panel requests enforce preview-first and exact digest", () => {
+  // Intent: goal CLI (packdeck profile export and import) and panel IPC share one engine.
+  const src = makeTempEnv("packdeck-cli-src-");
+  const dst = makeTempEnv("packdeck-cli-dst-");
+  try {
+    writeHookPack(src.packdeckHome, {
+      id: "acme/cli-pack",
+      source: "https://github.com/acme/cli-pack",
+      commit: "abcdef0123456789abcdef0123456789abcdef01",
+      skills: ["ship"],
+      hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    });
+    saveProfiles(src.packdeckHome, [{ name: "Shipping", on: false, members: [{ packId: "acme/cli-pack" }] }]);
+    saveTags(src.packdeckHome, { "acme/cli-pack:ship": ["release"] });
+
+    const outPath = path.join(src.root, "bundle.json");
+    const stdoutExport = runCli(["profile", "export"], src);
+    assert.equal(stdoutExport.status, 0, stdoutExport.stderr);
+    const fileExport = runCli(["profile", "export", "--out", outPath, "--json"], src);
+    assert.equal(fileExport.status, 0, fileExport.stderr);
+    assert.equal(fs.readFileSync(outPath, "utf8"), stdoutExport.stdout);
+
+    // Default import mode is preview (never mutates target).
+    const previewRun = runCli(["profile", "import", outPath, "--json"], dst);
+    assert.equal(previewRun.status, 0, previewRun.stderr);
+    const preview = JSON.parse(previewRun.stdout);
+    assert.equal(preview.missingPacks.length, 1);
+    assert.equal(preview.executablePartsNeedingApproval.length, 1);
+    assert.equal(loadProfiles(dst.packdeckHome).length, 0);
+
+    const bothFlags = runCli(["profile", "import", outPath, "--preview", "--apply"], dst);
+    assert.notEqual(bothFlags.status, 0);
+
+    const applyRun = runCli(["profile", "import", "-", "--apply", "--digest", preview.digest, "--json"], dst, stdoutExport.stdout);
+    assert.equal(applyRun.status, 0, applyRun.stderr);
+    const applied = JSON.parse(applyRun.stdout);
+    assert.deepEqual(applied.createdProfiles, ["Shipping"]);
+    assert.equal(loadProfiles(dst.packdeckHome)[0].on, false);
+    assert.equal(fs.existsSync(path.join(dst.packdeckHome, "approvals.json")), false);
+
+    // Panel IPC requires a 64-char digest for apply.
+    const panel = createPanelRequests(dst.engine);
+    const panelExport = panel["packdeck.profile.export"]({});
+    assert.equal(panelExport.bundle.profiles.length, 1);
+    assert.throws(
+      () => panel["packdeck.profile.import.apply"]({ json: panelExport.json }),
+      /exact 64-character digest/,
+    );
+    const panelPreview = panel["packdeck.profile.import.preview"]({ json: stdoutExport.stdout, mode: "merge" });
+    assert.equal(panelPreview.profiles[0].action, "unchanged");
+
+    // Cleanly apply merge vs replace modes via direct helper check.
+    saveProfiles(dst.packdeckHome, [{ name: "Shipping", on: false, members: [{ packId: "acme/cli-pack" }, { packId: "acme/extra", skillName: "keep" }] }]);
+    const merged = applyPortableProfileImport(dst.packdeckHome, stdoutExport.stdout, { mode: "merge" });
+    assert.deepEqual(merged.unchangedProfiles, ["Shipping"]);
+    assert.equal(loadProfiles(dst.packdeckHome)[0].members.length, 2);
+
+    const replaced = applyPortableProfileImport(dst.packdeckHome, stdoutExport.stdout, { mode: "replace" });
+    assert.deepEqual(replaced.updatedProfiles, ["Shipping"]);
+    assert.equal(loadProfiles(dst.packdeckHome)[0].members.length, 1);
+  } finally {
+    src.cleanup();
+    dst.cleanup();
+  }
+});
+
+test("exportPortableProfiles works cleanly with empty home", () => {
+  // Intent: edge case zero packs/profiles/tags.
+  const env = makeTempEnv("packdeck-empty-");
+  try {
+    const exported = exportPortableProfiles(env.packdeckHome, { homes: env.homes, accountsHome: env.accountsHome });
+    assert.deepEqual(exported.bundle.packs, []);
+    assert.deepEqual(exported.bundle.profiles, []);
+    assert.deepEqual(exported.bundle.tags, {});
+    assert.equal(exported.bundle.omitted, undefined);
+  } finally {
+    env.cleanup();
+  }
+});

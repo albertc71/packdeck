@@ -110,6 +110,7 @@ import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
+import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -1443,6 +1444,19 @@ export function openEngine(options: EngineOptions) {
       saveProfiles(options.home, profiles);
       return profile;
     },
+    exportProfiles(opts?: { profiles?: string[] }): ExportProfilesResult {
+      return exportPortableProfiles(options.home, {
+        ...(opts?.profiles ? { profiles: opts.profiles } : {}),
+        homes: registry().homes,
+        ...(options.accountsHome ? { accountsHome: options.accountsHome } : {}),
+      });
+    },
+    previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
+      return previewPortableProfileImport(options.home, input, opts);
+    },
+    importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string }): ImportProfilesResult {
+      return applyPortableProfileImport(options.home, input, opts);
+    },
     addToProfile(
       name: string,
       packId: string,
@@ -2627,6 +2641,7 @@ export function openEngine(options: EngineOptions) {
     add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
     scan: () => locked(() => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
+    importProfiles: (...args: Parameters<typeof engine.importProfiles>) => locked(() => engine.importProfiles(...args)),
     addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => engine.addToProfile(...args)),
     addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => engine.addManyToProfile(...args)),
     setTags: (...args: Parameters<typeof engine.setTags>) => locked(() => engine.setTags(...args)),
