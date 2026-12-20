@@ -269,6 +269,10 @@ function ImportPane({ onClose }: { onClose: () => void }) {
   }
 
   const freshApprovalParts = preview?.executablePartsNeedingApproval.filter((p) => p.requiresFreshApproval) ?? []
+  // Part differences carry part ids, which mean nothing to a person; every part only one side holds is listed with its
+  // label among the executable parts.
+  const partLabels = (packId: string, ids: string[]) =>
+    ids.map((id) => preview?.executablePartsNeedingApproval.find((part) => part.packId === packId && part.id === id)?.label ?? id).join(", ")
 
   return (
     <>
@@ -431,8 +435,8 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                   {preview.partDifferences.map((diff) => (
                     <li key={`part-${diff.packId}`} className="rounded-md border bg-background px-2.5 py-1.5 [overflow-wrap:anywhere]">
                       <span className="font-semibold">{diff.packId}</span>
-                      {diff.missingLocally.length ? <div className="text-warning-foreground">Missing parts locally: {diff.missingLocally.join(", ")}</div> : null}
-                      {diff.extraLocally.length ? <div className="text-muted-foreground">Extra parts locally: {diff.extraLocally.join(", ")}</div> : null}
+                      {diff.missingLocally.length ? <div className="text-warning-foreground">Missing parts locally: {partLabels(diff.packId, diff.missingLocally)}</div> : null}
+                      {diff.extraLocally.length ? <div className="text-muted-foreground">Extra parts locally: {partLabels(diff.packId, diff.extraLocally)}</div> : null}
                       {diff.changedHash.map((ch) => (
                         <div key={ch.id} className="text-warning-foreground">
                           Changed {ch.label}: <span className="font-mono text-[11px]">exported {ch.exportedHash.slice(0, 12)} vs local {ch.localHash.slice(0, 12)}</span>

@@ -1702,9 +1702,13 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   }
   if (preview.partDifferences.length > 0) {
     console.log(`Part differences (${preview.partDifferences.length}):`);
+    // Part differences carry part ids, which mean nothing to a person; every part only one side holds is listed with its
+    // label among the executable parts.
+    const labels = (packId: string, ids: string[]) =>
+      ids.map((id) => literal(preview.executablePartsNeedingApproval.find((part) => part.packId === packId && part.id === id)?.label ?? id)).join(", ");
     for (const diff of preview.partDifferences) {
-      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing parts: ${diff.missingLocally.map(literal).join(", ")}`);
-      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra parts: ${diff.extraLocally.map(literal).join(", ")}`);
+      if (diff.missingLocally.length > 0) console.log(`  - ${literal(diff.packId)} missing parts: ${labels(diff.packId, diff.missingLocally)}`);
+      if (diff.extraLocally.length > 0) console.log(`  - ${literal(diff.packId)} extra parts: ${labels(diff.packId, diff.extraLocally)}`);
       for (const ch of diff.changedHash) {
         console.log(`  - ${literal(diff.packId)} changed ${literal(ch.label)}: exported ${ch.exportedHash.slice(0, 12)} vs local ${ch.localHash.slice(0, 12)}`);
       }

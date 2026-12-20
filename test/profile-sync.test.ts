@@ -1205,6 +1205,11 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
       }], folder);
     }
     const partial = partials.get("plugins/locked")!;
+    // A part id means nothing to a person reading the preview; the CLI names each part by the label Parts shows.
+    const printed = runCli(["profile", "import", "-", "--preview"], targetEnv, partial);
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.match(printed.stdout, /^  - acme\/suite missing parts: hook on PostToolUse matching Glob$/m);
+    assert.match(printed.stdout, /^  - acme\/suite extra parts: hook on PostToolUse matching Read$/m);
 
     // A pack whose files could not be listed at all could hide every plugin.
     locks.lock(sourceFiles);
