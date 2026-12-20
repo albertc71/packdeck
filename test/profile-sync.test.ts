@@ -586,6 +586,21 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
       /same plugin|conflict/,
     );
 
+    const internalSlugBundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [],
+      profiles: [
+        { name: "Work", members: [] },
+        { name: "work", members: [] },
+      ],
+      tags: {},
+    });
+    assert.throws(
+      () => env.engine.previewProfileImport(internalSlugBundle),
+      /profile work uses the same plugin as Work/,
+    );
+
     // Duplicate skill names inside a created or merged profile must be blocked before apply.
     writeHookPack(env.packdeckHome, {
       id: "acme/one",
