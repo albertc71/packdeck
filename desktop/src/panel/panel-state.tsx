@@ -12,7 +12,7 @@ import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
-export type View = "profiles" | "skills" | "studio" | "live" | "plugins" | "settings"
+export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
@@ -67,6 +67,7 @@ export type State = {
   selectedKeys: string[]
   paletteOpen: boolean
   customRootInput: string
+  loadoutWorkspace: string
   create: boolean
   name: string
   error: string
@@ -164,7 +165,7 @@ const initial: State = {
   skillsSource: "all", skillsTag: "all",
   hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all",
   agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all",
-  selectedKeys: [], paletteOpen: false, customRootInput: "",
+  selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null,

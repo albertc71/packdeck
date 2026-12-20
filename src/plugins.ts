@@ -86,6 +86,7 @@ const ROUTES: Array<[string, string]> = [
 const VIEWS: Array<[string, string]> = [
   ["profiles", "Profiles"],
   ["skills", "Skills"],
+  ["loadout", "Loadout"],
   ["studio", "AI Studio"],
   ["settings", "Settings"],
   ["mix-with-ai", "Mix with AI"],

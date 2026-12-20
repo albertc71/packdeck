@@ -58,6 +58,7 @@ function ReaderPending() {
 }
 
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
+const Loadout = onFirstOpen(() => import("./loadout").then((m) => m.Loadout))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
 const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
 const TerminalLaunchDialog = onFirstOpen(() => import("./terminal-launch-dialog").then((m) => m.TerminalLaunchDialog), { terminalTarget: null })
@@ -250,7 +251,7 @@ function Panel() {
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {docked && state.data ? <AskDock /> : null}
         </div>
