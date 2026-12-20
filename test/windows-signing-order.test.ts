@@ -156,7 +156,7 @@ test('PACK-391 signing bridge rejects a changed input or mismatched result', asy
   const directory = await mkdtemp(path.join(tmpdir(), 'packdeck-signing-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const fixture = await readFile(new URL('../desktop/assets/icon.ico', import.meta.url));
-  for (const fault of ['wrong-nonce', 'wrong-hash', 'changed-input', 'missing-authenticode']) {
+  for (const fault of ['wrong-role', 'wrong-nonce', 'wrong-hash', 'changed-input', 'missing-authenticode']) {
     const root = path.join(directory, fault, 'signing');
     const output = path.join(directory, fault, 'release');
     const file = path.join(output, 'win-unpacked', 'Packdeck.exe');
@@ -168,6 +168,7 @@ test('PACK-391 signing bridge rejects a changed input or mismatched result', asy
       await writeFile(path.join(request.directory, 'signed.exe'), signed);
       if (fault === 'changed-input') await writeFile(file, 'changed after request');
       await writeFile(path.join(request.directory, 'response.json'), JSON.stringify({ ...request,
+        role: fault === 'wrong-role' ? 'installer' : request.role,
         nonce: fault === 'wrong-nonce' ? 'different' : request.nonce,
         signedHash: fault === 'wrong-hash' ? '0'.repeat(64) : createHash('sha256').update(signed).digest('hex'),
         authenticodeHash: fault === 'missing-authenticode' ? '' : 'a'.repeat(64),
