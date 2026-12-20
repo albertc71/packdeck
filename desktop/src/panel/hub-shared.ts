@@ -507,7 +507,6 @@ export function commandStateBadgeTexts(cmd: SlashCommandRecord): string[] {
   const badges: string[] = []
   if (cmd.quarantined) badges.push("Quarantined")
   if (cmd.quarantined && cmd.activeInProfiles?.length) badges.push("In profile")
-  if (cmd.deprecated) badges.push("Deprecated")
   if (cmd.duplicateStatus.status === "active-duplicate") badges.push("Duplicate")
   else if (cmd.duplicateStatus.status === "shadowed") badges.push("Duplicate name")
   else if (cmd.duplicateStatus.status === "symlink-alias") badges.push("Symlink alias")

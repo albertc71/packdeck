@@ -256,23 +256,36 @@ export function resolveInstalledAgentFile(
   return { file: candidate, root };
 }
 
-// Resolves a root-relative installed slash command or prompt markdown path strictly inside its harness's commands/prompts folder.
+// Only folders the harness still loads as custom commands belong here. Restore uses the
+// quarantine record and the original path, including for formats that are no longer managed.
+export function installedCommandRoots(homes: Homes) {
+  const resolved = resolveHarnessHomes(homes);
+  return ([
+    ["claude", "commands"], ["grok", "commands"], ["cursor", "commands"],
+    ["pi", "prompts"], ["opencode", "commands"],
+  ] as const).map(([rootId, folderName]) => ({
+    rootId,
+    packId: `installed:${rootId}`,
+    harness: rootId,
+    folderName,
+    folder: path.join(resolved[rootId], folderName),
+    relativeBase: resolved[rootId],
+  }));
+}
+
 export function resolveInstalledCommandFile(
   homes: Homes,
   packId: string,
   relativePath: string,
   allowRoots?: string[],
 ): { file: string; root: string } | null {
-  const root = harnessRootForInstalledPack(homes, packId);
-  if (!root || !relativePath) return null;
-  if (path.isAbsolute(relativePath)) return null;
+  const spec = installedCommandRoots(homes).find((item) => item.packId === packId);
+  if (!spec || !relativePath || path.isAbsolute(relativePath)) return null;
+  const root = spec.relativeBase;
   const normalized = relativePath.replaceAll("\\", "/");
   const segments = normalized.split("/");
   if (segments.some((seg) => !seg || seg === "." || seg === "..")) return null;
-  const first = segments[0];
-  const validFolder = first === "commands" || ((packId === "installed:codex" || packId === "installed:pi") && first === "prompts");
-  if (!validFolder) return null;
-  if (!normalized.toLowerCase().endsWith(".md")) return null;
+  if (segments[0] !== spec.folderName || !normalized.toLowerCase().endsWith(".md")) return null;
   const candidate = path.resolve(root, ...segments);
   if (!insideRoot(candidate, [root])) return null;
   if (allowRoots && !insideRoot(candidate, allowRoots)) return null;
