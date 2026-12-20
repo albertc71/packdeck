@@ -138,6 +138,9 @@ export interface PluginParts {
   // The manifests, configs, commands and subagents that declare parts, without the files the hooks and tool
   // servers run, so a caller keeping only some declarations can keep only their support.
   declarations: string[];
+  // Folders of commands or subagents, relative to the pack's files, that refused listing. Their readable neighbours
+  // are still read, so only what such a folder holds is left out, and the caller names it.
+  unlisted: string[];
 }
 
 function posix(value: string): string {
@@ -223,6 +226,22 @@ export class PackReader {
     return this.bytes.get(full)!;
   }
 
+  // A file's length, found without reading it, or null where read would give null. A length does not promise that
+  // read gives the bytes: a file this user may not open still has one.
+  size(file: string): number | null {
+    const full = path.resolve(file);
+    const known = this.bytes.get(full);
+    if (known !== undefined) return known?.length ?? null;
+    this.step();
+    if (!this.exact(full)) return null;
+    try {
+      const stat = fs.lstatSync(full);
+      return stat.isFile() && stat.size <= LIMITS.fileBytes ? stat.size : null;
+    } catch {
+      return null;
+    }
+  }
+
   folder(target: string): boolean {
     if (!this.exact(target)) return false;
     try {
@@ -234,7 +253,19 @@ export class PackReader {
 
   list(folder: string): fs.Dirent[] {
     this.step();
-    return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) : [];
+    return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort(byName) : [];
+  }
+
+  // As list, but null for a plain folder that refuses listing, so the caller can name it instead of failing whole. A
+  // reader that guards list overrides this too.
+  listFolder(folder: string): fs.Dirent[] | null {
+    this.step();
+    if (!this.folder(folder)) return [];
+    try {
+      return fs.readdirSync(folder, { withFileTypes: true }).sort(byName);
+    } catch {
+      return null;
+    }
   }
 
   executable(file: string): boolean {
@@ -413,7 +444,7 @@ export function installedAt(word: string, env: NodeJS.ProcessEnv = process.env):
 }
 
 // JSON with object keys sorted, so one declaration always reads as the same text.
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value && typeof value === "object") {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
@@ -444,6 +475,7 @@ interface RootContext {
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
   keeps: Keeps;
   allowPackageRunners: boolean;
+  unlisted: string[];
 }
 
 export interface PartPolicy {
@@ -582,26 +614,53 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
   return result;
 }
 
+const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
+export const unlistedFolder = (folder: string): string => `${folder} is a folder in the pack that could not be listed`;
+// The words every notice of a search for plugin manifests that could not list some folders ends with.
+export const unsearchedFolders = (folders: readonly string[]): string => `could not list ${folders.join(", ")} while looking for plugins and their parts`;
+const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes;
+
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
   const files = new Map<string, Buffer>();
+  // A file counts against the root's limit once it is read, so one that cannot be read spends nothing. Its length is
+  // checked first: the file that would cross the limit is refused unread and closes the root, since reading it to
+  // learn whether it can be read is the work the limit is there to stop. Once the root is closed, no part opens a new
+  // file or folder, and only answers already worked out are reused.
   const add = (relative: string): string | null => {
     if (files.has(relative) || !context.keeps.takes(relative)) return null;
-    const read = context.reader.read(path.join(context.root, relative));
-    if (!read) return `${relative} is not a regular file in the pack`;
-    if (!context.seen.has(relative)) {
-      context.seen.add(relative);
-      context.bytes += read.length;
+    if (spent(context)) return TOO_MANY;
+    const full = path.join(context.root, relative);
+    const fresh = !context.seen.has(relative);
+    if (fresh) {
+      const size = context.reader.size(full);
+      if (size === null) return `${relative} is not a regular file in the pack`;
+      if (context.seen.size + 1 > SUPPORT_LIMITS.files || context.bytes + size > SUPPORT_LIMITS.bytes) {
+        context.seen.add(relative);
+        context.bytes += size;
+        return TOO_MANY;
+      }
     }
-    if (context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes) return "the files its plugin's hooks and tool servers bring are too many or too large";
+    const read = context.reader.read(full);
+    if (!read) return `${relative} is not a regular file in the pack`;
+    if (fresh) {
+      context.seen.add(relative);
+      // What was read, which differs from the length checked above only when the file changed in between.
+      context.bytes += read.length;
+      if (spent(context)) return TOO_MANY;
+    }
     files.set(relative, read);
     return null;
   };
   const listing = (folder: string): string[] | string => {
     const known = context.listings.get(folder);
     if (known !== undefined) return known;
+    if (spent(context)) return TOO_MANY;
     const found: string[] = [];
     const visit = (current: string): string | null => {
-      for (const entry of context.reader.list(path.join(context.root, current))) {
+      // A folder that refuses listing refuses only the parts that bring it; every other part of the pack is still read.
+      const entries = context.reader.listFolder(path.join(context.root, current));
+      if (entries === null) return unlistedFolder(current);
+      for (const entry of entries) {
         const relativeEntry = `${current}/${entry.name}`;
         if (!context.keeps.takes(relativeEntry)) continue;
         if (entry.isSymbolicLink()) return `${relativeEntry} is a link`;
@@ -610,7 +669,7 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
           if (problem) return problem;
         } else if (entry.isFile()) found.push(relativeEntry);
         else return `${relativeEntry} is not a regular file`;
-        if (found.length > SUPPORT_LIMITS.files) return "the files its plugin's hooks and tool servers bring are too many or too large";
+        if (found.length > SUPPORT_LIMITS.files) return TOO_MANY;
       }
       return null;
     };
@@ -640,6 +699,35 @@ function unitDigest(unit: string, files: Map<string, Buffer>, context: RootConte
     context.digests.set(unit, digest);
   }
   return digest;
+}
+
+export type NamedFilesReading = { digest: string } | { unreadable: string };
+
+// The pack files each part's command names, digested by path and bytes whether or not this computer can switch the
+// part on: a refused part brings no support files, so its hash alone cannot tell two copies of the same pack bytes
+// apart from an edited one. One reader serves the pack and each plugin root spends one budget, as the parts reader
+// does, taking parts in id order so two computers holding the same parts spend it alike. Keyed by part id. A file or
+// folder that cannot be taken gives the reason in place of a digest.
+export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[], reader = new PackReader(filesRoot)): Map<string, NamedFilesReading> {
+  const roots = new Map<string, RootContext>();
+  const readings = new Map<string, NamedFilesReading>();
+  for (const part of [...parts].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    let context = roots.get(part.root);
+    if (!context) {
+      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false, unlisted: [] };
+      roots.set(part.root, context);
+    }
+    readings.set(part.id, namedFilesReading(part, context));
+  }
+  return readings;
+}
+
+function namedFilesReading(part: ExecPart, context: RootContext): NamedFilesReading {
+  const files = supportFiles(part.named, context);
+  if (typeof files === "string") return { unreadable: files };
+  const hash = createHash("sha256");
+  for (const unit of files.units) hash.update(`${unit}\0${unitDigest(unit, files.files, context)}\0`);
+  return { digest: hash.digest("hex") };
 }
 
 // A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs
@@ -902,7 +990,12 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
     if (place.endsWith(".md") && context.reader.read(start)) found.push({ name: path.posix.basename(place), file: place });
     else {
       const visit = (current: string) => {
-        for (const entry of context.reader.list(current)) {
+        const entries = context.reader.listFolder(current);
+        if (entries === null) {
+          context.unlisted.push(posix(path.relative(context.reader.filesRoot, current)) || ".");
+          return;
+        }
+        for (const entry of entries) {
           const full = path.join(current, entry.name);
           if (entry.isDirectory()) visit(full);
           else if (entry.isFile() && entry.name.endsWith(".md")) found.push({ name: posix(path.relative(start, full)), file: posix(path.relative(context.root, full)) });
@@ -924,7 +1017,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
 // passes what it keeps.
 export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL, allowPackageRunners = false): PluginParts {
   const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners };
+  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners, unlisted: [] };
   // A manifest or config the caller does not keep is not there once the pack is saved, so it neither selects nor
   // declares anything.
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
@@ -939,7 +1032,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const bytes = reader.read(path.join(root, file));
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [] };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
@@ -988,15 +1081,22 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     }
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)] };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
-// dot folder such as .claude-plugin belongs to the folder above it.
-export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot)): string[] {
+// dot folder such as .claude-plugin belongs to the folder above it. A folder that refuses listing is added to
+// unsearched, relative to the pack's files, since a plugin in it cannot be found; the rest of the pack is still
+// searched, and a part that brings that folder is refused when its files are read.
+export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot), unsearched: string[] = []): string[] {
   const roots = new Set<string>();
   const visit = (folder: string) => {
-    for (const entry of reader.list(folder)) {
+    const entries = reader.listFolder(folder);
+    if (entries === null) {
+      unsearched.push(posix(path.relative(reader.filesRoot, folder)) || ".");
+      return;
+    }
+    for (const entry of entries) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory() && entry.name !== ".git") visit(full);
       else if (entry.isFile() && entry.name === "plugin.json" && MANIFESTS.some((manifest) => posix(full).endsWith(`/${manifest}`) || posix(full) === manifest)) {
@@ -1008,14 +1108,30 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
   return [...roots].sort();
 }
 
+const MANIFEST_FOLDERS = MANIFESTS.filter((manifest) => manifest.includes("/")).map((manifest) => manifest.split("/")[0]);
+
+// Whether a folder manifestRoots could not list may hide a part, all three relative to the pack's files: the search
+// cannot find a plugin root at or under that folder, or one whose manifest folder it is, nor a config file in it. A
+// part elsewhere in the pack is found whatever that folder holds.
+export function unsearchedHides(folder: string, root: string, config: string): boolean {
+  const holds = (inner: string) => folder === "." || inner === folder || inner.startsWith(`${folder}/`);
+  const at = posix(root);
+  return holds(at) || holds(path.posix.join(at, posix(config))) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
+}
+
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
 // the check of each agent's copies read and digest a pack's files once rather than once per profile or copy. An
 // operation makes a new one, so it never sees files from before it began.
-export type Inventory = Map<string, PluginParts[]>;
+export type Inventory = Map<string, PackParts>;
+
+// A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests or for a
+// plugin's commands and subagents, so a caller can name what it could not search rather than leave it out without a
+// word.
+export type PackParts = PluginParts[] & { unsearched: string[] };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
 // it holds no skills.
-export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory, policy?: PartPolicy): PluginParts[] {
+export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory, policy?: PartPolicy): PackParts {
   const allowPackageRunners = policy?.allowPackageRunners === true;
   const key = `${pack.id}\0${path.resolve(filesRoot)}\0${allowPackageRunners ? "1" : "0"}`;
   const known = inventory?.get(key);
@@ -1025,10 +1141,11 @@ export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inven
   return parts;
 }
 
-function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PluginParts[] {
-  if (pack.origin === "installed" || pack.libraryOnly) return [];
+function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PackParts {
+  const unsearched: string[] = [];
+  if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched });
   const reader = new PackReader(filesRoot);
-  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader);
+  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched);
   // Each skill's SKILL.md is read with the plugin root above it, or with its own folder when no manifest is above it.
   const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
   const loose = new Set<string>();
@@ -1037,10 +1154,12 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
     else loose.add(path.resolve(skill.directory));
   }
-  return [
+  const parts = [
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
+  // Finding manifests and reading a plugin's commands can both meet one folder that refuses listing; it is named once.
+  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])] });
 }
 
 export type Target = "claude" | "codex" | "antigravity";
