@@ -18,10 +18,10 @@ import { ContentsSummary } from "./contents-summary"
 export function Library() {
   const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
   // With no agent found there is no agent to be off for, so a library skill counts by its saved switch, which its main
-  // switch shows. An installed folder then has no switch of its own to count.
+  // switch shows. With every agent switched off in Plugins no switch is saved, and an installed folder saves none.
   const hasOverride = React.useCallback((pack: string, skill: Skill) => enabled.agents.length
     ? enabled.agents.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath))
-    : !pack.startsWith("installed:") && !enabled(pack, skill.name, undefined, skill.relativePath), [enabled])
+    : enabled.active.length > 0 && !pack.startsWith("installed:") && !enabled(pack, skill.name, undefined, skill.relativePath), [enabled])
   const counts = React.useMemo(() => ({
     github: packs.filter((p) => p.commit).length,
     installed: packs.filter((p) => p.id.startsWith("installed:")).length,

@@ -217,3 +217,18 @@ test("with no agent found, a library skill switched off for every agent is liste
   assert.deepEqual([...doc.querySelectorAll(".list .row-main b")].map((node) => node.textContent), ["matt"]);
   assert.deepEqual([...doc.querySelectorAll("tr")].map((node) => node.querySelector("button")?.textContent), ["tdd"]);
 });
+
+test("with every agent switched off in Plugins and no switch saved, Overrides lists no library skill", async (t) => {
+  const { doc, nav } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+    engine.plugins.apply({ operations: LIBRARY_AGENTS.map((agent) => ({ op: "switch" as const, id: `agent:${agent}`, enabled: false })) });
+    return { homes };
+  });
+  nav("library");
+  const packs = () => [...doc.querySelectorAll(".list .row-main b")].map((node) => node.textContent);
+  await waitForDom(doc, "the library packs", () => packs().includes("matt"));
+  chooseFilter(doc, "Filter packs", "overrides");
+  await waitForDom(doc, "the Overrides list", () => !packs().includes("matt"));
+  assert.deepEqual(packs(), []);
+});
