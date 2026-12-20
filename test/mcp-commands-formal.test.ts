@@ -1657,3 +1657,69 @@ test("round-10: moved-and-aliased stash location refusal, JSON stash enabled fla
     cleanup();
   }
 });
+
+test("round-12: own __proto__ property is preserved in guarded Off, OpenCode drift Restore, and JSON drift Restore", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  const origReadFileSync = fs.readFileSync;
+  try {
+    const engine = openTestEngine(homes, binDir);
+
+    // 1. Guarded Off detects a changed own __proto__ property (top-level and nested in env) between scan and guarded read.
+    const cursorFile = path.join(homes.cursor!, "mcp.json");
+    const protoOld = `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    "protoSrv": { "command": "echo", "__proto__": { "x": "top-old" }, "env": { "__proto__": "old" } }\n  }\n}\n`;
+    const protoNew = protoOld.replace('"old"', '"new"');
+    writeFile(cursorFile, protoOld);
+    fs.readFileSync = ((p: fs.PathOrFileDescriptor, opts?: unknown) => {
+      if (typeof p === "string" && path.resolve(p) === path.resolve(cursorFile)) {
+        const stack = new Error().stack ?? "";
+        return stack.includes("scanMcpAndPartSummaries") ? protoOld : protoNew;
+      }
+      return origReadFileSync.call(fs, p as never, opts as never);
+    }) as typeof fs.readFileSync;
+    try {
+      assert.throws(() => engine.toggleMcpServer("cursor:mcp:protoSrv", false), /changed since it was scanned/i);
+    } finally {
+      fs.readFileSync = origReadFileSync;
+    }
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), protoOld);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 0);
+
+    // 2. JSON drift Restore detects a changed top-level own __proto__ property in the saved backup.
+    engine.toggleMcpServer("cursor:mcp:protoSrv", false);
+    const driftedJson = fs.readFileSync(cursorFile, "utf8").replace('"command": "true"', '"command": "true", "note": "x"');
+    writeFile(cursorFile, driftedJson);
+    const tamperedJsonStash = loadStashedMcp(homes.packdeck).map((e) => ({
+      ...e,
+      delta: { ...e.delta!, removed: e.delta!.removed.replace('"top-old"', '"top-new"') },
+    }));
+    saveStashedMcp(homes.packdeck, tamperedJsonStash);
+    assert.throws(() => engine.toggleMcpServer("cursor:mcp:protoSrv", true), /does not match its recorded definition/i);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), driftedJson);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const jsonNotices = engine.restore(false);
+    assert.ok(jsonNotices.some((n) => /does not match its recorded definition/i.test(n)));
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), driftedJson);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    saveStashedMcp(homes.packdeck, []);
+
+    // 3. OpenCode drift Restore detects a changed own __proto__ property in the live disabled server.
+    const ocFile = path.join(homes.opencode!, "opencode.json");
+    const ocOrig = `{\n  "mcp": {\n    "keep": { "type": "local", "command": ["true"], "enabled": true },\n    "ocProto": { "type": "local", "command": ["echo"], "env": { "__proto__": "old" }, "enabled": true }\n  }\n}\n`;
+    writeFile(ocFile, ocOrig);
+    engine.toggleMcpServer("opencode:mcp:ocProto", false);
+    const driftedOc = fs.readFileSync(ocFile, "utf8")
+      .replace('"command": ["true"]', '"command": ["true"], "timeout": 5')
+      .replace('"old"', '"new"');
+    writeFile(ocFile, driftedOc);
+    assert.throws(() => engine.toggleMcpServer("opencode:mcp:ocProto", true), /settings changed/i);
+    assert.equal(fs.readFileSync(ocFile, "utf8"), driftedOc);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+    const ocNotices = engine.restore(false);
+    assert.ok(ocNotices.some((n) => /settings changed/i.test(n)));
+    assert.equal(fs.readFileSync(ocFile, "utf8"), driftedOc);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+  } finally {
+    fs.readFileSync = origReadFileSync;
+    cleanup();
+  }
+});
