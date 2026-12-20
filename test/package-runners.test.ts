@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { checkOptInRunner, isPinnedNpmSpec, isPinnedPythonSpec, scanTree } from "../src/checks.ts";
+import { checkOptInRunner, isPinnedNpmSpec, isPinnedPythonSpec, isPinnedUvxSpec, scanTree } from "../src/checks.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, pluginSlug } from "../src/paths.ts";
@@ -30,7 +30,7 @@ function makeWorkspace(t: TestContext) {
   fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
 
   // Local executable stand-ins so nothing ever touches the network or relies on host runners.
-  const standIns = ["npx", "uvx", "bunx", "pnpm", "pipx", "npm", "yarn", "pnpx", "bun", "uv", "curl", "wget", "env", "cmd", "sh", "bash", "sudo"];
+  const standIns = ["npx", "uvx", "bunx", "pnpm", "pipx", "npm", "yarn", "pnpx", "bun", "uv", "env", "cmd", "sh", "bash", "sudo"];
   const standInPaths: Record<string, string> = {};
   for (const name of standIns) {
     const file = path.join(binDir, name);
@@ -110,13 +110,14 @@ test("default-off setting omits packageRunners from settings.json and refuses al
   }
 });
 
-test("bounded check: opt-in setting permits only direct exact-version-pinned invocations across runner x wrapper x spec cases", { skip: process.platform === "win32" }, (t) => {
+test("case check: opt-in setting permits only direct exact-version-pinned invocations across runner, wrapper, env, and spec cases", { skip: process.platform === "win32" }, (t) => {
   const { packSrc, homes, open } = makeWorkspace(t);
   const cases: Array<{ name: string; entry: Record<string, unknown>; expectedWhenOff: "refused"; expectedWhenOn: "needs-yes" | "refused" }> = [
     // Direct pinned opt-in runners (must be refused when off, needs-yes when on)
     { name: "npx-scoped-pinned", entry: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
     { name: "npx-plain-pinned", entry: { command: "npx", args: ["--yes", "my-mcp@1.2.3-beta.1", "--stdio"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
     { name: "uvx-direct-pinned", entry: { command: "uvx", args: ["--offline", "mcp-server-fetch==2025.4.7"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
+    { name: "uvx-at-pinned", entry: { command: "uvx", args: ["mcp-server-fetch@2025.4.7"], env: { UV_THREADPOOL_SIZE: "4" } }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
     { name: "uvx-from-pinned", entry: { command: "uvx", args: ["--from", "mcp-server-git==2025.4.14", "mcp-server-git"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
     { name: "bunx-direct-pinned", entry: { command: "bunx", args: ["--bun", "my-tool@2.0.0+build.1"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
     { name: "pnpm-dlx-pinned", entry: { command: "pnpm", args: ["dlx", "--silent", "@org/mcp@0.9.1"] }, expectedWhenOff: "refused", expectedWhenOn: "needs-yes" },
@@ -134,10 +135,14 @@ test("bounded check: opt-in setting permits only direct exact-version-pinned inv
     { name: "npx-package-flag", entry: { command: "npx", args: ["-y", "-p", "other", "my-mcp@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "npx-registry-flag", entry: { command: "npx", args: ["--registry=https://evil.invalid", "my-mcp@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "npx-registry-env", entry: { command: "npx", args: ["-y", "my-mcp@1.2.3"], env: { NPM_CONFIG_REGISTRY: "https://evil.invalid" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
+    { name: "bunx-registry-env", entry: { command: "bunx", args: ["my-tool@1.2.3"], env: { BUN_CONFIG_REGISTRY: "https://evil.invalid" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
+    { name: "pnpm-home-env", entry: { command: "pnpm", args: ["dlx", "my-tool@1.2.3"], env: { PNPM_HOME: "/tmp/evil-pnpm" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
+    { name: "pipx-config-env", entry: { command: "pipx", args: ["run", "my-tool==1.2.3"], env: { PIP_CONFIG_FILE: "/tmp/evil-pip.conf" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
+    { name: "npx-proxy-env", entry: { command: "npx", args: ["-y", "my-mcp@1.2.3"], env: { HTTPS_PROXY: "http://127.0.0.1:1" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uvx-unpinned", entry: { command: "uvx", args: ["mcp-server-fetch"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uvx-range", entry: { command: "uvx", args: ["mcp-server-fetch>=1.0.0"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uvx-wildcard", entry: { command: "uvx", args: ["mcp-server-fetch==1.2.*"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
-    { name: "uvx-at-url", entry: { command: "uvx", args: ["mcp-server-fetch@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
+    { name: "uvx-direct-url", entry: { command: "uvx", args: ["mcp-server-fetch@https://evil.invalid/pkg.whl"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uvx-with-extra", entry: { command: "uvx", args: ["--with", "evil", "mcp-server-fetch==1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uvx-index-env", entry: { command: "uvx", args: ["mcp-server-fetch==1.2.3"], env: { UV_INDEX_URL: "https://evil.invalid" } }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "pipx-install", entry: { command: "pipx", args: ["install", "my-tool==1.0.0"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
@@ -145,16 +150,14 @@ test("bounded check: opt-in setting permits only direct exact-version-pinned inv
     { name: "pnpm-flag-before-dlx", entry: { command: "pnpm", args: ["--silent", "dlx", "my-tool@1.0.0"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "bunx-npm-range", entry: { command: "bunx", args: ["my-tool@~1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
 
-    // Non-opt-in runners and downloaders (refused in ALL modes)
+    // Non-opt-in runners (refused in ALL modes)
     { name: "pnpx-pinned", entry: { command: "pnpx", args: ["my-tool@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "npm-exec-pinned", entry: { command: "npm", args: ["exec", "my-tool@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "yarn-dlx-pinned", entry: { command: "yarn", args: ["dlx", "my-tool@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "bun-x-pinned", entry: { command: "bun", args: ["x", "my-tool@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "uv-tool-run-pinned", entry: { command: "uv", args: ["tool", "run", "my-tool==1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
-    { name: "curl-downloader", entry: { command: "curl", args: ["https://example.invalid/run.sh"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
-    { name: "wget-downloader", entry: { command: "wget", args: ["https://example.invalid/run.sh"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
 
-    // Wrappers (refused in ALL modes)
+    // Wrappers and ambiguous whitespace command without args (refused in ALL modes)
     { name: "env-npx", entry: { command: "env", args: ["npx", "-y", "my-mcp@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "cmd-npx", entry: { command: "cmd", args: ["/d", "/c", "npx", "-y", "my-mcp@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
     { name: "sh-npx", entry: { command: "sh", args: ["-c", "npx -y my-mcp@1.2.3"] }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
@@ -162,7 +165,6 @@ test("bounded check: opt-in setting permits only direct exact-version-pinned inv
     { name: "whitespace-no-args", entry: { command: "npx -y my-mcp@1.2.3" }, expectedWhenOff: "refused", expectedWhenOn: "refused" },
   ];
 
-  // Build pack with all cases (except whitespace-no-args which is tested via scanTree since serverPart splits args cleanly).
   const mcpServers = Object.fromEntries(cases.map((c) => [c.name, c.entry]));
   writeFiles(packSrc, {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "matrix-pack", description: "Matrix pack.", version: "1.0.0" }),
@@ -170,9 +172,8 @@ test("bounded check: opt-in setting permits only direct exact-version-pinned inv
     ".mcp.json": JSON.stringify({ mcpServers }),
   });
 
-  // 1. Check scanTree with allowPackageRunners = false (downloaders & non-runner subcommands like
-  // pipx install / pnpm add are enforced by plugin-parts FETCHERS, while scanTree tracks runners/wrappers).
-  const fetcherOnly = new Set(["curl-downloader", "wget-downloader", "pipx-install", "pnpm-add"]);
+  // Non-runner subcommands like pipx install and pnpm add are refused by plugin-parts FETCHERS rather than scanTree switchOnBlocked.
+  const fetcherOnly = new Set(["pipx-install", "pnpm-add"]);
   const scanOff = scanTree(packSrc, [{ key: "m", folder: "skills/m", folderName: "m" }], { allowPackageRunners: false });
   assert.deepEqual(
     scanOff.switchOnBlocked.map((b) => b.server).sort(),
@@ -223,7 +224,7 @@ test("bounded check: opt-in setting permits only direct exact-version-pinned inv
   }
 });
 
-test("property test: 500 seeded npm and Python version specifiers match exact pinning rules", () => {
+test("property test: 500 seeded npm, pipx, and uvx version specifiers match exact pinning rules", () => {
   const random = rng(0x5041434b);
   const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
   const scopes = ["", "@modelcontextprotocol/", "@org-1/", "@my.scope/"];
@@ -236,38 +237,39 @@ test("property test: 500 seeded npm and Python version specifiers match exact pi
   for (let i = 0; i < 500; i++) {
     const scope = pick(scopes);
     const name = pick(names);
+    const sub = Math.floor(i / 4) % 4;
     if (i % 4 === 0) {
-      // Valid exact npm spec
       const ver = pick(validSemvers);
       assert.equal(isPinnedNpmSpec(`${scope}${name}@${ver}`), true, `expected valid npm spec ${scope}${name}@${ver}`);
     } else if (i % 4 === 1) {
-      // Invalid npm spec (missing version, tag, range, URL, path, or ..)
-      const mode = i % 12;
       const spec =
-        mode === 1 ? `${scope}${name}`
-        : mode === 5 ? `https://example.invalid/${name}-1.2.3.tgz`
-        : mode === 9 ? `${scope}bad..name@1.2.3`
+        sub === 0 ? `${scope}${name}`
+        : sub === 1 ? `https://example.invalid/${name}-1.2.3.tgz`
+        : sub === 2 ? `${scope}bad..name@1.2.3`
         : `${scope}${name}@${pick(badNpmVersions)}`;
       assert.equal(isPinnedNpmSpec(spec), false, `expected invalid npm spec ${spec}`);
     } else if (i % 4 === 2) {
-      // Valid exact Python PEP 440 spec
       const extra = random() > 0.5 ? "[cli,extra]" : "";
       const ver = pick(validPep440);
       assert.equal(isPinnedPythonSpec(`${name}${extra}==${ver}`), true, `expected valid py spec ${name}${extra}==${ver}`);
+      assert.equal(isPinnedUvxSpec(`${name}${extra}@${ver}`), true, `expected valid uvx spec ${name}${extra}@${ver}`);
     } else {
-      // Invalid Python spec (missing ==, @ URL, >=, wildcard, compound, or whitespace)
-      const mode = i % 12;
       const spec =
-        mode === 3 ? `${name}@1.2.3`
-        : mode === 7 ? `${name}>=1.2.3`
-        : mode === 11 ? `${name}==1.2.3 --extra`
+        sub === 0 ? `${name}@1.2.3`
+        : sub === 1 ? `${name}>=1.2.3`
+        : sub === 2 ? `${name}==1.2.3 --extra`
         : `${name}==${pick(badPep440)}`;
       assert.equal(isPinnedPythonSpec(spec), false, `expected invalid py spec ${spec}`);
+      if (sub !== 0) {
+        assert.equal(isPinnedUvxSpec(spec), false, `expected invalid uvx spec ${spec}`);
+      } else {
+        assert.equal(isPinnedUvxSpec(`${name}@https://evil.invalid/pkg.whl`), false, "uvx must reject direct URLs");
+      }
     }
   }
 
-  // Shebang-free direct check sanity
   assert.equal(checkOptInRunner(["npx", "-y", "pkg@1.2.3"]).allowed, true);
+  assert.equal(checkOptInRunner(["uvx", "mcp-server-fetch@2025.4.7"]).allowed, true);
   assert.equal(checkOptInRunner(["env", "npx", "-y", "pkg@1.2.3"]).allowed, false);
   assert.equal(checkOptInRunner(["sh", "-c", "npx -y pkg@1.2.3"]).allowed, false);
 });
@@ -358,8 +360,11 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
   assert.equal(generatedMcp()?.mcpServers.gh.args[1], "@modelcontextprotocol/server-github@2025.4.9");
   assert.equal(loadApprovals(homes.packdeck).length, 1);
 
-  // Turn setting OFF -> withdraws runner approval, strips from generated plugin, refuses re-approval.
-  requests["packdeck.setting.packageRunners"]({ enabled: false });
+  // Turn setting OFF -> withdraws runner approval, strips from generated plugin, preserves ApplyReport fields, refuses re-approval.
+  const disabled = requests["packdeck.setting.packageRunners"]({ enabled: false }) as { packageRunners: string; commands?: unknown[]; clashes?: unknown[] };
+  assert.equal(disabled.packageRunners, "off");
+  assert.ok(Array.isArray(disabled.commands));
+  assert.ok(Array.isArray(disabled.clashes));
   assert.equal(engine.status().packageRunners, "off");
   assert.equal(loadSettings(homes.packdeck).packageRunners, undefined);
   assert.equal(loadApprovals(homes.packdeck).length, 0);

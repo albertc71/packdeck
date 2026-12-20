@@ -292,6 +292,7 @@ packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | 
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
+packdeck setting package-runners on|off
 packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck plugins [list] [--kind <kind>]
@@ -570,7 +571,7 @@ A profile that holds a pack whole also carries the pack's plugin parts. Packdeck
 - Commands go to Claude Code as commands; Codex gets each command as a skill.
 - Subagents go to Claude Code and Grok Build.
 - Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes. Approve library hooks by reviewing their full SHA-256 hash in the desktop Hook Inspector or running `packdeck parts allow <part-id>` in a terminal; tool servers require typing a yes in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts, so a change to any of them needs a new yes.
-- Packdeck refuses a part that starts through a package runner unless Allow package runners is turned on in Settings (off by default, permitting only direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations for exact-byte approval), or runs a program that is neither inside the pack nor installed on this computer. Downloaders and wrappers such as `env` and `cmd` stay refused in all modes.
+- Packdeck refuses a part that starts through a package runner unless Allow package runners is turned on in Settings (off by default, permitting only direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations for approval; the yes binds the command and pack files, not the downloaded package or its dependencies, and on Windows `npx` and `pnpm` stay refused as `.cmd` batch files), or runs a program that is neither inside the pack nor installed on this computer. Downloaders and wrappers such as `env` and `cmd` stay refused in all modes.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
 
