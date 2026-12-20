@@ -1,5 +1,5 @@
-// Engine & panel UI tests covering all 9 installed MCP sources, all 6 command folders,
-// profile membership + apply emission/omission, clashes, hand-edit protection, and desktop UI flows.
+// Engine and panel tests for installed MCP sources, native command eligibility,
+// profile membership and publication, clashes, and hand-edit protection.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -52,7 +52,7 @@ function seedFullEnv(dir: string) {
   writeFile(path.join(copilot, "mcp-config.json"), JSON.stringify({ mcpServers: { "copilot-srv": { command: "echo" } } }, null, 2) + "\n");
   writeFile(path.join(pi, "mcp.json"), JSON.stringify({ mcpServers: { "pi-srv": { command: "echo" } } }, null, 2) + "\n");
 
-  // 6 command/prompt folders + colliding skill
+  // This covers published command folders, a retired Codex prompt, and a colliding skill.
   writeFile(path.join(claude, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Review skill\n---\n# review\n");
   writeFile(path.join(claude, "commands", "review.md"), "---\ndescription: Review command\n---\nRun review.\n");
   writeFile(path.join(grok, "commands", "deploy.md"), "---\ndescription: Deploy command\n---\nRun deploy.\n");
@@ -103,7 +103,7 @@ function seedFullEnv(dir: string) {
   return { homes, packdeck, claude, binDir, agyLog, secretVal };
 }
 
-test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard, and UI flows", async (t) => {
+test("all 9 MCP sources, supported command folders, profile membership, hand-edit guard, and UI flows", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const env = seedFullEnv(dir);
   const engine = openEngine({
@@ -144,9 +144,15 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
   assert.ok(mcpList.some((m) => m.name === "safe-echo" && m.sourceKind === "library" && m.approvalStatus === "needs-yes"));
   assert.ok(mcpList.some((m) => m.name === "refused-npx" && m.sourceKind === "library" && m.approvalStatus === "refused"));
 
-  // Verify all 6 installed command folders + 1 library command
-  const cmdList = engine.commands();
-  assert.equal(cmdList.length, 7);
+  // The native eligibility rule keeps all supported fixtures and excludes the retired prompt.
+  assert.deepEqual(engine.commands().map(({ id }) => id).sort(), [
+    "claude:command:review.md",
+    "cursor:command:tidy.md",
+    "grok:command:deploy.md",
+    "library:demo-pack:.:commands/ship.md",
+    "opencode:command:explain.md",
+    "pi:command:note.md",
+  ]);
 
   // Profile membership: installed MCP refused, library MCP allowed, installed command allowed
   engine.createProfile("Work");
@@ -369,7 +375,7 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.match(overviewText, /Cannot verify restore route/i);
   assert.match(overviewText, /Publication status unverified/i);
 
-  // Verify library command inspector shows Publication status unverified without warning on generic Codex guidance
+  // Unverified publication doesn't change the library command's native targets.
   doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
   await tick();
   doc.querySelector<HTMLElement>(`tr[data-command-row="${shipCmd.id}"]`)!.click();
@@ -378,5 +384,8 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.match(libOverview.textContent ?? "", /Publication status unverified/i);
   const libAlerts = [...libOverview.querySelectorAll('[role="alert"]')].map((el) => el.textContent ?? "");
   assert.equal(libAlerts.filter((t) => /Publication status unverified/i.test(t)).length, 1);
-  assert.ok(libAlerts.every((t) => !/Loaded as a skill in Codex profiles/i.test(t)));
+  const agents = [...libOverview.querySelectorAll("section")].find((section) => section.firstElementChild?.textContent === "Agents");
+  const targetLine = [...(agents?.children ?? [])].find((row) => row.textContent?.startsWith("Loaded by: "));
+  assert.equal(targetLine?.textContent, "Loaded by: Claude Code");
+  assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
 });

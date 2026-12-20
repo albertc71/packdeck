@@ -168,14 +168,6 @@ export function CommandInspector({ commandId }: { commandId: string }) {
               </Alert>
             ) : null}
 
-            {cmd.deprecated ? (
-              <Alert className="py-2">
-                <AlertDescription className="text-xs">
-                  Codex deprecated custom prompts in favor of skills. Packdeck still lets you inspect and toggle this prompt reversibly.
-                </AlertDescription>
-              </Alert>
-            ) : null}
-
             <section className="flex flex-col gap-2">
               <Cap>Agents</Cap>
               <div className="flex flex-wrap gap-1.5">
