@@ -699,7 +699,10 @@ test("TOML comment-bearing enabled=false restores on unrelated drift; changed en
     writeFile(codexToml, `# unrelated edit\n[mcp_servers.c1]\ncommand = "echo"\nargs = ["orig"]\nenv = { A = "1" }\nenabled = false # keep\n`);
     const restored = engine.toggleMcpServer("codex:mcp:c1", true);
     assert.equal(restored.changed, true);
-    assert.equal(parseTomlMcpServers(fs.readFileSync(codexToml, "utf8")).find((s) => s.name === "c1")?.enabled, undefined);
+    const restoredToml = fs.readFileSync(codexToml, "utf8");
+    assert.equal(parseTomlMcpServers(restoredToml).find((s) => s.name === "c1")?.enabled, undefined);
+    assert.ok(restoredToml.includes("# unrelated edit"), "unrelated TOML edit must stay intact");
+    assert.ok(restoredToml.includes("# keep"), "hand-added inline comment on enabled=false must be preserved");
 
     // Disable again, then change ONLY env value while keeping enabled = false -> MUST refuse via definitionHash
     engine.toggleMcpServer("codex:mcp:c1", false);
@@ -722,7 +725,19 @@ test("JSONC last-property removal with quoted comment restores cleanly after unr
     const engine = openTestEngine(homes, binDir);
     engine.toggleMcpServer("cursor:mcp:last", false);
     const stash = loadStashedMcp(homes.packdeck).find((s) => s.id === "cursor:mcp:last")!;
+    // Verify recorded lexical value span AND that unrelated drift restores the real entry (not any quoted comment text).
     assert.equal(typeof stash.delta?.valueOffset, "number");
+    assert.equal(
+      stash.delta!.removed.slice(stash.delta!.valueOffset!, stash.delta!.valueOffset! + stash.delta!.valueLength!),
+      '{ "command": "echo", "args": ["ok"] }',
+    );
+    // Inject a quoted comment directly into the saved splice before the real property to prove valueOffset is used on restore.
+    const stashFile = path.join(homes.packdeck, "disabled-mcp.json");
+    const stashJson = JSON.parse(fs.readFileSync(stashFile, "utf8")) as { entries: Array<{ delta: { removed: string; valueOffset: number; valueLength: number } }> };
+    const prefix = '/* "fake": { "command": "wrong" } */ ';
+    stashJson.entries[0].delta.removed = prefix + stashJson.entries[0].delta.removed;
+    stashJson.entries[0].delta.valueOffset += prefix.length;
+    writeFile(stashFile, JSON.stringify(stashJson, null, 2) + "\n");
     // Unrelated edit forces drift fallback through extractEntryValueFromStash
     const afterOff = fs.readFileSync(cursorJson, "utf8").replace('"theme": "a"', '"theme": "b"');
     writeFile(cursorJson, afterOff);
@@ -747,7 +762,14 @@ test("recreated command while quarantined surfaces conflict and refuses another 
     writeFile(cmdPath, "---\ndescription: Second\n---\nSECOND_VERSION\n");
     const list = engine.commands().filter((c) => c.name === "dup");
     assert.equal(list.length, 2, "both live and quarantined conflict entries must be visible");
-    assert.ok(list.some((c) => c.id === "claude:command:dup.md#quarantined"));
+    const liveDup = list.find((c) => c.id === "claude:command:dup.md")!;
+    const backupDup = list.find((c) => c.id === "claude:command:dup.md#quarantined")!;
+    assert.ok(liveDup && backupDup);
+    assert.equal(liveDup.states[0].canToggle, false, "live conflict row must not offer Off");
+    assert.equal(backupDup.states[0].canToggle, false, "quarantined conflict row must not offer On");
+    const readBackup = engine.readCommand("claude:command:dup.md#quarantined");
+    assert.equal(readBackup.command.id, "claude:command:dup.md#quarantined");
+    assert.equal(readBackup.command.states[0].canToggle, false);
     assert.throws(() => engine.toggleCommand("claude:command:dup.md", false), /quarantined backup already exists/i);
     assert.ok(fs.readFileSync(cmdPath, "utf8").includes("SECOND_VERSION"), "live file must remain untouched");
 
@@ -853,4 +875,68 @@ test("shared badge helpers match palette words", () => {
     commandStateBadgeTexts({ quarantined: true, activeInProfiles: ["Work"], deprecated: false, duplicateStatus: { status: "unique" } } as never),
     ["Quarantined", "In profile"],
   );
+});
+
+test("unparseable library httpUrl fails closed and package-runner opt-in matches engine policy", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const secret = "SECRET_HTTPURL_TOKEN_99";
+    const packRoot = path.join(homes.packdeck, "library", "runner-pack");
+    const filesRoot = path.join(packRoot, "files");
+    writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "runner-pack" }));
+    writeFile(
+      path.join(filesRoot, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          "bad-http": { type: "http", httpUrl: `not-a-valid-url ${secret}` },
+          "pinned-npx": { command: "npx", args: ["-y", "demo-mcp@1.2.3"] },
+        },
+      }, null, 2) + "\n",
+    );
+    writeFile(
+      path.join(packRoot, "pack.json"),
+      JSON.stringify({ id: "runner-pack", source: filesRoot, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }),
+    );
+    const engine = openTestEngine(homes, binDir);
+    const badHttp = engine.mcpServers().find((s) => s.name === "bad-http")!;
+    assert.equal(badHttp.url, "(unparsed address hidden)");
+    assert.equal(badHttp.command, undefined);
+    assert.equal(JSON.stringify(engine.readMcpServer(badHttp.id)).includes(secret), false);
+
+    // Default off: pinned npx is refused in MCP scan and read.
+    const pinnedOff = engine.mcpServers().find((s) => s.name === "pinned-npx")!;
+    assert.equal(pinnedOff.approvalStatus, "refused");
+    // Opt-in on: pinned npx becomes needs-yes (matches merged PACK-402 policy).
+    engine.setPackageRunners(true);
+    const pinnedOn = engine.mcpServers().find((s) => s.name === "pinned-npx")!;
+    assert.equal(pinnedOn.approvalStatus, "needs-yes");
+    assert.equal(engine.readMcpServer(pinnedOn.id).mcp.approvalStatus, "needs-yes");
+    assert.match(pinnedOn.id, /^server-/);
+
+    // CLI profile add/remove resolves opaque server-... library MCP IDs.
+    const cliEnv = {
+      ...process.env,
+      HOME: path.dirname(homes.packdeck),
+      PACKDECK_HOME: homes.packdeck,
+      PACKDECK_CLAUDE_HOME: homes.claude,
+      PACKDECK_CODEX_HOME: homes.codex,
+      PACKDECK_GROK_HOME: homes.grok,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    };
+    engine.createProfile("CliIds");
+    const addRes = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "profile", "add", "CliIds", "--mcp", pinnedOn.id],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    assert.equal(addRes.status, 0, addRes.stderr);
+    const rmRes = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "CliIds", "--mcp", pinnedOn.id],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    assert.equal(rmRes.status, 0, rmRes.stderr);
+  } finally {
+    cleanup();
+  }
 });

@@ -9,8 +9,8 @@ import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
-import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { isWholePackMember, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
+import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { findAssignments, findTables, formatTomlKey, parseTomlMcpServers } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -257,7 +257,7 @@ export function redactShownEntry(raw: Record<string, unknown>): Record<string, u
   for (const [k, v] of Object.entries(raw)) {
     if (k === "env" || k === "headers" || k === "http_headers" || k === "environment") {
       out[k] = isRecord(v) ? redactMcpMap(v).redacted : HIDDEN_VALUE;
-    } else if (k === "url" || k === "serverUrl") {
+    } else if (k === "url" || k === "serverUrl" || k === "httpUrl") {
       out[k] = typeof v === "string" ? redactMcpUrl(v).url : v;
     } else if (k === "command") {
       if (typeof v === "string") out[k] = redactCommandString(v);
@@ -291,18 +291,35 @@ function stashFilePath(home: string): string {
 
 function isValidStashEntry(value: unknown): value is StashedMcpEntry {
   if (!isRecord(value)) return false;
-  return (
-    typeof value.id === "string" &&
-    typeof value.sourceFile === "string" &&
-    typeof value.serverKey === "string" &&
-    (value.action === "stash" || value.action === "set-enabled") &&
-    (value.format === "json" || value.format === "toml") &&
-    Array.isArray(value.containerPath) &&
-    typeof value.beforeFileSha256 === "string" &&
-    typeof value.afterFileSha256 === "string" &&
-    isRecord(value.serverSnapshot) &&
-    typeof value.serverSnapshot.name === "string"
-  );
+  if (
+    typeof value.id !== "string" ||
+    typeof value.harness !== "string" ||
+    typeof value.rootId !== "string" ||
+    typeof value.sourceFile !== "string" ||
+    typeof value.serverKey !== "string" ||
+    (value.action !== "stash" && value.action !== "set-enabled") ||
+    (value.format !== "json" && value.format !== "toml") ||
+    !Array.isArray(value.containerPath) ||
+    !value.containerPath.every((s) => typeof s === "string") ||
+    typeof value.beforeFileSha256 !== "string" ||
+    typeof value.afterFileSha256 !== "string" ||
+    !isRecord(value.serverSnapshot) ||
+    typeof value.serverSnapshot.name !== "string" ||
+    typeof value.serverSnapshot.transport !== "string"
+  ) {
+    return false;
+  }
+  if (value.delta !== undefined) {
+    if (!isRecord(value.delta)) return false;
+    if (typeof value.delta.start !== "number" || typeof value.delta.removed !== "string" || typeof value.delta.replaced !== "string") {
+      return false;
+    }
+  }
+  if (value.previousEnabled !== undefined) {
+    if (!isRecord(value.previousEnabled) || typeof value.previousEnabled.existed !== "boolean") return false;
+    if (value.previousEnabled.value !== null && typeof value.previousEnabled.value !== "boolean") return false;
+  }
+  return true;
 }
 
 // Distinguish missing (ENOENT -> []) from unreadable, linked, oversized, or corrupt stash records so backups are never dropped.
@@ -328,13 +345,18 @@ export function loadStashedMcp(home: string): StashedMcpEntry[] {
   } catch {
     throw new PackdeckError(`MCP ownership record ${stashPath} is corrupted JSON; refusing to overwrite backups`);
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
-    throw new PackdeckError(`MCP ownership record ${stashPath} has an unexpected format; refusing to overwrite backups`);
+  if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
+    throw new PackdeckError(`MCP ownership record ${stashPath} has an unexpected format or version; refusing to overwrite backups`);
   }
+  const seen = new Set<string>();
   for (const entry of parsed.entries) {
     if (!isValidStashEntry(entry)) {
       throw new PackdeckError(`MCP ownership record ${stashPath} contains an invalid entry; refusing to overwrite backups`);
     }
+    if (seen.has(entry.id)) {
+      throw new PackdeckError(`MCP ownership record ${stashPath} contains duplicate id "${entry.id}"; refusing to overwrite backups`);
+    }
+    seen.add(entry.id);
   }
   return parsed.entries as StashedMcpEntry[];
 }
@@ -360,7 +382,26 @@ export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
   }
 }
 
-// Secret-free SHA-256 of the full server entry with Packdeck's owned `enabled` flag omitted.
+// Hash the full TOML table body (and any direct subtables) with only the owned `enabled` assignment removed
+// so unrecognized keys/subtables are covered by drift ownership checks.
+function tomlNonFlagDefinitionHash(text: string, header: string): string {
+  const blocks = findTables(text, header);
+  if (blocks.length !== 1) return "";
+  const body = text.slice(blocks[0].headerEnd, blocks[0].end);
+  const matches = findAssignments(body, "enabled");
+  const stripped = matches.length === 1
+    ? body.slice(0, matches[0].start) + body.slice(matches[0].end)
+    : body;
+  const subPrefix = header.slice(0, -1) + ".";
+  const parts: string[] = [stripped.trim()];
+  for (const block of text.matchAll(/^(\[[^\]]+\])/gm)) {
+    const h = block[1];
+    if (h.startsWith(subPrefix)) {
+      for (const f of findTables(text, h)) parts.push(`${h}\n${text.slice(f.headerEnd, f.end).trim()}`);
+    }
+  }
+  return sha256Text(parts.join("\n---\n"));
+}
 function definitionHashFromRaw(rawEntry: Record<string, unknown>, omitEnabled = true): string {
   const copy: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rawEntry)) {
@@ -411,7 +452,7 @@ function makeRedactedRecordFromEntry(
       args = redactMcpArgs(entry.args as string[]);
     }
   }
-  const rawUrl = typeof entry.url === "string" ? entry.url : typeof entry.serverUrl === "string" ? entry.serverUrl : undefined;
+  const rawUrl = typeof entry.url === "string" ? entry.url : typeof entry.serverUrl === "string" ? entry.serverUrl : typeof entry.httpUrl === "string" ? entry.httpUrl : undefined;
   const urlInfo = rawUrl ? redactMcpUrl(rawUrl) : { url: undefined, host: null };
   const transport = detectTransport(entry, rawUrl, command);
   const envInfo = redactMcpMap(meta.opencodeStyle ? entry.environment : entry.env);
@@ -533,15 +574,10 @@ function buildGeneratedMcpIndex(home: string, profiles: ReturnType<typeof loadPr
   return index;
 }
 
-function entryMatchesPart(emitted: Record<string, unknown>, part: ExecPart): boolean {
-  const expectedUrl = typeof part.entry.url === "string" ? part.entry.url : typeof part.entry.serverUrl === "string" ? part.entry.serverUrl : undefined;
-  const emittedUrl = typeof emitted.url === "string" ? emitted.url : typeof emitted.serverUrl === "string" ? emitted.serverUrl : undefined;
-  if (expectedUrl !== undefined || emittedUrl !== undefined) {
-    return expectedUrl === emittedUrl;
-  }
-  const expectedCmd = part.launch?.[0] ?? (typeof part.entry.command === "string" ? part.entry.command : undefined);
-  const emittedCmd = typeof emitted.command === "string" ? emitted.command : undefined;
-  return Boolean(expectedCmd && emittedCmd && (emittedCmd === expectedCmd || emittedCmd.endsWith(`/${path.basename(expectedCmd)}`)));
+function entryMatchesPart(emitted: Record<string, unknown>, part: ExecPart, target: "claude" | "codex"): boolean {
+  const expected = targetEntry(part, target);
+  if ("reason" in expected) return false;
+  return JSON.stringify(sortKeysDeep(emitted)) === JSON.stringify(sortKeysDeep(expected.entry));
 }
 
 function generatedProfilesForServer(
@@ -556,12 +592,12 @@ function generatedProfilesForServer(
   for (const row of entries) {
     if (!candidateNames.has(row.profileName)) continue;
     let foundAny = false;
-    if (row.claude && entryMatchesPart(row.claude, part)) {
+    if (row.claude && entryMatchesPart(row.claude, part, "claude")) {
       foundAny = true;
       harnesses.add("claude");
       harnesses.add("grok");
     }
-    if (row.codex && entryMatchesPart(row.codex, part)) {
+    if (row.codex && entryMatchesPart(row.codex, part, "codex")) {
       foundAny = true;
       harnesses.add("codex");
     }
@@ -594,8 +630,15 @@ function libraryServerRecord(
   const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
   const activeInProfiles = emitted.activeProfiles;
   const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
-  // Select address vs command fields by declaration type and use structured argv when available.
-  const rawUrl = typeof part.entry.url === "string" ? part.entry.url : typeof part.entry.serverUrl === "string" ? part.entry.serverUrl : undefined;
+  // Select address vs command fields by the full declaration URL_FIELDS set (url, serverUrl, httpUrl).
+  const rawUrl =
+    typeof part.entry.url === "string"
+      ? part.entry.url
+      : typeof part.entry.serverUrl === "string"
+        ? part.entry.serverUrl
+        : typeof part.entry.httpUrl === "string"
+          ? part.entry.httpUrl
+          : undefined;
   const hasUrlDecl = rawUrl !== undefined || part.host !== null;
   const urlInfo = hasUrlDecl ? redactMcpUrl(rawUrl ?? part.command) : { url: undefined, host: null };
   const command = hasUrlDecl
@@ -904,10 +947,11 @@ export function scanMcpAndPartSummaries(
 
   const active = audit.audited.filter((item) => !item.kept);
   const listed = new Set<string>();
+  const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of audit.packs) {
     const filesRoot = packFilesRoot(home, pack.id);
     const native = audit.takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
-    for (const parts of packParts(filesRoot, pack, audit.inventory)) {
+    for (const parts of packParts(filesRoot, pack, audit.inventory, { allowPackageRunners })) {
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
@@ -1306,6 +1350,9 @@ function setJsonEnabledWithDelta(
   if (!object) throw new PackdeckError(`MCP server "${key}" was not found`);
   const existing = findPropertyInObjectJsonc(text, object, "enabled");
   const prevParsed = existing ? parseJsonOrJsonc(text.slice(existing.valueStart, existing.valueEnd)) : null;
+  if (existing && typeof prevParsed?.value !== "boolean") {
+    throw new PackdeckError(`MCP server "${key}" has unsupported non-boolean enabled value; leaving it untouched`);
+  }
   const previousEnabled = {
     existed: Boolean(existing),
     value: typeof prevParsed?.value === "boolean" ? prevParsed.value : null,
@@ -1341,9 +1388,13 @@ function editTomlEnabledOnly(
 
   if (nextEnabled === "remove") {
     if (!match) return text;
-    const ending = /^[ \t]*(?:#[^\r\n]*)?\r?\n/.exec(body.slice(match.end))?.[0] ?? "";
-    const end = match.end + ending.length;
-    const nextBody = body.slice(0, match.start) + body.slice(end);
+    // Preserve any hand-added inline comment (which findAssignments includes in match.raw) when removing Packdeck's flag.
+    const rawComment = /([ \t]*#[^\r\n]*)$/.exec(match.raw)?.[1]?.trimStart() ?? "";
+    const trailing = /^[ \t]*(#[^\r\n]*)?(\r?\n|$)/.exec(body.slice(match.end));
+    const end = match.end + (trailing?.[0].length ?? 0);
+    const comment = rawComment || trailing?.[1] || "";
+    const keptComment = comment ? `${match.indent}${comment}${trailing?.[2] ?? ""}` : "";
+    const nextBody = body.slice(0, match.start) + keptComment + body.slice(end);
     nextText = text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
   } else if (match) {
     const rawTrimmed = match.raw.trimEnd();
@@ -1521,12 +1572,16 @@ export function toggleMcpServer(
     }
     if (!fresh) throw new PackdeckError(`MCP server "${target.name}" is no longer present in ${place}; rescan and try again`);
     if (!fresh.enabled) return { mcp: fresh.record, changed: false, effects: [] };
-    if (!serverMatchesSnapshot(fresh.record, makeServerSnapshot(target))) {
+    if (fresh.record.sha256 !== target.sha256) {
       throw new PackdeckError(`MCP server "${target.name}" changed since it was scanned; rescan and try again`);
     }
   }
   const activeTarget = fresh?.record ?? target;
-  const activeDefHash = fresh ? definitionHashFromRaw(fresh.rawEntry) : undefined;
+  const activeDefHash = fresh
+    ? target.storage === "toml-mcp-servers"
+      ? tomlNonFlagDefinitionHash(beforeText, `[mcp_servers.${formatTomlKey(target.name)}]`)
+      : definitionHashFromRaw(fresh.rawEntry)
+    : undefined;
 
   if (target.storage === "toml-mcp-servers") {
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
@@ -1740,32 +1795,24 @@ function restoreMcpInText(
     if (matches.length !== 1 || rawEnabledToken !== "false") {
       throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
     }
+    if (!stash.serverSnapshot.definitionHash) {
+      throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`);
+    }
+    if (tomlNonFlagDefinitionHash(currentText, header) !== stash.serverSnapshot.definitionHash) {
+      throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
+    }
     const parsed = parseTomlMcpServers(currentText).find((s) => s.name === serverName);
     if (!parsed) {
       throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
-    }
-    if (stash.serverSnapshot.definitionHash && definitionHashFromRaw(parsed.rawValues) !== stash.serverSnapshot.definitionHash) {
-      throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
-    }
-    const curRec = makeRedactedRecordFromEntry(parsed.rawValues, {
-      id: stash.id,
-      name: serverName,
-      storage: "toml-mcp-servers",
-      rootId: stash.rootId,
-      packId: `installed:${stash.rootId}`,
-      sourceFile: place,
-      relativePath: "config.toml",
-      harnesses: stash.harnesses ?? [stash.harness],
-      enabled: false,
-    });
-    if (!serverMatchesSnapshot(curRec, stash.serverSnapshot)) {
-      throw new PackdeckError(`MCP server "${serverName}" was replaced with a different definition; leaving it untouched`);
     }
     if (stash.previousEnabled && !stash.previousEnabled.existed) {
       return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, "remove") };
     }
     if (stash.previousEnabled?.value === false) {
       return { kind: "write", nextText: currentText };
+    }
+    if (stash.previousEnabled && stash.previousEnabled.value !== true) {
+      throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`);
     }
     return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, true) };
   }
@@ -1785,23 +1832,11 @@ function restoreMcpInText(
   if (!isRecord(rawEntry)) {
     throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
   }
-  if (stash.serverSnapshot.definitionHash && definitionHashFromRaw(rawEntry) !== stash.serverSnapshot.definitionHash) {
-    throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
+  if (!stash.serverSnapshot.definitionHash) {
+    throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`);
   }
-  const curRec = makeRedactedRecordFromEntry(rawEntry, {
-    id: stash.id,
-    name: serverName,
-    storage: "json-opencode",
-    rootId: stash.rootId,
-    packId: "installed:opencode",
-    sourceFile: place,
-    relativePath: path.basename(place),
-    harnesses: ["opencode"],
-    enabled: false,
-    opencodeStyle: true,
-  });
-  if (!serverMatchesSnapshot(curRec, stash.serverSnapshot)) {
-    throw new PackdeckError(`MCP server "${serverName}" was replaced with a different definition; leaving it untouched`);
+  if (definitionHashFromRaw(rawEntry) !== stash.serverSnapshot.definitionHash) {
+    throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
   }
   if (stash.previousEnabled && !stash.previousEnabled.existed) {
     return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", undefined) };
@@ -1809,7 +1844,10 @@ function restoreMcpInText(
   if (stash.previousEnabled?.value === false) {
     return { kind: "write", nextText: currentText };
   }
-  return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", stash.previousEnabled?.value ?? true) };
+  if (stash.previousEnabled && stash.previousEnabled.value !== true) {
+    throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`);
+  }
+  return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", true) };
 }
 
 function extractEntryValueFromStash(stash: StashedMcpEntry): unknown {
@@ -2037,9 +2075,10 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
     const approvals = loadApprovals(home);
     const generatedIndex = buildGeneratedMcpIndex(home, profiles);
     const inventory: Inventory = new Map();
+    const allowPackageRunners = packageRunnersAllowed(home);
     outer: for (const pack of packs) {
       const filesRoot = packFilesRoot(home, pack.id);
-      for (const parts of packParts(filesRoot, pack, inventory)) {
+      for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
         const found = parts.servers.find((s) => s.id === id);
         if (found) {
           mcp = libraryServerRecord(generatedIndex, found, approvals, [], [], profiles);

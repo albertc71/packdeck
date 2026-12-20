@@ -94,6 +94,7 @@ export type Snapshot = {
   subagents?: AgentRecord[]
   mcpServers?: McpServerRecord[]
   partSummaries?: PartItem[]
+  mcpStashError?: string
   commands?: SlashCommandRecord[]
   dedupe?: DedupeReport
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }

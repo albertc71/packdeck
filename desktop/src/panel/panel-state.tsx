@@ -13,6 +13,20 @@ import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
+
+function mcpPreviewFromRecord(mcp: McpServerRecord): McpSourceRead {
+  const preview: Record<string, unknown> = {
+    name: mcp.name,
+    transport: mcp.transport,
+    ...(mcp.command !== undefined ? { command: mcp.command } : {}),
+    ...(mcp.args !== undefined ? { args: mcp.args } : {}),
+    ...(mcp.url !== undefined ? { url: mcp.url } : {}),
+    ...(mcp.host ? { host: mcp.host } : {}),
+    ...(mcp.env ? { env: mcp.env } : {}),
+    ...(mcp.headers ? { headers: mcp.headers } : {}),
+  }
+  return { mcp, content: JSON.stringify({ [mcp.name]: preview }, null, 2) + "\n" }
+}
 // What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
@@ -373,19 +387,10 @@ function usePanelState() {
       } else if (open?.kind === "mcp") {
         const freshMcp = (done.data?.mcpServers ?? []).find((m) => m.id === open.mcpId)
         if (freshMcp) {
-          const preview: Record<string, unknown> = {
-            name: freshMcp.name,
-            transport: freshMcp.transport,
-            ...(freshMcp.command !== undefined ? { command: freshMcp.command } : {}),
-            ...(freshMcp.args !== undefined ? { args: freshMcp.args } : {}),
-            ...(freshMcp.url !== undefined ? { url: freshMcp.url } : {}),
-            ...(freshMcp.host ? { host: freshMcp.host } : {}),
-            ...(freshMcp.env ? { env: freshMcp.env } : {}),
-            ...(freshMcp.headers ? { headers: freshMcp.headers } : {}),
-          }
           if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
-            done.mcpRead = { mcp: freshMcp, content: JSON.stringify({ [freshMcp.name]: preview }, null, 2) + "\n" }
-            done.text = done.mcpRead.content
+            const mcpRead = mcpPreviewFromRecord(freshMcp)
+            done.mcpRead = mcpRead
+            done.text = mcpRead.content
             done.file = freshMcp.relativePath || freshMcp.sourceFile
             done.readerError = ""
           }
@@ -916,6 +921,23 @@ function usePanelState() {
       const trigger = document.activeElement
       readerTrigger.current = trigger && trigger.closest("[data-mcp-id]")?.getAttribute("data-mcp-id") === mcpId
         ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      const cached = (state.data?.mcpServers ?? []).find((m) => m.id === mcpId)
+      if (cached) {
+        const mcpRead = mcpPreviewFromRecord(cached)
+        set({
+          reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
+          inspectorTab: tab,
+          files: [],
+          file: cached.relativePath || cached.sourceFile,
+          text: mcpRead.content,
+          hookRead: null,
+          agentRead: null,
+          mcpRead,
+          commandRead: null,
+          readerError: "",
+        })
+        return
+      }
       const seq = ++readSeq.current
       set({
         reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },

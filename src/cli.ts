@@ -299,7 +299,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "mcp") {
       const mcpRef = required(mcp ?? flag(rest, "--member"), "profile add --mcp needs an MCP server id or name");
-      const member = mcpRef.includes(":") ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
+      const exactId = engine.mcpServers().some((srv) => srv.id === mcpRef) || mcpRef.includes(":") || /^server-[0-9a-f-]+$/i.test(mcpRef);
+      const member = exactId ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
       const added = engine.addToProfile(name, pack ?? "", undefined, undefined, member);
       emit(added.profile);
       if (added.report) printReport(added.report);
@@ -307,7 +308,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "command") {
       const cmdRef = required(cmd ?? flag(rest, "--member"), "profile add --command needs a command id or name");
-      const member = cmdRef.includes(":") ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
+      const exactId = engine.commands().some((item) => item.id === cmdRef) || cmdRef.includes(":");
+      const member = exactId ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
       const added = engine.addToProfile(name, pack ?? "", undefined, undefined, member);
       emit(added.profile);
       if (added.report) printReport(added.report);
@@ -347,7 +349,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "mcp") {
       const mcpRef = required(mcp ?? flag(rest, "--member"), "profile remove --mcp needs an MCP server id or name");
-      const member = mcpRef.includes(":") ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
+      const existingProf = engine.status().profiles.find((p) => p.name === name);
+      const exactId = Boolean(existingProf?.members.some((m) => m.kind === "mcp" && m.memberId === mcpRef)) || mcpRef.includes(":") || /^server-[0-9a-f-]+$/i.test(mcpRef);
+      const member = exactId ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
       const removed = engine.removeFromProfile(name, pack ?? "", undefined, member);
       emit(removed.profile);
       if (removed.report) printReport(removed.report);
@@ -355,7 +359,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "command") {
       const cmdRef = required(cmd ?? flag(rest, "--member"), "profile remove --command needs a command id or name");
-      const member = cmdRef.includes(":") ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
+      const existingProf = engine.status().profiles.find((p) => p.name === name);
+      const exactId = Boolean(existingProf?.members.some((m) => m.kind === "command" && m.memberId === cmdRef)) || cmdRef.includes(":");
+      const member = exactId ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
       const removed = engine.removeFromProfile(name, pack ?? "", undefined, member);
       emit(removed.profile);
       if (removed.report) printReport(removed.report);
