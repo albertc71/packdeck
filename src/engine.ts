@@ -46,7 +46,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, listSkillFiles, readSkillFile } from "./skills.ts";
 import {
   parseSource,
@@ -2419,7 +2419,10 @@ export function openEngine(options: EngineOptions) {
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
-        return packParts(filesRoot, pack, inventory, { allowPackageRunners }).flatMap((parts) => {
+        const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
+        // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
+        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so a plugin in it cannot be shown` }));
+        return [...read.flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
@@ -2458,7 +2461,7 @@ export function openEngine(options: EngineOptions) {
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
-        });
+        }), ...unsearched];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.

@@ -21,6 +21,7 @@ const STATUS_BADGE: Record<
   { label: string; variant: "warning" | "destructive" | "success" | "secondary" }
 > = {
   "pack-missing": { label: "Pack missing", variant: "warning" },
+  "not-searched": { label: "Folder not listed", variant: "warning" },
   "needs-yes": { label: "Needs approval", variant: "warning" },
   changed: { label: "Bytes changed", variant: "warning" },
   refused: { label: "Refused", variant: "destructive" },
