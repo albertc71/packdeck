@@ -194,6 +194,10 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
     if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
   }
+  for (const err of (value?.errors ?? []) as Array<{ id?: string; error?: string } | string>) {
+    if (typeof err === "string") lines.push(err)
+    else if (err?.error) lines.push(err.id ? `${err.id}: ${err.error}` : err.error)
+  }
   return { reload, notice: lines.join("\n") }
 }
 export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")

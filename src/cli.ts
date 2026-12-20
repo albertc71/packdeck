@@ -299,14 +299,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "mcp") {
       const mcpRef = required(mcp ?? flag(rest, "--member"), "profile add --mcp needs an MCP server id or name");
-      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "mcp", memberId: mcpRef, memberName: mcpRef });
+      const member = mcpRef.includes(":") ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, member);
       emit(added.profile);
       if (added.report) printReport(added.report);
       return;
     }
     if (kind === "command") {
       const cmdRef = required(cmd ?? flag(rest, "--member"), "profile add --command needs a command id or name");
-      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "command", memberId: cmdRef, memberName: cmdRef });
+      const member = cmdRef.includes(":") ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, member);
       emit(added.profile);
       if (added.report) printReport(added.report);
       return;
@@ -345,14 +347,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (kind === "mcp") {
       const mcpRef = required(mcp ?? flag(rest, "--member"), "profile remove --mcp needs an MCP server id or name");
-      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "mcp", memberId: mcpRef, memberName: mcpRef });
+      const member = mcpRef.includes(":") ? { kind: "mcp" as const, memberId: mcpRef } : { kind: "mcp" as const, memberName: mcpRef };
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, member);
       emit(removed.profile);
       if (removed.report) printReport(removed.report);
       return;
     }
     if (kind === "command") {
       const cmdRef = required(cmd ?? flag(rest, "--member"), "profile remove --command needs a command id or name");
-      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "command", memberId: cmdRef, memberName: cmdRef });
+      const member = cmdRef.includes(":") ? { kind: "command" as const, memberId: cmdRef } : { kind: "command" as const, memberName: cmdRef };
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, member);
       emit(removed.profile);
       if (removed.report) printReport(removed.report);
       return;
@@ -510,7 +514,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `mcp ${action} needs an MCP server id`);
-      const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined, flag(rest, "--hash"));
+      // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
+      if (flag(rest, "--hash") !== undefined) {
+        throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
+      }
+      const existing = engine.mcpServers().find((item) => item.id === id);
+      if (existing?.sourceKind === "library") {
+        throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
+      }
+      const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
       emit(res);
       return;
     }

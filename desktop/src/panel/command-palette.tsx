@@ -22,7 +22,7 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStatusLabel, mcpTagKey } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, packTitle, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
@@ -335,9 +335,11 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     const mcpTags = tags[mcpTagKey(mcp.id)] ?? []
     const harnessNames = mcp.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = mcpStatusLabel(mcp)
+    const stateBadge = mcpStateBadgeText(mcp)
     const where = mcp.host ? mcp.host : mcp.sourceKind === "library" ? mcp.packId : mcp.relativePath
     const flags = [
       status,
+      stateBadge ?? "",
       mcp.refused ? "refused" : "",
       mcp.approvalStatus === "needs-yes" ? "needs approval" : "",
       mcp.approvalStatus === "changed" ? "changed re-approve" : "",
@@ -351,7 +353,7 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       kind: "mcp",
       title: mcp.name,
       subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
-      badge: `MCP · ${status}`,
+      badge: `MCP · ${stateBadge ?? status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
     })
@@ -361,8 +363,10 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
     const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = commandStatusLabel(cmd)
+    const badgeTexts = commandStateBadgeTexts(cmd)
     const flags = [
       status,
+      ...badgeTexts,
       cmd.quarantined ? "quarantined" : "",
       cmd.deprecated ? "deprecated" : "",
       cmd.skillCollision ? "collides with skill" : "",

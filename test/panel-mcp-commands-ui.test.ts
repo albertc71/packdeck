@@ -268,3 +268,39 @@ test("all 9 MCP sources, 6 command folders, profile membership, hand-edit guard,
   // Verify agy was never executed
   assert.equal(fs.existsSync(env.agyLog), false);
 });
+
+test("batch toggle report surfaces per-item errors in the desktop UI notice", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const env = seedFullEnv(dir);
+  const engine = openEngine({
+    home: env.packdeck,
+    homes: env.homes,
+    allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
+    registerWithCli: false,
+    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+  });
+  const handlers = createPanelRequests(engine);
+  mount(async (name, input) => {
+    if (name === "packdeck.mcp.toggleMany") {
+      return {
+        results: [],
+        effects: [],
+        errors: [{ id: "opencode:mcp:opencode-srv", error: "duplicate keys; left read-only" }],
+      };
+    }
+    const fn = handlers[name as keyof typeof handlers];
+    if (!fn) return {};
+    return await fn(input as never);
+  });
+  const doc = dom.window.document;
+  await waitForDom(doc, "skills nav", () => Boolean(doc.querySelector('[data-focus-key="nav:skills"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
+  await waitForDom(doc, "claude-json-srv checkbox", () => Boolean(doc.querySelector('[aria-label="Select MCP server claude-json-srv"]')));
+  doc.querySelector<HTMLElement>('[aria-label="Select MCP server claude-json-srv"]')!.click();
+  await waitForDom(doc, "batch disable button", () => [...doc.querySelectorAll("button")].some((b) => b.textContent?.trim().startsWith("Disable (")));
+  [...doc.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith("Disable ("))!.click();
+  await waitForDom(doc, "batch error notice", () => Boolean(doc.body.textContent?.includes("duplicate keys; left read-only")));
+  assert.ok(doc.body.textContent?.includes("opencode:mcp:opencode-srv"));
+});

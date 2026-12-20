@@ -481,10 +481,37 @@ export function commandStatusLabel(cmd: SlashCommandRecord): string {
   return cmd.quarantined ? "Quarantined" : "On"
 }
 
+export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
+  if (mcp.sourceKind !== "library") {
+    if (mcp.stashed) return "Stashed"
+    if (mcp.readOnlyReason) return "Read-only"
+    return null
+  }
+  if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
+  if (mcp.approvalStatus === "allowed") {
+    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
+  }
+  if (mcp.approvalStatus === "changed") return "Changed · re-approve"
+  if (mcp.approvalStatus === "still-active") return "Still active"
+  return "Needs approval"
+}
+
+export function commandStateBadgeTexts(cmd: SlashCommandRecord): string[] {
+  const badges: string[] = []
+  if (cmd.quarantined) badges.push("Quarantined")
+  if (cmd.quarantined && cmd.activeInProfiles?.length) badges.push("In profile")
+  if (cmd.deprecated) badges.push("Deprecated")
+  if (cmd.duplicateStatus.status === "active-duplicate") badges.push("Duplicate")
+  else if (cmd.duplicateStatus.status === "shadowed") badges.push("Duplicate name")
+  else if (cmd.duplicateStatus.status === "symlink-alias") badges.push("Symlink alias")
+  if (cmd.skillCollision) badges.push("Collides with skill")
+  return badges
+}
+
 export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile | undefined): boolean {
   if (!profile) return false
   if (cmd.sourceKind === "installed" && cmd.quarantined) return false
-  return !profile.members.some((m) => m.kind === "command" && (m.memberId === cmd.id || (m.packId === cmd.packId && m.memberName === cmd.name)))
+  return !profile.members.some((m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
 }
 
 export type ContentsCounts = {

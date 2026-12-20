@@ -3,14 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
+import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
-import { insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
-import { assignmentValue, formatTomlKey, parseTomlMcpServers } from "./toml-edit.ts";
+import { findAssignments, findTables, formatTomlKey, parseTomlMcpServers } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -26,6 +27,7 @@ import type {
 export const HIDDEN_VALUE = "(value hidden)";
 const STASH_FILE = "disabled-mcp.json";
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_STASH_FILE_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_ARG_FLAG_RE = /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|client[-_]?secret|password|passwd|passphrase|auth|authorization|credential|private[-_]?key|session[-_]?key|cookie)$/i;
 const SENSITIVE_QUERY_KEY_RE = /(?:key|token|secret|pass|auth|sig|signature|credential|session|bearer|cookie|jwt)/i;
@@ -187,8 +189,8 @@ export function redactMcpUrl(raw: string): { url: string; host: string | null } 
     }
     return { url: parsed.toString(), host: parsed.host || null };
   } catch {
-    const stripped = raw.replace(/\/\/[^/@\s]+@/g, "//hidden@");
-    return { url: stripped, host: null };
+    // Fail closed when a URL cannot be parsed cleanly so embedded credentials or tokens never leak.
+    return { url: "(unparsed address hidden)", host: null };
   }
 }
 
@@ -202,9 +204,50 @@ export function redactMcpMap(value: unknown): { keys: string[]; redacted: Record
   return { keys, redacted };
 }
 
+function tokenizeCommandPreserveBounds(command: string): string[] | null {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < command.length) {
+    while (i < command.length && /\s/.test(command[i])) i++;
+    if (i >= command.length) break;
+    let tok = "";
+    while (i < command.length && !/\s/.test(command[i])) {
+      const ch = command[i];
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i++;
+        while (i < command.length && command[i] !== quote) {
+          if (quote === '"' && command[i] === "\\" && i + 1 < command.length) {
+            tok += command[i + 1];
+            i += 2;
+          } else {
+            tok += command[i];
+            i++;
+          }
+        }
+        if (i >= command.length) return null; // unbalanced quote
+        i++;
+      } else {
+        tok += ch;
+        i++;
+      }
+    }
+    tokens.push(tok);
+  }
+  return tokens;
+}
+
 function redactCommandString(command: string): string {
-  const parts = command.trim().split(/\s+/).filter(Boolean);
-  if (parts.length <= 1) return command.includes("://") ? redactMcpUrl(command).url : command;
+  const trimmed = command.trim();
+  if (!trimmed) return "";
+  const parts = tokenizeCommandPreserveBounds(trimmed);
+  if (parts === null) {
+    if (trimmed.includes("://") || SENSITIVE_QUERY_KEY_RE.test(trimmed) || /(?:^|\s)--?[a-z]/i.test(trimmed)) {
+      return HIDDEN_VALUE;
+    }
+    return trimmed;
+  }
+  if (parts.length <= 1) return parts[0].includes("://") ? redactMcpUrl(parts[0]).url : redactMcpArg(parts[0]);
   return [redactMcpArg(parts[0]), ...(redactMcpArgs(parts.slice(1)) ?? [])].join(" ");
 }
 
@@ -246,19 +289,46 @@ function stashFilePath(home: string): string {
   return path.join(home, STASH_FILE);
 }
 
+// Distinguish missing (ENOENT -> []) from unreadable, linked, oversized, or corrupt stash records so backups are never dropped.
 export function loadStashedMcp(home: string): StashedMcpEntry[] {
-  const raw = safeReadText(stashFilePath(home));
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as { version?: number; entries?: unknown };
-    return Array.isArray(parsed?.entries) ? (parsed.entries as StashedMcpEntry[]) : [];
-  } catch {
-    return [];
+  const stashPath = stashFilePath(home);
+  const stat = fs.lstatSync(stashPath, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new PackdeckError(`MCP ownership record ${stashPath} is not a regular file; refusing to modify MCP configs`);
   }
+  if (stat.size > MAX_STASH_FILE_BYTES) {
+    throw new PackdeckError(`MCP ownership record ${stashPath} exceeds ${MAX_STASH_FILE_BYTES} bytes; refusing to overwrite`);
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(stashPath, "utf8");
+  } catch (err) {
+    throw new PackdeckError(`cannot read MCP ownership record ${stashPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new PackdeckError(`MCP ownership record ${stashPath} is corrupted JSON; refusing to overwrite backups`);
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
+    throw new PackdeckError(`MCP ownership record ${stashPath} has an unexpected format; refusing to overwrite backups`);
+  }
+  return parsed.entries as StashedMcpEntry[];
 }
 
 export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
-  writeSecretFile(stashFilePath(home), JSON.stringify({ version: 1, entries }, null, 2) + "\n");
+  const stashPath = stashFilePath(home);
+  const serialized = JSON.stringify({ version: 1, entries }, null, 2) + "\n";
+  if (Buffer.byteLength(serialized, "utf8") > MAX_STASH_FILE_BYTES) {
+    throw new PackdeckError(`MCP ownership record would exceed ${MAX_STASH_FILE_BYTES} bytes; refusing to write an unreadable backup`);
+  }
+  writeSecretFile(stashPath, serialized);
+  const readBack = loadStashedMcp(home);
+  if (readBack.length !== entries.length) {
+    throw new PackdeckError(`MCP ownership record readback failed (${readBack.length} vs ${entries.length})`);
+  }
 }
 
 function sortKeysDeep(value: unknown): unknown {
@@ -393,7 +463,36 @@ function activeProfilesForServer(profiles: ReturnType<typeof loadProfiles>, part
     .map((p) => p.name);
 }
 
+function generatedProfilesForServer(home: string, profiles: ReturnType<typeof loadProfiles>, part: ExecPart): { activeProfiles: string[]; compatibleHarnesses: HarnessId[] } {
+  const activeProfiles: string[] = [];
+  const harnesses = new Set<HarnessId>();
+  for (const profileName of activeProfilesForServer(profiles, part)) {
+    const dir = path.join(home, "generated", "marketplace", "plugins", pluginSlug(profileName));
+    const claudeFile = safeReadText(path.join(dir, ".mcp.json"));
+    const codexFile = safeReadText(path.join(dir, "codex-mcp.json"));
+    let foundAny = false;
+    if (claudeFile) {
+      const parsed = parseJsonOrJsonc(claudeFile);
+      if (parsed && isRecord(parsed.value) && isRecord(parsed.value.mcpServers) && Object.prototype.hasOwnProperty.call(parsed.value.mcpServers, part.key)) {
+        foundAny = true;
+        harnesses.add("claude");
+        harnesses.add("grok");
+      }
+    }
+    if (codexFile) {
+      const parsed = parseJsonOrJsonc(codexFile);
+      if (parsed && isRecord(parsed.value) && isRecord(parsed.value.mcpServers) && Object.prototype.hasOwnProperty.call(parsed.value.mcpServers, part.key)) {
+        foundAny = true;
+        harnesses.add("codex");
+      }
+    }
+    if (foundAny) activeProfiles.push(profileName);
+  }
+  return { activeProfiles, compatibleHarnesses: [...harnesses] };
+}
+
 function libraryServerRecord(
+  home: string,
   part: ExecPart,
   approvals: ReturnType<typeof loadApprovals>,
   active: { id: string; where: string }[],
@@ -413,7 +512,8 @@ function libraryServerRecord(
           : agreed
             ? "changed"
             : "needs-yes";
-  const activeInProfiles = isApproved ? activeProfilesForServer(profiles, part) : [];
+  const emitted = isApproved && !part.refused ? generatedProfilesForServer(home, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
+  const activeInProfiles = emitted.activeProfiles;
   const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
   const urlInfo = part.host !== null || /^https?:\/\//i.test(part.command) ? redactMcpUrl(part.command) : { url: undefined, host: part.host };
   const command = urlInfo.url ? undefined : redactCommandString(part.command);
@@ -421,7 +521,7 @@ function libraryServerRecord(
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
-  const harnesses: HarnessId[] = ["claude", "codex", "grok"];
+  const harnesses: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
   const rawWrites = part.refused ? undefined : shownEntries(part);
   const redactedWrites = rawWrites
     ? Object.fromEntries(Object.entries(rawWrites).map(([agent, entry]) => [agent, redactShownEntry(entry)]))
@@ -558,7 +658,12 @@ export function createMcpAuditContext(homes: Homes, home: string): McpAuditConte
   return { packs, profiles, approvals, inventory, audited, takeovers };
 }
 
-export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAuditContext): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[] } {
+export function scanMcpAndPartSummaries(
+  homes: Homes,
+  home: string,
+  ctx?: McpAuditContext,
+  includeSummaries = true,
+): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[] } {
   const audit = ctx ?? createMcpAuditContext(homes, home);
   const records: McpServerRecord[] = [];
   const partSummaries: RedactedPartSummary[] = [];
@@ -575,21 +680,39 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
     const container = parsed.value[source.containerKey];
     if (!isRecord(container)) continue;
 
-    let readOnlyReason: string | undefined;
+    let fileReadOnlyReason: string | undefined;
+    let containerSpan: { open: number; close: number } | null = null;
     try {
-      const span = findObjectSpanJsonc(raw, [source.containerKey]);
-      if (!span) readOnlyReason = `${source.containerKey} is not an editable object`;
-      else if (hasDuplicateKeysInObjectJsonc(raw, span)) {
-        readOnlyReason = `${source.containerKey} contains duplicate keys; left read-only`;
+      const rootSpan = findObjectSpanJsonc(raw, []);
+      if (!rootSpan) fileReadOnlyReason = "top-level JSON/JSONC value is not an editable object";
+      else if (hasDuplicateKeysInObjectJsonc(raw, rootSpan)) {
+        fileReadOnlyReason = "top-level config contains duplicate keys; left read-only";
+      } else {
+        containerSpan = findObjectSpanJsonc(raw, [source.containerKey]);
+        if (!containerSpan) fileReadOnlyReason = `${source.containerKey} is not an editable object`;
+        else if (hasDuplicateKeysInObjectJsonc(raw, containerSpan)) {
+          fileReadOnlyReason = `${source.containerKey} contains duplicate keys; left read-only`;
+        }
       }
     } catch {
-      readOnlyReason = "JSON/JSONC structure could not be edited safely";
+      fileReadOnlyReason = "JSON/JSONC structure could not be edited safely";
     }
 
     for (const [serverKey, rawEntry] of Object.entries(container)) {
       if (!isRecord(rawEntry)) continue;
       const id = `${source.idPrefix}:mcp:${serverKey}`;
       seenIds.add(id);
+      let readOnlyReason = fileReadOnlyReason;
+      if (!readOnlyReason && containerSpan) {
+        try {
+          const entrySpan = findObjectSpanJsonc(raw, [source.containerKey, serverKey]);
+          if (entrySpan && hasDuplicateKeysInObjectJsonc(raw, entrySpan)) {
+            readOnlyReason = `server "${serverKey}" contains duplicate keys; left read-only`;
+          }
+        } catch {
+          readOnlyReason = `server "${serverKey}" could not be parsed safely`;
+        }
+      }
       const isDisabledFlag = source.opencodeStyle
         ? rawEntry.enabled === false
         : rawEntry.disabled === true || rawEntry.enabled === false;
@@ -692,25 +815,28 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
-        const rec = libraryServerRecord(server, audit.approvals, active, native, audit.profiles);
+        const rec = libraryServerRecord(home, server, audit.approvals, active, native, audit.profiles);
         records.push(rec);
-        partSummaries.push({
-          id: server.id,
-          kind: "server",
-          packId: pack.id,
-          root,
-          label: server.label,
-          name: server.key,
-          config: server.config,
-          host: rec.host,
-          status: rec.approvalStatus,
-          refused: server.refused,
-          hash: server.hash,
-          ...(server.inText ? { declaredIn: server.config } : {}),
-          ...(rec.activeIn ? { activeIn: rec.activeIn } : {}),
-          loadedBy: rec.loadedBy,
-        });
+        if (includeSummaries) {
+          partSummaries.push({
+            id: server.id,
+            kind: "server",
+            packId: pack.id,
+            root,
+            label: server.label,
+            name: server.key,
+            config: server.config,
+            host: rec.host,
+            status: rec.approvalStatus,
+            refused: server.refused,
+            hash: server.hash,
+            ...(server.inText ? { declaredIn: server.config } : {}),
+            ...(rec.activeIn ? { activeIn: rec.activeIn } : {}),
+            loadedBy: rec.loadedBy,
+          });
+        }
       }
+      if (!includeSummaries) continue;
       for (const hook of parts.hooks) {
         listed.add(hook.id);
         const agreed = audit.approvals.some((a) => a.id === hook.id);
@@ -735,7 +861,7 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
       }
       for (const cmd of parts.commands) {
         partSummaries.push({
-          id: `library:${pack.id}:${root}:${cmd.name}`,
+          id: libraryCommandId(pack.id, root, cmd.file),
           kind: "command",
           packId: pack.id,
           root,
@@ -747,7 +873,7 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
       }
       for (const agent of parts.agents) {
         partSummaries.push({
-          id: `library:${pack.id}:${root}:${agent.name}`,
+          id: `library:${pack.id}:${root}:${agent.file}`,
           kind: "agent",
           packId: pack.id,
           root,
@@ -760,17 +886,19 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
     }
   }
 
-  const unknown = new Map<string, string[]>();
-  for (const { id, where } of active) {
-    if (listed.has(id)) continue;
-    unknown.set(id, [...(unknown.get(id) ?? []), where]);
-  }
-  for (const [id, activeIn] of unknown) {
-    partSummaries.push({ id, kind: "unknown", status: "still-active", activeIn });
-  }
-  for (const item of audit.audited) {
-    if (!item.kept) continue;
-    partSummaries.push({ id: item.id, kind: "kept", status: "kept", keptIn: [item.where] });
+  if (includeSummaries) {
+    const unknown = new Map<string, string[]>();
+    for (const { id, where } of active) {
+      if (listed.has(id)) continue;
+      unknown.set(id, [...(unknown.get(id) ?? []), where]);
+    }
+    for (const [id, activeIn] of unknown) {
+      partSummaries.push({ id, kind: "unknown", status: "still-active", activeIn });
+    }
+    for (const item of audit.audited) {
+      if (!item.kept) continue;
+      partSummaries.push({ id: item.id, kind: "kept", status: "kept", keptIn: [item.where] });
+    }
   }
 
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
@@ -779,7 +907,7 @@ export function scanMcpAndPartSummaries(homes: Homes, home: string, ctx?: McpAud
 }
 
 export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext): McpServerRecord[] {
-  return scanMcpAndPartSummaries(homes, home, ctx).mcpServers;
+  return scanMcpAndPartSummaries(homes, home, ctx, false).mcpServers;
 }
 
 // --- Comment- and trailing-comma-aware JSON/JSONC span helpers (preserves comments & unrelated bytes verbatim). ---
@@ -944,13 +1072,21 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
   const line = `${newline}  ${JSON.stringify(key)}: ${rendered}`;
   let next: string;
   if (props.length === 0) {
-    next = inner.includes("\n")
-      ? text.slice(0, object.open + 1) + line + text.slice(object.open + 1)
-      : text.slice(0, object.open + 1) + ` ${JSON.stringify(key)}: ${rendered} ` + text.slice(object.close);
+    // Preserve any comments inside an otherwise empty object by inserting before its closing brace.
+    const hasComments = inner.includes("//") || inner.includes("/*");
+    if (inner.includes("\n") || hasComments) {
+      const insertAt = object.close;
+      const prefix = inner.length > 0 && !inner.endsWith("\n") && !inner.endsWith(" ") ? " " : "";
+      next = text.slice(0, insertAt) + prefix + `${JSON.stringify(key)}: ${rendered}${hasComments ? newline : ""}` + text.slice(insertAt);
+    } else {
+      next = text.slice(0, object.open + 1) + ` ${JSON.stringify(key)}: ${rendered} ` + text.slice(object.close);
+    }
   } else {
-    const afterLast = skipSpaceAndComments(text, props[props.length - 1].valueEnd);
+    const last = props[props.length - 1];
+    const afterLast = skipSpaceAndComments(text, last.valueEnd);
     const hasTrailingComma = text[afterLast] === ",";
-    const insertAt = hasTrailingComma ? afterLast + 1 : props[props.length - 1].valueEnd;
+    // If no trailing comma exists, attach the comma right after the last value so intervening comments stay intact.
+    const insertAt = hasTrailingComma ? afterLast + 1 : last.valueEnd;
     const prefix = hasTrailingComma ? "" : ",";
     next = text.slice(0, insertAt) + prefix + line + text.slice(insertAt);
   }
@@ -966,6 +1102,14 @@ function removeSpanForProperty(
   let end = prop.valueEnd;
   const after = skipSpaceAndComments(text, end);
   if (text[after] === ",") {
+    // If a comment sits between valueEnd and ',', keep the comment and remove only the trailing comma + property.
+    if (after > end && (text.slice(end, after).includes("//") || text.slice(end, after).includes("/*"))) {
+      const keptComment = text.slice(end, after);
+      const removed = text.slice(start, after + 1);
+      const afterText = text.slice(0, start) + keptComment + text.slice(after + 1);
+      assertValidJsonc(afterText);
+      return { afterText, delta: { start, removed, replaced: keptComment } };
+    }
     end = after + 1;
     let lineStart = start;
     while (lineStart > 0 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
@@ -974,17 +1118,44 @@ function removeSpanForProperty(
       if (start > 0 && text[start - 1] === "\r") start--;
     }
   } else {
-    let before = start - 1;
-    while (before >= 0 && /\s/.test(text[before])) before--;
-    if (text[before] === ",") {
-      start = before;
-    } else {
-      let lineStart = start;
-      while (lineStart > 0 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
-      if (lineStart > 0 && text[lineStart - 1] === "\n") {
-        start = lineStart - 1;
+    // Scan backwards past whitespace AND comments to find a preceding comma without deleting comments!
+    let cursor = start;
+    while (cursor > 0) {
+      let back = cursor - 1;
+      while (back >= 0 && /\s/.test(text[back])) back--;
+      if (back >= 1 && text[back] === "/" && text[back - 1] === "*") {
+        const open = text.lastIndexOf("/*", back - 2);
+        if (open >= 0) {
+          cursor = open;
+          continue;
+        }
+      }
+      if (back >= 0 && text[back] === ",") {
+        const keptBetween = text.slice(back + 1, prop.keyStart);
+        if (keptBetween.includes("//") || keptBetween.includes("/*")) {
+          const removed = text.slice(back, prop.valueEnd);
+          const afterText = text.slice(0, back) + keptBetween + text.slice(prop.valueEnd);
+          assertValidJsonc(afterText);
+          return { afterText, delta: { start: back, removed, replaced: keptBetween } };
+        }
+        start = back;
+        break;
+      }
+      // Check if a preceding line ends with a line comment after a comma.
+      const nlPos = text.lastIndexOf("\n", back);
+      const lineStart = nlPos < 0 ? 0 : nlPos + 1;
+      const line = text.slice(lineStart, back + 1);
+      if (line.trimStart().startsWith("//")) {
+        cursor = lineStart;
+        continue;
+      }
+      let ls = prop.keyStart;
+      while (ls > 0 && (text[ls - 1] === " " || text[ls - 1] === "\t")) ls--;
+      if (ls > 0 && text[ls - 1] === "\n") {
+        start = ls - 1;
         if (start > 0 && text[start - 1] === "\r") start--;
       }
+      break;
     }
   }
   const removed = text.slice(start, end);
@@ -993,13 +1164,32 @@ function removeSpanForProperty(
   return { afterText, delta: { start, removed, replaced: "" } };
 }
 
+function assertJsoncEditable(text: string, containerPath: string[], serverKey?: string): void {
+  const rootSpan = findObjectSpanJsonc(text, []);
+  if (!rootSpan) throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
+  if (hasDuplicateKeysInObjectJsonc(text, rootSpan)) {
+    throw new PackdeckError("top-level config contains duplicate keys; refusing to edit");
+  }
+  const containerSpan = findObjectSpanJsonc(text, containerPath);
+  if (!containerSpan) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
+  if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
+    throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+  }
+  if (serverKey !== undefined) {
+    const entrySpan = findObjectSpanJsonc(text, [...containerPath, serverKey]);
+    if (entrySpan && hasDuplicateKeysInObjectJsonc(text, entrySpan)) {
+      throw new PackdeckError(`server "${serverKey}" contains duplicate keys; refusing to edit`);
+    }
+  }
+}
+
 function removeJsonPropertyWithDelta(
   text: string,
   containerPath: string[],
   key: string,
 ): { afterText: string; delta: { start: number; removed: string; replaced: string }; entryValue: unknown } {
-  const object = findObjectSpanJsonc(text, containerPath);
-  if (!object) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
+  assertJsoncEditable(text, containerPath, key);
+  const object = findObjectSpanJsonc(text, containerPath)!;
   const prop = findPropertyInObjectJsonc(text, object, key);
   if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
   const parsedProp = parseJsonOrJsonc(text.slice(prop.valueStart, prop.valueEnd));
@@ -1014,6 +1204,7 @@ function setJsonEnabledWithDelta(
   key: string,
   nextEnabled: boolean,
 ): { afterText: string; delta: { start: number; removed: string; replaced: string }; previousEnabled: { existed: boolean; value: boolean | null } } {
+  assertJsoncEditable(text, containerPath, key);
   const objPath = [...containerPath, key];
   const object = findObjectSpanJsonc(text, objPath);
   if (!object) throw new PackdeckError(`MCP server "${key}" was not found`);
@@ -1028,59 +1219,74 @@ function setJsonEnabledWithDelta(
   return { afterText, delta, previousEnabled };
 }
 
-// Surgical TOML [mcp_servers.<name>] `enabled` edit that never touches trailing newlines or unrelated tables.
-function findTomlTableBodySpan(text: string, header: string): { headerEnd: number; bodyEnd: number } | null {
-  const lines = text.split("\n");
-  let offset = 0;
-  let foundHeaderEnd = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i];
-    const lineEnd = offset + rawLine.length + (i < lines.length - 1 ? 1 : 0);
-    const trimmed = rawLine.replace(/#.*$/, "").trim();
-    if (foundHeaderEnd >= 0) {
-      if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-        return { headerEnd: foundHeaderEnd, bodyEnd: offset };
-      }
-    } else if (trimmed === header) {
-      foundHeaderEnd = lineEnd;
-    }
-    offset = lineEnd;
-  }
-  if (foundHeaderEnd >= 0) {
-    return { headerEnd: foundHeaderEnd, bodyEnd: text.length };
-  }
-  return null;
+// Lexical TOML [mcp_servers.<name>] `enabled` edit using src/toml-edit.ts spans so multiline values and quoted keys stay safe.
+function tomlHeaderSpan(text: string, header: string): { headerEnd: number; bodyEnd: number } {
+  const blocks = findTables(text, header);
+  if (blocks.length === 0) throw new PackdeckError(`table ${header} was not found`);
+  if (blocks.length > 1) throw new PackdeckError(`duplicate table ${header} in TOML; refusing to edit`);
+  return { headerEnd: blocks[0].headerEnd, bodyEnd: blocks[0].end };
 }
 
 function editTomlEnabledOnly(
   text: string,
   header: string,
+  serverName: string,
   nextEnabled: boolean | "remove",
 ): string {
-  const span = findTomlTableBodySpan(text, header);
-  if (!span) throw new PackdeckError(`table ${header} was not found`);
+  const span = tomlHeaderSpan(text, header);
   const body = text.slice(span.headerEnd, span.bodyEnd);
   const nl = text.includes("\r\n") ? "\r\n" : "\n";
-  const lineRe = /^([ \t]*enabled[ \t]*=[ \t]*)([^\r\n]*)(\r?\n|$)/m;
-  const match = lineRe.exec(body);
+  const matches = findAssignments(body, "enabled");
+  if (matches.length > 1) {
+    throw new PackdeckError(`duplicate "enabled" key in ${header}; refusing to edit`);
+  }
+  const match = matches[0];
+  let nextText: string;
 
   if (nextEnabled === "remove") {
     if (!match) return text;
-    const nextBody = body.slice(0, match.index) + body.slice(match.index + match[0].length);
-    return text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+    const ending = /^[ \t]*(?:#[^\r\n]*)?\r?\n/.exec(body.slice(match.end))?.[0] ?? "";
+    const end = match.end + ending.length;
+    const nextBody = body.slice(0, match.start) + body.slice(end);
+    nextText = text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+  } else if (match) {
+    const rawTrimmed = match.raw.trimEnd();
+    const afterLine = body.slice(match.start, match.end);
+    const eqAt = afterLine.indexOf("=");
+    const prefix = afterLine.slice(0, eqAt + 1) + (afterLine[eqAt + 1] === " " || afterLine[eqAt + 1] === "\t" ? afterLine.slice(eqAt + 1).match(/^[ \t]*/)![0] : " ");
+    const commentStart = rawTrimmed.search(/[ \t]*#/);
+    const comment = commentStart >= 0 ? rawTrimmed.slice(commentStart) : "";
+    const nextBody = body.slice(0, match.start) + `${prefix}${nextEnabled ? "true" : "false"}${comment}` + body.slice(match.end);
+    nextText = text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+  } else {
+    // Handle header or final nonempty body lacking a trailing newline cleanly without altering earlier unrelated bytes.
+    const needsLeadingNl = body.length === 0 ? !text.slice(0, span.headerEnd).endsWith("\n") && span.headerEnd === text.length : !text.slice(0, span.headerEnd).endsWith("\n");
+    const trailingNewlineNeeded = body.length > 0 || span.bodyEnd < text.length || text.endsWith("\n");
+    const insertion = `${needsLeadingNl ? nl : ""}enabled = ${nextEnabled ? "true" : "false"}${trailingNewlineNeeded ? nl : ""}`;
+    nextText = text.slice(0, span.headerEnd) + insertion + body + text.slice(span.bodyEnd);
   }
-  if (match) {
-    const commentMatch = /([ \t]*#.*)$/.exec(match[2]);
-    const suffix = commentMatch ? commentMatch[1] : "";
-    const replacement = `${match[1]}${nextEnabled ? "true" : "false"}${suffix}${match[3]}`;
-    const nextBody = body.slice(0, match.index) + replacement + body.slice(match.index + match[0].length);
-    return text.slice(0, span.headerEnd) + nextBody + text.slice(span.bodyEnd);
+
+  // Confirm the edit touched only this server's `enabled` value and left every other TOML server unchanged.
+  const beforeServers = parseTomlMcpServers(text);
+  const afterServers = parseTomlMcpServers(nextText);
+  if (beforeServers.length !== afterServers.length) {
+    throw new PackdeckError(`TOML edit for "${serverName}" changed server count; aborting`);
   }
-  // Header without trailing newline (end of file): add a single newline before `enabled = ...` and preserve EOF newline state.
-  const headerMissingNl = span.headerEnd === text.length && !text.endsWith("\n");
-  const prefix = headerMissingNl ? nl : "";
-  const insertion = `${prefix}enabled = ${nextEnabled ? "true" : "false"}${span.bodyEnd < text.length || text.endsWith("\n") ? nl : ""}`;
-  return text.slice(0, span.headerEnd) + insertion + body + text.slice(span.bodyEnd);
+  for (let i = 0; i < beforeServers.length; i++) {
+    const b = beforeServers[i];
+    const a = afterServers[i];
+    if (b.name !== a.name) throw new PackdeckError(`TOML edit for "${serverName}" changed server order; aborting`);
+    const bCopy = { ...b.rawValues };
+    const aCopy = { ...a.rawValues };
+    if (b.name === serverName) {
+      delete bCopy.enabled;
+      delete aCopy.enabled;
+    }
+    if (JSON.stringify(sortKeysDeep(bCopy)) !== JSON.stringify(sortKeysDeep(aCopy))) {
+      throw new PackdeckError(`TOML edit for "${serverName}" modified unrelated fields; aborting`);
+    }
+  }
+  return nextText;
 }
 
 function computeMinimalDelta(before: string, after: string): { start: number; removed: string; replaced: string } {
@@ -1154,16 +1360,9 @@ export function toggleMcpServer(
     return { mcp: updated, changed: true, effects: res.effects };
   }
 
-  if (target.readOnlyReason) {
-    throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${target.readOnlyReason}`);
-  }
-
   const place = resolveSafeMcpFile(target.sourceFile, options.homes, options.allowRoots);
   const stashedList = loadStashedMcp(home);
   const existingStash = stashedList.find((item) => item.id === target.id);
-
-  if (enabled && target.enabled && !existingStash) return { mcp: target, changed: false, effects: [] };
-  if (!enabled && !target.enabled) return { mcp: target, changed: false, effects: [] };
 
   const effects: string[] = [];
   if (!fs.existsSync(place)) {
@@ -1175,15 +1374,70 @@ export function toggleMcpServer(
   }
   const beforeText = fs.readFileSync(place, "utf8");
 
+  // Re-evaluate eligibility and server identity from the exact guarded read before mutating.
+  const freshSnapshotFromRead = (raw: string): { enabled: boolean; record: McpServerRecord } | null => {
+    if (target.storage === "toml-mcp-servers") {
+      const server = parseTomlMcpServers(raw).find((s) => s.name === target.name);
+      if (!server) return null;
+      if (!server.canEditEnabled) {
+        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${server.readOnlyReason ?? "TOML entry is read-only"}`);
+      }
+      const record = makeRedactedRecordFromEntry(server.rawValues, {
+        id: target.id,
+        name: target.name,
+        storage: target.storage,
+        rootId: target.rootId,
+        packId: target.packId,
+        sourceFile: place,
+        relativePath: target.relativePath,
+        harnesses: target.harnesses,
+        enabled: server.enabled !== false,
+      });
+      return { enabled: server.enabled !== false, record };
+    }
+    const containerKey = target.storage === "json-opencode" ? "mcp" : "mcpServers";
+    assertJsoncEditable(raw, [containerKey], target.name);
+    const parsed = parseJsonOrJsonc(raw);
+    if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value[containerKey])) return null;
+    const rawEntry = (parsed.value[containerKey] as Record<string, unknown>)[target.name];
+    if (!isRecord(rawEntry)) return null;
+    const isDisabledFlag = target.storage === "json-opencode" ? rawEntry.enabled === false : rawEntry.disabled === true || rawEntry.enabled === false;
+    const record = makeRedactedRecordFromEntry(rawEntry, {
+      id: target.id,
+      name: target.name,
+      storage: target.storage,
+      rootId: target.rootId,
+      packId: target.packId,
+      sourceFile: place,
+      relativePath: target.relativePath,
+      harnesses: target.harnesses,
+      enabled: !isDisabledFlag,
+      opencodeStyle: target.storage === "json-opencode",
+    });
+    return { enabled: !isDisabledFlag, record };
+  };
+
+  const fresh = freshSnapshotFromRead(beforeText);
+  if (enabled && fresh?.enabled && !existingStash) return { mcp: fresh.record, changed: false, effects: [] };
+  if (!enabled) {
+    if (!fresh) throw new PackdeckError(`MCP server "${target.name}" is no longer present in ${place}; rescan and try again`);
+    if (!fresh.enabled) return { mcp: fresh.record, changed: false, effects: [] };
+  }
+  const activeTarget = fresh?.record ?? target;
+
   if (target.storage === "toml-mcp-servers") {
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
     if (!enabled) {
-      const rawPrev = assignmentValue(beforeText, header, "enabled");
+      const blocks = findTables(beforeText, header);
+      if (blocks.length !== 1) throw new PackdeckError(`cannot toggle "${target.name}": expected exactly one ${header} table`);
+      const prevMatches = findAssignments(beforeText.slice(blocks[0].headerEnd, blocks[0].end), "enabled");
+      if (prevMatches.length > 1) throw new PackdeckError(`duplicate "enabled" key in ${header}; refusing to edit`);
+      const rawPrev = prevMatches[0]?.raw.trim() ?? "absent";
       const previousEnabled = {
-        existed: rawPrev !== "absent",
+        existed: prevMatches.length === 1,
         value: rawPrev === "true" ? true : rawPrev === "false" ? false : null,
       };
-      const afterText = editTomlEnabledOnly(beforeText, header, false);
+      const afterText = editTomlEnabledOnly(beforeText, header, target.name, false);
       const delta = computeMinimalDelta(beforeText, afterText);
       const entry: StashedMcpEntry = {
         id: target.id,
@@ -1200,7 +1454,7 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: makeServerSnapshot(target),
+        serverSnapshot: makeServerSnapshot(activeTarget),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
@@ -1212,11 +1466,18 @@ export function toggleMcpServer(
       const reload = harnessReloadLine(entry.harness);
       if (reload) effects.push(reload);
     } else {
-      const afterText = restoreMcpInText(beforeText, existingStash, target.name, "toml");
-      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
-      if (existingStash) saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
+      if (!existingStash) {
+        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
+      }
+      const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "toml");
+      if (outcome.kind === "write") {
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
+      } else {
+        effects.push(outcome.notice);
+      }
+      saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(target.harnesses[0] ?? "codex");
-      if (reload) effects.push(reload);
+      if (reload && outcome.kind === "write") effects.push(reload);
     }
   } else if (target.storage === "json-opencode") {
     if (!enabled) {
@@ -1236,7 +1497,7 @@ export function toggleMcpServer(
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: makeServerSnapshot(target),
+        serverSnapshot: makeServerSnapshot(activeTarget),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
@@ -1248,15 +1509,23 @@ export function toggleMcpServer(
       const reload = harnessReloadLine("opencode");
       if (reload) effects.push(reload);
     } else {
-      const afterText = restoreMcpInText(beforeText, existingStash, target.name, "json-opencode");
-      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
-      if (existingStash) saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
+      if (!existingStash) {
+        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
+      }
+      const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "json-opencode");
+      if (outcome.kind === "write") {
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
+      } else {
+        effects.push(outcome.notice);
+      }
+      saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine("opencode");
-      if (reload) effects.push(reload);
+      if (reload && outcome.kind === "write") effects.push(reload);
     }
   } else {
     if (!enabled) {
       const edited = removeJsonPropertyWithDelta(beforeText, ["mcpServers"], target.name);
+      // Store the entry only inside `delta` (no duplicate `entryValue`) to keep disabled-mcp.json compact.
       const entry: StashedMcpEntry = {
         id: target.id,
         harness: target.harnesses[0] ?? "claude",
@@ -1268,11 +1537,10 @@ export function toggleMcpServer(
         serverKey: target.name,
         action: "stash",
         delta: edited.delta,
-        entryValue: edited.entryValue,
         beforeFileSha256: sha256Text(beforeText),
         afterFileSha256: sha256Text(edited.afterText),
         stashedAt: new Date().toISOString(),
-        serverSnapshot: makeServerSnapshot(target),
+        serverSnapshot: makeServerSnapshot(activeTarget),
       };
       saveStashedMcp(home, [...stashedList.filter((item) => item.id !== entry.id), entry]);
       try {
@@ -1287,15 +1555,19 @@ export function toggleMcpServer(
       if (!existingStash) {
         throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
       }
-      const afterText = restoreMcpEntryInJson(beforeText, existingStash);
-      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, afterText, options.beforeWrite);
+      const outcome = restoreMcpEntryInJson(beforeText, existingStash, place);
+      if (outcome.kind === "write") {
+        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
+      } else {
+        effects.push(outcome.notice);
+      }
       saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(existingStash.harness);
-      if (reload) effects.push(reload);
+      if (reload && outcome.kind === "write") effects.push(reload);
     }
   }
 
-  const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
+  const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? activeTarget;
   return { mcp: updated, changed: true, effects: [...new Set(effects)] };
 }
 
@@ -1312,36 +1584,82 @@ function makeServerSnapshot(target: McpServerRecord): StashedMcpEntry["serverSna
   };
 }
 
+function serverMatchesSnapshot(current: McpServerRecord, snap: StashedMcpEntry["serverSnapshot"]): boolean {
+  if (current.name !== snap.name) return false;
+  if (current.transport !== snap.transport) return false;
+  if ((current.command ?? undefined) !== (snap.command ?? undefined)) return false;
+  if (JSON.stringify(current.args ?? []) !== JSON.stringify(snap.args ?? [])) return false;
+  if ((current.url ?? undefined) !== (snap.url ?? undefined)) return false;
+  return true;
+}
+
+type RestoreOutcome = { kind: "write"; nextText: string } | { kind: "drop-stale-stash"; notice: string };
+
+function assertSameDestination(stash: StashedMcpEntry, place: string): void {
+  if (normalizePath(stash.sourceFile) !== normalizePath(place)) {
+    throw new PackdeckError(`destination changed (${place} vs recorded ${stash.sourceFile}); leaving file and stash untouched`);
+  }
+}
+
 function restoreMcpInText(
   currentText: string,
-  stash: StashedMcpEntry | undefined,
+  stash: StashedMcpEntry,
+  place: string,
   serverName: string,
   kind: "toml" | "json-opencode",
-): string {
-  if (stash?.delta && sha256Text(currentText) === stash.afterFileSha256) {
+): RestoreOutcome {
+  assertSameDestination(stash, place);
+  const currentHash = sha256Text(currentText);
+  if (currentHash === stash.beforeFileSha256) {
+    return {
+      kind: "drop-stale-stash",
+      notice: `Cleared stale MCP stash for ${serverName}; ${path.basename(place)} still matched its pre-toggle bytes`,
+    };
+  }
+  if (stash.delta && currentHash === stash.afterFileSha256) {
     const exact = applyReverseDelta(currentText, stash.delta);
     if (exact !== null && sha256Text(exact) === stash.beforeFileSha256) {
-      return exact;
+      return { kind: "write", nextText: exact };
     }
   }
   if (kind === "toml") {
     const header = `[mcp_servers.${formatTomlKey(serverName)}]`;
-    if (!findTomlTableBodySpan(currentText, header)) {
-      throw new PackdeckError(`MCP server "${serverName}" table was removed; leaving file untouched`);
+    const blocks = findTables(currentText, header);
+    if (blocks.length !== 1) {
+      throw new PackdeckError(`MCP server "${serverName}" table was removed or duplicated; leaving file untouched`);
     }
-    const currentVal = assignmentValue(currentText, header, "enabled");
-    if (currentVal !== "false") {
-      throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand (now ${currentVal}); leaving it untouched`);
+    const matches = findAssignments(currentText.slice(blocks[0].headerEnd, blocks[0].end), "enabled");
+    if (matches.length !== 1 || matches[0].raw.trim() !== "false") {
+      throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
     }
-    if (stash?.previousEnabled && !stash.previousEnabled.existed) {
-      return editTomlEnabledOnly(currentText, header, "remove");
+    const parsed = parseTomlMcpServers(currentText).find((s) => s.name === serverName);
+    if (!parsed) {
+      throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
     }
-    if (stash?.previousEnabled?.value === false) {
-      return currentText;
+    const curRec = makeRedactedRecordFromEntry(parsed.rawValues, {
+      id: stash.id,
+      name: serverName,
+      storage: "toml-mcp-servers",
+      rootId: stash.rootId,
+      packId: `installed:${stash.rootId}`,
+      sourceFile: place,
+      relativePath: "config.toml",
+      harnesses: stash.harnesses ?? [stash.harness],
+      enabled: false,
+    });
+    if (!serverMatchesSnapshot(curRec, stash.serverSnapshot)) {
+      throw new PackdeckError(`MCP server "${serverName}" was replaced with a different definition; leaving it untouched`);
     }
-    return editTomlEnabledOnly(currentText, header, true);
+    if (stash.previousEnabled && !stash.previousEnabled.existed) {
+      return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, "remove") };
+    }
+    if (stash.previousEnabled?.value === false) {
+      return { kind: "write", nextText: currentText };
+    }
+    return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, true) };
   }
-  // OpenCode JSON/JSONC: verify server object still exists AND enabled is still false (what Packdeck wrote).
+  // OpenCode JSON/JSONC: verify structure, enabled === false, AND matching server identity before reversing.
+  assertJsoncEditable(currentText, ["mcp"], serverName);
   const span = findObjectSpanJsonc(currentText, ["mcp", serverName]);
   if (!span) {
     throw new PackdeckError(`MCP server "${serverName}" was removed from OpenCode config; leaving file untouched`);
@@ -1351,23 +1669,70 @@ function restoreMcpInText(
   if (!existing || parsedVal?.value !== false) {
     throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
   }
-  if (stash?.previousEnabled && !stash.previousEnabled.existed) {
-    return setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", undefined);
+  const parsedWhole = parseJsonOrJsonc(currentText);
+  const rawEntry = parsedWhole && isRecord(parsedWhole.value) && isRecord(parsedWhole.value.mcp) ? parsedWhole.value.mcp[serverName] : null;
+  if (!isRecord(rawEntry)) {
+    throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
   }
-  if (stash?.previousEnabled?.value === false) {
-    return currentText;
+  const curRec = makeRedactedRecordFromEntry(rawEntry, {
+    id: stash.id,
+    name: serverName,
+    storage: "json-opencode",
+    rootId: stash.rootId,
+    packId: "installed:opencode",
+    sourceFile: place,
+    relativePath: path.basename(place),
+    harnesses: ["opencode"],
+    enabled: false,
+    opencodeStyle: true,
+  });
+  if (!serverMatchesSnapshot(curRec, stash.serverSnapshot)) {
+    throw new PackdeckError(`MCP server "${serverName}" was replaced with a different definition; leaving it untouched`);
   }
-  return setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", stash?.previousEnabled?.value ?? true);
+  if (stash.previousEnabled && !stash.previousEnabled.existed) {
+    return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", undefined) };
+  }
+  if (stash.previousEnabled?.value === false) {
+    return { kind: "write", nextText: currentText };
+  }
+  return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", stash.previousEnabled?.value ?? true) };
 }
 
-function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry): string {
-  if (stash.delta && sha256Text(currentText) === stash.afterFileSha256) {
+function extractEntryValueFromStash(stash: StashedMcpEntry): unknown {
+  if (stash.entryValue !== undefined) return stash.entryValue;
+  const removed = stash.delta?.removed;
+  if (!removed) throw new PackdeckError(`stash record for ${stash.serverKey} is missing backup data`);
+  const cleaned = removed.replace(/^[\s,]*/, "").replace(/[\s,]*$/, "");
+  const colonAt = (() => {
+    const start = cleaned.indexOf('"');
+    if (start < 0) return -1;
+    const keyEnd = readJsonStringEnd(cleaned, start).end;
+    const afterKey = skipSpaceAndComments(cleaned, keyEnd);
+    return cleaned[afterKey] === ":" ? afterKey : -1;
+  })();
+  if (colonAt < 0) throw new PackdeckError(`could not reconstruct backup for ${stash.serverKey} from delta`);
+  const parsed = parseJsonOrJsonc(cleaned.slice(colonAt + 1));
+  if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from delta`);
+  return parsed.value;
+}
+
+function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, place: string): RestoreOutcome {
+  assertSameDestination(stash, place);
+  const currentHash = sha256Text(currentText);
+  if (currentHash === stash.beforeFileSha256) {
+    return {
+      kind: "drop-stale-stash",
+      notice: `Cleared stale MCP stash for ${stash.serverKey}; ${path.basename(place)} still matched its pre-toggle bytes`,
+    };
+  }
+  if (stash.delta && currentHash === stash.afterFileSha256) {
     const exact = applyReverseDelta(currentText, stash.delta);
     if (exact !== null && sha256Text(exact) === stash.beforeFileSha256) {
       assertValidJsonc(exact);
-      return exact;
+      return { kind: "write", nextText: exact };
     }
   }
+  assertJsoncEditable(currentText, stash.containerPath);
   const object = findObjectSpanJsonc(currentText, stash.containerPath);
   if (!object) {
     throw new PackdeckError(`cannot restore ${stash.serverKey}: ${stash.containerPath.join(".")} no longer exists in ${stash.sourceFile}`);
@@ -1376,7 +1741,8 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry): str
   if (existing) {
     throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
   }
-  return setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, stash.entryValue);
+  const entryValue = extractEntryValueFromStash(stash);
+  return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
 }
 
 export function toggleMcpServersMany(
@@ -1430,16 +1796,22 @@ export function restoreAllStashedMcpServers(
         continue;
       }
       const currentText = fs.readFileSync(place, "utf8");
-      const nextText =
+      const outcome =
         entry.action === "set-enabled"
-          ? restoreMcpInText(currentText, entry, entry.serverKey, entry.format === "toml" ? "toml" : "json-opencode")
-          : restoreMcpEntryInJson(currentText, entry);
-      guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, nextText, beforeWrite);
+          ? restoreMcpInText(currentText, entry, place, entry.serverKey, entry.format === "toml" ? "toml" : "json-opencode")
+          : restoreMcpEntryInJson(currentText, entry, place);
+      if (outcome.kind === "write") {
+        guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, outcome.nextText, beforeWrite);
+      } else {
+        notices.push(outcome.notice);
+      }
       const remaining = loadStashedMcp(home).filter((item) => item.id !== entry.id);
       saveStashedMcp(home, remaining);
-      restored.push(entry);
-      const reload = harnessReloadLine(entry.harness);
-      if (reload) effects.push(reload);
+      if (outcome.kind === "write") {
+        restored.push(entry);
+        const reload = harnessReloadLine(entry.harness);
+        if (reload) effects.push(reload);
+      }
     } catch (error) {
       notices.push(
         `Packdeck could not restore MCP server ${entry.serverKey} in ${entry.sourceFile}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1450,9 +1822,62 @@ export function restoreAllStashedMcpServers(
   return { restored, notices, effects: [...new Set(effects)] };
 }
 
-// Returns a redacted config preview for inspection; never executes/probes the server or leaks secret env/headers.
+// Resolves the single selected MCP server directly from its config file or pack without running a full inventory scan.
 export function readMcpServerSource(homes: Homes, home: string, id: string): McpSourceRead {
-  const mcp = scanMcpServers(homes, home).find((item) => item.id === id);
+  let mcp: McpServerRecord | undefined;
+  const jsonSource = jsonMcpSources(homes).find((s) => id.startsWith(`${s.idPrefix}:mcp:`));
+  if (jsonSource) {
+    const serverKey = id.slice(`${jsonSource.idPrefix}:mcp:`.length);
+    const raw = safeReadText(jsonSource.filePath);
+    if (raw) {
+      const parsed = parseJsonOrJsonc(raw);
+      const container = parsed && isRecord(parsed.value) ? parsed.value[jsonSource.containerKey] : null;
+      const rawEntry = isRecord(container) ? container[serverKey] : null;
+      if (isRecord(rawEntry)) {
+        const isDisabledFlag = jsonSource.opencodeStyle ? rawEntry.enabled === false : rawEntry.disabled === true || rawEntry.enabled === false;
+        mcp = makeRedactedRecordFromEntry(rawEntry, {
+          id,
+          name: serverKey,
+          storage: jsonSource.storage,
+          rootId: jsonSource.rootId,
+          packId: jsonSource.packId,
+          sourceFile: jsonSource.filePath,
+          relativePath: jsonSource.relativePath,
+          harnesses: jsonSource.harnesses,
+          enabled: !isDisabledFlag,
+          opencodeStyle: jsonSource.opencodeStyle,
+        });
+      }
+    }
+  }
+  if (!mcp && (id.startsWith("codex:mcp:") || id.startsWith("grok:mcp:"))) {
+    const isCodex = id.startsWith("codex:mcp:");
+    const prefix = isCodex ? "codex:mcp:" : "grok:mcp:";
+    const serverName = id.slice(prefix.length);
+    const resolved = resolveHarnessHomes(homes);
+    const filePath = path.join(isCodex ? resolved.codex : resolved.grok, "config.toml");
+    const raw = safeReadText(filePath);
+    if (raw) {
+      const server = parseTomlMcpServers(raw).find((s) => s.name === serverName);
+      if (server) {
+        mcp = makeRedactedRecordFromEntry(server.rawValues, {
+          id,
+          name: server.name,
+          storage: "toml-mcp-servers",
+          rootId: isCodex ? "codex" : "grok",
+          packId: isCodex ? "installed:codex" : "installed:grok",
+          sourceFile: filePath,
+          relativePath: "config.toml",
+          harnesses: [isCodex ? "codex" : "grok"],
+          enabled: server.enabled !== false,
+          readOnlyReason: server.canEditEnabled ? undefined : server.readOnlyReason,
+        });
+      }
+    }
+  }
+  if (!mcp) {
+    mcp = scanMcpServers(homes, home).find((item) => item.id === id);
+  }
   if (!mcp) throw new PackdeckError(`no MCP server found: ${id}`);
   const preview: Record<string, unknown> = {
     name: mcp.name,

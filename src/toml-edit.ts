@@ -411,11 +411,19 @@ function* tableBlocks(text: string): IterableIterator<TableBlock> {
   if (block) yield { ...block, end: text.length };
 }
 
-function findTable(text: string, header: string): TableBlock | null {
+export function findTable(text: string, header: string): TableBlock | null {
   for (const block of tableBlocks(text)) {
     if (block.header === header) return block;
   }
   return null;
+}
+
+export function findTables(text: string, header: string): TableBlock[] {
+  const found: TableBlock[] = [];
+  for (const block of tableBlocks(text)) {
+    if (block.header === header) found.push(block);
+  }
+  return found;
 }
 
 const assignmentStart = /^([ \t]*)("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=[ \t]*/;
@@ -429,7 +437,7 @@ function keyName(spelling: string): string | null {
 }
 
 // A key is matched by what it names, however it is spelled, and only on a line that is not inside a multiline string.
-function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
+export function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
   let lex: Lex = { quote: null, depth: 0 };
   for (let start = 0; start <= body.length; ) {
     const lineEnd = body.indexOf("\n", start);
@@ -445,6 +453,25 @@ function findAssignment(body: string, key: string): { start: number; end: number
     start = lineEnd + 1;
   }
   return null;
+}
+
+export function findAssignments(body: string, key: string): Array<{ start: number; end: number; indent: string; raw: string }> {
+  const matches: Array<{ start: number; end: number; indent: string; raw: string }> = [];
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= body.length; ) {
+    const lineEnd = body.indexOf("\n", start);
+    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
+    const found = !inValue(lex) ? assignmentStart.exec(line) : null;
+    if (found && keyName(found[2]) === key) {
+      const valueStart = start + found[0].length;
+      const raw = readTomlValue(body, valueStart);
+      matches.push({ start, end: valueStart + raw.length, indent: found[1], raw });
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return matches;
 }
 
 // Every table header and key assignment outside multiline values, for a reader that must refuse whatever it does not

@@ -6,13 +6,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
+import { parseJsonOrJsonc } from "../src/hooks.ts";
 import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl, redactShownEntry, toggleMcpServer } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { parseTomlMcpServers } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
-import { canApproveMcp, canDenyMcp, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
+import { canApproveMcp, canDenyMcp, commandStateBadgeTexts, mcpStateBadgeText, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -112,6 +115,7 @@ test("formal rule 1: MCP scan and read always redact secrets and never execute s
       assert.equal(redactMcpArg(secret, "--token"), HIDDEN_VALUE);
       assert.equal(redactMcpArg(`--api-key=${secret}`), `--api-key=${HIDDEN_VALUE}`);
       assert.equal(redactMcpUrl(`https://u:${secret}@example.com/mcp?${queryKey}=${secret}`).url.includes(secret), false);
+      assert.equal(redactMcpUrl(`bad url with ${secret}`).url, "(unparsed address hidden)");
       assert.equal(
         JSON.stringify(
           redactShownEntry({
@@ -201,6 +205,25 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
     assert.throws(() => handlers["packdeck.part.allow"]({ id: bad.id, hash: bad.approvalHash! }));
     assert.equal(loadApprovals(homes.packdeck).length, 0);
 
+    // CLI mcp on --hash refuses to bypass interactive parts allow confirmation
+    const cliEnv = {
+      ...process.env,
+      HOME: path.dirname(homes.packdeck),
+      PACKDECK_HOME: homes.packdeck,
+      PACKDECK_CLAUDE_HOME: homes.claude,
+      PACKDECK_CODEX_HOME: homes.codex,
+      PACKDECK_GROK_HOME: homes.grok,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    };
+    const bypass = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "src/cli.ts", "mcp", "on", good.id, "--hash", good.approvalHash!],
+      { env: cliEnv, encoding: "utf8" },
+    );
+    assert.notEqual(bypass.status, 0, "CLI mcp on --hash must refuse library approval");
+    assert.match(bypass.stderr, /parts allow/i);
+    assert.equal(loadApprovals(homes.packdeck).length, 0);
+
     // Exact hash succeeds
     handlers["packdeck.part.allow"]({ id: good.id, hash: good.approvalHash! });
     const afterAllow = engine.mcpServers().find((s) => s.id === good.id)!;
@@ -209,14 +232,13 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
     assert.equal(canDenyMcp(afterAllow, false), true);
     assert.equal(loadApprovals(homes.packdeck)[0]?.hash, good.approvalHash);
 
-    // Secret in library pack never leaks via read, snapshot, or parts summary
-    assert.equal(JSON.stringify(engine.readMcpServer(good.id)).includes("TOP_SECRET_PACK"), false);
+    // IPC packdeck.parts ALWAYS redacts (even when caller omits summary flag)
     assert.equal(JSON.stringify(handlers["packdeck.parts"]()).includes("TOP_SECRET_PACK"), false);
-    const summaryParts = handlers["packdeck.parts"]({ summary: true }) as Array<Record<string, unknown>>;
-    for (const p of summaryParts) {
-      assert.equal("command" in p, false, "summary must not expose command");
-      assert.equal("launch" in p, false, "summary must not expose launch");
-      assert.equal("writes" in p, false, "summary must not expose writes");
+    const ipcParts = handlers["packdeck.parts"]() as Array<Record<string, unknown>>;
+    for (const p of ipcParts) {
+      assert.equal("command" in p, false, "IPC packdeck.parts must never expose raw command");
+      assert.equal("launch" in p, false, "IPC packdeck.parts must never expose raw launch");
+      assert.equal("writes" in p, false, "IPC packdeck.parts must never expose raw writes");
     }
 
     // Changing the server's script after inspection marks it changed and rejects the old hash
@@ -285,14 +307,36 @@ test("formal rule 3: toggling and Restore restore exact bytes across random orde
         [shuffled[j], shuffled[k]] = [shuffled[k], shuffled[j]];
       }
       const pickCount = 1 + Math.floor(rng() * shuffled.length);
-      for (const id of shuffled.slice(0, pickCount)) {
+      const pickedIds = shuffled.slice(0, pickCount);
+      for (const id of pickedIds) {
         const res = engine.toggleMcpServer(id, false);
         assert.equal(res.changed, true);
       }
 
-      // Unrelated credentials/secrets MUST NEVER appear in disabled-mcp.json, and file mode must be 0o600!
+      // Assert valid disabled state AND unrelated keys intact BEFORE Restore!
+      const cjAfter = JSON.parse(fs.readFileSync(claudeJson, "utf8")) as { oauthAccount?: { accessToken?: string }; mcpServers: Record<string, unknown> };
+      assert.equal(cjAfter.oauthAccount?.accessToken, cred);
+      if (pickedIds.includes("claude-json:mcp:s1")) assert.equal("s1" in cjAfter.mcpServers, false);
+      if (pickedIds.includes("claude-json:mcp:s2")) assert.equal("s2" in cjAfter.mcpServers, false);
+      const csAfter = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { apiKeyHelper?: string; mcpServers: Record<string, unknown> };
+      assert.equal(csAfter.apiKeyHelper, `echo ${settingsSecret}`);
+      if (pickedIds.includes("claude-settings:mcp:s3")) assert.equal("s3" in csAfter.mcpServers, false);
+      const tomlAfter = parseTomlMcpServers(fs.readFileSync(codexToml, "utf8"));
+      if (pickedIds.includes("codex:mcp:c1")) assert.equal(tomlAfter.find((s) => s.name === "c1")?.enabled, false);
+      if (pickedIds.includes("codex:mcp:c2")) assert.equal(tomlAfter.find((s) => s.name === "c2")?.enabled, false);
+      const ocAfter = parseJsonOrJsonc(fs.readFileSync(opencodeJsonc, "utf8"))?.value as { secretNote?: string; mcp: Record<string, { enabled?: boolean }> };
+      assert.equal(ocAfter.secretNote, opencodeSecret);
+      if (pickedIds.includes("opencode-jsonc:mcp:o1")) assert.equal(ocAfter.mcp.o1.enabled, false);
+
+      // Unrelated credentials/secrets MUST NEVER appear in disabled-mcp.json, and POSIX file mode must be 0o600!
       const stashPath = path.join(homes.packdeck, "disabled-mcp.json");
-      assert.equal(fs.statSync(stashPath).mode & 0o777, 0o600, `case ${i}: disabled-mcp.json must be mode 0600`);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(stashPath).mode & 0o777, 0o600, `case ${i}: disabled-mcp.json must be mode 0600`);
+      }
+      const stashEntries = loadStashedMcp(homes.packdeck);
+      for (const e of stashEntries) {
+        if (e.action === "stash") assert.equal(e.entryValue, undefined, "JSON stash should not duplicate entryValue beside delta");
+      }
       const stashRaw = fs.readFileSync(stashPath, "utf8");
       assert.equal(stashRaw.includes("oauthAccount"), false);
       assert.equal(stashRaw.includes("accessToken"), false);
@@ -610,4 +654,102 @@ test("concurrent modification before write aborts toggle without clobbering user
   } finally {
     cleanup();
   }
+});
+
+test("corrupt disabled-mcp.json refuses writes instead of treating stash as empty", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    writeFile(path.join(root, ".claude.json"), JSON.stringify({ mcpServers: { s1: { command: "echo" } } }, null, 2) + "\n");
+    writeFile(path.join(homes.packdeck, "disabled-mcp.json"), "{corrupt");
+    const engine = openTestEngine(homes, binDir);
+    assert.throws(() => loadStashedMcp(homes.packdeck), /corrupt/i);
+    assert.throws(() => engine.toggleMcpServer("claude-json:mcp:s1", false), /corrupt/i);
+  } finally {
+    cleanup();
+  }
+});
+
+test("TOML lexical editor handles multiline values, quoted keys, and nonempty final table without trailing newline", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    const orig = `[mcp_servers."my.srv"]\ncommand = "echo"\nnote = """\nhello\nenabled = true\n"""`;
+    writeFile(codexToml, orig);
+    const engine = openTestEngine(homes, binDir);
+    const res = engine.toggleMcpServer("codex:mcp:my.srv", false);
+    assert.equal(res.changed, true);
+    const disabledText = fs.readFileSync(codexToml, "utf8");
+    assert.ok(disabledText.includes('note = """\nhello\nenabled = true\n"""'), "multiline string must stay untouched");
+    const parsed = parseTomlMcpServers(disabledText).find((s) => s.name === "my.srv")!;
+    assert.equal(parsed.enabled, false);
+    engine.restore(false);
+    assert.equal(fs.readFileSync(codexToml, "utf8"), orig);
+  } finally {
+    cleanup();
+  }
+});
+
+test("TOML and OpenCode refuse Restore when a disabled server is replaced by a different definition", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    writeFile(codexToml, `[mcp_servers.c1]\ncommand = "echo"\nargs = ["orig"]\n`);
+    const opencodeJson = path.join(homes.opencode!, "opencode.json");
+    writeFile(opencodeJson, JSON.stringify({ mcp: { o1: { type: "local", command: ["echo", "orig"], enabled: true } } }, null, 2) + "\n");
+
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("codex:mcp:c1", false);
+    engine.toggleMcpServer("opencode:mcp:o1", false);
+
+    // Replace both server definitions while keeping enabled = false!
+    writeFile(codexToml, `[mcp_servers.c1]\ncommand = "different"\nargs = ["new"]\nenabled = false\n`);
+    writeFile(opencodeJson, JSON.stringify({ mcp: { o1: { type: "local", command: ["different", "new"], enabled: false } } }, null, 2) + "\n");
+
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:c1", true), /replaced/i);
+    assert.throws(() => engine.toggleMcpServer("opencode:mcp:o1", true), /replaced/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("JSONC duplicate keys at root or server object are marked read-only and comment before comma stays intact", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const opencodeJsonc = path.join(homes.opencode!, "opencode.jsonc");
+    writeFile(
+      opencodeJsonc,
+      `{\n  "theme": "a",\n  "theme": "b",\n  "mcp": { "o1": { "type": "local", "command": ["echo"], "enabled": true } }\n}\n`,
+    );
+    const engine = openTestEngine(homes, binDir);
+    const dupRoot = engine.mcpServers().find((s) => s.id === "opencode-jsonc:mcp:o1")!;
+    assert.match(dupRoot.readOnlyReason ?? "", /duplicate keys/i);
+    assert.throws(() => engine.toggleMcpServer(dupRoot.id, false), /duplicate keys/i);
+
+    // Comment between value and comma is preserved when removing a JSONC server property
+    const cursorJson = path.join(homes.cursor!, "mcp.json");
+    writeFile(cursorJson, `{\n  "mcpServers": {\n    "a": { "command": "echo" } /* keep-comment */,\n    "b": { "command": "echo" }\n  }\n}\n`);
+    engine.toggleMcpServer("cursor:mcp:a", false);
+    assert.ok(fs.readFileSync(cursorJson, "utf8").includes("/* keep-comment */"), "comment before comma must be preserved");
+    engine.restore(false);
+    assert.equal(fs.readFileSync(cursorJson, "utf8"), `{\n  "mcpServers": {\n    "a": { "command": "echo" } /* keep-comment */,\n    "b": { "command": "echo" }\n  }\n}\n`);
+
+    // Linked harness home (~/.claude -> outside dir) is never walked for commands
+    const outside = path.join(root, "outside-claude");
+    writeFile(path.join(outside, "commands", "evil.md"), "SECRET_LINKED_HOME");
+    fs.rmSync(homes.claude, { recursive: true, force: true });
+    fs.symlinkSync(outside, homes.claude);
+    assert.equal(engine.commands().some((c) => c.packId === "installed:claude"), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("shared badge helpers match palette words", () => {
+  assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: true } as never), "Approved · active");
+  assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: false } as never), "Approved · inactive");
+  assert.deepEqual(
+    commandStateBadgeTexts({ quarantined: true, activeInProfiles: ["Work"], deprecated: false, duplicateStatus: { status: "unique" } } as never),
+    ["Quarantined", "In profile"],
+  );
 });

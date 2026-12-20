@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { commandCanDirectToggle, commandIsOn, commandStatusLabel, commandTagKey } from "./hub-shared"
+import { commandCanDirectToggle, commandIsOn, commandStateBadgeTexts, commandStatusLabel, commandTagKey } from "./hub-shared"
 import { count, tagBadgeClass, type SlashCommandRecord } from "./model"
 import { usePanel, type CommandSourceFilter, type CommandStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -30,23 +30,34 @@ function matchesCommandStatus(cmd: SlashCommandRecord, status: CommandStatusFilt
 }
 
 function CommandBadges({ cmd }: { cmd: SlashCommandRecord }) {
+  const labels = commandStateBadgeTexts(cmd)
   return (
     <>
-      {cmd.quarantined ? <Badge variant="warning" title={cmd.activeInProfiles?.length ? `Still copied into active profile(s): ${cmd.activeInProfiles.join(", ")}` : undefined}>Quarantined</Badge> : null}
-      {cmd.quarantined && cmd.activeInProfiles?.length ? <Badge variant="secondary" title={`Active profile copy in: ${cmd.activeInProfiles.join(", ")}`}>In profile</Badge> : null}
-      {cmd.deprecated ? <Badge variant="secondary" title="Codex deprecated custom prompts">Deprecated</Badge> : null}
-      {cmd.duplicateStatus.status === "active-duplicate" ? (
-        <Badge variant="destructive" title={cmd.duplicateStatus.detail}>Duplicate</Badge>
-      ) : cmd.duplicateStatus.status === "shadowed" ? (
-        <Badge variant="warning" title={cmd.duplicateStatus.detail}>Duplicate name</Badge>
-      ) : cmd.duplicateStatus.status === "symlink-alias" ? (
-        <Badge variant="secondary" title={cmd.duplicateStatus.detail}>Symlink alias</Badge>
-      ) : null}
-      {cmd.skillCollision ? (
-        <Badge variant="warning" className="gap-1" title={cmd.skillCollision.detail}>
-          <TriangleAlertIcon className="size-3" />Collides with skill
-        </Badge>
-      ) : null}
+      {labels.map((label) => {
+        if (label === "Quarantined") {
+          return <Badge key={label} variant="warning" title={cmd.activeInProfiles?.length ? `Generated copy remains active in profile(s): ${cmd.activeInProfiles.join(", ")}` : undefined}>{label}</Badge>
+        }
+        if (label === "In profile") {
+          return <Badge key={label} variant="secondary" title={`Generated profile copy in: ${cmd.activeInProfiles?.join(", ")}`}>{label}</Badge>
+        }
+        if (label === "Deprecated") {
+          return <Badge key={label} variant="secondary" title="Codex deprecated custom prompts">{label}</Badge>
+        }
+        if (label === "Duplicate") {
+          return <Badge key={label} variant="destructive" title={cmd.duplicateStatus.detail}>{label}</Badge>
+        }
+        if (label === "Duplicate name") {
+          return <Badge key={label} variant="warning" title={cmd.duplicateStatus.detail}>{label}</Badge>
+        }
+        if (label === "Symlink alias") {
+          return <Badge key={label} variant="secondary" title={cmd.duplicateStatus.detail}>{label}</Badge>
+        }
+        return (
+          <Badge key={label} variant="warning" className="gap-1" title={cmd.skillCollision?.detail}>
+            <TriangleAlertIcon className="size-3" />{label}
+          </Badge>
+        )
+      })}
     </>
   )
 }
