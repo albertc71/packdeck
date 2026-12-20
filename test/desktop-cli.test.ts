@@ -110,8 +110,16 @@ test("bounded check: parseCliInvocation enters headless CLI mode only for a lead
     }
   }
   assert.deepEqual(
+    parseCliInvocation(["/app/Packdeck", "--no-sandbox", "--ozone-platform=headless", "--disable-gpu", "--cli", "list"], true),
+    { mode: "cli", args: ["list"] },
+  );
+  assert.deepEqual(
     parseCliInvocation(["/app/Packdeck", "--ozone-platform=headless", "--disable-gpu", "--cli", "confirm", "draft-1"], true),
     { mode: "cli", args: ["confirm", "draft-1"] },
+  );
+  assert.deepEqual(
+    parseCliInvocation(["/app/Packdeck", "--no-sandbox", "--cli", "stage", "build", "--text", "--no-sandbox"], true),
+    { mode: "cli", args: ["stage", "build", "--text", "--no-sandbox"] },
   );
   assert.deepEqual(
     parseCliInvocation(["/app/electron", "--ozone-platform=headless", "--disable-gpu", "/app/desktop", "--cli", "confirm", "draft-1"], false),
@@ -123,6 +131,10 @@ test("bounded check: parseCliInvocation enters headless CLI mode only for a lead
   );
   assert.deepEqual(
     parseCliInvocation(["/app/Packdeck", "--ozone-platform=headless", "--disable-gpu", "--remote-debugging-port=0", "--cli", "list"], true),
+    { mode: "gui" },
+  );
+  assert.deepEqual(
+    parseCliInvocation(["/app/Packdeck", "--no-sandbox", "--remote-debugging-port=0", "--cli", "list"], true),
     { mode: "gui" },
   );
 });

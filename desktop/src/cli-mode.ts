@@ -7,7 +7,8 @@ export interface DesktopTarget {
   args: string[];
 }
 
-const HEADLESS_SWITCHES = new Set(["--ozone-platform=headless", "--disable-gpu"]);
+// Launcher switches that Packdeck's Linux shim or electron-builder's AppRun may prepend before --cli.
+const HEADLESS_SWITCHES = new Set(["--no-sandbox", "--ozone-platform=headless", "--disable-gpu"]);
 
 // Only a leading --cli (optionally preceded by the shim's headless Linux Chromium switches) enters CLI mode,
 // so GUI launches and later arguments (such as a skill name or prompt containing "--cli") never hijack startup.
