@@ -488,7 +488,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       }
       return engine.launchTerminalTest({ ...input, confirmed: true });
     },
-    "packdeck.parts": ({ profile, summary }: { profile?: string; summary?: boolean } = {}) => engine.parts(profile, { summary }),
+    // Always return redacted summaries over IPC so raw command, launch, and writes stay strictly in the interactive CLI.
+    "packdeck.parts": ({ profile }: { profile?: string } = {}) => engine.parts(profile, { summary: true }),
     "packdeck.part.allow": ({ id, hash }: { id: string; hash: string }) => {
       if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
         throw new PackdeckError("packdeck.part.allow requires the exact 64-character SHA-256 hash shown to the user");

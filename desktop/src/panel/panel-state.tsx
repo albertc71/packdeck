@@ -371,16 +371,23 @@ function usePanelState() {
           done.text = ""
         }
       } else if (open?.kind === "mcp") {
-        const stillThere = (done.data?.mcpServers ?? []).some((m) => m.id === open.mcpId)
-        if (stillThere) {
-          const mcpRead = await request("packdeck.mcp.read", { id: open.mcpId }).catch(() => null) as McpSourceRead | null
+        const freshMcp = (done.data?.mcpServers ?? []).find((m) => m.id === open.mcpId)
+        if (freshMcp) {
+          const preview: Record<string, unknown> = {
+            name: freshMcp.name,
+            transport: freshMcp.transport,
+            ...(freshMcp.command !== undefined ? { command: freshMcp.command } : {}),
+            ...(freshMcp.args !== undefined ? { args: freshMcp.args } : {}),
+            ...(freshMcp.url !== undefined ? { url: freshMcp.url } : {}),
+            ...(freshMcp.host ? { host: freshMcp.host } : {}),
+            ...(freshMcp.env ? { env: freshMcp.env } : {}),
+            ...(freshMcp.headers ? { headers: freshMcp.headers } : {}),
+          }
           if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
-            done.mcpRead = mcpRead
-            if (mcpRead) {
-              done.text = mcpRead.content
-              done.file = mcpRead.mcp.relativePath || mcpRead.mcp.sourceFile
-              done.readerError = ""
-            }
+            done.mcpRead = { mcp: freshMcp, content: JSON.stringify({ [freshMcp.name]: preview }, null, 2) + "\n" }
+            done.text = done.mcpRead.content
+            done.file = freshMcp.relativePath || freshMcp.sourceFile
+            done.readerError = ""
           }
         } else if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
           done.mcpRead = null

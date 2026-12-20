@@ -257,14 +257,14 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                   ) : null}
                   {mcp.declaredIn ? (
                     <div className="text-[11px] text-muted-foreground">
-                      Declared inside <span className="font-mono">{mcp.declaredIn}</span>. Add the whole pack or that declaring item to include it in a profile.
+                      Declared inside <span className="font-mono">{mcp.declaredIn}</span>. Agents do not start tool servers declared in front matter, so this entry is refused.
                     </div>
                   ) : null}
                   {mcp.sourceKind === "library" && mcp.approvalStatus === "allowed" ? (
                     <div className="text-[11px] text-muted-foreground">
                       {mcp.activeInProfiles?.length
-                        ? `Active in profile(s): ${mcp.activeInProfiles.join(", ")}.`
-                        : "Approved, but not active in any enabled profile."}
+                        ? `Active in generated profile output: ${mcp.activeInProfiles.join(", ")}.`
+                        : "Approved, but not present in any generated profile output."}
                     </div>
                   ) : null}
                   {mcp.activeIn?.length ? (

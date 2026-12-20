@@ -2395,7 +2395,7 @@ export function openEngine(options: EngineOptions) {
             ? parts.commands
             : parts.commands.filter((part) => {
                 const cmdName = part.name.replace(/\.md$/i, "");
-                const cmdId = libraryCommandId(pack.id, root, part.name);
+                const cmdId = libraryCommandId(pack.id, root, part.file);
                 return profileFilter!.selectedCommands.some(
                   (member) =>
                     member.packId === pack.id &&
@@ -3487,7 +3487,7 @@ function resolveProfileMemberInput(
       throw new PackdeckError(`only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly`);
     }
     if (found.declaredIn) {
-      throw new PackdeckError(`embedded MCP server ${found.id} cannot be added to a profile alone; add the whole pack or its declaring item instead`);
+      throw new PackdeckError(`embedded MCP server ${found.id} is refused: ${found.refused ?? "agents do not start tool servers declared in front matter"}`);
     }
     return { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name };
   }

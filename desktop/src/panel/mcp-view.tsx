@@ -22,6 +22,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import {
   mcpCanDirectToggle,
   mcpIsOn,
+  mcpStateBadgeText,
   mcpStatusLabel,
   mcpTagKey,
 } from "./hub-shared"
@@ -61,29 +62,22 @@ function McpDuplicateBadge({ mcp }: { mcp: McpServerRecord }) {
 }
 
 function McpStatusBadge({ mcp }: { mcp: McpServerRecord }) {
+  const label = mcpStateBadgeText(mcp)
+  if (!label) return null
   if (mcp.sourceKind !== "library") {
-    if (mcp.stashed) return <Badge variant="warning">Stashed</Badge>
-    if (mcp.readOnlyReason) {
-      return <Badge variant="secondary" className="gap-1" title={mcp.readOnlyReason}><LockIcon className="size-3" />Read-only</Badge>
-    }
-    return null
+    if (mcp.stashed) return <Badge variant="warning">{label}</Badge>
+    return <Badge variant="secondary" className="gap-1" title={mcp.readOnlyReason}><LockIcon className="size-3" />{label}</Badge>
   }
   if (mcp.refused || mcp.approvalStatus === "refused") {
-    return <Badge variant="destructive" title={mcp.refused ?? "Refused by safety policy"}>Refused</Badge>
+    return <Badge variant="destructive" title={mcp.refused ?? "Refused by safety policy"}>{label}</Badge>
   }
   if (mcp.approvalStatus === "allowed") {
-    if (mcp.activeInProfiles?.length) {
-      return <Badge variant="success" className="gap-1" title={`Active in: ${mcp.activeInProfiles.join(", ")}`}><ShieldCheckIcon className="size-3" />Approved · active</Badge>
+    if (mcp.effectiveActive) {
+      return <Badge variant="success" className="gap-1" title={mcp.activeInProfiles?.length ? `Active in: ${mcp.activeInProfiles.join(", ")}` : "Active in agent copy"}><ShieldCheckIcon className="size-3" />{label}</Badge>
     }
-    return <Badge variant="outline" className="gap-1 text-success-foreground border-success-border" title="Approved, not active in any enabled profile"><ShieldCheckIcon className="size-3" />Approved · inactive</Badge>
+    return <Badge variant="outline" className="gap-1 text-success-foreground border-success-border" title="Approved, not active in any generated profile output"><ShieldCheckIcon className="size-3" />{label}</Badge>
   }
-  if (mcp.approvalStatus === "changed") {
-    return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Changed · re-approve</Badge>
-  }
-  if (mcp.approvalStatus === "still-active") {
-    return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Still active</Badge>
-  }
-  return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Needs approval</Badge>
+  return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />{label}</Badge>
 }
 
 export function McpView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {

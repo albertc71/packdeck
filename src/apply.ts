@@ -7,7 +7,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { readersOfRoot } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -153,7 +153,7 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
         }
         for (const command of parts.commands) {
           const cmdName = command.name.replace(/\.md$/i, "");
-          const cmdId = libraryCommandId(packId, rootRel, command.name);
+          const cmdId = libraryCommandId(packId, rootRel, command.file);
           const explicitlyPicked = commandMembers.some(
             (member) =>
               member.packId === packId &&
@@ -1307,46 +1307,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         return { pack, filesRoot, isWhole: wholePackIds.has(pack.id), roots: packParts(filesRoot, pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) }) };
       });
     const whole = partSources.filter((entry) => entry.isWhole);
-    const selectedSkillDirs = new Set(profileSkills(profile, packs).map((skill) => path.resolve(skill.directory)));
-    const declaringFilesInProfile = new Set<string>();
-    for (const { pack, filesRoot, isWhole, roots } of partSources) {
-      for (const parts of roots) {
-        const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
-        for (const text of parts.skills) {
-          const full = path.resolve(parts.root, text.file);
-          if (selectedSkillDirs.has(path.dirname(full))) declaringFilesInProfile.add(full);
-        }
-        for (const found of parts.commands) {
-          const cmdName = found.name.replace(/\.md$/i, "");
-          const cmdId = libraryCommandId(pack.id, rootRel, found.name);
-          const cmdSelected = isWhole || selectedCommandMembers.some(
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
-          );
-          if (cmdSelected) declaringFilesInProfile.add(path.resolve(parts.root, found.file));
-        }
-        for (const agent of parts.agents) {
-          const agentName = frontmatter(agent.bytes.toString("utf8"), "name") ?? agent.name.replace(/\.md$/i, "");
-          const agentSelected = isWhole || selectedAgentMembers.some(
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId === `library:${pack.id}:agent:${agent.name}` ||
-                member.memberId === agent.name ||
-                member.memberName?.toLowerCase() === agentName.toLowerCase()),
-          );
-          if (agentSelected) declaringFilesInProfile.add(path.resolve(parts.root, agent.file));
-        }
-      }
-    }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
         for (const part of [...parts.hooks, ...parts.servers]) {
           if (!isWhole) {
             const picked = (part.kind === "hook" && selectedHookIds.has(part.id)) || (part.kind === "server" && selectedMcpIds.has(part.id));
             if (!picked) continue;
-            if (part.kind === "server" && part.inText && !declaringFilesInProfile.has(path.resolve(parts.root, part.config))) {
-              notices.push(`${profile.name}: left out the embedded ${part.label} from ${pack.id}; its declaring file is not in this profile (add the whole pack or that item instead)`);
+            if (part.kind === "server" && part.inText) {
+              notices.push(`${profile.name}: left out the embedded ${part.label} from ${pack.id}; ${part.refused ?? "front-matter tool servers are refused and never started by Packdeck"}`);
               continue;
             }
             if (!approvedNow(approvals, part)) {
@@ -1527,7 +1495,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         };
         for (const found of parts.commands) {
           const cmdName = found.name.replace(/\.md$/i, "");
-          const cmdId = libraryCommandId(pack.id, rootRel, found.name);
+          const cmdId = libraryCommandId(pack.id, rootRel, found.file);
           const cmdSelected = isWhole || selectedCommandMembers.some(
             (member) =>
               member.packId === pack.id &&
@@ -1635,12 +1603,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
         continue;
       }
-      const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });
-      if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
+      const leaf = routeLeaf(resolved.file, resolved.root);
+      if (!leaf || !leaf.isFile() || leaf.size > BigInt(SOURCE_LIMITS.bytes)) {
         notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
         continue;
       }
-      const rawBytes = fs.readFileSync(resolved.file);
+      let rawBytes: Buffer;
+      try {
+        rawBytes = readPlain(resolved.file, resolved.root, leaf, (fd) => fs.readFileSync(fd));
+      } catch {
+        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file changed or could not be read safely`);
+        continue;
+      }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
       const cmdName = subRel.replace(/\.md$/i, "");
       const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
