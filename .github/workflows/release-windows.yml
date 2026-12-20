@@ -1,0 +1,194 @@
+name: Signed Windows release
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  preflight:
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Require an existing protected release environment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+        run: node desktop/scripts/release-windows-gate.mjs --preflight
+  signed-windows:
+    needs: preflight
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    environment: release
+    timeout-minutes: 240
+    env:
+      RELEASE_REF_PROTECTED: ${{ github.ref_protected }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Require protected release approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node desktop/scripts/release-windows-gate.mjs
+      - name: Check release configuration
+        shell: pwsh
+        env:
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:HAS_SIGNPATH_TOKEN -ne 'true') { throw 'Missing SignPath token' }
+          foreach ($key in @('SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_ARTIFACT_CONFIGURATION_SLUG')) {
+            if (-not [Environment]::GetEnvironmentVariable($key)) { throw "Missing $key" }
+          }
+          $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Tag and desktop version differ' }
+          "PACKDECK_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "PACKDECK_SIGNING_ROOT=$(Join-Path $env:RUNNER_TEMP "packdeck-sign-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")" >> $env:GITHUB_ENV
+          $tools = @(Get-ChildItem -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -File | Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } | Sort-Object FullName -Descending)
+          if ($tools.Count -eq 0) { throw 'Windows SDK signtool is missing' }
+          "PACKDECK_SIGNTOOL=$($tools[0].FullName)" >> $env:GITHUB_ENV
+      - run: npm ci
+      - run: npm ci
+        working-directory: desktop
+      - run: npm run build && npm run build:runner
+        working-directory: desktop
+      - name: Start release build
+        working-directory: desktop
+        run: node scripts/signpath-runner.cjs start
+      - name: Wait for application signing input
+        working-directory: desktop
+        run: node scripts/signpath-runner.cjs wait app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: app-input
+        with:
+          name: signpath-app-input
+          path: |
+            ${{ env.PACKDECK_SIGNING_ROOT }}\app\unsigned.exe
+            ${{ env.PACKDECK_SIGNING_ROOT }}\app\dlls\*.dll
+          if-no-files-found: error
+          retention-days: 1
+      - uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3.0.0
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
+          github-artifact-id: ${{ steps.app-input.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ env.PACKDECK_SIGNING_ROOT }}\app\signed
+      - name: Verify application signature
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:PACKDECK_SIGNING_ROOT 'app'
+          $items = @(Get-ChildItem -LiteralPath (Join-Path $dir 'signed') -Force)
+          $files = @($items | Where-Object { -not $_.PSIsContainer })
+          if ($files.Count -ne 1 -or $files[0].Name -cne 'unsigned.exe' -or @($items | Where-Object { $_.PSIsContainer -and $_.Name -cne 'dlls' }).Count -ne 0) { throw 'Unexpected signed application output' }
+          Move-Item -LiteralPath $files[0].FullName -Destination (Join-Path $dir 'signed.exe')
+          ./desktop/scripts/verify-release-signature.ps1 -File (Join-Path $dir 'signed.exe') -SignTool $env:PACKDECK_SIGNTOOL -RequestDirectory $dir
+      - name: Wait for uninstaller signing input
+        working-directory: desktop
+        run: node scripts/signpath-runner.cjs wait uninstaller
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: uninstaller-input
+        with:
+          name: signpath-uninstaller-input
+          path: ${{ env.PACKDECK_SIGNING_ROOT }}\uninstaller\unsigned.exe
+          if-no-files-found: error
+          retention-days: 1
+      - uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3.0.0
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
+          github-artifact-id: ${{ steps.uninstaller-input.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ env.PACKDECK_SIGNING_ROOT }}\uninstaller\signed
+      - name: Verify uninstaller signature
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:PACKDECK_SIGNING_ROOT 'uninstaller'
+          $items = @(Get-ChildItem -LiteralPath (Join-Path $dir 'signed') -Force)
+          $files = @($items | Where-Object { -not $_.PSIsContainer })
+          if ($items.Count -ne 1 -or $files.Count -ne 1 -or $files[0].Name -cne 'unsigned.exe') { throw 'Unexpected signed uninstaller output' }
+          Move-Item -LiteralPath $files[0].FullName -Destination (Join-Path $dir 'signed.exe')
+          ./desktop/scripts/verify-release-signature.ps1 -File (Join-Path $dir 'signed.exe') -SignTool $env:PACKDECK_SIGNTOOL -RequestDirectory $dir
+      - name: Wait for installer signing input
+        working-directory: desktop
+        run: node scripts/signpath-runner.cjs wait installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: installer-input
+        with:
+          name: signpath-installer-input
+          path: ${{ env.PACKDECK_SIGNING_ROOT }}\installer\unsigned.exe
+          if-no-files-found: error
+          retention-days: 1
+      - uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3.0.0
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          parameters: 'version: "${{ env.PACKDECK_RELEASE_VERSION }}"'
+          github-artifact-id: ${{ steps.installer-input.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ env.PACKDECK_SIGNING_ROOT }}\installer\signed
+      - name: Verify installer signature
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:PACKDECK_SIGNING_ROOT 'installer'
+          $items = @(Get-ChildItem -LiteralPath (Join-Path $dir 'signed') -Force)
+          $files = @($items | Where-Object { -not $_.PSIsContainer })
+          if ($items.Count -ne 1 -or $files.Count -ne 1 -or $files[0].Name -cne 'unsigned.exe') { throw 'Unexpected signed installer output' }
+          Move-Item -LiteralPath $files[0].FullName -Destination (Join-Path $dir 'signed.exe')
+          ./desktop/scripts/verify-release-signature.ps1 -File (Join-Path $dir 'signed.exe') -SignTool $env:PACKDECK_SIGNTOOL -RequestDirectory $dir
+      - name: Complete and verify release
+        shell: pwsh
+        run: |
+          node desktop/scripts/signpath-runner.cjs finish
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          ./desktop/scripts/verify-windows-release.ps1
+      - name: Save verified release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: ${{ env.PACKDECK_SIGNING_ROOT }}\deliverables\*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stop unfinished builder
+        if: always()
+        working-directory: desktop
+        run: |
+          if ($env:PACKDECK_SIGNING_ROOT) {
+            node scripts/signpath-runner.cjs cleanup
+            if ($LASTEXITCODE -ne 0) { throw 'Could not stop release builder' }
+          }
