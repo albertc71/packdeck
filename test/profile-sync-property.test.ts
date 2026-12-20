@@ -17,7 +17,8 @@ import type { PackRecord, Profile, ProfileMember } from "../src/types.ts";
 // Rule 1: Exporting the same portable packs, profiles, and tags produces byte-for-byte identical JSON
 //         regardless of storage ordering.
 // Rule 2: Exporting never leaks approvals.json, plugin-history.json, state.json, .code-views, local
-//         machine paths, URL credentials, or accounts for any generated state.
+//         machine paths, URL credentials, accounts, or the skills, MCP servers and slash commands installed
+//         on this computer, for any generated state.
 // Rule 3: Previewing or importing never fetches packs, never writes approvals.json, never turns on
 //         imported profiles, and flags every unapproved executable part as requiring fresh local approval.
 // Rule 4: Round-tripping export -> import into an empty home (with matching portable packs) -> export
@@ -186,8 +187,14 @@ test(`property: determinism, zero leakage, import safety, and round-trip (${CASE
         for (const spec of portableSpecs) {
           if (rng.chance(0.5)) members.push({ packId: spec.id });
           else if (rng.chance(0.5)) members.push({ packId: spec.id, skillName: rng.pick(spec.skills) });
+          else if (rng.chance(0.5)) {
+            members.push(rng.chance(0.5)
+              ? { packId: spec.id, kind: "mcp", memberId: `server-${(i * 64 + pr * 8 + portableSpecs.indexOf(spec)).toString(16).padStart(12, "0")}`, memberName: "helper" }
+              : { packId: spec.id, kind: "command", memberId: `library:${spec.id}:.:commands/review.md`, memberName: "review" });
+          }
         }
         if (rng.chance(0.4)) members.push({ packId: "installed:claude", skillName: `inst-${secret}` });
+        if (rng.chance(0.3)) members.push({ packId: "installed:claude", kind: "command", memberId: `claude:command:${secret}.md`, memberName: secret });
         profilesA.push({ name: `Profile-${pr}`, on: rng.chance(0.5), members });
       }
       const tagsA: Record<string, string[]> = {};
@@ -200,6 +207,10 @@ test(`property: determinism, zero leakage, import safety, and round-trip (${CASE
       }
       if (rng.chance(0.5)) tagsA[localPath] = ["leak"];
       if (rng.chance(0.5)) tagsA[`installed:claude:${secret}`] = ["leak"];
+      if (rng.chance(0.5)) tagsA[`mcp:claude-json:mcp:${secret}`] = ["leak"];
+      if (rng.chance(0.5)) tagsA[`command:claude:command:${secret}.md`] = ["leak"];
+      if (rng.chance(0.5)) tagsA[`mcp:server-${i.toString(16).padStart(12, "0")}`] = [rng.pick(tagPool)];
+      if (rng.chance(0.5)) tagsA[`command:library:${portableSpecs[0].id}:.:commands/review.md`] = [rng.pick(tagPool)];
 
       saveProfiles(a.packdeckHome, profilesA);
       // Write tags.json directly so shuffled case variants test export canonicalization itself (not saveTags order).

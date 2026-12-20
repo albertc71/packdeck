@@ -389,7 +389,11 @@ function isInstalledPackId(id: string): boolean {
   return id.startsWith("installed:");
 }
 
+// A library MCP server is tagged by its part id, which holds no colon, and a library slash command by its
+// library: id; an installed server or command is tagged by the agent folder it sits in, which no other computer shares.
 function isInstalledTagKey(key: string): boolean {
+  if (key.startsWith("mcp:")) return key.slice("mcp:".length).includes(":");
+  if (key.startsWith("command:")) return !key.startsWith("command:library:");
   return (
     key.startsWith("installed:") ||
     key.startsWith("hook:installed:") ||
@@ -502,7 +506,7 @@ function resolvableSkillClashError(
 ): string | null {
   const skills: SkillRecord[] = [];
   for (const member of members) {
-    if (member.kind === "hook" || member.kind === "agent") continue;
+    if (member.kind !== undefined && member.kind !== "skill") continue;
     const pack = localPackMap.get(member.packId);
     if (!pack || pack.libraryOnly) continue;
     if (!member.skillName) {
@@ -1032,8 +1036,8 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       if (!packId) throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId must not be empty`);
       assertPortableText(packId, `profiles[${idx}].members[${mIdx}].packId`);
       const kind = member.kind;
-      if (kind !== "skill" && kind !== "hook" && kind !== "agent") {
-        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].kind must be skill, hook, or agent`);
+      if (kind !== "skill" && kind !== "hook" && kind !== "agent" && kind !== "mcp" && kind !== "command") {
+        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].kind must be skill, hook, agent, mcp, or command`);
       }
       const skillName = expectOptionalString(member.skillName, `profiles[${idx}].members[${mIdx}].skillName`);
       const relativePath = expectOptionalString(member.relativePath, `profiles[${idx}].members[${mIdx}].relativePath`);
