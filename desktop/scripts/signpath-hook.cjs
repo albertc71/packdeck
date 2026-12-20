@@ -8,7 +8,7 @@ const { createRequire } = require('node:module');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const phases = ['app', 'uninstaller', 'installer'];
-const electronDlls = new Set(['chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll', 'ffmpeg.dll', 'libegl.dll', 'libglesv2.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']);
+const electronDlls = new Set(['chrome_elf.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll', 'electron_wer.dll', 'ffmpeg.dll', 'libegl.dll', 'libglesv2.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']);
 let signer;
 
 async function prepareAppVersion(file, version) {
