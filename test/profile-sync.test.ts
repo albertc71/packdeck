@@ -1032,6 +1032,114 @@ for (const variant of [{ name: "with a skill", skills: ["vendor-helper"] }, { na
   }
 });
 
+test("a plugin in a folder Packdeck cannot list is named, not left out: the parts list, switching, export and the import preview keep the readable plugin and name the folder", {
+  skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+}, () => {
+  // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
+  // so." A pack with no skills is searched for plugin manifests; a folder that cannot be listed may hold a plugin, so
+  // it is named wherever that plugin would show, and the plugins Packdeck can read keep working.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locked: string[] = [];
+  const lock = (folder: string) => {
+    fs.chmodSync(folder, 0o000);
+    locked.push(folder);
+  };
+  const unlock = () => {
+    for (const folder of locked.splice(0)) fs.chmodSync(folder, 0o755);
+  };
+  const plugin = (files: string, name: string, matcher: string, script: string) => {
+    const root = path.join(files, "plugins", name);
+    fs.mkdirSync(path.join(root, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(root, "hooks"));
+    fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name, author: { name: "acme" } }, null, 2) + "\n");
+    fs.writeFileSync(path.join(root, script), `console.log(${JSON.stringify(name)});\n`);
+    fs.writeFileSync(path.join(root, "hooks", "hooks.json"), JSON.stringify({ hooks: { PostToolUse: [{ matcher, hooks: [{ type: "command", command: `node \${CLAUDE_PLUGIN_ROOT}/${script}` }] }] } }, null, 2) + "\n");
+  };
+  const writeSuite = (home: string) => {
+    const files = packFilesRoot(home, "acme/suite");
+    plugin(files, "open", "Write", "lint.js");
+    plugin(files, "locked", "Edit", "guard.js");
+    savePack(home, { id: "acme/suite", source: "https://github.com/acme/suite", author: "acme", commit: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", branch: "main", defaultBranch: "main", skills: [], installedPluginNames: ["open", "locked"] });
+    return path.join(files, "plugins", "locked");
+  };
+  try {
+    const sourceLocked = writeSuite(sourceEnv.packdeckHome);
+    const targetLocked = writeSuite(targetEnv.packdeckHome);
+    sourceEnv.engine.createProfile("Work");
+    sourceEnv.engine.addToProfile("Work", "acme/suite");
+    lock(sourceLocked);
+
+    type Row = { kind?: string; id?: string; label?: string; status?: string; hash?: string; folder?: string; reason?: string };
+    const rows = () => sourceEnv.engine.parts() as Row[];
+    assert.deepEqual(rows().filter((row) => row.kind === "hook").map((row) => [row.label, row.status]), [["hook on PostToolUse matching Write", "needs-yes"]]);
+    assert.deepEqual(rows().filter((row) => row.kind === "unsearched"), [{
+      kind: "unsearched",
+      packId: "acme/suite",
+      folder: "plugins/locked",
+      reason: "plugins/locked is a folder in the pack that could not be listed, so a plugin in it cannot be shown",
+    }]);
+
+    const write = rows().find((row) => row.kind === "hook")!;
+    sourceEnv.engine.allowPart(write.id!, write.hash!);
+    sourceEnv.engine.on("Work");
+    const generated = path.join(sourceEnv.packdeckHome, "generated", "marketplace", "plugins", pluginSlug("Work"));
+    const written = (fs.readdirSync(generated, { recursive: true, withFileTypes: true }) as fs.Dirent[])
+      .filter((entry) => entry.isFile())
+      .map((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8"))
+      .join("\n");
+    assert.match(written, /lint\.js/);
+    sourceEnv.engine.off("Work");
+
+    type BundlePack = { id: string; parts: Array<{ id: string; label: string }>; unsearched?: string[] };
+    const suiteOf = (json: string) => (JSON.parse(json) as { packs: BundlePack[] }).packs.find((pack) => pack.id === "acme/suite")!;
+    const comparison = (json: string) =>
+      targetEnv.engine.previewProfileImport(json).partDifferences.map((diff) => ({
+        packId: diff.packId,
+        missing: diff.missingLocally,
+        extra: diff.extraLocally,
+        notCompared: diff.notCompared.map((item) => [item.label, item.reason]),
+      }));
+    const statusOf = (json: string, label: string) => targetEnv.engine.previewProfileImport(json).executablePartsNeedingApproval.find((part) => part.label === label)?.localStatus;
+
+    const partial = sourceEnv.engine.exportProfiles().json;
+    unlock();
+    assert.deepEqual(suiteOf(partial).parts.map((part) => part.label), ["hook on PostToolUse matching Write"]);
+    assert.deepEqual(suiteOf(partial).unsearched, ["plugins/locked"]);
+    assert.deepEqual(comparison(partial), [{
+      packId: "acme/suite",
+      missing: [],
+      extra: [],
+      notCompared: [["hook on PostToolUse matching Edit", "the exporting computer could not list plugins/locked while looking for plugins"]],
+    }]);
+
+    const whole = sourceEnv.engine.exportProfiles().json;
+    assert.equal(suiteOf(whole).unsearched, undefined);
+    assert.deepEqual(comparison(whole), []);
+    lock(targetLocked);
+    assert.deepEqual(comparison(whole), [{
+      packId: "acme/suite",
+      missing: [],
+      extra: [],
+      notCompared: [["hook on PostToolUse matching Edit", "this computer could not list plugins/locked while looking for plugins"]],
+    }]);
+    assert.equal(statusOf(whole, "hook on PostToolUse matching Edit"), "not-searched");
+
+    // The folder list is pack-relative text like every other field a bundle carries.
+    const carrying = (unsearched: unknown) => {
+      const bundle = JSON.parse(partial) as { packs: BundlePack[] };
+      bundle.packs.find((pack) => pack.id === "acme/suite")!.unsearched = unsearched as string[];
+      return JSON.stringify(bundle);
+    };
+    assert.throws(() => targetEnv.engine.previewProfileImport(carrying(["/home/someone/plugins/locked"])), /unsearched\[0\] must not contain a local machine path/);
+    assert.throws(() => targetEnv.engine.previewProfileImport(carrying([])), /unsearched must be a list of folders/);
+  } finally {
+    unlock();
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
 test("CLI profile export and import plus panel requests enforce preview-first and exact digest", () => {
   // Intent: goal CLI (packdeck profile export and import) and panel IPC share one engine.
   const src = makeTempEnv("packdeck-cli-src-");

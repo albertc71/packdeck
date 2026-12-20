@@ -610,6 +610,7 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
 }
 
 const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
+export const unlistedFolder = (folder: string): string => `${folder} is a folder in the pack that could not be listed`;
 const spent = (context: RootContext): boolean => context.seen.size > SUPPORT_LIMITS.files || context.bytes > SUPPORT_LIMITS.bytes;
 
 function gatherUnits(units: string[], context: RootContext): { files: Map<string, Buffer>; units: string[] } | string {
@@ -651,7 +652,7 @@ function gatherUnits(units: string[], context: RootContext): { files: Map<string
     const visit = (current: string): string | null => {
       // A folder that refuses listing refuses only the parts that bring it; every other part of the pack is still read.
       const entries = context.reader.listFolder(path.join(context.root, current));
-      if (entries === null) return `${current} is a folder in the pack that could not be listed`;
+      if (entries === null) return unlistedFolder(current);
       for (const entry of entries) {
         const relativeEntry = `${current}/${entry.name}`;
         if (!context.keeps.takes(relativeEntry)) continue;
@@ -1072,12 +1073,18 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
-// dot folder such as .claude-plugin belongs to the folder above it. A folder that refuses listing adds no root, and
-// the rest of the pack is still searched; a part that brings that folder is refused when its files are read.
-export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot)): string[] {
+// dot folder such as .claude-plugin belongs to the folder above it. A folder that refuses listing is added to
+// unsearched, relative to the pack's files, since a plugin in it cannot be found; the rest of the pack is still
+// searched, and a part that brings that folder is refused when its files are read.
+export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot), unsearched: string[] = []): string[] {
   const roots = new Set<string>();
   const visit = (folder: string) => {
-    for (const entry of reader.listFolder(folder) ?? []) {
+    const entries = reader.listFolder(folder);
+    if (entries === null) {
+      unsearched.push(posix(path.relative(reader.filesRoot, folder)) || ".");
+      return;
+    }
+    for (const entry of entries) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory() && entry.name !== ".git") visit(full);
       else if (entry.isFile() && entry.name === "plugin.json" && MANIFESTS.some((manifest) => posix(full).endsWith(`/${manifest}`) || posix(full) === manifest)) {
@@ -1092,11 +1099,15 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
 // the check of each agent's copies read and digest a pack's files once rather than once per profile or copy. An
 // operation makes a new one, so it never sees files from before it began.
-export type Inventory = Map<string, PluginParts[]>;
+export type Inventory = Map<string, PackParts>;
+
+// A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests, so a
+// caller can name what it could not search rather than leave a plugin out without a word.
+export type PackParts = PluginParts[] & { unsearched: string[] };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
 // it holds no skills.
-export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory, policy?: PartPolicy): PluginParts[] {
+export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inventory, policy?: PartPolicy): PackParts {
   const allowPackageRunners = policy?.allowPackageRunners === true;
   const key = `${pack.id}\0${path.resolve(filesRoot)}\0${allowPackageRunners ? "1" : "0"}`;
   const known = inventory?.get(key);
@@ -1106,10 +1117,11 @@ export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inven
   return parts;
 }
 
-function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PluginParts[] {
-  if (pack.origin === "installed" || pack.libraryOnly) return [];
+function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PackParts {
+  const unsearched: string[] = [];
+  if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched });
   const reader = new PackReader(filesRoot);
-  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader);
+  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched);
   // Each skill's SKILL.md is read with the plugin root above it, or with its own folder when no manifest is above it.
   const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
   const loose = new Set<string>();
@@ -1118,10 +1130,11 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
     else loose.add(path.resolve(skill.directory));
   }
-  return [
+  const parts = [
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
+  return Object.assign(parts, { unsearched });
 }
 
 export type Target = "claude" | "codex" | "antigravity";

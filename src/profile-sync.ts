@@ -52,6 +52,9 @@ export interface PortablePackSource {
   libraryOnly?: boolean;
   skills: PortableSkillSummary[];
   parts: PortablePartSummary[];
+  // The folders, relative to the pack's files, the exporting computer could not list while looking for plugins: a
+  // plugin in one of them is not among parts.
+  unsearched?: string[];
 }
 
 export interface PortableProfileMember {
@@ -159,6 +162,7 @@ export interface PartDiffPreview {
 
 export type ExecutablePartLocalStatus =
   | "pack-missing"
+  | "not-searched"
   | "needs-yes"
   | "changed"
   | "refused"
@@ -225,7 +229,7 @@ export interface ImportProfilesResult {
 }
 
 const ALLOWED_TOP_KEYS = new Set(["format", "version", "packs", "profiles", "tags", "excluded", "omitted"]);
-const ALLOWED_PACK_KEYS = new Set(["id", "source", "sourceKind", "sourceSubpath", "commit", "branch", "defaultBranch", "author", "version", "libraryOnly", "skills", "parts"]);
+const ALLOWED_PACK_KEYS = new Set(["id", "source", "sourceKind", "sourceSubpath", "commit", "branch", "defaultBranch", "author", "version", "libraryOnly", "skills", "parts", "unsearched"]);
 const ALLOWED_SKILL_KEYS = new Set(["name", "relativePath"]);
 const ALLOWED_PART_KEYS = new Set(["id", "kind", "root", "config", "key", "label", "hash", "unreadable", "refused"]);
 const ALLOWED_PROFILE_KEYS = new Set(["name", "members"]);
@@ -430,13 +434,14 @@ function sortMembers(members: PortableProfileMember[]): PortableProfileMember[] 
 
 // Export reads parts under the default rules, so a bundle never depends on this computer's package-runner setting;
 // the import preview reads this computer's parts under its own setting, as the parts list does.
-function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): ExecPart[] {
-  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return [];
+function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): { parts: ExecPart[]; unsearched: string[] } {
+  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return { parts: [], unsearched: [] };
   try {
     const filesRoot = packFilesRoot(home, pack.id);
-    return packParts(filesRoot, pack, undefined, { allowPackageRunners }).flatMap((group) => [...group.hooks, ...group.servers]);
+    const read = packParts(filesRoot, pack, undefined, { allowPackageRunners });
+    return { parts: read.flatMap((group) => [...group.hooks, ...group.servers]), unsearched: read.unsearched };
   } catch {
-    return [];
+    return { parts: [], unsearched: [] };
   }
 }
 
@@ -688,12 +693,13 @@ export function exportPortableProfiles(
     );
 
     const packPartsRead = safePackParts(home, pack);
-    const digests = portablePartDigests(packPartsRead, packFilesRoot(home, pack.id));
+    const digests = portablePartDigests(packPartsRead.parts, packFilesRoot(home, pack.id));
     const parts = sortParts(
-      packPartsRead
+      packPartsRead.parts
         .map((part) => buildPortablePart(part, digests.get(part.id)!, machinePaths))
         .filter((part): part is PortablePartSummary => part !== null),
     );
+    const unsearched = [...new Set(packPartsRead.unsearched.map((folder) => (isUnsafePortableText(folder, machinePaths) ? "a folder whose name is not shared" : folder)))].sort(compareText);
 
     portablePacks.push({
       id: pack.id,
@@ -708,6 +714,7 @@ export function exportPortableProfiles(
       ...(pack.libraryOnly ? { libraryOnly: true } : {}),
       skills,
       parts,
+      ...(unsearched.length > 0 ? { unsearched } : {}),
     });
   }
 
@@ -813,6 +820,7 @@ function canonicalizeBundle(bundle: PortableProfileBundle): PortableProfileBundl
       ...(pack.libraryOnly ? { libraryOnly: true } : {}),
       skills: sortSkills(pack.skills),
       parts: sortParts(pack.parts),
+      ...(pack.unsearched !== undefined ? { unsearched: [...pack.unsearched].sort(compareText) } : {}),
     }))
     .sort((a, b) => compareText(a.id, b.id));
 
@@ -955,6 +963,17 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       return { id: partId, kind, root, config, key, label, hash, ...(unreadable !== undefined ? { unreadable } : {}), refused: part.refused };
     });
 
+    let unsearched: string[] | undefined;
+    if (item.unsearched !== undefined) {
+      if (!Array.isArray(item.unsearched) || item.unsearched.length === 0) throw new PackdeckError(`packs[${idx}].unsearched must be a list of folders`);
+      unsearched = item.unsearched.map((folder, fIdx) => {
+        const text = expectString(folder, `packs[${idx}].unsearched[${fIdx}]`);
+        if (!text.trim()) throw new PackdeckError(`packs[${idx}].unsearched[${fIdx}] must not be empty`);
+        assertPortableText(text, `packs[${idx}].unsearched[${fIdx}]`);
+        return text;
+      });
+    }
+
     return {
       id,
       source,
@@ -968,6 +987,7 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       ...(item.libraryOnly ? { libraryOnly: true } : {}),
       skills,
       parts,
+      ...(unsearched !== undefined ? { unsearched } : {}),
     };
   });
 
@@ -1226,7 +1246,8 @@ function computeImportPreview(
       skillDifferences.push({ packId: pack.id, missingLocally, extraLocally });
     }
 
-    const localParts = safePackParts(home, localPack, allowPackageRunners);
+    const localRead = safePackParts(home, localPack, allowPackageRunners);
+    const localParts = localRead.parts;
     const localDigests = portablePartDigests(localParts, packFilesRoot(home, localPack.id));
     const localHashOf = (part: ExecPart): string | null => {
       const digest = localDigests.get(part.id)!;
@@ -1235,14 +1256,21 @@ function computeImportPreview(
     const exportedPartMap = new Map(pack.parts.map((part) => [part.id, part]));
     const localPartMap = new Map(localParts.map((part) => [part.id, part]));
 
-    const missingParts = [...exportedPartMap.keys()].filter((id) => !localPartMap.has(id)).sort(compareText);
-    const extraParts = [...localPartMap.keys()].filter((id) => !exportedPartMap.has(id)).sort(compareText);
+    // A side that could not list a folder of the pack may hold a plugin there it could not find, so a part only the
+    // other side holds is not compared rather than called missing or extra.
+    const unsearchedHere = localRead.unsearched.length > 0 ? `this computer could not list ${localRead.unsearched.join(", ")} while looking for plugins` : null;
+    const unsearchedThere = pack.unsearched ? `the exporting computer could not list ${pack.unsearched.join(", ")} while looking for plugins` : null;
+    const onlyExported = [...exportedPartMap.keys()].filter((id) => !localPartMap.has(id)).sort(compareText);
+    const onlyLocal = [...localPartMap.keys()].filter((id) => !exportedPartMap.has(id)).sort(compareText);
+    const missingParts = unsearchedHere ? [] : onlyExported;
+    const extraParts = unsearchedThere ? [] : onlyLocal;
     const changedHash: PartHashDiff[] = [];
     const notCompared: PartNotCompared[] = [];
 
     for (const part of pack.parts) {
       const localPart = localPartMap.get(part.id);
       if (!localPart) {
+        if (unsearchedHere) notCompared.push({ id: part.id, kind: part.kind, label: part.label, config: part.config, reason: unsearchedHere });
         executablePartsNeedingApproval.push({
           id: part.id,
           packId: pack.id,
@@ -1252,8 +1280,8 @@ function computeImportPreview(
           key: part.key,
           exportedHash: part.hash,
           localHash: null,
-          localStatus: "pack-missing",
-          refusedReason: "part missing from local pack copy",
+          localStatus: unsearchedHere ? "not-searched" : "pack-missing",
+          refusedReason: unsearchedHere ?? "part missing from local pack copy",
           requiresFreshApproval: true,
         });
         continue;
@@ -1292,8 +1320,9 @@ function computeImportPreview(
       });
     }
 
-    for (const extraId of extraParts) {
+    for (const extraId of onlyLocal) {
       const localPart = localPartMap.get(extraId)!;
+      if (unsearchedThere) notCompared.push({ id: localPart.id, kind: localPart.kind, label: localPart.label, config: localPart.config, reason: unsearchedThere });
       const localHash = localHashOf(localPart);
       const localStatus = classifyLocalPart(localPart, localApprovals);
       executablePartsNeedingApproval.push({
