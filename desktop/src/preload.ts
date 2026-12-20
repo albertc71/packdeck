@@ -26,6 +26,18 @@ contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string):
   ipcRenderer.invoke("packdeck:pick-directory", defaultPath),
 );
 
+const invokeCliShim = async (channel: string): Promise<unknown> => {
+  const answer: Answer = await ipcRenderer.invoke(channel);
+  if (!answer.ok) throw new Error(answer.message);
+  return answer.value;
+};
+
+contextBridge.exposeInMainWorld("packdeckCliShim", {
+  status: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-status"),
+  install: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-install"),
+  remove: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-remove"),
+});
+
 contextBridge.exposeInMainWorld("packdeckZoom", {
   get: (): Promise<number> => ipcRenderer.invoke("packdeck:zoom-get"),
   set: (action: "in" | "out" | "reset"): Promise<number> => ipcRenderer.invoke("packdeck:zoom-set", action),

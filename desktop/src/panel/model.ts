@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import type { CliShimStatus } from "../cli-shim"
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
@@ -125,6 +126,11 @@ declare global {
     packdeckNotes?: () => string[]
     packdeckRequestWithNotes?: (name: string, input?: unknown) => Promise<{ ok: boolean; value?: any; message?: string; notes: string[] }>
     packdeckPickDirectory?: (defaultPath?: string) => Promise<string | null>
+    packdeckCliShim?: {
+      status: () => Promise<CliShimStatus>
+      install: () => Promise<CliShimStatus>
+      remove: () => Promise<CliShimStatus>
+    }
     packdeckZoom?: {
       get: () => Promise<number>
       set: (action: "in" | "out" | "reset") => Promise<number>
@@ -132,6 +138,8 @@ declare global {
     }
   }
 }
+
+export type { CliShimStatus }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.
