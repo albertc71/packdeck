@@ -3644,6 +3644,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
       name: "Synced Review",
       members: [
         { packId: "acme/starter", kind: "skill", skillName: "gamma" },
+        { packId: "acme/starter", kind: "command", memberId: "library:acme/starter:.:commands/triage.md", memberName: "triage" },
         { packId: "acme/missing-pack", kind: "skill" },
       ],
     }],
@@ -3685,6 +3686,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   const previewText = await preview.innerText();
   assert.match(previewText, /acme\/missing-pack/);
   assert.match(previewText, /gamma/);
+  assert.match(previewText, /Missing part: acme\/starter slash command triage/);
   assert.match(previewText, /fedcba9/);
   assert.match(previewText, /fresh local exact-byte approval/i);
   await applyBtn.waitFor({ timeout: 10_000 });

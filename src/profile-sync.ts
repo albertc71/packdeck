@@ -3,8 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
+import { libraryCommandId } from "./commands.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, namedFilesDigests, packParts, unsearchedFolders, unsearchedHides, type ExecPart } from "./plugin-parts.ts";
+import { canonical, namedFilesDigests, packParts, unsearchedFolders, unsearchedHides, type ExecPart, type TextPart } from "./plugin-parts.ts";
+import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
   assertUniqueNames,
@@ -194,6 +196,12 @@ export interface ProfileImportEntryPreview {
   membersRemoved: number;
   missingPackRefs: string[];
   missingSkillRefs: string[];
+  // Hooks, subagents, MCP servers and slash commands the profile names that this computer's copy of their pack does not
+  // hold, so turning the profile on here brings nothing for them; the profile keeps them as the bundle chose them.
+  missingPartRefs: string[];
+  // Those this computer did not find but could not rule out, because it could not list a folder of the pack that may
+  // hold them; incompleteSearches names the folder.
+  uncheckedPartRefs: string[];
 }
 
 export interface ProfileImportPreview {
@@ -453,17 +461,93 @@ function sortMembers(members: PortableProfileMember[]): PortableProfileMember[] 
   return [...dedup.values()].sort((a, b) => compareText(canonicalMemberKey(a), canonicalMemberKey(b)));
 }
 
+interface PackPartsRead {
+  parts: ExecPart[];
+  // Slash commands and subagents, each with the plugin root it was found under, relative to the pack's files.
+  texts: Array<{ root: string; part: TextPart }>;
+  unsearched: string[];
+}
+
 // Export reads parts under the default rules, so a bundle never depends on this computer's package-runner setting;
 // the import preview reads this computer's parts under its own setting, as the parts list does.
-function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): { parts: ExecPart[]; unsearched: string[] } {
-  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return { parts: [], unsearched: [] };
+function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): PackPartsRead {
+  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return { parts: [], texts: [], unsearched: [] };
   try {
     const filesRoot = packFilesRoot(home, pack.id);
     const read = packParts(filesRoot, pack, undefined, { allowPackageRunners });
-    return { parts: read.flatMap((group) => [...group.hooks, ...group.servers]), unsearched: read.unsearched };
+    return {
+      parts: read.flatMap((group) => [...group.hooks, ...group.servers]),
+      texts: read.flatMap((group) => {
+        const root = path.relative(filesRoot, group.root).split(path.sep).join("/") || ".";
+        return [...group.commands, ...group.agents].map((part) => ({ root, part }));
+      }),
+      unsearched: read.unsearched,
+    };
   } catch {
-    return { parts: [], unsearched: [] };
+    return { parts: [], texts: [], unsearched: [] };
   }
+}
+
+// Whether this computer's copy of a pack holds the part a hook, subagent, MCP server or slash command member names,
+// matched as turning the profile on matches it in src/apply.ts.
+function memberFound(member: PortableProfileMember, read: PackPartsRead): boolean {
+  if (member.kind === "hook" || member.kind === "mcp") {
+    const kind = member.kind === "hook" ? "hook" : "server";
+    return read.parts.some((part) => part.kind === kind && part.id === member.memberId);
+  }
+  if (member.kind === "command") {
+    return read.texts.some(({ root, part }) =>
+      part.kind === "command" &&
+      (member.memberId
+        ? member.memberId === libraryCommandId(member.packId, root, part.file)
+        : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase()),
+    );
+  }
+  if (member.kind === "agent") {
+    return read.texts.some(({ part }) => {
+      if (part.kind !== "agent") return false;
+      const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
+      return member.memberId === `library:${member.packId}:agent:${part.name}` ||
+        member.memberId === part.name ||
+        member.memberName?.toLowerCase() === agentName.toLowerCase();
+    });
+  }
+  return true;
+}
+
+// Where in a pack's files a member's part sits, when the bundle says: a hook or MCP server by the part the exporting
+// computer listed, a slash command by its id. A subagent's id names no folder.
+function memberPlace(member: PortableProfileMember, exported: PortablePackSource | undefined): { root: string; config: string } | null {
+  if (member.kind === "hook" || member.kind === "mcp") {
+    const listed = exported?.parts.find((part) => part.id === member.memberId);
+    return listed ? { root: listed.root, config: listed.config } : null;
+  }
+  const prefix = `library:${member.packId}:`;
+  if (member.kind === "command" && member.memberId?.startsWith(prefix)) {
+    const rest = member.memberId.slice(prefix.length);
+    const split = rest.indexOf(":");
+    if (split > 0) return { root: rest.slice(0, split), config: rest.slice(split + 1) };
+  }
+  return null;
+}
+
+const MEMBER_KIND_WORDS: Record<ProfileMemberKind, string> = {
+  skill: "skill",
+  hook: "hook",
+  agent: "subagent",
+  mcp: "MCP server",
+  command: "slash command",
+};
+
+// A preview names a member by its kind and the name it keeps. A hook keeps the label Parts gives it, which already says
+// it is a hook; a hook a bundle carries without one goes by the label of the part the bundle lists.
+function memberLabel(member: PortableProfileMember, exported: PortablePackSource | undefined): string {
+  if (member.kind === "hook") {
+    const listed = member.memberId === undefined ? undefined : exported?.parts.find((part) => part.id === member.memberId);
+    const label = member.memberName ?? listed?.label;
+    if (label) return `${member.packId} ${label}`;
+  }
+  return `${member.packId} ${MEMBER_KIND_WORDS[member.kind]} ${member.memberName ?? member.memberId ?? "with no name"}`;
 }
 
 export type PortableDigest = { hash: string } | { unreadable: string };
@@ -570,16 +654,15 @@ function sortSkills(skills: PortableSkillSummary[]): PortableSkillSummary[] {
   );
 }
 
-function tagMatchesPack(key: string, packIds: ReadonlySet<string>): boolean {
-  const stripped = key.startsWith("hook:")
-    ? key.slice("hook:".length)
-    : key.startsWith("agent:")
-      ? key.slice("agent:".length)
-      : key;
+// A hook, subagent, MCP server or slash command is tagged by its id behind its kind. A library hook's or MCP server's id
+// is its part id, a digest that names no pack, so it is matched against the included packs' parts and the selected
+// members; every other id starts with its pack id or with library: and its pack id.
+function tagMatchesPack(key: string, packIds: ReadonlySet<string>, partIds: ReadonlySet<string>): boolean {
+  const kind = /^(?:hook|agent|mcp|command):/.exec(key);
+  const stripped = kind ? key.slice(kind[0].length) : key;
+  if (kind && partIds.has(stripped)) return true;
   for (const packId of packIds) {
-    if (stripped === packId || stripped.startsWith(`${packId}:`) || stripped.startsWith(`library:${packId}:`)) {
-      return true;
-    }
+    if (stripped === packId || stripped.startsWith(`${packId}:`) || stripped.startsWith(`library:${packId}:`)) return true;
   }
   return false;
 }
@@ -684,6 +767,11 @@ export function exportPortableProfiles(
   const localPackSources: string[] = [];
   const portablePacks: PortablePackSource[] = [];
   const warnings: string[] = [];
+  const includedPartIds = new Set(
+    portableProfiles.flatMap((profile) =>
+      profile.members.flatMap((member) => ((member.kind === "hook" || member.kind === "mcp") && member.memberId ? [member.memberId] : [])),
+    ),
+  );
 
   for (const pack of allPacks) {
     if (pack.origin === "installed" || isInstalledPackId(pack.id)) {
@@ -715,6 +803,7 @@ export function exportPortableProfiles(
     );
 
     const packPartsRead = safePackParts(home, pack);
+    for (const part of packPartsRead.parts) includedPartIds.add(part.id);
     const digests = portablePartDigests(packPartsRead.parts, packFilesRoot(home, pack.id));
     const parts = sortParts(
       packPartsRead.parts
@@ -752,7 +841,7 @@ export function exportPortableProfiles(
       localTagKeys += 1;
       continue;
     }
-    if (selectedNames && !tagMatchesPack(key, includedPackIds)) continue;
+    if (selectedNames && !tagMatchesPack(key, includedPackIds, includedPartIds)) continue;
     const rawValues = allTags[key] ?? [];
     const safeValues = rawValues.filter((value) => {
       if (isUnsafePortableText(value, machinePaths)) {
@@ -902,6 +991,7 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     if (seenPacks.has(id)) throw new PackdeckError(`duplicate pack in bundle: ${id}`);
     seenPacks.add(id);
     assertPortableText(id, `packs[${idx}].id`);
+    if (isInstalledPackId(id)) throw new PackdeckError(`packs[${idx}].id names what one computer has installed, which a portable profile cannot carry`);
 
     const sourceKind = item.sourceKind;
     if (sourceKind !== "github" && sourceKind !== "git" && sourceKind !== "local") {
@@ -1035,6 +1125,11 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       const packId = expectString(member.packId, `profiles[${idx}].members[${mIdx}].packId`).trim();
       if (!packId) throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId must not be empty`);
       assertPortableText(packId, `profiles[${idx}].members[${mIdx}].packId`);
+      // Export leaves out what is installed in an agent's own folders; a member naming it would turn on whatever the
+      // importing computer keeps under that name.
+      if (isInstalledPackId(packId)) {
+        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId names what one computer has installed, which a portable profile cannot carry`);
+      }
       const kind = member.kind;
       if (kind !== "skill" && kind !== "hook" && kind !== "agent" && kind !== "mcp" && kind !== "command") {
         throw new PackdeckError(`profiles[${idx}].members[${mIdx}].kind must be skill, hook, agent, mcp, or command`);
@@ -1204,6 +1299,16 @@ function computeImportPreview(
     }
   }
 
+  const localReads = new Map<string, PackPartsRead>();
+  const readLocal = (pack: PackRecord): PackPartsRead => {
+    const known = localReads.get(pack.id);
+    if (known) return known;
+    const read = safePackParts(home, pack, allowPackageRunners);
+    localReads.set(pack.id, read);
+    return read;
+  };
+  const exportedPackMap = new Map(bundle.packs.map((pack) => [pack.id, pack]));
+
   const missingPacks: MissingPackPreview[] = [];
   const commitDifferences: CommitDiffPreview[] = [];
   const skillDifferences: SkillDiffPreview[] = [];
@@ -1271,7 +1376,7 @@ function computeImportPreview(
       skillDifferences.push({ packId: pack.id, missingLocally, extraLocally });
     }
 
-    const localRead = safePackParts(home, localPack, allowPackageRunners);
+    const localRead = readLocal(localPack);
     const localParts = localRead.parts;
     const localDigests = portablePartDigests(localParts, packFilesRoot(home, localPack.id));
     const localHashOf = (part: ExecPart): string | null => {
@@ -1421,6 +1526,23 @@ function computeImportPreview(
         })
         .map((m) => `${m.packId}:${m.skillName}`),
     )].sort(compareText);
+    const missingPartRefs = new Set<string>();
+    const uncheckedPartRefs = new Set<string>();
+    for (const member of incoming.members) {
+      if (member.kind === "skill") continue;
+      const localPack = localPackMap.get(member.packId);
+      if (!localPack) continue;
+      const read = readLocal(localPack);
+      if (memberFound(member, read)) continue;
+      const exported = exportedPackMap.get(member.packId);
+      const place = memberPlace(member, exported);
+      const hidden = read.unsearched.some((folder) => place === null || unsearchedHides(folder, place.root, place.config));
+      (hidden ? uncheckedPartRefs : missingPartRefs).add(memberLabel(member, exported));
+    }
+    const partRefs = {
+      missingPartRefs: [...missingPartRefs].sort(compareText),
+      uncheckedPartRefs: [...uncheckedPartRefs].sort(compareText),
+    };
 
     if (!existing) {
       const slugOwner = localProfiles.find((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
@@ -1439,6 +1561,7 @@ function computeImportPreview(
         membersRemoved: 0,
         missingPackRefs,
         missingSkillRefs,
+        ...partRefs,
       });
       continue;
     }
@@ -1461,6 +1584,7 @@ function computeImportPreview(
       membersRemoved: merged.removed,
       missingPackRefs,
       missingSkillRefs,
+      ...partRefs,
     });
   }
 
