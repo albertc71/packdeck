@@ -4,11 +4,13 @@ import * as React from "react"
 import { HarnessIcon } from "@/components/harness-icons"
 import {
   BotIcon,
+  FileIcon,
   LayoutGridIcon,
   LibraryIcon,
   ListIcon,
   LockIcon,
   PlusIcon,
+  PuzzleIcon,
   SearchIcon,
   TagIcon,
   TerminalIcon,
@@ -29,7 +31,9 @@ import { Toggle } from "@/components/ui/toggle"
 import { AgentsView } from "./agents-view"
 import { DedupeBanner } from "./dedupe-banner"
 import { HooksView } from "./hooks-view"
+import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
+import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import {
   agentList,
   grokOnly,
@@ -120,19 +124,26 @@ export function Skills() {
     () => hooks.filter((h) => h.sourceKind === "library" && (h.approvalStatus === "needs-yes" || h.approvalStatus === "changed")).length,
     [hooks],
   )
-  const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number, boolean]> = [
+  const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, boolean]> = [
     ["skills", "Skills", LibraryIcon, totalSkills, false],
     ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0],
     ["agents", "Agents", BotIcon, subagents.length, false],
+    ["native-plugins", "Agent plugins", PuzzleIcon, null, false],
+    ["instructions", "Instructions", FileIcon, null, false],
   ]
 
+  const isReadOnlyTab = hubTab === "native-plugins" || hubTab === "instructions"
   const searchPlaceholder = hubTab === "hooks"
     ? "Search hooks, events, commands, harnesses or tags"
     : hubTab === "agents"
       ? "Search agents, models, tools, harnesses or tags"
-      : all
-        ? "Search skills, agents, packs or tags"
-        : "Search packs and skills"
+      : hubTab === "native-plugins"
+        ? "Search third-party plugins, agents, skills, MCP servers or profiles"
+        : hubTab === "instructions"
+          ? "Search instruction files, rules or coding tools"
+          : all
+            ? "Search skills, agents, packs or tags"
+            : "Search packs and skills"
 
   const emptySkills = hubTab === "skills" && !packs.length && !installed.length
 
@@ -160,7 +171,7 @@ export function Skills() {
             >
               <Icon className="size-3.5" />
               <span>{label}</span>
-              <span className="rounded-full bg-background/70 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums">{n}</span>
+              {n !== null ? <span className="rounded-full bg-background/70 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums">{n}</span> : null}
               {attention ? <i aria-label={`${pendingHookApprovals} hooks need approval`} className="size-1.5 rounded-full bg-warning" /> : null}
             </Button>
           )
@@ -200,7 +211,7 @@ export function Skills() {
                 ))}
               </div>
             ) : null}
-            {all ? (
+            {all && !isReadOnlyTab ? (
               <div role="group" aria-label="Layout" className="flex gap-0.5">
                 {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon]] as const).map(([layout, label, Icon]) => (
                   <Toggle key={layout} size="sm" aria-label={label} title={label}
@@ -220,7 +231,7 @@ export function Skills() {
                 type="search"
                 className="text-[13px]"
                 placeholder={searchPlaceholder}
-                aria-label={hubTab === "hooks" ? "Search hooks" : hubTab === "agents" ? "Search agents" : all ? "Search skills" : "Search packs and skills"}
+                aria-label={hubTab === "hooks" ? "Search hooks" : hubTab === "agents" ? "Search agents" : hubTab === "native-plugins" ? "Search third-party plugins" : hubTab === "instructions" ? "Search instructions and rules" : all ? "Search skills" : "Search packs and skills"}
                 value={all ? search : state.search}
                 aria-busy={all && search !== deferred}
                 onChange={(e) => all ? setSearch(e.target.value) : set({ search: e.target.value })}
@@ -243,6 +254,10 @@ export function Skills() {
             <HooksView search={deferred} setSearch={setSearch} />
           ) : hubTab === "agents" ? (
             <AgentsView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "native-plugins" ? (
+            <ThirdPartyPluginsView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "instructions" ? (
+            <InstructionsView search={deferred} setSearch={setSearch} />
           ) : all ? (
             <AllSkills search={deferred} setSearch={setSearch} />
           ) : (
