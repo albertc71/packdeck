@@ -450,7 +450,7 @@ async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) 
   const start = panel.calls.length;
   row.querySelector<HTMLButtonElement>(agent ? 'button[aria-pressed]' : 'button[role="switch"]')!.click();
   await panel.idle();
-  const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.draft.list"].includes(name));
+  const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list"].includes(name));
   assert.deepEqual(writes, [expected], skill.key);
   skill.on = enabled;
 }

@@ -5,15 +5,40 @@ import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
-import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, ProfileMemberKind } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
 export { inProfile, isSkillMember, isWholePackMember } from "./hub-shared"
-export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, ProfileMemberKind, TerminalTestTarget }
+export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
+export type McpSourceRead = { mcp: McpServerRecord; content: string }
+export type CommandSourceRead = { command: SlashCommandRecord; content: string }
+export type PartItem = {
+  id?: string
+  kind: "hook" | "server" | "command" | "agent" | "unknown" | "kept"
+  packId?: string
+  root?: string
+  label?: string
+  name?: string
+  file?: string
+  config?: string
+  command?: string
+  host?: string
+  files?: string[]
+  hash?: string
+  status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept"
+  refused?: string
+  activeIn?: string[]
+  keptIn?: string[]
+  nativePlugins?: Array<{ agent: string; pluginId: string }>
+  writes?: Record<string, Record<string, unknown>>
+  loadedBy?: string[]
+  notWritten?: string
+  leftOut?: string[]
+}
 
 export type HarnessId = string
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
@@ -67,6 +92,10 @@ export type Snapshot = {
   installed?: InstalledSkill[]
   hooks?: HookRecord[]
   subagents?: AgentRecord[]
+  mcpServers?: McpServerRecord[]
+  partSummaries?: PartItem[]
+  mcpStashError?: string
+  commands?: SlashCommandRecord[]
   dedupe?: DedupeReport
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
@@ -165,6 +194,10 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
   }
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
     if (item.code !== 0) lines.push(`${item.command}: ${item.stderr || item.stdout}`)
+  }
+  for (const err of (value?.errors ?? []) as Array<{ id?: string; error?: string } | string>) {
+    if (typeof err === "string") lines.push(err)
+    else if (err?.error) lines.push(err.id ? `${err.id}: ${err.error}` : err.error)
   }
   return { reload, notice: lines.join("\n") }
 }

@@ -54,13 +54,13 @@ The app and the command share one library, so a profile you make in one shows in
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills, Hooks & Agents hub.** Every skill, hook, and agent on this computer in one place under a top-level Skills | Hooks | Agents | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
+- **Skills, Hooks, Agents, MCP & Commands hub.** Every skill, hook, agent, MCP server, and slash command on this computer in one place under a top-level Skills | Hooks | Agents | MCP | Commands | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. Installed MCP servers are scanned without executing them, redacted on display, and switched reversibly under Packdeck's private ownership record; library MCP servers use hash-bound interactive approval (`packdeck parts allow` or the desktop inspector). Slash commands and prompts flag duplicates and skill name collisions and switch reversibly through quarantine. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
 
   <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
 - **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Packdeck then says which agent needs a reload.
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, and agents, and Packdeck names the item when two profiles that are on hold it.
+- **Profiles that stack.** Each profile has its own switch, and several can be on at once. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it.
 
   <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -166,7 +166,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
-- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks and agents) and re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`;
+- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks, agents and commands), re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`, and restores stashed or disabled installed MCP server entries recorded in `~/.packdeck/disabled-mcp.json`; unrelated edits elsewhere in the config file are preserved while an unchanged Packdeck-owned entry is restored, and if the owned entry itself was modified, removed, replaced, or its flag changed by hand, Restore reports the conflict and leaves both that entry and its stash in place;
 - turns saved profiles off;
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
@@ -201,7 +201,7 @@ Because of that, a library skill's switch can also reach other skills: Claude Co
 
 Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. Grok Build's own settings then decide that name. While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for. While they switch it off, the skill shows Grok off: switching it on takes out an entry Packdeck wrote there, and leaves one it did not write.
 
-The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, and restore Packdeck's settings changes.
+The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, manage installed and library MCP servers (`packdeck mcp`) and slash commands/prompts (`packdeck commands`), add or remove individual hooks, agents, MCP servers, or commands in profiles (`packdeck profile add/remove --hook|--agent|--mcp|--command`), and restore Packdeck's settings changes.
 
 Before removing a pack:
 
@@ -265,9 +265,9 @@ packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
 packdeck profile add <name> --pack <pack> [--skill <skill>]
-packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
+packdeck profile add <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck profile remove <name> --pack <pack> [--skill <skill>]
-packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> [--pack <pack>]
+packdeck profile remove <name> --hook <hook-id> | --agent <agent-id-or-name> | --mcp <mcp-id-or-name> | --command <command-id-or-name> [--pack <pack>]
 packdeck read --pack <pack> --skill <skill> [--file <path>]
 ```
 
@@ -287,6 +287,12 @@ packdeck hooks test <hook-id> [--run --preview-hash <sha256>] [--dialect claude|
 packdeck agents [list] [--harness <id>] [--source installed|library] [--kind agent|persona]
 packdeck agents on|off <agent-id> [...] [--harness <id>]
 packdeck agents read <agent-id>
+packdeck mcp [list] [--harness <id>] [--source installed|library] [--transport stdio|http|sse|unknown]
+packdeck mcp read <mcp-id>
+packdeck mcp on|off <installed-mcp-id> [--harness <id>]   # installed switches only; use `packdeck parts allow|deny <id>` for library servers
+packdeck commands [list] [--harness <id>] [--source installed|library]
+packdeck commands read <command-id>
+packdeck commands on|off <command-id>
 packdeck native-plugins
 packdeck instructions
 packdeck launch-cmd --list-harnesses

@@ -168,6 +168,7 @@ test("a whole pack brings its commands and subagents, and Codex gets each comman
   assert.deepEqual(files(), [
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
+    ".packdeck-commands.json",
     "agents/code-reviewer.md",
     "command-skills/commit/SKILL.md",
     "command-skills/git-push/SKILL.md",

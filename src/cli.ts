@@ -276,11 +276,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const skill = flag(rest, "--skill");
     const hook = flag(rest, "--hook");
     const agent = flag(rest, "--agent");
+    const mcp = flag(rest, "--mcp");
+    const cmd = flag(rest, "--command");
     const kindFlag = flag(rest, "--kind") as ProfileMemberKind | undefined;
-    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent") {
-      throw new PackdeckError("--kind must be skill, hook, or agent");
+    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent" && kindFlag !== "mcp" && kindFlag !== "command") {
+      throw new PackdeckError("--kind must be skill, hook, agent, mcp, or command");
     }
-    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : kindFlag;
+    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : mcp ? "mcp" : cmd ? "command" : kindFlag;
     if (kind === "hook") {
       const hookRef = required(hook ?? flag(rest, "--member"), "profile add --hook needs a hook id");
       const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "hook", memberId: hookRef, memberName: hookRef });
@@ -295,7 +297,21 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (added.report) printReport(added.report);
       return;
     }
-    if (!pack) throw new PackdeckError("profile add needs --pack, --hook, or --agent");
+    if (kind === "mcp") {
+      const mcpRef = required(mcp ?? flag(rest, "--member"), "profile add --mcp needs an MCP server id or name");
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "mcp", memberName: mcpRef });
+      emit(added.profile);
+      if (added.report) printReport(added.report);
+      return;
+    }
+    if (kind === "command") {
+      const cmdRef = required(cmd ?? flag(rest, "--member"), "profile add --command needs a command id or name");
+      const added = engine.addToProfile(name, pack ?? "", undefined, undefined, { kind: "command", memberName: cmdRef });
+      emit(added.profile);
+      if (added.report) printReport(added.report);
+      return;
+    }
+    if (!pack) throw new PackdeckError("profile add needs --pack, --hook, --agent, --mcp, or --command");
     const added = engine.addToProfile(name, pack, skill);
     emit(added.profile);
     if (added.report) printReport(added.report);
@@ -306,11 +322,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const pack = flag(rest, "--pack");
     const hook = flag(rest, "--hook");
     const agent = flag(rest, "--agent");
+    const mcp = flag(rest, "--mcp");
+    const cmd = flag(rest, "--command");
     const kindFlag = flag(rest, "--kind") as ProfileMemberKind | undefined;
-    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent") {
-      throw new PackdeckError("--kind must be skill, hook, or agent");
+    if (kindFlag && kindFlag !== "skill" && kindFlag !== "hook" && kindFlag !== "agent" && kindFlag !== "mcp" && kindFlag !== "command") {
+      throw new PackdeckError("--kind must be skill, hook, agent, mcp, or command");
     }
-    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : kindFlag;
+    const kind: ProfileMemberKind | undefined = hook ? "hook" : agent ? "agent" : mcp ? "mcp" : cmd ? "command" : kindFlag;
     if (kind === "hook") {
       const hookRef = required(hook ?? flag(rest, "--member"), "profile remove --hook needs a hook id");
       const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "hook", memberId: hookRef, memberName: hookRef });
@@ -325,7 +343,21 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (removed.report) printReport(removed.report);
       return;
     }
-    if (!pack) throw new PackdeckError("profile remove needs --pack, --hook, or --agent");
+    if (kind === "mcp") {
+      const mcpRef = required(mcp ?? flag(rest, "--member"), "profile remove --mcp needs an MCP server id or name");
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "mcp", memberName: mcpRef });
+      emit(removed.profile);
+      if (removed.report) printReport(removed.report);
+      return;
+    }
+    if (kind === "command") {
+      const cmdRef = required(cmd ?? flag(rest, "--member"), "profile remove --command needs a command id or name");
+      const removed = engine.removeFromProfile(name, pack ?? "", undefined, { kind: "command", memberName: cmdRef });
+      emit(removed.profile);
+      if (removed.report) printReport(removed.report);
+      return;
+    }
+    if (!pack) throw new PackdeckError("profile remove needs --pack, --hook, --agent, --mcp, or --command");
     const removed = engine.removeFromProfile(name, pack, flag(rest, "--skill"));
     emit(removed.profile);
     if (removed.report) printReport(removed.report);
@@ -448,6 +480,85 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     throw new PackdeckError("hooks needs list, on <id>, off <id>, read <id>, or test <id>");
+  }
+  if (command === "mcp") {
+    const action = rest[0];
+    if (action === undefined || action === "list" || action.startsWith("--")) {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
+      const transport = flag(rest, "--transport") as "stdio" | "http" | "sse" | "unknown" | undefined;
+      const list = engine.mcpServers({
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+        ...(transport ? { transport } : {}),
+      });
+      if (asJson) {
+        emit(list);
+      } else if (list.length === 0) {
+        console.log("No MCP servers found.");
+      } else {
+        for (const item of list) {
+          const stateLabel = item.sourceKind === "library" ? item.approvalStatus ?? "needs-yes" : item.stashed ? "stashed" : item.enabled ? "on" : "off";
+          console.log(`${item.id}  [${item.transport}]  ${stateLabel}  ${item.harnesses.join(",")}`);
+        }
+      }
+      return;
+    }
+    if (action === "read") {
+      emit(engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id")));
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const id = required(rest[1], `mcp ${action} needs an MCP server id`);
+      // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
+      if (flag(rest, "--hash") !== undefined) {
+        throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
+      }
+      const existing = engine.mcpServers().find((item) => item.id === id);
+      if (existing?.sourceKind === "library") {
+        throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
+      }
+      const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
+      emit(res);
+      return;
+    }
+    throw new PackdeckError("mcp needs list, read <id>, on <id>, or off <id>");
+  }
+  if (command === "commands") {
+    const action = rest[0];
+    if (action === undefined || action === "list" || action.startsWith("--")) {
+      const harness = flag(rest, "--harness") as HarnessId | undefined;
+      const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
+      const list = engine.commands({
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+      });
+      if (asJson) {
+        emit(list);
+      } else if (list.length === 0) {
+        console.log("No slash commands found.");
+      } else {
+        for (const item of list) {
+          const tags = [
+            item.quarantined ? "quarantined" : "on",
+            ...(item.duplicateStatus.status !== "unique" ? [item.duplicateStatus.status] : []),
+            ...(item.skillCollision ? [`collides:${item.skillCollision.skillName}`] : []),
+          ].join(",");
+          console.log(`${item.id}  ${item.slashName}  [${tags}]  ${item.harnesses.join(",")}`);
+        }
+      }
+      return;
+    }
+    if (action === "read") {
+      emit(engine.readCommand(required(rest[1], "commands read needs a command id")));
+      return;
+    }
+    if (action === "on" || action === "off") {
+      const id = required(rest[1], `commands ${action} needs a command id`);
+      emit(engine.toggleCommand(id, action === "on"));
+      return;
+    }
+    throw new PackdeckError("commands needs list, read <id>, on <id>, or off <id>");
   }
   if (command === "agents") {
     const action = rest[0];
@@ -639,7 +750,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent");
     // Every word from the pack is printed as a literal, so a control or direction character cannot redraw the prompt.
     console.error(`${literal(part.packId)}: ${literal(part.label)} in ${literal(part.config)}`);
-    console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command)}` : `runs: ${literal(part.command)}`);
+    console.error(part.host ? `connects to ${literal(part.host)}: ${literal(part.command ?? "")}` : `runs: ${literal(part.command ?? "")}`);
     // Each argument sits on its own numbered line, so where one ends and the next begins cannot be disguised.
     if (part.launch) {
       console.error(`program: ${literal(part.launch[0])}${part.program ? ` (starts ${literal(part.program)})` : part.runWith ? ` (run by ${part.runWith.map(literal).join(" ")})` : ""}`);
@@ -836,7 +947,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -937,7 +1048,7 @@ function required(value: string | undefined, message: string): string {
 function printReport(report: { effects: string[]; clashes?: { name: string; profiles: string[]; kind?: ProfileMemberKind }[]; commands?: { code: number; command: string; stderr: string; stdout: string }[] }): void {
   for (const line of report.effects) console.error(line);
   for (const clash of report.clashes ?? []) {
-    const label = clash.kind === "hook" || clash.kind === "agent" ? clash.kind : "name";
+    const label = clash.kind === "hook" || clash.kind === "agent" || clash.kind === "mcp" || clash.kind === "command" ? clash.kind : "name";
     console.error(`same ${label} ${clash.name} is in ${clash.profiles.join(" and ")}`);
   }
   for (const command of (report.commands ?? []).filter((item) => item.code !== 0)) {

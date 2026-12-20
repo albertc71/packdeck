@@ -300,6 +300,12 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
     assert.ok(found);
     return found;
   };
+  const getEngineGh = () => {
+    const listed = engine.parts() as Array<{ id: string; label: string; status: string; hash: string; program?: string }>;
+    const found = listed.find((p) => p.label === "tool server gh");
+    assert.ok(found);
+    return found;
+  };
   const generatedMcp = () => {
     const file = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("Work"), ".mcp.json");
     if (!fs.existsSync(file)) return null;
@@ -310,11 +316,12 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
   assert.equal(getGh().status, "refused");
   assert.equal(generatedMcp(), null);
 
-  // Turn on via IPC -> needs-yes with resolved absolute path of stand-in npx.
+  // Turn on via IPC -> needs-yes; resolved runner path stays in engine/CLI parts, omitted from redacted IPC summary.
   requests["packdeck.setting.packageRunners"]({ enabled: true });
   const beforeApprove = getGh();
   assert.equal(beforeApprove.status, "needs-yes");
-  assert.equal(beforeApprove.program, standInPaths.npx);
+  assert.equal(getEngineGh().program, standInPaths.npx);
+  assert.equal("program" in beforeApprove, false);
 
   // Approve exact SHA-256 hash.
   requests["packdeck.part.allow"]({ id: beforeApprove.id, hash: beforeApprove.hash });
