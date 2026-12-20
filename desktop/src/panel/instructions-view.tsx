@@ -36,7 +36,7 @@ function formatBytes(bytes: number): string {
 function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
   const meta = DRIFT_BADGE[pair.status]
   return (
-    <Card size="sm" data-drift-panel={pair.id} className="gap-0 overflow-hidden p-0">
+    <Card size="sm" data-drift-panel={pair.id} className="shrink-0 gap-0 overflow-hidden p-0">
       <div className="flex flex-wrap items-center gap-2 border-b bg-surface px-3 py-2 text-xs">
         <GitCompareIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-mono text-[11px] font-semibold break-all">{pair.leftPath}</span>
@@ -275,7 +275,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
             ) : null}
           </div>
 
-          <div className="grid grid-cols-2 gap-2 min-[720px]:grid-cols-3 min-[1040px]:grid-cols-5" aria-label="Weight per coding tool">
+          <div className="grid shrink-0 grid-cols-2 gap-2 min-[720px]:grid-cols-3 min-[1040px]:grid-cols-[repeat(auto-fit,minmax(145px,1fr))]" aria-label="Weight per coding tool">
             {data.toolWeights.filter((w) => w.fileCount > 0 || ["claude", "codex", "grok", "antigravity", "copilot"].includes(w.id)).map((weight) => (
               <Card key={weight.id} size="sm" className="gap-1 px-2.5 py-2">
                 <div className="flex items-center gap-1.5 text-xs font-medium">
@@ -340,7 +340,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
               <Button variant="outline" size="sm" onClick={() => { setCategoryFilter("all"); setPresentOnly(false); setSearch("") }}>Clear filters</Button>
             </Empty>
           ) : (
-            <div className="overflow-x-auto rounded-lg border">
+            <div className="shrink-0 overflow-x-auto rounded-lg border">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -358,7 +358,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
             </div>
           )}
 
-          <section aria-label="Side-by-side drift detection" className="flex flex-col gap-2.5 pt-1 pb-4">
+          <section aria-label="Side-by-side drift detection" className="flex shrink-0 flex-col gap-2.5 pt-1 pb-4">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold">Side-by-side drift detection</h2>
               <span className="text-xs text-muted-foreground">Compares global instruction files and modular rules sharing the same filename stem.</span>
