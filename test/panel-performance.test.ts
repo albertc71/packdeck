@@ -1151,9 +1151,11 @@ test("a seven-agent folder reserves space for every switch and the shared warnin
   const { doc, nav, button } = await setup(t, undefined, (dir) => {
     const root = path.join(dir, "shared");
     writeSkill(path.join(root, "check-api"), "check-api");
+    for (const agent of ["pi", "copilot", "kimi", "opencode"]) fs.mkdirSync(path.join(dir, agent));
     return { homes: {
       packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"),
       gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), pi: path.join(dir, "pi"),
+      copilot: path.join(dir, "copilot"), kimi: path.join(dir, "kimi"), opencode: path.join(dir, "opencode"),
       skillRoots: [{ id: "agents", path: root, harnesses: ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"],
         configHarnesses: ["codex", "grok", "pi"] }],
     } };

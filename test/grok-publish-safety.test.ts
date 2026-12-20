@@ -117,6 +117,7 @@ test("the Pi settings home is written through the engine the command line and th
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pi-env-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const piHome = path.join(root, "elsewhere", "pi-agent");
+  fs.mkdirSync(piHome, { recursive: true });
   const home = path.join(root, "home");
   t.mock.method(os, "homedir", () => home);
   const engine = engineFromEnv({ ...fileOnlyEnv(home), PI_CODING_AGENT_DIR: piHome, PACKDECK_GEMINI_HOME: path.join(home, "gemini") });

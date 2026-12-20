@@ -44,7 +44,8 @@ export function ClearFilters({ onClear }: { onClear: () => void }) {
 }
 
 function hasStatus(item: CatalogSkill, agent: string, status: InstalledStatusFilter) {
-  if (status === "all" || (status === "quarantined" && item.quarantined)) return true
+  // A moved folder is off for every agent, including when no agent Packdeck found reads it.
+  if (status === "all" || ((status === "quarantined" || (status === "off" && agent === "all")) && item.quarantined)) return true
   return item.states.some((s) => {
     if (agent !== "all" && s.harness !== agent) return false
     if (status === "on") return s.status === "on" || s.status === "custom-external"
