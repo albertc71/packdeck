@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, namedFilesDigest, packParts, type ExecPart } from "./plugin-parts.ts";
+import { canonical, namedFilesDigests, packParts, type ExecPart } from "./plugin-parts.ts";
 import {
   PackdeckError,
   assertUniqueNames,
@@ -33,7 +33,9 @@ export interface PortablePartSummary {
   config: string;
   key: string;
   label: string;
-  hash: string;
+  // null when the exporting computer could not read the pack files the part names; unreadable then says which.
+  hash: string | null;
+  unreadable?: string;
   refused: boolean;
 }
 
@@ -139,11 +141,20 @@ export interface PartHashDiff {
   localHash: string;
 }
 
+export interface PartNotCompared {
+  id: string;
+  kind: "hook" | "server";
+  label: string;
+  config: string;
+  reason: string;
+}
+
 export interface PartDiffPreview {
   packId: string;
   missingLocally: string[];
   extraLocally: string[];
   changedHash: PartHashDiff[];
+  notCompared: PartNotCompared[];
 }
 
 export type ExecutablePartLocalStatus =
@@ -216,7 +227,7 @@ export interface ImportProfilesResult {
 const ALLOWED_TOP_KEYS = new Set(["format", "version", "packs", "profiles", "tags", "excluded", "omitted"]);
 const ALLOWED_PACK_KEYS = new Set(["id", "source", "sourceKind", "sourceSubpath", "commit", "branch", "defaultBranch", "author", "version", "libraryOnly", "skills", "parts"]);
 const ALLOWED_SKILL_KEYS = new Set(["name", "relativePath"]);
-const ALLOWED_PART_KEYS = new Set(["id", "kind", "root", "config", "key", "label", "hash", "refused"]);
+const ALLOWED_PART_KEYS = new Set(["id", "kind", "root", "config", "key", "label", "hash", "unreadable", "refused"]);
 const ALLOWED_PROFILE_KEYS = new Set(["name", "members"]);
 const ALLOWED_MEMBER_KEYS = new Set(["packId", "kind", "skillName", "relativePath", "memberId", "memberName"]);
 const ALLOWED_OMITTED_KEYS = new Set(["installedPackCount", "installedMembers", "localPackSources", "localTagKeys", "localTagValues"]);
@@ -429,18 +440,31 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
   }
 }
 
-// Machine-independent digest of an executable part's pack content: its declaration and the pack files its command
-// names, read whether or not this computer can switch it on. It leaves out every local verdict - where node or python
-// lives, whether package runners are allowed, which files run directly - so identical pack bytes match across
-// computers. Local approval checks still bind strictly to ExecPart.hash.
-export function portablePartDigest(part: ExecPart, filesRoot: string): string {
-  const hash = createHash("sha256");
-  const root = part.root.replace(/\\/g, "/");
-  const config = part.config.replace(/\\/g, "/");
-  for (const item of [part.packId, root, part.kind, config, part.key, canonical(part.entry), namedFilesDigest(filesRoot, part)]) {
-    hash.update(`${item}\0`);
+export type PortableDigest = { hash: string } | { unreadable: string };
+
+// Machine-independent digests of a pack's executable parts, keyed by part id: each part's declaration and the pack
+// files its command names, read whether or not this computer can switch it on. They leave out every local verdict -
+// where node or python lives, whether package runners are allowed, which files run directly - so identical pack bytes
+// match across computers. A part whose named files cannot be read gets no digest, since hashing the failure would show
+// it as matching or changed. Local approval checks still bind strictly to ExecPart.hash.
+export function portablePartDigests(parts: readonly ExecPart[], filesRoot: string): Map<string, PortableDigest> {
+  const named = namedFilesDigests(filesRoot, parts);
+  const digests = new Map<string, PortableDigest>();
+  for (const part of parts) {
+    const files = named.get(part.id)!;
+    if ("unreadable" in files) {
+      digests.set(part.id, { unreadable: files.unreadable });
+      continue;
+    }
+    const hash = createHash("sha256");
+    const root = part.root.replace(/\\/g, "/");
+    const config = part.config.replace(/\\/g, "/");
+    for (const item of [part.packId, root, part.kind, config, part.key, canonical(part.entry), files.digest]) {
+      hash.update(`${item}\0`);
+    }
+    digests.set(part.id, { hash: hash.digest("hex") });
   }
-  return hash.digest("hex");
+  return digests;
 }
 
 function classifyLocalPart(part: ExecPart, localApprovals: ReturnType<typeof loadApprovals>): ExecutablePartLocalStatus {
@@ -476,7 +500,7 @@ function resolvableSkillClashError(
   }
 }
 
-function buildPortablePart(part: ExecPart, filesRoot: string, machinePaths: readonly string[]): PortablePartSummary | null {
+function buildPortablePart(part: ExecPart, digest: PortableDigest, machinePaths: readonly string[]): PortablePartSummary | null {
   if (
     isUnsafePortableText(part.id, machinePaths) ||
     isUnsafePortableText(part.config, machinePaths) ||
@@ -493,7 +517,9 @@ function buildPortablePart(part: ExecPart, filesRoot: string, machinePaths: read
     config: part.config.replace(/\\/g, "/"),
     key: part.key,
     label: part.label,
-    hash: portablePartDigest(part, filesRoot),
+    ...("hash" in digest
+      ? { hash: digest.hash }
+      : { hash: null, unreadable: isUnsafePortableText(digest.unreadable, machinePaths) ? "its pack files could not be read" : digest.unreadable }),
     refused: part.refused !== null,
   };
 }
@@ -661,9 +687,11 @@ export function exportPortableProfiles(
         }),
     );
 
+    const packPartsRead = safePackParts(home, pack);
+    const digests = portablePartDigests(packPartsRead, packFilesRoot(home, pack.id));
     const parts = sortParts(
-      safePackParts(home, pack)
-        .map((part) => buildPortablePart(part, packFilesRoot(home, pack.id), machinePaths))
+      packPartsRead
+        .map((part) => buildPortablePart(part, digests.get(part.id)!, machinePaths))
         .filter((part): part is PortablePartSummary => part !== null),
     );
 
@@ -902,9 +930,21 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       const config = expectString(part.config, `packs[${idx}].parts[${pIdx}].config`);
       const key = expectString(part.key, `packs[${idx}].parts[${pIdx}].key`);
       const label = expectString(part.label, `packs[${idx}].parts[${pIdx}].label`);
-      const hash = expectString(part.hash, `packs[${idx}].parts[${pIdx}].hash`);
-      if (!SHA256_RE.test(hash)) {
-        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].hash must be a 64-character hex SHA-256`);
+      let hash: string | null;
+      let unreadable: string | undefined;
+      if (part.hash === null) {
+        hash = null;
+        unreadable = expectString(part.unreadable, `packs[${idx}].parts[${pIdx}].unreadable`);
+        if (!unreadable.trim()) throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable must not be empty`);
+        assertPortableText(unreadable, `packs[${idx}].parts[${pIdx}].unreadable`);
+      } else {
+        hash = expectString(part.hash, `packs[${idx}].parts[${pIdx}].hash`);
+        if (!SHA256_RE.test(hash)) {
+          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].hash must be a 64-character hex SHA-256`);
+        }
+        if (part.unreadable !== undefined) {
+          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable is allowed only when hash is null`);
+        }
       }
       if (typeof part.refused !== "boolean") {
         throw new PackdeckError(`packs[${idx}].parts[${pIdx}].refused must be a boolean`);
@@ -912,7 +952,7 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       for (const [field, val] of [["id", partId], ["root", root], ["config", config], ["key", key], ["label", label]] as const) {
         assertPortableText(val, `packs[${idx}].parts[${pIdx}].${field}`);
       }
-      return { id: partId, kind, root, config, key, label, hash, refused: part.refused };
+      return { id: partId, kind, root, config, key, label, hash, ...(unreadable !== undefined ? { unreadable } : {}), refused: part.refused };
     });
 
     return {
@@ -1186,14 +1226,19 @@ function computeImportPreview(
       skillDifferences.push({ packId: pack.id, missingLocally, extraLocally });
     }
 
-    const localFilesRoot = packFilesRoot(home, localPack.id);
     const localParts = safePackParts(home, localPack, allowPackageRunners);
+    const localDigests = portablePartDigests(localParts, packFilesRoot(home, localPack.id));
+    const localHashOf = (part: ExecPart): string | null => {
+      const digest = localDigests.get(part.id)!;
+      return "hash" in digest ? digest.hash : null;
+    };
     const exportedPartMap = new Map(pack.parts.map((part) => [part.id, part]));
     const localPartMap = new Map(localParts.map((part) => [part.id, part]));
 
     const missingParts = [...exportedPartMap.keys()].filter((id) => !localPartMap.has(id)).sort(compareText);
     const extraParts = [...localPartMap.keys()].filter((id) => !exportedPartMap.has(id)).sort(compareText);
     const changedHash: PartHashDiff[] = [];
+    const notCompared: PartNotCompared[] = [];
 
     for (const part of pack.parts) {
       const localPart = localPartMap.get(part.id);
@@ -1213,8 +1258,15 @@ function computeImportPreview(
         });
         continue;
       }
-      const localHash = portablePartDigest(localPart, localFilesRoot);
-      if (localHash !== part.hash) {
+      const localDigest = localDigests.get(localPart.id)!;
+      const localHash = localHashOf(localPart);
+      const unread = [
+        ...("unreadable" in localDigest ? [`this computer could not read its pack files: ${localDigest.unreadable}`] : []),
+        ...(part.hash === null ? [`the exporting computer could not read its pack files: ${part.unreadable ?? "no reason given"}`] : []),
+      ];
+      if (unread.length > 0) {
+        notCompared.push({ id: part.id, kind: part.kind, label: localPart.label, config: localPart.config, reason: unread.join("; ") });
+      } else if (part.hash !== null && localHash !== null && localHash !== part.hash) {
         changedHash.push({
           id: part.id,
           kind: part.kind,
@@ -1242,7 +1294,7 @@ function computeImportPreview(
 
     for (const extraId of extraParts) {
       const localPart = localPartMap.get(extraId)!;
-      const localHash = portablePartDigest(localPart, localFilesRoot);
+      const localHash = localHashOf(localPart);
       const localStatus = classifyLocalPart(localPart, localApprovals);
       executablePartsNeedingApproval.push({
         id: localPart.id,
@@ -1259,12 +1311,13 @@ function computeImportPreview(
       });
     }
 
-    if (missingParts.length > 0 || extraParts.length > 0 || changedHash.length > 0) {
+    if (missingParts.length > 0 || extraParts.length > 0 || changedHash.length > 0 || notCompared.length > 0) {
       partDifferences.push({
         packId: pack.id,
         missingLocally: missingParts,
         extraLocally: extraParts,
         changedHash,
+        notCompared,
       });
     }
   }

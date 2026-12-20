@@ -1705,6 +1705,9 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
       for (const ch of diff.changedHash) {
         console.log(`  - ${literal(diff.packId)} changed ${literal(ch.label)}: exported ${ch.exportedHash.slice(0, 12)} vs local ${ch.localHash.slice(0, 12)}`);
       }
+      for (const item of diff.notCompared) {
+        console.log(`  - ${literal(diff.packId)} not compared ${literal(item.label)}: ${literal(item.reason)}`);
+      }
     }
   }
   const fresh = preview.executablePartsNeedingApproval.filter((part) => part.requiresFreshApproval);
