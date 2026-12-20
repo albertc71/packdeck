@@ -1,0 +1,1787 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { scanAgents } from "./agents.ts";
+import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
+import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
+import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { buildInstalledInventory } from "./harness-state.ts";
+import { harnessReports } from "./harnesses.ts";
+import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { packFilesRoot, reachedThroughLink } from "./paths.ts";
+import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, rootSkills } from "./store.ts";
+import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
+
+export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
+export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
+export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "disabled" | "needs-approval" | "refused";
+export type LoadoutCostKind = "prompt-description" | "config-metadata";
+
+export const WORKSPACE_OVERRIDE_DIRS = [
+  ".claude",
+  ".agents",
+  ".cursor",
+  ".github/skills",
+  ".opencode",
+] as const;
+
+export const TOKEN_METHOD =
+  "Prompt estimates use ceil(UTF-8 bytes / 4) for session-loaded descriptions (skills, subagents, commands); hooks and MCP servers are counted as config-only metadata.";
+
+const MAX_READ_BYTES = 1024 * 1024;
+const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
+const KINDS: LoadoutItemKind[] = ["skill", "hook", "agent", "mcp", "command"];
+
+// Workspace directory precedence per harness (matching HARNESSES.reads order for repo-local overrides).
+const WORKSPACE_PRECEDENCE: Record<HarnessId, readonly string[]> = {
+  claude: [".claude"],
+  codex: [".agents"],
+  antigravity: [".agents"],
+  grok: [".agents", ".claude", ".cursor"],
+  pi: [".agents"],
+  copilot: [".github/skills", ".agents"],
+  kimi: [".agents", ".claude"],
+  opencode: [".opencode", ".agents"],
+  cursor: [".cursor"],
+};
+
+const WORKSPACE_SKILL_READERS: Record<(typeof WORKSPACE_OVERRIDE_DIRS)[number], HarnessId[]> = {
+  ".claude": ["claude", "grok", "kimi"],
+  ".agents": ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"],
+  ".cursor": ["cursor", "grok"],
+  ".github/skills": ["copilot"],
+  ".opencode": ["opencode"],
+};
+
+const WORKSPACE_CONFIG_READERS: Record<string, HarnessId[]> = {
+  ".claude": ["claude", "grok"],
+  ".cursor": ["cursor", "grok"],
+  ".opencode": ["opencode"],
+};
+
+const WORKSPACE_AGENT_READERS: Record<string, HarnessId[]> = {
+  ...WORKSPACE_CONFIG_READERS,
+  ".agents": ["codex", "grok", "opencode"],
+};
+
+// Claude Code's published precedence loads personal ~/.claude/skills ahead of project .claude/skills.
+function workspaceSkillRank(harness: HarnessId, relDir: string): number {
+  const order = WORKSPACE_PRECEDENCE[harness];
+  const idx = order ? order.indexOf(relDir) : -1;
+  const offset = idx >= 0 ? idx : 5;
+  return harness === "claude" ? 25 + offset : 10 + offset;
+}
+
+function installedSkillRank(harness: HarnessId, rootIndex: number): number {
+  return harness === "claude" ? 15 + rootIndex : 20 + rootIndex;
+}
+
+function workspaceConfigRank(harness: HarnessId, relDir: string): number {
+  const order = WORKSPACE_PRECEDENCE[harness];
+  const idx = order ? order.indexOf(relDir) : -1;
+  return 10 + (idx >= 0 ? idx : 5);
+}
+
+export interface RawLoadoutEntry {
+  id: string;
+  identityKey: string;
+  kind: LoadoutItemKind;
+  name: string;
+  scope: LoadoutScope;
+  sourceLabel: string;
+  sourcePath: string;
+  rootId: string;
+  precedenceRank: number;
+  eligible: boolean;
+  ineligibleResolution?: "disabled" | "needs-approval" | "refused";
+  statusDetail?: string;
+  contentHash?: string;
+  costKind: LoadoutCostKind;
+  descriptionBytes: number;
+  descriptionTokens: number;
+  totalFileBytes: number;
+  totalFileTokens: number;
+  costSource: string;
+  event?: string;
+  matcher?: string;
+  agentKind?: "agent" | "persona";
+  profileName?: string;
+  packId?: string;
+  transport?: string;
+  commandSummary?: string;
+  reloadStatus: string;
+}
+
+export interface LoadoutEntry {
+  id: string;
+  kind: LoadoutItemKind;
+  name: string;
+  scope: LoadoutScope;
+  sourceLabel: string;
+  sourcePath: string;
+  rootId: string;
+  precedenceRank: number;
+  resolution: LoadoutResolution;
+  winnerId?: string;
+  winnerReason?: string;
+  shadowedBy?: string;
+  statusDetail?: string;
+  costKind: LoadoutCostKind;
+  descriptionBytes: number;
+  descriptionTokens: number;
+  totalFileBytes: number;
+  totalFileTokens: number;
+  costSource: string;
+  event?: string;
+  matcher?: string;
+  agentKind?: "agent" | "persona";
+  profileName?: string;
+  packId?: string;
+  transport?: string;
+  commandSummary?: string;
+  reloadStatus: string;
+  activeOnSession: boolean;
+}
+
+export interface LoadoutKindTotals {
+  loaded: number;
+  active: number;
+  shadowed: number;
+  duplicate: number;
+  disabled: number;
+  needsApproval: number;
+  refused: number;
+  descriptionBytes: number;
+  descriptionTokens: number;
+  configOnlyBytes: number;
+  configOnlyTokens: number;
+  totalFileBytes: number;
+  totalFileTokens: number;
+}
+
+export interface LoadoutTotals extends LoadoutKindTotals {
+  byKind: Record<LoadoutItemKind, LoadoutKindTotals>;
+}
+
+export interface LoadoutProfileImpact {
+  name: string;
+  currentlyOn: boolean;
+  deltaLoadedCount: number;
+  deltaDescriptionBytes: number;
+  deltaDescriptionTokens: number;
+  deltaTotalFileBytes: number;
+  deltaTotalFileTokens: number;
+  projectedLoadedCount: number;
+  projectedDescriptionBytes: number;
+  projectedDescriptionTokens: number;
+  addedItems: number;
+  removedItems: number;
+  newlyShadowed: number;
+  unshadowed: number;
+}
+
+export interface AgentLoadout {
+  harness: HarnessId;
+  label: string;
+  short: string;
+  display: string;
+  folderFound: boolean;
+  paused: boolean;
+  reload: string;
+  reloadStatus: "active" | "pending" | "paused" | "not-detected";
+  reloadDetail: string;
+  reads: string[];
+  workspaceDirsRead: string[];
+  entries: LoadoutEntry[];
+  totals: LoadoutTotals;
+  profileImpacts: LoadoutProfileImpact[];
+}
+
+export interface LoadoutWarning {
+  path?: string;
+  scope: "workspace" | "user" | "library";
+  message: string;
+}
+
+export interface LoadoutReport {
+  generatedAt: string;
+  readOnly: true;
+  tokenMethod: string;
+  workspace: {
+    path: string;
+    exists: boolean;
+    detectedDirs: string[];
+  } | null;
+  agents: AgentLoadout[];
+  profiles: Array<{ name: string; on: boolean; memberCount: number }>;
+  warnings: LoadoutWarning[];
+  summary: {
+    totalAgents: number;
+    detectedAgents: number;
+    totalLoadedItems: number;
+    totalDescriptionBytes: number;
+    totalDescriptionTokens: number;
+    totalConfigOnlyBytes: number;
+    totalConfigOnlyTokens: number;
+    totalShadowed: number;
+    totalDuplicates: number;
+  };
+}
+
+export interface ComputeLoadoutOptions {
+  workspaceDir?: string;
+  pendingReloads?: string[];
+}
+
+export function estimateTokens(utf8Bytes: number): number {
+  if (utf8Bytes <= 0 || !Number.isFinite(utf8Bytes)) return 0;
+  return Math.ceil(utf8Bytes / 4);
+}
+
+export function textCost(text: string): { bytes: number; tokens: number } {
+  const bytes = Buffer.byteLength(text, "utf8");
+  return { bytes, tokens: estimateTokens(bytes) };
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function cmpCode(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const SCOPE_ORDER: Record<LoadoutScope, number> = {
+  policy: 0,
+  workspace: 1,
+  installed: 2,
+  profile: 3,
+};
+
+const KIND_ORDER: Record<LoadoutItemKind, number> = {
+  skill: 0,
+  hook: 1,
+  agent: 2,
+  mcp: 3,
+  command: 4,
+};
+
+function emptyKindTotals(): LoadoutKindTotals {
+  return {
+    loaded: 0,
+    active: 0,
+    shadowed: 0,
+    duplicate: 0,
+    disabled: 0,
+    needsApproval: 0,
+    refused: 0,
+    descriptionBytes: 0,
+    descriptionTokens: 0,
+    configOnlyBytes: 0,
+    configOnlyTokens: 0,
+    totalFileBytes: 0,
+    totalFileTokens: 0,
+  };
+}
+
+export function summarizeLoadoutEntries(entries: readonly LoadoutEntry[]): LoadoutTotals {
+  const byKind: Record<LoadoutItemKind, LoadoutKindTotals> = {
+    skill: emptyKindTotals(),
+    hook: emptyKindTotals(),
+    agent: emptyKindTotals(),
+    mcp: emptyKindTotals(),
+    command: emptyKindTotals(),
+  };
+  const overall = emptyKindTotals();
+  for (const entry of entries) {
+    const bucket = byKind[entry.kind];
+    if (entry.resolution === "active") {
+      bucket.active++;
+      bucket.loaded++;
+      overall.active++;
+      overall.loaded++;
+    } else if (entry.resolution === "duplicate") {
+      bucket.duplicate++;
+      bucket.loaded++;
+      overall.duplicate++;
+      overall.loaded++;
+    } else if (entry.resolution === "shadowed") {
+      bucket.shadowed++;
+      overall.shadowed++;
+    } else if (entry.resolution === "disabled") {
+      bucket.disabled++;
+      overall.disabled++;
+    } else if (entry.resolution === "needs-approval") {
+      bucket.needsApproval++;
+      overall.needsApproval++;
+    } else if (entry.resolution === "refused") {
+      bucket.refused++;
+      overall.refused++;
+    }
+    if (entry.activeOnSession) {
+      if (entry.costKind === "prompt-description") {
+        bucket.descriptionBytes += entry.descriptionBytes;
+        bucket.descriptionTokens += entry.descriptionTokens;
+        overall.descriptionBytes += entry.descriptionBytes;
+        overall.descriptionTokens += entry.descriptionTokens;
+      } else {
+        bucket.configOnlyBytes += entry.descriptionBytes;
+        bucket.configOnlyTokens += entry.descriptionTokens;
+        overall.configOnlyBytes += entry.descriptionBytes;
+        overall.configOnlyTokens += entry.descriptionTokens;
+      }
+      bucket.totalFileBytes += entry.totalFileBytes;
+      bucket.totalFileTokens += entry.totalFileTokens;
+      overall.totalFileBytes += entry.totalFileBytes;
+      overall.totalFileTokens += entry.totalFileTokens;
+    }
+  }
+  return { ...overall, byKind };
+}
+
+function compareRawCandidates(a: RawLoadoutEntry, b: RawLoadoutEntry): number {
+  return (
+    a.precedenceRank - b.precedenceRank ||
+    SCOPE_ORDER[a.scope] - SCOPE_ORDER[b.scope] ||
+    cmpCode(a.rootId, b.rootId) ||
+    cmpCode(a.sourcePath, b.sourcePath) ||
+    cmpCode(a.id, b.id)
+  );
+}
+
+// Pure, order-independent resolution aligned with selectHarnessDedupe in src/dedupe.ts:
+// - Ineligible entries (disabled, needs-approval, refused) never load and never shadow eligible entries.
+// - Hooks combine across roots: matching hooks both run (flagged duplicate for 2x execution), never shadowed.
+// - Skills/agents: higher-precedence non-profile roots shadow same-name lower-precedence roots.
+//   A profile copy sharing a name with a non-profile winner is shadowed only when content matches
+//   (dedupe omits identical copies); different-content profile copies both load as duplicate.
+export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): LoadoutEntry[] {
+  const byKey = new Map<string, RawLoadoutEntry[]>();
+  for (const item of rawEntries) {
+    const group = byKey.get(item.identityKey);
+    if (group) group.push(item);
+    else byKey.set(item.identityKey, [item]);
+  }
+
+  const resolved: LoadoutEntry[] = [];
+  for (const group of byKey.values()) {
+    const eligible = group.filter((item) => item.eligible).sort(compareRawCandidates);
+    const ineligible = group.filter((item) => !item.eligible).sort(compareRawCandidates);
+    const winner = eligible[0];
+
+    if (winner) {
+      resolved.push(toResolvedEntry(winner, "active", true));
+      for (let i = 1; i < eligible.length; i++) {
+        const candidate = eligible[i];
+        if (winner.kind === "hook") {
+          resolved.push(
+            toResolvedEntry(candidate, "duplicate", true, {
+              winnerId: winner.id,
+              shadowedBy: winner.sourceLabel,
+              winnerReason: `Hooks combine across roots; matches ${winner.sourceLabel} (runs twice)`,
+            }),
+          );
+          continue;
+        }
+        const profileVsNonProfileDiffers =
+          candidate.scope === "profile" &&
+          winner.scope !== "profile" &&
+          Boolean(candidate.contentHash && winner.contentHash && candidate.contentHash !== winner.contentHash);
+
+        if (candidate.precedenceRank === winner.precedenceRank || profileVsNonProfileDiffers) {
+          resolved.push(
+            toResolvedEntry(candidate, "duplicate", true, {
+              winnerId: winner.id,
+              shadowedBy: winner.sourceLabel,
+              winnerReason: profileVsNonProfileDiffers
+                ? `Different content from ${winner.sourceLabel}; both can load`
+                : `Same precedence as ${winner.sourceLabel}; both can load`,
+            }),
+          );
+        } else {
+          resolved.push(
+            toResolvedEntry(candidate, "shadowed", false, {
+              winnerId: winner.id,
+              shadowedBy: winner.sourceLabel,
+              winnerReason: `Overridden by higher-precedence ${winner.sourceLabel}`,
+            }),
+          );
+        }
+      }
+    }
+
+    for (const candidate of ineligible) {
+      resolved.push(toResolvedEntry(candidate, candidate.ineligibleResolution ?? "disabled", false));
+    }
+  }
+
+  resolved.sort(
+    (a, b) =>
+      KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
+      resolutionOrder(a.resolution) - resolutionOrder(b.resolution) ||
+      cmpCode(a.name.toLowerCase(), b.name.toLowerCase()) ||
+      a.precedenceRank - b.precedenceRank ||
+      cmpCode(a.sourcePath, b.sourcePath) ||
+      cmpCode(a.id, b.id),
+  );
+  return resolved;
+}
+
+function resolutionOrder(resolution: LoadoutResolution): number {
+  switch (resolution) {
+    case "active": return 0;
+    case "duplicate": return 1;
+    case "shadowed": return 2;
+    case "needs-approval": return 3;
+    case "refused": return 4;
+    case "disabled": return 5;
+  }
+}
+
+function toResolvedEntry(
+  raw: RawLoadoutEntry,
+  resolution: LoadoutResolution,
+  activeOnSession: boolean,
+  extra?: { winnerId?: string; shadowedBy?: string; winnerReason?: string },
+): LoadoutEntry {
+  return {
+    id: raw.id,
+    kind: raw.kind,
+    name: raw.name,
+    scope: raw.scope,
+    sourceLabel: raw.sourceLabel,
+    sourcePath: raw.sourcePath,
+    rootId: raw.rootId,
+    precedenceRank: raw.precedenceRank,
+    resolution,
+    ...(extra?.winnerId ? { winnerId: extra.winnerId } : {}),
+    ...(extra?.shadowedBy ? { shadowedBy: extra.shadowedBy } : {}),
+    ...(extra?.winnerReason ? { winnerReason: extra.winnerReason } : {}),
+    ...(raw.statusDetail ? { statusDetail: raw.statusDetail } : {}),
+    costKind: raw.costKind,
+    descriptionBytes: raw.descriptionBytes,
+    descriptionTokens: raw.descriptionTokens,
+    totalFileBytes: raw.totalFileBytes,
+    totalFileTokens: raw.totalFileTokens,
+    costSource: raw.costSource,
+    ...(raw.event ? { event: raw.event } : {}),
+    ...(raw.matcher ? { matcher: raw.matcher } : {}),
+    ...(raw.agentKind ? { agentKind: raw.agentKind } : {}),
+    ...(raw.profileName ? { profileName: raw.profileName } : {}),
+    ...(raw.packId ? { packId: raw.packId } : {}),
+    ...(raw.transport ? { transport: raw.transport } : {}),
+    ...(raw.commandSummary ? { commandSummary: raw.commandSummary } : {}),
+    reloadStatus: raw.reloadStatus,
+    activeOnSession,
+  };
+}
+
+export function computeProfileImpact(
+  profileName: string,
+  currentlyOn: boolean,
+  baseline: readonly LoadoutEntry[],
+  baselineTotals: LoadoutTotals,
+  projected: readonly LoadoutEntry[],
+  projectedTotals: LoadoutTotals,
+): LoadoutProfileImpact {
+  const baseById = new Map(baseline.map((entry) => [entry.id, entry]));
+  const projById = new Map(projected.map((entry) => [entry.id, entry]));
+  let addedItems = 0;
+  let removedItems = 0;
+  let newlyShadowed = 0;
+  let unshadowed = 0;
+
+  for (const [id, proj] of projById) {
+    const prev = baseById.get(id);
+    if (!prev) {
+      if (proj.activeOnSession) addedItems++;
+      continue;
+    }
+    if (!prev.activeOnSession && proj.activeOnSession) {
+      if (prev.resolution === "shadowed") unshadowed++;
+      else addedItems++;
+    } else if (prev.activeOnSession && !proj.activeOnSession) {
+      if (proj.resolution === "shadowed") newlyShadowed++;
+      else removedItems++;
+    }
+  }
+  for (const [id, prev] of baseById) {
+    if (!projById.has(id) && prev.activeOnSession) removedItems++;
+  }
+
+  return {
+    name: profileName,
+    currentlyOn,
+    deltaLoadedCount: projectedTotals.loaded - baselineTotals.loaded,
+    deltaDescriptionBytes: projectedTotals.descriptionBytes - baselineTotals.descriptionBytes,
+    deltaDescriptionTokens: projectedTotals.descriptionTokens - baselineTotals.descriptionTokens,
+    deltaTotalFileBytes: projectedTotals.totalFileBytes - baselineTotals.totalFileBytes,
+    deltaTotalFileTokens: projectedTotals.totalFileTokens - baselineTotals.totalFileTokens,
+    projectedLoadedCount: projectedTotals.loaded,
+    projectedDescriptionBytes: projectedTotals.descriptionBytes,
+    projectedDescriptionTokens: projectedTotals.descriptionTokens,
+    addedItems,
+    removedItems,
+    newlyShadowed,
+    unshadowed,
+  };
+}
+
+function safeReadUtf8(
+  filePath: string,
+  maxBytes = MAX_READ_BYTES,
+  warnings?: LoadoutWarning[],
+  scope: LoadoutWarning["scope"] = "user",
+): { text: string; size: number } | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return null;
+    if (stat.size > maxBytes) {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(maxBytes);
+        const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+        return { text: buf.subarray(0, bytesRead).toString("utf8"), size: stat.size };
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const buf = fs.readFileSync(filePath);
+    return { text: buf.toString("utf8"), size: buf.byteLength };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      warnings?.push({ path: filePath, scope, message: `Could not read ${path.basename(filePath)}: ${code ?? String(error)}` });
+    }
+    return null;
+  }
+}
+
+interface SkillCostInfo {
+  name: string;
+  contentHash: string;
+  descriptionBytes: number;
+  descriptionTokens: number;
+  totalFileBytes: number;
+  totalFileTokens: number;
+  costSource: string;
+}
+
+function makeSkillCostReader(warnings: LoadoutWarning[]) {
+  const cache = new Map<string, SkillCostInfo>();
+  return (skillFile: string, fallbackName: string, scope: LoadoutWarning["scope"]): SkillCostInfo => {
+    const key = path.resolve(skillFile);
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const read = safeReadUtf8(key, SKILL_MD_BYTES, warnings, scope);
+    let info: SkillCostInfo;
+    if (!read) {
+      const desc = textCost(fallbackName);
+      info = {
+        name: fallbackName,
+        contentHash: sha256Text(fallbackName),
+        descriptionBytes: desc.bytes,
+        descriptionTokens: desc.tokens,
+        totalFileBytes: desc.bytes,
+        totalFileTokens: desc.tokens,
+        costSource: "name only (SKILL.md unreadable)",
+      };
+    } else {
+      const matter = readFrontMatter(read.text);
+      const name = frontMatterText(matter, "name") ?? fallbackName;
+      const description = frontMatterText(matter, "description");
+      const descText = description ? `${name}: ${description}` : name;
+      const desc = textCost(descText);
+      info = {
+        name,
+        contentHash: sha256Text(read.text),
+        descriptionBytes: desc.bytes,
+        descriptionTokens: desc.tokens,
+        totalFileBytes: read.size,
+        totalFileTokens: estimateTokens(read.size),
+        costSource: description ? "name + description" : "name only",
+      };
+    }
+    cache.set(key, info);
+    return info;
+  };
+}
+
+function markdownPartCosts(text: string, size: number, fallbackName: string): SkillCostInfo {
+  const matter = readFrontMatter(text);
+  const name = frontMatterText(matter, "name") ?? fallbackName;
+  const description = frontMatterText(matter, "description");
+  const model = frontMatterText(matter, "model");
+  let bodyFirstLine = "";
+  if (!description) {
+    const stripped = text.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
+    bodyFirstLine = stripped.split(/\r?\n/).map((line) => line.replace(/^#+\s*/, "").trim()).find(Boolean) ?? "";
+  }
+  const summary = description || bodyFirstLine;
+  const parts = [summary ? `${name}: ${summary}` : name, model ? `model: ${model}` : ""].filter(Boolean);
+  const desc = textCost(parts.join(" "));
+  return {
+    name,
+    contentHash: sha256Text(text),
+    descriptionBytes: desc.bytes,
+    descriptionTokens: desc.tokens,
+    totalFileBytes: size,
+    totalFileTokens: estimateTokens(size),
+    costSource: description ? "name + description" : bodyFirstLine ? "name + first line" : "name only",
+  };
+}
+
+// Keep only scheme and host: API keys and tokens can be embedded in URL paths as well as query strings.
+function redactUrlOrigin(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "remote URL";
+  }
+}
+
+function redactMcpMetadata(
+  name: string,
+  entry: Record<string, unknown>,
+  fallbackHost?: string | null,
+): { transport: string; summary: string; redactedBytes: number } {
+  const urlRaw = typeof entry.url === "string" ? entry.url
+    : typeof entry.serverUrl === "string" ? entry.serverUrl
+    : typeof entry.httpUrl === "string" ? entry.httpUrl
+    : null;
+  const hasCommand = typeof entry.command === "string" && entry.command.trim().length > 0;
+  const transport = typeof entry.type === "string" && entry.type.trim()
+    ? entry.type.trim()
+    : hasCommand ? "stdio" : urlRaw || fallbackHost ? "http" : "unknown";
+  const envCount = entry.env && typeof entry.env === "object" && !Array.isArray(entry.env) ? Object.keys(entry.env).length : 0;
+  const headerObj = entry.headers ?? entry.http_headers;
+  const headerCount = headerObj && typeof headerObj === "object" && !Array.isArray(headerObj) ? Object.keys(headerObj).length : 0;
+  const details: string[] = [];
+  if (hasCommand) {
+    const base = path.basename(String(entry.command).trim());
+    const argCount = Array.isArray(entry.args) ? entry.args.length : 0;
+    details.push(argCount > 0 ? `${base} (${argCount} args)` : base);
+  } else if (urlRaw) {
+    details.push(redactUrlOrigin(urlRaw));
+  } else if (fallbackHost) {
+    details.push(fallbackHost);
+  }
+  if (envCount > 0) details.push(`${envCount} env redacted`);
+  if (headerCount > 0) details.push(`${headerCount} header redacted`);
+  const summary = details.join(" · ") || transport;
+  const safeObj = {
+    name,
+    transport,
+    ...(hasCommand ? { command: path.basename(String(entry.command).trim()), argCount: Array.isArray(entry.args) ? entry.args.length : 0 } : {}),
+    ...(urlRaw ? { origin: redactUrlOrigin(urlRaw) } : {}),
+    ...(envCount > 0 ? { envVars: envCount } : {}),
+    ...(headerCount > 0 ? { headers: headerCount } : {}),
+  };
+  return {
+    transport,
+    summary,
+    redactedBytes: Buffer.byteLength(JSON.stringify(safeObj), "utf8"),
+  };
+}
+
+const ENV_ASSIGN_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"])*"|'[^']*'|\S*)(?:\s+|$)/;
+
+function extractHookCommandTarget(command: string): string {
+  let rest = command.trim();
+  while (ENV_ASSIGN_PREFIX.test(rest)) {
+    rest = rest.replace(ENV_ASSIGN_PREFIX, "");
+  }
+  if (!rest) return "env";
+  const match = rest.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  const token = match?.[1] ?? match?.[2] ?? match?.[3] ?? rest;
+  return path.basename(token);
+}
+
+function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[] }): { name: string; summary: string } {
+  let target: string;
+  if (hook.kind === "http") {
+    target = hook.host || (hook.url ? redactUrlOrigin(hook.url) : "http");
+  } else if (hook.command) {
+    target = extractHookCommandTarget(hook.command);
+  } else if (hook.argv?.length) {
+    const firstProgram = hook.argv.find((tok) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+    target = firstProgram ? path.basename(firstProgram) : "env";
+  } else {
+    target = hook.kind;
+  }
+  const name = `${hook.event}${hook.matcher ? ` (${hook.matcher})` : ""} · ${target}`;
+  const summary = hook.kind === "http"
+    ? `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} http -> ${target}`
+    : `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} ${target}`;
+  return { name, summary };
+}
+
+function hookIdentityKey(event: string, matcher: string | undefined, kind: string, target: string): string {
+  const normEvent = normalizeHookEvent(event || "hook");
+  const normMatcher = (matcher ?? "").trim().toLowerCase();
+  const normTarget = target.trim().replace(/\s+/g, " ").toLowerCase();
+  return `hook:${normEvent}:${normMatcher}:${kind}:${normTarget}`;
+}
+
+function walkFilesWithWarnings(
+  dir: string,
+  predicate: (name: string) => boolean,
+  warnings: LoadoutWarning[],
+  scope: LoadoutWarning["scope"],
+  baseDir = dir,
+): Array<{ file: string; rel: string }> {
+  const out: Array<{ file: string; rel: string }> = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => cmpCode(a.name, b.name));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      warnings.push({ path: dir, scope, message: `Could not list ${path.basename(dir)}: ${code ?? String(error)}` });
+    }
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (reachedThroughLink(full, baseDir)) continue;
+    if (entry.isDirectory()) {
+      out.push(...walkFilesWithWarnings(full, predicate, warnings, scope, baseDir));
+    } else if (entry.isFile() && predicate(entry.name)) {
+      out.push({ file: full, rel: path.relative(baseDir, full).split(path.sep).join("/") });
+    }
+  }
+  return out;
+}
+
+function pushToMap<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+function addDir(map: Map<HarnessId, Set<string>>, harness: HarnessId, dir: string): void {
+  const set = map.get(harness);
+  if (set) set.add(dir);
+  else map.set(harness, new Set([dir]));
+}
+
+function safeStatDir(target: string, warnings: LoadoutWarning[], scope: LoadoutWarning["scope"]): "dir" | "missing" | "not-dir" | "error" {
+  try {
+    return fs.statSync(target).isDirectory() ? "dir" : "not-dir";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return "missing";
+    if (code === "ENOTDIR") return "not-dir";
+    warnings.push({ path: target, scope, message: `Could not inspect ${path.basename(target)}: ${code ?? String(error)}` });
+    return "error";
+  }
+}
+
+interface WorkspaceScan {
+  path: string;
+  exists: boolean;
+  detectedDirs: string[];
+  warnings: LoadoutWarning[];
+  entriesByHarness: Map<HarnessId, RawLoadoutEntry[]>;
+  dirsByHarness: Map<HarnessId, Set<string>>;
+}
+
+function scanWorkspaceOverrides(
+  workspaceDir: string,
+  readSkillCost: ReturnType<typeof makeSkillCostReader>,
+): WorkspaceScan {
+  const warnings: LoadoutWarning[] = [];
+  const entriesByHarness = new Map<HarnessId, RawLoadoutEntry[]>();
+  const dirsByHarness = new Map<HarnessId, Set<string>>();
+  const detectedDirs: string[] = [];
+  const resolved = path.resolve(workspaceDir);
+
+  const rootKind = safeStatDir(resolved, warnings, "workspace");
+  if (rootKind !== "dir") {
+    if (rootKind === "missing") {
+      warnings.push({ path: resolved, scope: "workspace", message: "Workspace folder does not exist" });
+    } else if (rootKind === "not-dir") {
+      warnings.push({ path: resolved, scope: "workspace", message: "Workspace path is not a folder" });
+    }
+    return { path: resolved, exists: false, detectedDirs, warnings, entriesByHarness, dirsByHarness };
+  }
+
+  for (const relDir of WORKSPACE_OVERRIDE_DIRS) {
+    const fullDir = path.join(resolved, ...relDir.split("/"));
+    if (safeStatDir(fullDir, warnings, "workspace") !== "dir") continue;
+    detectedDirs.push(relDir);
+
+    const skillDir = relDir === ".github/skills" ? fullDir : path.join(fullDir, "skills");
+    if (safeStatDir(skillDir, warnings, "workspace") === "dir") {
+      const readers = WORKSPACE_SKILL_READERS[relDir];
+      for (const h of readers) addDir(dirsByHarness, h, relDir);
+      const skillFiles = walkFilesWithWarnings(skillDir, (n) => n === "SKILL.md", warnings, "workspace");
+      for (const found of skillFiles) {
+        const dir = path.dirname(found.file);
+        const rel = path.relative(skillDir, dir).split(path.sep).join("/") || ".";
+        const fallback = path.basename(dir);
+        const costs = readSkillCost(found.file, fallback, "workspace");
+        for (const harness of readers) {
+          pushToMap(entriesByHarness, harness, {
+            id: `ws:${harness}:skill:${relDir}:${rel}`,
+            identityKey: `skill:${costs.name.toLowerCase()}`,
+            kind: "skill",
+            name: costs.name,
+            scope: "workspace",
+            sourceLabel: `${relDir === ".github/skills" ? ".github/skills" : `${relDir}/skills`}/${rel}`,
+            sourcePath: dir,
+            rootId: `ws:${relDir}`,
+            precedenceRank: workspaceSkillRank(harness, relDir),
+            eligible: true,
+            contentHash: costs.contentHash,
+            costKind: "prompt-description",
+            descriptionBytes: costs.descriptionBytes,
+            descriptionTokens: costs.descriptionTokens,
+            totalFileBytes: costs.totalFileBytes,
+            totalFileTokens: costs.totalFileTokens,
+            costSource: costs.costSource,
+            reloadStatus: "Workspace override (next session)",
+          });
+        }
+      }
+    }
+
+    const agentReaders = WORKSPACE_AGENT_READERS[relDir];
+    if (agentReaders) {
+      const agentSubdirs = relDir === ".opencode" ? ["agents", "agent"] : ["agents"];
+      for (const sub of agentSubdirs) {
+        const agentDir = path.join(fullDir, sub);
+        if (safeStatDir(agentDir, warnings, "workspace") !== "dir") continue;
+        for (const h of agentReaders) addDir(dirsByHarness, h, relDir);
+        for (const item of walkFilesWithWarnings(agentDir, (n) => n.toLowerCase().endsWith(".md"), warnings, "workspace")) {
+          const read = safeReadUtf8(item.file, MAX_READ_BYTES, warnings, "workspace");
+          if (!read) continue;
+          const fallbackName = path.basename(item.rel).replace(/\.md$/i, "");
+          const costs = markdownPartCosts(read.text, read.size, fallbackName);
+          for (const harness of agentReaders) {
+            pushToMap(entriesByHarness, harness, {
+              id: `ws:${harness}:agent:${relDir}:${sub}/${item.rel}`,
+              identityKey: `agent:${costs.name.toLowerCase()}`,
+              kind: "agent",
+              name: costs.name,
+              scope: "workspace",
+              sourceLabel: `${relDir}/${sub}/${item.rel}`,
+              sourcePath: item.file,
+              rootId: `ws:${relDir}`,
+              precedenceRank: workspaceConfigRank(harness, relDir),
+              eligible: true,
+              contentHash: costs.contentHash,
+              agentKind: "agent",
+              costKind: "prompt-description",
+              descriptionBytes: costs.descriptionBytes,
+              descriptionTokens: costs.descriptionTokens,
+              totalFileBytes: costs.totalFileBytes,
+              totalFileTokens: costs.totalFileTokens,
+              costSource: costs.costSource,
+              reloadStatus: "Workspace override (next session)",
+            });
+          }
+        }
+      }
+    }
+
+    const cmdReaders = WORKSPACE_CONFIG_READERS[relDir];
+    if (cmdReaders) {
+      const cmdSubdirs = relDir === ".opencode" ? ["commands", "command"] : ["commands"];
+      for (const sub of cmdSubdirs) {
+        const cmdDir = path.join(fullDir, sub);
+        if (safeStatDir(cmdDir, warnings, "workspace") !== "dir") continue;
+        for (const h of cmdReaders) addDir(dirsByHarness, h, relDir);
+        for (const item of walkFilesWithWarnings(cmdDir, (n) => n.toLowerCase().endsWith(".md"), warnings, "workspace")) {
+          const read = safeReadUtf8(item.file, MAX_READ_BYTES, warnings, "workspace");
+          if (!read) continue;
+          const cmdName = item.rel.replace(/\.md$/i, "").split("/").join(":");
+          const costs = markdownPartCosts(read.text, read.size, cmdName);
+          for (const harness of cmdReaders) {
+            pushToMap(entriesByHarness, harness, {
+              id: `ws:${harness}:command:${relDir}:${sub}/${item.rel}`,
+              identityKey: `command:${cmdName.toLowerCase()}`,
+              kind: "command",
+              name: cmdName,
+              scope: "workspace",
+              sourceLabel: `${relDir}/${sub}/${item.rel}`,
+              sourcePath: item.file,
+              rootId: `ws:${relDir}`,
+              precedenceRank: workspaceConfigRank(harness, relDir),
+              eligible: true,
+              contentHash: costs.contentHash,
+              costKind: "prompt-description",
+              descriptionBytes: costs.descriptionBytes,
+              descriptionTokens: costs.descriptionTokens,
+              totalFileBytes: costs.totalFileBytes,
+              totalFileTokens: costs.totalFileTokens,
+              costSource: costs.costSource,
+              reloadStatus: "Workspace override (next session)",
+            });
+          }
+        }
+      }
+
+      const hookFiles = relDir === ".claude"
+        ? ["settings.json", "settings.local.json"]
+        : relDir === ".cursor"
+          ? ["hooks.json"]
+          : [];
+      for (const hf of hookFiles) {
+        const filePath = path.join(fullDir, hf);
+        const read = safeReadUtf8(filePath, MAX_READ_BYTES, warnings, "workspace");
+        if (!read) continue;
+        const parsed = parseJsonOrJsonc(read.text);
+        if (!parsed) {
+          warnings.push({ path: filePath, scope: "workspace", message: `Could not parse ${relDir}/${hf} as JSON` });
+          continue;
+        }
+        const obj = parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+          ? (parsed.value as Record<string, unknown>)
+          : null;
+        const hooksObj = obj?.hooks && typeof obj.hooks === "object" && !Array.isArray(obj.hooks)
+          ? (obj.hooks as Record<string, unknown>)
+          : relDir === ".cursor" && obj ? obj : null;
+        if (!hooksObj) continue;
+        for (const h of cmdReaders) addDir(dirsByHarness, h, relDir);
+        const rank = hf === "settings.local.json" ? 9 : workspaceConfigRank("claude", relDir);
+        addWorkspaceHooksFromObject(hooksObj, relDir, hf, filePath, rank, cmdReaders, entriesByHarness);
+      }
+
+      // Claude Code reads project MCP servers from repo-root .mcp.json (handled below), not .claude/mcp.json.
+      const mcpCandidates = relDir === ".opencode"
+        ? [{ file: "opencode.json", key: "mcp" }, { file: "opencode.jsonc", key: "mcp" }]
+        : relDir === ".cursor"
+          ? [{ file: "mcp.json", key: "mcpServers" }]
+          : [];
+      for (const cand of mcpCandidates) {
+        const filePath = path.join(fullDir, cand.file);
+        const read = safeReadUtf8(filePath, MAX_READ_BYTES, warnings, "workspace");
+        if (!read) continue;
+        const parsed = parseJsonOrJsonc(read.text);
+        if (!parsed) {
+          warnings.push({ path: filePath, scope: "workspace", message: `Could not parse ${relDir}/${cand.file} as JSON` });
+          continue;
+        }
+        const obj = parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+          ? (parsed.value as Record<string, unknown>)
+          : null;
+        const servers = obj?.[cand.key] && typeof obj[cand.key] === "object" && !Array.isArray(obj[cand.key])
+          ? (obj[cand.key] as Record<string, unknown>)
+          : null;
+        if (!servers) continue;
+        for (const h of cmdReaders) addDir(dirsByHarness, h, relDir);
+        for (const [name, rawVal] of Object.entries(servers)) {
+          if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
+          const meta = redactMcpMetadata(name, rawVal as Record<string, unknown>);
+          for (const harness of cmdReaders) {
+            pushToMap(entriesByHarness, harness, {
+              id: `ws:${harness}:mcp:${relDir}:${cand.file}:${name}`,
+              identityKey: `mcp:${name.toLowerCase()}`,
+              kind: "mcp",
+              name,
+              scope: "workspace",
+              sourceLabel: `${relDir}/${cand.file}`,
+              sourcePath: filePath,
+              rootId: `ws:${relDir}`,
+              precedenceRank: workspaceConfigRank(harness, relDir),
+              eligible: true,
+              transport: meta.transport,
+              commandSummary: meta.summary,
+              costKind: "config-metadata",
+              descriptionBytes: meta.redactedBytes,
+              descriptionTokens: estimateTokens(meta.redactedBytes),
+              totalFileBytes: meta.redactedBytes,
+              totalFileTokens: estimateTokens(meta.redactedBytes),
+              costSource: "config-only (env, headers, and URL path redacted)",
+              reloadStatus: "Workspace override (next session)",
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Claude Code (and Grok Build) read project MCP servers from repo-root .mcp.json.
+  const rootMcp = path.join(resolved, ".mcp.json");
+  const rootMcpRead = safeReadUtf8(rootMcp, MAX_READ_BYTES, warnings, "workspace");
+  if (rootMcpRead) {
+    const parsed = parseJsonOrJsonc(rootMcpRead.text);
+    if (!parsed) {
+      warnings.push({ path: rootMcp, scope: "workspace", message: "Could not parse .mcp.json as JSON" });
+    } else {
+      const obj = parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+        ? (parsed.value as Record<string, unknown>)
+        : null;
+      const servers = obj?.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers)
+        ? (obj.mcpServers as Record<string, unknown>)
+        : null;
+      if (servers) {
+        for (const [name, rawVal] of Object.entries(servers)) {
+          if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
+          const meta = redactMcpMetadata(name, rawVal as Record<string, unknown>);
+          for (const harness of ["claude", "grok"]) {
+            pushToMap(entriesByHarness, harness, {
+              id: `ws:${harness}:mcp:root:.mcp.json:${name}`,
+              identityKey: `mcp:${name.toLowerCase()}`,
+              kind: "mcp",
+              name,
+              scope: "workspace",
+              sourceLabel: ".mcp.json",
+              sourcePath: rootMcp,
+              rootId: "ws:.mcp.json",
+              precedenceRank: 10,
+              eligible: true,
+              transport: meta.transport,
+              commandSummary: meta.summary,
+              costKind: "config-metadata",
+              descriptionBytes: meta.redactedBytes,
+              descriptionTokens: estimateTokens(meta.redactedBytes),
+              totalFileBytes: meta.redactedBytes,
+              totalFileTokens: estimateTokens(meta.redactedBytes),
+              costSource: "config-only (env, headers, and URL path redacted)",
+              reloadStatus: "Workspace override (next session)",
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return { path: resolved, exists: true, detectedDirs, warnings, entriesByHarness, dirsByHarness };
+}
+
+function addWorkspaceHooksFromObject(
+  hooksObj: Record<string, unknown>,
+  relDir: string,
+  fileName: string,
+  filePath: string,
+  precedenceRank: number,
+  readers: HarnessId[],
+  entriesByHarness: Map<HarnessId, RawLoadoutEntry[]>,
+): void {
+  for (const [event, value] of Object.entries(hooksObj)) {
+    if (!Array.isArray(value)) continue;
+    value.forEach((group, gIdx) => {
+      if (!group || typeof group !== "object" || Array.isArray(group)) return;
+      const g = group as Record<string, unknown>;
+      const matcher = typeof g.matcher === "string" ? g.matcher : undefined;
+      const hookList = Array.isArray(g.hooks) ? g.hooks : [g];
+      hookList.forEach((item, hIdx) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return;
+        const h = item as Record<string, unknown>;
+        const kind = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
+        const command = typeof h.command === "string" ? h.command : undefined;
+        const url = typeof h.url === "string" ? h.url : undefined;
+        if (!command && !url) return;
+        const display = safeHookDisplay({ kind, event, matcher, command, url });
+        const target = command ?? (url ? redactUrlOrigin(url) : "");
+        const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
+        const safeBytes = Buffer.byteLength(safeJson, "utf8");
+        for (const harness of readers) {
+          pushToMap(entriesByHarness, harness, {
+            id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
+            identityKey: hookIdentityKey(event, matcher, kind, target),
+            kind: "hook",
+            name: display.name,
+            scope: "workspace",
+            sourceLabel: `${relDir}/${fileName}`,
+            sourcePath: filePath,
+            rootId: `ws:${relDir}`,
+            precedenceRank,
+            eligible: true,
+            event,
+            ...(matcher ? { matcher } : {}),
+            commandSummary: display.summary,
+            costKind: "config-metadata",
+            descriptionBytes: safeBytes,
+            descriptionTokens: estimateTokens(safeBytes),
+            totalFileBytes: safeBytes,
+            totalFileTokens: estimateTokens(safeBytes),
+            costSource: "config-only (command args and URL path redacted)",
+            reloadStatus: "Workspace override (next session)",
+          });
+        }
+      });
+    });
+  }
+}
+
+function harnessSupportsProfiles(harnessId: HarnessId): boolean {
+  const spec = HARNESSES.find((item) => item.id === harnessId);
+  return Boolean(spec && spec.profile !== "none");
+}
+
+function partTargetsHarness(part: ExecPart, harness: HarnessId): boolean {
+  if (part.inText) return harness === "claude";
+  if (part.kind === "server") {
+    if (harness !== "claude" && harness !== "codex" && harness !== "antigravity") return false;
+    return !("reason" in targetEntry(part, harness as Target));
+  }
+  if (part.kind === "hook") {
+    if (harness === "grok") return !("reason" in targetEntry(part, "claude"));
+    if (harness !== "claude" && harness !== "codex" && harness !== "antigravity") return false;
+    return !("reason" in targetEntry(part, harness as Target));
+  }
+  return false;
+}
+
+interface ProfilePartSelection {
+  wholePackIds: Set<string>;
+  selectedHookIds: Set<string>;
+  selectedAgentMembers: Profile["members"];
+  candidatePackIds: string[];
+}
+
+// Mirror apply.ts: whole-pack members bring all parts; single-skill members bring only their skill;
+// explicit kind:"hook" / kind:"agent" members bring only that hook or agent.
+function profilePartSelection(profile: Profile): ProfilePartSelection {
+  const wholePackIds = new Set(
+    profile.members
+      .filter((member) => member.skillName === undefined && isSkillMember(member))
+      .map((member) => member.packId),
+  );
+  const selectedHookIds = new Set(
+    profile.members
+      .filter((member) => member.kind === "hook" && member.memberId)
+      .map((member) => member.memberId!),
+  );
+  const selectedAgentMembers = profile.members.filter((member) => member.kind === "agent");
+  const candidatePackIds = [
+    ...new Set([
+      ...wholePackIds,
+      ...profile.members
+        .filter((member) => (member.kind === "hook" || member.kind === "agent") && !member.packId.startsWith("installed:"))
+        .map((member) => member.packId),
+    ]),
+  ];
+  return { wholePackIds, selectedHookIds, selectedAgentMembers, candidatePackIds };
+}
+
+function buildProfileEntriesForHarness(
+  harness: HarnessId,
+  profiles: readonly Profile[],
+  packsById: Map<string, PackRecord>,
+  partsByPack: Map<string, PluginParts[]>,
+  switches: readonly SkillSwitch[],
+  approvals: Approval[],
+  reloadText: string,
+  readSkillCost: ReturnType<typeof makeSkillCostReader>,
+  warnings: LoadoutWarning[],
+): { entries: RawLoadoutEntry[]; claimedPartIds: Set<string> } {
+  const claimedPartIds = new Set<string>();
+  if (!harnessSupportsProfiles(harness)) return { entries: [], claimedPartIds };
+  const out: RawLoadoutEntry[] = [];
+  const packs = [...packsById.values()];
+  const disabledBySwitch = (packId: string, name: string, rel?: string) =>
+    switches.some(
+      (sw) =>
+        sw.packId === packId &&
+        sw.name === name &&
+        !sw.enabled &&
+        (!sw.harness || sw.harness === harness) &&
+        (!sw.relativePath || !rel || sw.relativePath === rel),
+    );
+
+  for (const profile of profiles) {
+    if (!profile.on) continue;
+
+    // 1. Skills from profile members
+    let skills: SkillRecord[] = [];
+    try {
+      skills = profileSkills(profile, packs);
+    } catch (error) {
+      warnings.push({
+        scope: "library",
+        message: `Profile "${profile.name}": ${error instanceof Error ? error.message : String(error)}`,
+      });
+      for (const member of profile.members) {
+        if (!isSkillMember(member)) continue;
+        const pack = packsById.get(member.packId);
+        if (!pack || pack.libraryOnly) continue;
+        const matches = member.skillName
+          ? pack.skills.filter((s) => s.name === member.skillName && (!member.relativePath || s.relativePath === member.relativePath))
+          : pack.skills;
+        skills.push(...matches);
+      }
+    }
+    const profileSkillNames = new Set<string>();
+    const listedSkillDirs = new Set<string>();
+    for (const skill of skills) {
+      const dirKey = path.resolve(skill.directory);
+      if (listedSkillDirs.has(dirKey)) continue;
+      listedSkillDirs.add(dirKey);
+      const rel = skill.relativePath ?? path.basename(skill.directory);
+      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "library");
+      profileSkillNames.add(costs.name.toLowerCase());
+      const switchedOff = disabledBySwitch(skill.packId, skill.name, skill.relativePath);
+      out.push({
+        id: `profile:${profile.name}:skill:${skill.packId}:${rel}`,
+        identityKey: `skill:${costs.name.toLowerCase()}`,
+        kind: "skill",
+        name: costs.name,
+        scope: "profile",
+        sourceLabel: `profile:${profile.name} (${skill.packId})`,
+        sourcePath: skill.directory,
+        rootId: `profile:${profile.name}`,
+        precedenceRank: 40,
+        eligible: !switchedOff,
+        ...(!switchedOff ? {} : { ineligibleResolution: "disabled" as const, statusDetail: "Switched off in Packdeck" }),
+        contentHash: costs.contentHash,
+        profileName: profile.name,
+        packId: skill.packId,
+        costKind: "prompt-description",
+        descriptionBytes: costs.descriptionBytes,
+        descriptionTokens: costs.descriptionTokens,
+        totalFileBytes: costs.totalFileBytes,
+        totalFileTokens: costs.totalFileTokens,
+        costSource: costs.costSource,
+        reloadStatus: reloadText,
+      });
+    }
+
+    // 2. Parts contributed by whole-pack members or explicit kind:"hook"/kind:"agent" members,
+    // filtered by target agent and deduplicated by apply.ts's per-profile name claims.
+    const takenServer = new Set<string>();
+    const takenCommand = new Set<string>();
+    const takenCommandSkill = new Set<string>();
+    const takenAgent = new Set<string>();
+    const sel = profilePartSelection(profile);
+    for (const packId of sel.candidatePackIds) {
+      const isWhole = sel.wholePackIds.has(packId);
+      const pluginParts = partsByPack.get(packId) ?? [];
+      for (const group of pluginParts) {
+        for (const server of group.servers) {
+          if (!isWhole) continue;
+          if (!partTargetsHarness(server, harness)) continue;
+          const approved = approvedNow(approvals, server);
+          if (approved && !server.inText) {
+            const key = server.key.toLowerCase();
+            if (takenServer.has(key)) continue;
+            takenServer.add(key);
+          }
+          claimedPartIds.add(server.id);
+          out.push(execPartToMcpEntry(server, harness, profile.name, packId, approvals, reloadText));
+        }
+        for (const hookPart of group.hooks) {
+          if (!isWhole && !sel.selectedHookIds.has(hookPart.id)) continue;
+          if (!partTargetsHarness(hookPart, harness)) continue;
+          claimedPartIds.add(hookPart.id);
+          out.push(execPartToHookEntry(hookPart, harness, profile.name, packId, approvals, reloadText));
+        }
+        if (isWhole && (harness === "claude" || harness === "codex" || harness === "antigravity")) {
+          for (const cmd of group.commands) {
+            const cmdKey = cmd.name.toLowerCase();
+            const published = !takenCommand.has(cmdKey);
+            if (published) takenCommand.add(cmdKey);
+            if (harness === "claude") {
+              if (!published) continue;
+            } else {
+              const offered = cmd.written ? commandSkill({ ...cmd, bytes: cmd.written }) : null;
+              if (!offered || profileSkillNames.has(offered.name.toLowerCase())) continue;
+              const skillKey = offered.name.toLowerCase();
+              if (takenCommandSkill.has(skillKey)) continue;
+              takenCommandSkill.add(skillKey);
+            }
+            out.push(textPartToCommandEntry(cmd, harness, profile.name, packId, reloadText));
+          }
+        }
+        if (harness === "claude" || harness === "antigravity" || harness === "grok") {
+          for (const agentPart of group.agents) {
+            const text = agentPart.bytes.toString("utf8");
+            const fallbackName = path.basename(agentPart.name).replace(/\.md$/i, "");
+            const costs = markdownPartCosts(text, agentPart.bytes.byteLength, fallbackName);
+            const selected = isWhole || sel.selectedAgentMembers.some(
+              (member) =>
+                member.packId === packId &&
+                (member.memberId === `library:${packId}:agent:${agentPart.name}` ||
+                  member.memberId === agentPart.name ||
+                  member.memberName?.toLowerCase() === costs.name.toLowerCase()),
+            );
+            if (!selected) continue;
+            const agentKey = agentPart.name.toLowerCase();
+            if (takenAgent.has(agentKey)) continue;
+            takenAgent.add(agentKey);
+            out.push({
+              id: `profile:${profile.name}:agent:${packId}:${group.root}:${agentPart.name}`,
+              identityKey: `agent:${costs.name.toLowerCase()}`,
+              kind: "agent",
+              name: costs.name,
+              scope: "profile",
+              sourceLabel: `profile:${profile.name} (${packId})`,
+              sourcePath: `${packId}/${agentPart.file}`,
+              rootId: `profile:${profile.name}`,
+              precedenceRank: 40,
+              eligible: true,
+              contentHash: costs.contentHash,
+              agentKind: "agent",
+              profileName: profile.name,
+              packId,
+              costKind: "prompt-description",
+              descriptionBytes: costs.descriptionBytes,
+              descriptionTokens: costs.descriptionTokens,
+              totalFileBytes: costs.totalFileBytes,
+              totalFileTokens: costs.totalFileTokens,
+              costSource: costs.costSource,
+              reloadStatus: reloadText,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return { entries: out, claimedPartIds };
+}
+
+function execPartToMcpEntry(
+  server: ExecPart,
+  harness: HarnessId,
+  profileName: string | undefined,
+  packId: string,
+  approvals: Approval[],
+  reloadText: string,
+): RawLoadoutEntry {
+  const isApproved = approvedNow(approvals, server);
+  const isRefused = server.refused !== null;
+  const meta = redactMcpMetadata(server.key, server.entry, server.host);
+  return {
+    id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:mcp:${harness}:${server.id}`,
+    identityKey: `mcp:${server.key.toLowerCase()}`,
+    kind: "mcp",
+    name: server.key,
+    scope: "profile",
+    sourceLabel: profileName ? `profile:${profileName} (${packId})` : `library:${packId}`,
+    sourcePath: `${packId}/${server.config}`,
+    rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
+    precedenceRank: 40,
+    eligible: !isRefused && isApproved,
+    ...(isRefused
+      ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${server.refused}` }
+      : !isApproved
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
+        : {}),
+    ...(profileName ? { profileName } : {}),
+    packId,
+    transport: meta.transport,
+    commandSummary: meta.summary,
+    costKind: "config-metadata",
+    descriptionBytes: meta.redactedBytes,
+    descriptionTokens: estimateTokens(meta.redactedBytes),
+    totalFileBytes: meta.redactedBytes,
+    totalFileTokens: estimateTokens(meta.redactedBytes),
+    costSource: "config-only (env, headers, and URL path redacted)",
+    reloadStatus: reloadText,
+  };
+}
+
+function execPartToHookEntry(
+  hookPart: ExecPart,
+  harness: HarnessId,
+  profileName: string | undefined,
+  packId: string,
+  approvals: Approval[],
+  reloadText: string,
+): RawLoadoutEntry {
+  const isApproved = approvedNow(approvals, hookPart);
+  const isRefused = hookPart.refused !== null;
+  const kind = hookPart.host ? "http" : "command";
+  const display = safeHookDisplay({
+    kind,
+    event: hookPart.event ?? "Hook",
+    matcher: hookPart.matcher,
+    command: hookPart.host ? undefined : hookPart.command,
+    url: hookPart.host ? `https://${hookPart.host}` : undefined,
+    host: hookPart.host,
+  });
+  const safeBytes = Buffer.byteLength(display.summary, "utf8");
+  const target = hookPart.host ?? hookPart.command;
+  return {
+    id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
+    identityKey: hookIdentityKey(hookPart.event ?? "Hook", hookPart.matcher, kind, target),
+    kind: "hook",
+    name: display.name,
+    scope: "profile",
+    sourceLabel: profileName ? `profile:${profileName} (${packId})` : `library:${packId}`,
+    sourcePath: `${packId}/${hookPart.config}`,
+    rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
+    precedenceRank: 40,
+    eligible: !isRefused && isApproved,
+    ...(isRefused
+      ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
+      : !isApproved
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
+        : {}),
+    event: hookPart.event,
+    ...(hookPart.matcher ? { matcher: hookPart.matcher } : {}),
+    commandSummary: display.summary,
+    ...(profileName ? { profileName } : {}),
+    packId,
+    costKind: "config-metadata",
+    descriptionBytes: safeBytes,
+    descriptionTokens: estimateTokens(safeBytes),
+    totalFileBytes: safeBytes,
+    totalFileTokens: estimateTokens(safeBytes),
+    costSource: "config-only (command args and URL path redacted)",
+    reloadStatus: reloadText,
+  };
+}
+
+function textPartToCommandEntry(
+  cmd: TextPart,
+  harness: HarnessId,
+  profileName: string | undefined,
+  packId: string,
+  reloadText: string,
+): RawLoadoutEntry {
+  const cmdName = cmd.name.replace(/\.md$/i, "").split("/").join(":");
+  const text = cmd.bytes.toString("utf8");
+  const costs = markdownPartCosts(text, cmd.bytes.byteLength, cmdName);
+  return {
+    id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:command:${harness}:${cmd.name}`,
+    identityKey: `command:${cmdName.toLowerCase()}`,
+    kind: "command",
+    name: cmdName,
+    scope: "profile",
+    sourceLabel: profileName ? `profile:${profileName} (${packId})` : `library:${packId}`,
+    sourcePath: `${packId}/${cmd.file}`,
+    rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
+    precedenceRank: 40,
+    eligible: true,
+    contentHash: costs.contentHash,
+    ...(profileName ? { profileName } : {}),
+    packId,
+    costKind: "prompt-description",
+    descriptionBytes: costs.descriptionBytes,
+    descriptionTokens: costs.descriptionTokens,
+    totalFileBytes: costs.totalFileBytes,
+    totalFileTokens: costs.totalFileTokens,
+    costSource: costs.costSource,
+    reloadStatus: reloadText,
+  };
+}
+
+// Strictly local, read-only calculation of every coding agent's effective session loadout and context cost.
+export function computeLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions = {}): LoadoutReport {
+  const warnings: LoadoutWarning[] = [];
+  const readSkillCost = makeSkillCostReader(warnings);
+  const paused = new Set(homes.inactiveAgents ?? []);
+  const pendingSet = new Set(options.pendingReloads ?? []);
+  const reports = harnessReports(homes);
+  const packs = loadPacks(home);
+  const packsById = new Map(packs.map((p) => [p.id, p]));
+  const profiles = loadProfiles(home);
+  const switches = loadSwitches(home);
+  let approvals: Approval[] = [];
+  try {
+    approvals = loadApprovals(home);
+  } catch (error) {
+    warnings.push({ scope: "library", message: `Could not read approvals.json: ${error instanceof Error ? error.message : String(error)}` });
+  }
+
+  const inventory: Inventory = new Map();
+  const partsByPack = new Map<string, PluginParts[]>();
+  for (const pack of packs) {
+    if (pack.origin === "installed" || pack.libraryOnly) continue;
+    try {
+      const filesRoot = packFilesRoot(home, pack.id);
+      if (fs.existsSync(filesRoot)) {
+        partsByPack.set(pack.id, packParts(filesRoot, pack, inventory));
+      }
+    } catch (error) {
+      warnings.push({ scope: "library", message: `Could not inspect parts in ${pack.id}: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+
+  const quarantine = loadQuarantine(home);
+  const installedSkills: SkillRecord[] = [];
+  for (const root of homes.skillRoots) {
+    try {
+      installedSkills.push(...rootSkills(root, quarantine));
+    } catch (error) {
+      warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+  const installedInventory = buildInstalledInventory(homes, home, installedSkills);
+  const hooks = scanHooks(homes, home);
+  const subagents = scanAgents(homes, home);
+
+  const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
+  if (workspace) warnings.push(...workspace.warnings);
+
+  const agents: AgentLoadout[] = [];
+  for (const report of reports) {
+    const harness = report.id;
+    const isPaused = paused.has(harness);
+    const pendingReload = pendingSet.has(report.display) || pendingSet.has(reloadLine(HARNESSES.find((s) => s.id === harness)!));
+    const reloadStatus: AgentLoadout["reloadStatus"] = isPaused
+      ? "paused"
+      : pendingReload
+        ? "pending"
+        : report.folderFound
+          ? "active"
+          : "not-detected";
+    const reloadDetail = isPaused
+      ? "Paused in Plugins"
+      : pendingReload
+        ? `Pending: ${report.reload}`
+        : report.folderFound
+          ? `Ready (${report.reload} after changes)`
+          : "Agent folder not detected on this computer";
+
+    const baseRaw: RawLoadoutEntry[] = [];
+
+    if (workspace) {
+      const wsEntries = workspace.entriesByHarness.get(harness);
+      if (wsEntries) baseRaw.push(...wsEntries);
+    }
+
+    // Installed skills in harness precedence order (Claude Code personal outranks project .claude/skills).
+    const readIds = report.roots.map((r) => r.id);
+    const rootOrder = new Map<string, number>(readIds.map((r, idx) => [r, idx]));
+    for (const skill of installedInventory) {
+      const state = skill.states.find((s) => s.harness === harness);
+      if (!state) continue;
+      const rootIdx = rootOrder.get(skill.rootId) ?? 5;
+      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "user");
+      const eligible = state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && !skill.quarantined);
+      baseRaw.push({
+        id: `installed:${harness}:skill:${skill.key}`,
+        identityKey: `skill:${costs.name.toLowerCase()}`,
+        kind: "skill",
+        name: costs.name,
+        scope: "installed",
+        sourceLabel: `${skill.rootId === "agents" ? "~/.agents/skills" : skill.rootId}/${skill.relativePath}`,
+        sourcePath: skill.directory,
+        rootId: skill.rootId,
+        precedenceRank: installedSkillRank(harness, rootIdx),
+        eligible,
+        ...(!eligible ? { ineligibleResolution: "disabled" as const, statusDetail: state.detail ?? state.status } : state.detail ? { statusDetail: state.detail } : {}),
+        contentHash: costs.contentHash,
+        costKind: "prompt-description",
+        descriptionBytes: costs.descriptionBytes,
+        descriptionTokens: costs.descriptionTokens,
+        totalFileBytes: costs.totalFileBytes,
+        totalFileTokens: costs.totalFileTokens,
+        costSource: costs.costSource,
+        reloadStatus: reloadDetail,
+      });
+    }
+
+    // Policy and installed hooks only — library hooks live in profile entries so flipping a profile moves them.
+    const hookOrder = new Map((HOOK_ROOTS[harness] ?? []).map((r, idx) => [r, idx]));
+    for (const hook of hooks) {
+      if (hook.sourceKind === "library") continue;
+      const state = hook.states.find((s) => s.harness === harness);
+      if (!state && !hook.harnesses.includes(harness)) continue;
+      const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
+      const eligible = hook.enforced ? true : (!hook.quarantined && !hook.stashed && state?.status === "on");
+      const statusDetail = hook.enforced
+        ? (hook.policyReason ?? "Enforced by policy")
+        : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
+      const display = safeHookDisplay(hook);
+      const safeBytes = Buffer.byteLength(display.summary, "utf8");
+      const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : hook.sourceFile);
+      baseRaw.push({
+        id: `hook:${harness}:${hook.id}`,
+        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target),
+        kind: "hook",
+        name: display.name,
+        scope: hook.enforced ? "policy" : "installed",
+        sourceLabel: hook.enforced ? "policy" : `${hook.rootId}/${hook.relativePath}`,
+        sourcePath: hook.sourceFile,
+        rootId: hook.rootId,
+        precedenceRank: rank,
+        eligible,
+        ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
+        ...(statusDetail ? { statusDetail } : {}),
+        event: hook.event,
+        ...(hook.matcher ? { matcher: hook.matcher } : {}),
+        commandSummary: display.summary,
+        packId: hook.packId,
+        costKind: "config-metadata",
+        descriptionBytes: safeBytes,
+        descriptionTokens: estimateTokens(safeBytes),
+        totalFileBytes: safeBytes,
+        totalFileTokens: estimateTokens(safeBytes),
+        costSource: "config-only (command args and URL path redacted)",
+        reloadStatus: reloadDetail,
+      });
+    }
+
+    // Installed subagents / personas
+    const agentOrder = new Map((AGENT_ROOTS[harness] ?? []).map((r, idx) => [r, idx]));
+    for (const agent of subagents) {
+      if (agent.sourceKind !== "installed") continue;
+      const state = agent.states.find((s) => s.harness === harness);
+      if (!state && !agent.harnesses.includes(harness)) continue;
+      const eligible = !agent.quarantined && (state?.status === "on" || !state);
+      const read = safeReadUtf8(agent.sourceFile, MAX_READ_BYTES, warnings, "user");
+      const descText = [agent.description ? `${agent.name}: ${agent.description}` : agent.name, agent.model ? `model: ${agent.model}` : ""].filter(Boolean).join(" ");
+      const desc = textCost(descText);
+      const fileSize = read?.size ?? desc.bytes;
+      baseRaw.push({
+        id: `installed:${harness}:agent:${agent.id}`,
+        identityKey: `agent:${agent.name.toLowerCase()}`,
+        kind: "agent",
+        name: agent.name,
+        scope: "installed",
+        sourceLabel: `${agent.rootId}/${agent.relativePath}`,
+        sourcePath: agent.sourceFile,
+        rootId: agent.rootId,
+        precedenceRank: 20 + (agentOrder.get(agent.rootId) ?? 5),
+        eligible,
+        ...(!eligible ? { ineligibleResolution: "disabled" as const, statusDetail: state?.detail ?? (agent.quarantined ? "Quarantined" : "Off") } : {}),
+        contentHash: read ? sha256Text(read.text) : agent.sha256,
+        agentKind: agent.agentKind,
+        packId: agent.packId,
+        costKind: "prompt-description",
+        descriptionBytes: desc.bytes,
+        descriptionTokens: desc.tokens,
+        totalFileBytes: fileSize,
+        totalFileTokens: estimateTokens(fileSize),
+        costSource: agent.description ? "name + description" : "name only",
+        reloadStatus: reloadDetail,
+      });
+    }
+
+    // Surface unapproved/refused library MCP servers and hooks not claimed by an active profile (0 loaded cost).
+    const unclaimedLibParts = (claimed: Set<string>): RawLoadoutEntry[] => {
+      if (!harnessSupportsProfiles(harness)) return [];
+      const list: RawLoadoutEntry[] = [];
+      for (const [packId, pluginParts] of partsByPack) {
+        for (const group of pluginParts) {
+          for (const server of group.servers) {
+            if (claimed.has(server.id) || !partTargetsHarness(server, harness)) continue;
+            if (server.refused === null && approvedNow(approvals, server)) continue;
+            list.push(execPartToMcpEntry(server, harness, undefined, packId, approvals, reloadDetail));
+          }
+          for (const hookPart of group.hooks) {
+            if (claimed.has(hookPart.id) || !partTargetsHarness(hookPart, harness)) continue;
+            if (hookPart.refused === null && approvedNow(approvals, hookPart)) continue;
+            list.push(execPartToHookEntry(hookPart, harness, undefined, packId, approvals, reloadDetail));
+          }
+        }
+      }
+      return list;
+    };
+
+    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, warnings);
+    const entries = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    const totals = summarizeLoadoutEntries(entries);
+
+    // What-if preview: flip one profile at a time and re-run resolution including library hooks.
+    const profileImpacts: LoadoutProfileImpact[] = harnessSupportsProfiles(harness)
+      ? profiles.map((profile) => {
+          const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
+          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, []);
+          const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
+          const projectedTotals = summarizeLoadoutEntries(projected);
+          return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
+        })
+      : [];
+
+    agents.push({
+      harness,
+      label: report.label,
+      short: report.short,
+      display: report.display,
+      folderFound: report.folderFound,
+      paused: isPaused,
+      reload: report.reload,
+      reloadStatus,
+      reloadDetail,
+      reads: readIds,
+      workspaceDirsRead: [...(workspace?.dirsByHarness.get(harness) ?? [])].sort(),
+      entries,
+      totals,
+      profileImpacts,
+    });
+  }
+
+  const summary = {
+    totalAgents: agents.length,
+    detectedAgents: agents.filter((a) => a.folderFound).length,
+    totalLoadedItems: agents.reduce((sum, a) => sum + a.totals.loaded, 0),
+    totalDescriptionBytes: agents.reduce((sum, a) => sum + a.totals.descriptionBytes, 0),
+    totalDescriptionTokens: agents.reduce((sum, a) => sum + a.totals.descriptionTokens, 0),
+    totalConfigOnlyBytes: agents.reduce((sum, a) => sum + a.totals.configOnlyBytes, 0),
+    totalConfigOnlyTokens: agents.reduce((sum, a) => sum + a.totals.configOnlyTokens, 0),
+    totalShadowed: agents.reduce((sum, a) => sum + a.totals.shadowed, 0),
+    totalDuplicates: agents.reduce((sum, a) => sum + a.totals.duplicate, 0),
+  };
+
+  return {
+    generatedAt: new Date().toISOString(),
+    readOnly: true,
+    tokenMethod: TOKEN_METHOD,
+    workspace: workspace
+      ? {
+          path: workspace.path,
+          exists: workspace.exists,
+          detectedDirs: workspace.detectedDirs,
+        }
+      : null,
+    agents,
+    profiles: profiles.map((p) => ({ name: p.name, on: p.on, memberCount: p.members.length })),
+    warnings,
+    summary,
+  };
+}
+
+export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): string {
+  const lines: string[] = [];
+  lines.push(`Effective Loadout (read-only) — ${report.tokenMethod}`);
+  if (report.workspace) {
+    lines.push(`Workspace: ${report.workspace.path} (${report.workspace.detectedDirs.length ? report.workspace.detectedDirs.join(", ") : "no override folders found"})`);
+  }
+  const agents = agentFilter
+    ? report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase())
+    : report.agents.filter((a) => a.folderFound || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
+  if (agents.length === 0) {
+    lines.push("No matching agents with detected folders or loaded items.");
+    return lines.join("\n");
+  }
+  for (const agent of agents) {
+    lines.push("");
+    const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
+    lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt desc)${cfg}`);
+    if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.needsApproval || agent.totals.refused) {
+      lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}, needs-approval: ${agent.totals.needsApproval}, refused: ${agent.totals.refused}`);
+    }
+    const kindSummary = KINDS.map((k) => {
+      const b = agent.totals.byKind[k];
+      if (!b.loaded && !b.shadowed && !b.needsApproval && !b.refused) return null;
+      return k === "mcp" || k === "hook"
+        ? `${k}: ${b.loaded} (${b.configOnlyBytes} B config)`
+        : `${k}: ${b.loaded} (~${b.descriptionTokens} tok)`;
+    }).filter(Boolean);
+    if (kindSummary.length) lines.push(`  by kind: ${kindSummary.join(" · ")}`);
+    for (const entry of agent.entries) {
+      const tag = entry.resolution === "active" ? "ON" : entry.resolution.toUpperCase();
+      const extra = entry.shadowedBy ? ` (winner: ${entry.shadowedBy})` : entry.statusDetail ? ` (${entry.statusDetail})` : "";
+      const cost = entry.costKind === "config-metadata"
+        ? `${entry.descriptionBytes} B config-only`
+        : `~${entry.descriptionTokens} tok (${entry.descriptionBytes} B)`;
+      lines.push(`  [${tag}] ${entry.kind} ${entry.name} — ${cost} · ${entry.sourceLabel}${extra}`);
+    }
+    if (agent.profileImpacts.length) {
+      lines.push("  profile toggle impact:");
+      for (const imp of agent.profileImpacts) {
+        const action = imp.currentlyOn ? "off" : "on";
+        const sign = (n: number) => (n > 0 ? `+${n}` : `${n}`);
+        lines.push(`    ${imp.name} (${imp.currentlyOn ? "on -> off" : "off -> on"}): ${sign(imp.deltaLoadedCount)} items, ${sign(imp.deltaDescriptionTokens)} tok (${sign(imp.deltaDescriptionBytes)} B) [${action}]`);
+      }
+    }
+  }
+  if (report.warnings.length) {
+    lines.push("");
+    lines.push("Warnings:");
+    for (const w of report.warnings) lines.push(`  - ${w.path ? `${w.path}: ` : ""}${w.message}`);
+  }
+  return lines.join("\n");
+}

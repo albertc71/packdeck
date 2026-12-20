@@ -183,7 +183,7 @@ The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the s
 
 Its window has:
 
-- a sidebar with Profiles, Skills, AI Studio, Plugins and Settings;
+- a sidebar with Profiles, Skills, AI Studio, Plugins and Settings (Loadout is hidden by default; enable it under Settings → Display → Loadout view);
 - a unified Skills hub, By agent / pack or All Skills, as a card grid or a compact list;
 - a multi-select batch toolbar;
 - a slide-over Inspector drawer for skill files, agents, security, and tags;
@@ -297,6 +297,7 @@ packdeck setting withdraw-before-removal on|off
 packdeck setting package-runners on|off
 packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
+packdeck loadout [--workspace <dir>] [--agent <id>]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
