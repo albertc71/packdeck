@@ -15,6 +15,7 @@ import {
   exportPortableProfiles,
   isLocalMachinePath,
   parsePortableProfileBundle,
+  portablePartDigest,
   previewPortableProfileImport,
   sanitizeRemoteSource,
 } from "../src/profile-sync.ts";
@@ -504,6 +505,43 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
       })),
       /unexpected fields: on/,
     );
+    assert.throws(
+      () => parsePortableProfileBundle(JSON.stringify({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [],
+        profiles: [],
+        tags: {},
+        excluded: {
+          approvals: true,
+          pluginHistory: true,
+          state: true,
+          codeViews: true,
+          localPaths: true,
+          accounts: { access: "secret" },
+        },
+      })),
+      /excluded\.accounts must be true/,
+    );
+    assert.throws(
+      () => parsePortableProfileBundle(JSON.stringify({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [],
+        profiles: [],
+        tags: {},
+        excluded: {
+          approvals: true,
+          pluginHistory: true,
+          state: true,
+          codeViews: true,
+          localPaths: true,
+          accounts: true,
+          token: "smuggled",
+        },
+      })),
+      /must not include local-only fields: token/,
+    );
 
     const bundleJson = JSON.stringify({
       format: PORTABLE_PROFILE_FORMAT,
@@ -546,9 +584,97 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
       () => env.engine.importProfiles(slugBundle, { digest: slugPreview.digest }),
       /same plugin|conflict/,
     );
+
+    // Duplicate skill names inside a created or merged profile must be blocked before apply.
+    writeHookPack(env.packdeckHome, {
+      id: "acme/one",
+      source: "https://github.com/acme/one",
+      commit: "1111111111111111111111111111111111111111",
+      skills: ["shared-skill"],
+    });
+    writeHookPack(env.packdeckHome, {
+      id: "acme/two",
+      source: "https://github.com/acme/two",
+      commit: "2222222222222222222222222222222222222222",
+      skills: ["shared-skill"],
+    });
+    const clashBundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [],
+      profiles: [{
+        name: "Clashing",
+        members: [
+          { packId: "acme/one", kind: "skill", skillName: "shared-skill" },
+          { packId: "acme/two", kind: "skill", skillName: "shared-skill" },
+        ],
+      }],
+      tags: {},
+    });
+    const clashPreview = env.engine.previewProfileImport(clashBundle);
+    assert.equal(clashPreview.canApply, false);
+    assert.deepEqual(clashPreview.blockedProfiles, ["Clashing"]);
+    assert.match(clashPreview.warnings.join("\n"), /already holds.*shared-skill/i);
+    assert.throws(
+      () => env.engine.importProfiles(clashBundle, { digest: clashPreview.digest }),
+      /already holds.*shared-skill/i,
+    );
+
+    saveProfiles(env.packdeckHome, [{ name: "Existing", on: false, members: [{ packId: "acme/one", skillName: "shared-skill" }] }]);
+    const mergeClashBundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [],
+      profiles: [{ name: "Existing", members: [{ packId: "acme/two", kind: "skill", skillName: "shared-skill" }] }],
+      tags: {},
+    });
+    const mergeClashPreview = env.engine.previewProfileImport(mergeClashBundle, { mode: "merge" });
+    assert.equal(mergeClashPreview.canApply, false);
+    assert.deepEqual(mergeClashPreview.blockedProfiles, ["Existing"]);
+    assert.throws(
+      () => env.engine.importProfiles(mergeClashBundle, { mode: "merge", digest: mergeClashPreview.digest }),
+      /already holds.*shared-skill/i,
+    );
   } finally {
     env.cleanup();
   }
+});
+
+test("portablePartDigest ignores local program paths while remaining sensitive to pack content bytes", () => {
+  // Intent: F3 review finding - identical pack bytes across computers with different node/python paths must not report as changed.
+  const basePart = {
+    id: "hook-1",
+    packId: "acme/tools",
+    kind: "hook" as const,
+    root: ".",
+    alias: "abc123",
+    config: "hooks/hooks.json",
+    key: "PostToolUse/0/0",
+    label: "hook on PostToolUse",
+    command: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+    launch: ["node", "${CLAUDE_PLUGIN_ROOT}/check.js"],
+    program: "/usr/local/bin/node",
+    runWith: ["/usr/local/bin/node"],
+    host: null,
+    entry: { type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/check.js" },
+    support: new Map([["check.js", Buffer.from("console.log('ok');\n")]]),
+    entryPoints: ["check.js"],
+    named: ["check.js"],
+    hash: "0".repeat(64),
+    refused: null,
+  };
+  const otherMachinePart = {
+    ...basePart,
+    program: "/opt/homebrew/bin/node",
+    runWith: ["/opt/homebrew/bin/node"],
+    hash: "f".repeat(64),
+  };
+  const modifiedBytesPart = {
+    ...basePart,
+    support: new Map([["check.js", Buffer.from("console.log('changed');\n")]]),
+  };
+  assert.equal(portablePartDigest(basePart), portablePartDigest(otherMachinePart));
+  assert.notEqual(portablePartDigest(basePart), portablePartDigest(modifiedBytesPart));
 });
 
 test("CLI profile export and import plus panel requests enforce preview-first and exact digest", () => {
@@ -626,6 +752,81 @@ test("exportPortableProfiles works cleanly with empty home", () => {
     assert.deepEqual(exported.bundle.profiles, []);
     assert.deepEqual(exported.bundle.tags, {});
     assert.equal(exported.bundle.omitted, undefined);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("after importing a profile with missing packs or skills, other profiles still switch and turning it on names the missing pack", () => {
+  // Intent: PACK-410 F1 captain choice (keep-whole) - off imported profiles skip unresolvable members during switching.
+  const env = makeTempEnv("packdeck-switch-");
+  try {
+    fs.mkdirSync(env.homes.claude, { recursive: true });
+    writeHookPack(env.packdeckHome, {
+      id: "acme/local",
+      source: "https://github.com/acme/local",
+      commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      skills: ["present", "extra"],
+    });
+    saveProfiles(env.packdeckHome, [{ name: "Existing", on: false, members: [{ packId: "acme/local", skillName: "present" }] }]);
+
+    const bundle = JSON.stringify({
+      format: PORTABLE_PROFILE_FORMAT,
+      version: PORTABLE_PROFILE_VERSION,
+      packs: [{
+        id: "acme/missing",
+        source: "https://github.com/acme/missing",
+        sourceKind: "github",
+        commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        branch: "main",
+        defaultBranch: "main",
+        author: "acme",
+        skills: [{ name: "remote-skill" }],
+        parts: [],
+      }],
+      profiles: [{
+        name: "Synced",
+        members: [
+          { packId: "acme/missing", kind: "skill" },
+          { packId: "acme/local", kind: "skill", skillName: "absent-skill" },
+        ],
+      }],
+      tags: {},
+      excluded: { approvals: true, pluginHistory: true, state: true, codeViews: true, localPaths: true, accounts: true },
+    });
+
+    const preview = env.engine.previewProfileImport(bundle);
+    assert.equal(preview.canApply, true);
+    env.engine.importProfiles(bundle, { digest: preview.digest });
+
+    // Other profiles still switch on, accept edits while on, switch off, and Turn all off works.
+    env.engine.on("Existing");
+    env.engine.addToProfile("Existing", "acme/local", "extra");
+    env.engine.off("Existing");
+    env.engine.on("Existing");
+    env.engine.allProfilesOff();
+
+    // Turning the imported profile on still fails naming the missing skill, and then the missing pack.
+    assert.throws(() => env.engine.on("Synced"), /no skill absent-skill in acme\/local/);
+
+    writeHookPack(env.packdeckHome, {
+      id: "acme/local",
+      source: "https://github.com/acme/local",
+      commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      skills: ["present", "extra", "absent-skill"],
+    });
+    assert.throws(() => env.engine.on("Synced"), /unknown pack acme\/missing/);
+
+    // Once the missing pack is added locally, turning the imported profile on succeeds.
+    writeHookPack(env.packdeckHome, {
+      id: "acme/missing",
+      source: "https://github.com/acme/missing",
+      commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      skills: ["remote-skill"],
+    });
+    env.engine.on("Synced");
+    assert.equal(loadProfiles(env.packdeckHome).find((p) => p.name === "Synced")?.on, true);
+    env.engine.off("Synced");
   } finally {
     env.cleanup();
   }

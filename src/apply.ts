@@ -59,15 +59,24 @@ export interface ApplyOptions {
 
 // Missing Agent files must block publication, not deactivation. Only filter the working copy:
 // once the source is repaired the saved profile must still name the same members.
-function availableMembers(profile: Profile, packs: PackRecord[]): Profile {
+// When skipMissing is true (off profiles only), members whose pack or skill is absent on this computer
+// are also skipped so an imported profile never blocks switching other profiles; turning it on still
+// fails naming the missing pack or skill.
+function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
   const members = profile.members.filter((member) => {
     if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
       if (member.packId.startsWith("installed:")) return true;
       const pack = packs.find((item) => item.id === member.packId);
-      return !pack?.manifestHome || !pack.libraryOnly;
+      if (!pack) return !skipMissing;
+      return !pack.manifestHome || !pack.libraryOnly;
     }
     const pack = packs.find((item) => item.id === member.packId);
-    return !pack?.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+    if (!pack) return !skipMissing;
+    if (skipMissing) {
+      return !pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
+        skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath)));
+    }
+    return !pack.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
       skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
   });
   return { ...profile, members };
@@ -1140,7 +1149,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   ensurePluginDirectory(path.join(directory, ".agents", "plugins"));
   const plugins = profiles.map((profile) => ({
     name: pluginSlug(profile.name),
-    description: describe(profile.on ? profile : availableMembers(profile, packs), packs),
+    description: describe(profile.on ? profile : availableMembers(profile, packs, true), packs),
   }));
   const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
   write(
@@ -1200,7 +1209,7 @@ type GrokPluginOverrides = {
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[]): string[] {
-  if (!profile.on) profile = availableMembers(profile, packs);
+  if (!profile.on) profile = availableMembers(profile, packs, true);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way

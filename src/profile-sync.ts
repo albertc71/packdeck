@@ -7,6 +7,7 @@ import { packFilesRoot, pluginSlug } from "./paths.ts";
 import { packParts, type ExecPart } from "./plugin-parts.ts";
 import {
   PackdeckError,
+  assertUniqueNames,
   loadPacks,
   loadProfiles,
   loadTags,
@@ -14,7 +15,7 @@ import {
   saveProfiles,
   saveTags,
 } from "./store.ts";
-import type { Homes, PackRecord, Profile, ProfileMember, ProfileMemberKind } from "./types.ts";
+import type { Homes, PackRecord, Profile, ProfileMember, ProfileMemberKind, SkillRecord } from "./types.ts";
 
 export const PORTABLE_PROFILE_FORMAT = "packdeck-profiles";
 export const PORTABLE_PROFILE_VERSION = 1;
@@ -279,7 +280,7 @@ function containsMachinePath(value: string, machinePaths: readonly string[]): bo
     const mpLower = machinePath.toLowerCase();
     if (lower === mpLower) return true;
     if (lower.includes(`${mpLower}/`)) return true;
-    // Match exact segment boundary so short temp paths do not match unrelated tokens.
+    // Require a minimum length so short paths do not match inside unrelated words.
     if (mpLower.length >= 6 && lower.includes(mpLower)) return true;
   }
   return false;
@@ -424,6 +425,67 @@ function safePackParts(home: string, pack: PackRecord): ExecPart[] {
   }
 }
 
+function canonicalValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalValue).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort(compareText).map((key) => `${JSON.stringify(key)}:${canonicalValue((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+// Machine-independent digest of an executable part's pack content, omitting local program paths so
+// identical pack bytes match across computers even when node or python lives elsewhere. Local approval
+// checks still bind strictly to ExecPart.hash.
+export function portablePartDigest(part: ExecPart): string {
+  const hash = createHash("sha256");
+  const root = part.root.replace(/\\/g, "/");
+  const config = part.config.replace(/\\/g, "/");
+  for (const item of [part.packId, root, part.kind, config, part.key, canonicalValue(part.entry)]) {
+    hash.update(`${item}\0`);
+  }
+  for (const file of [...part.support.keys()].sort(compareText)) {
+    const bytes = part.support.get(file)!;
+    hash.update(`${file.replace(/\\/g, "/")}\0${createHash("sha256").update(bytes).digest("hex")}\0`);
+  }
+  for (const entryPoint of [...part.entryPoints].sort(compareText)) {
+    hash.update(`x\0${entryPoint.replace(/\\/g, "/")}\0`);
+  }
+  return hash.digest("hex");
+}
+
+function classifyLocalPart(part: ExecPart, localApprovals: ReturnType<typeof loadApprovals>): ExecutablePartLocalStatus {
+  if (part.refused !== null) return "refused";
+  if (approvedNow(localApprovals, part)) return "already-approved-locally";
+  return localApprovals.some((item) => item.id === part.id) ? "changed" : "needs-yes";
+}
+
+function resolvableSkillClashError(
+  profileName: string,
+  members: ProfileMember[],
+  localPackMap: ReadonlyMap<string, PackRecord>,
+): string | null {
+  const skills: SkillRecord[] = [];
+  for (const member of members) {
+    if (member.kind === "hook" || member.kind === "agent") continue;
+    const pack = localPackMap.get(member.packId);
+    if (!pack || pack.libraryOnly) continue;
+    if (!member.skillName) {
+      skills.push(...pack.skills);
+      continue;
+    }
+    const matches = pack.skills.filter(
+      (skill) => skill.name === member.skillName && (!member.relativePath || (skill.relativePath ?? "").replace(/\\/g, "/") === member.relativePath),
+    );
+    if (matches.length > 0) skills.push(matches[0]);
+  }
+  try {
+    assertUniqueNames(skills, profileName);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 function buildPortablePart(part: ExecPart, machinePaths: readonly string[]): PortablePartSummary | null {
   if (
     isUnsafePortableText(part.id, machinePaths) ||
@@ -441,7 +503,7 @@ function buildPortablePart(part: ExecPart, machinePaths: readonly string[]): Por
     config: part.config.replace(/\\/g, "/"),
     key: part.key,
     label: part.label,
-    hash: part.hash,
+    hash: portablePartDigest(part),
     refused: part.refused !== null,
   };
 }
@@ -939,6 +1001,17 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     if (sorted.length > 0) tags[key] = sorted;
   }
 
+  if (obj.excluded !== undefined) {
+    const rawExcluded = asPlainObject(obj.excluded, "profile bundle excluded");
+    const requiredFlags = ["approvals", "pluginHistory", "state", "codeViews", "localPaths", "accounts"] as const;
+    rejectUnknownKeys(rawExcluded, new Set<string>(requiredFlags), "profile bundle excluded");
+    for (const flag of requiredFlags) {
+      if (rawExcluded[flag] !== true) {
+        throw new PackdeckError(`profile bundle excluded.${flag} must be true`);
+      }
+    }
+  }
+
   let omitted: PortableProfileOmitted | undefined;
   if (obj.omitted !== undefined) {
     const rawOmitted = asPlainObject(obj.omitted, "profile bundle omitted");
@@ -1148,24 +1221,18 @@ function computeImportPreview(
         });
         continue;
       }
-      if (localPart.hash !== part.hash) {
+      const localHash = portablePartDigest(localPart);
+      if (localHash !== part.hash) {
         changedHash.push({
           id: part.id,
           kind: part.kind,
           label: localPart.label,
           config: localPart.config,
           exportedHash: part.hash,
-          localHash: localPart.hash,
+          localHash,
         });
       }
-      const approvalEntry = localApprovals.find((item) => item.id === localPart.id);
-      const localStatus: ExecutablePartLocalStatus = localPart.refused !== null
-        ? "refused"
-        : approvedNow(localApprovals, localPart)
-          ? "already-approved-locally"
-          : approvalEntry
-            ? "changed"
-            : "needs-yes";
+      const localStatus = classifyLocalPart(localPart, localApprovals);
       executablePartsNeedingApproval.push({
         id: localPart.id,
         packId: pack.id,
@@ -1174,7 +1241,7 @@ function computeImportPreview(
         config: localPart.config,
         key: localPart.key,
         exportedHash: part.hash,
-        localHash: localPart.hash,
+        localHash,
         localStatus,
         refusedReason: localPart.refused,
         requiresFreshApproval: localStatus !== "already-approved-locally",
@@ -1183,14 +1250,8 @@ function computeImportPreview(
 
     for (const extraId of extraParts) {
       const localPart = localPartMap.get(extraId)!;
-      const approvalEntry = localApprovals.find((item) => item.id === localPart.id);
-      const localStatus: ExecutablePartLocalStatus = localPart.refused !== null
-        ? "refused"
-        : approvedNow(localApprovals, localPart)
-          ? "already-approved-locally"
-          : approvalEntry
-            ? "changed"
-            : "needs-yes";
+      const localHash = portablePartDigest(localPart);
+      const localStatus = classifyLocalPart(localPart, localApprovals);
       executablePartsNeedingApproval.push({
         id: localPart.id,
         packId: pack.id,
@@ -1199,7 +1260,7 @@ function computeImportPreview(
         config: localPart.config,
         key: localPart.key,
         exportedHash: null,
-        localHash: localPart.hash,
+        localHash,
         localStatus,
         refusedReason: localPart.refused,
         requiresFreshApproval: localStatus !== "already-approved-locally",
@@ -1234,6 +1295,7 @@ function computeImportPreview(
 
   const profiles: ProfileImportEntryPreview[] = [];
   const blockedProfiles: string[] = [];
+  const clashWarnings: string[] = [];
   for (const incoming of bundle.profiles) {
     const existing = localProfileMap.get(incoming.name);
     const missingPackRefs = [...new Set(incoming.members.map((m) => m.packId).filter((id) => !localPackMap.has(id)))].sort(compareText);
@@ -1253,12 +1315,15 @@ function computeImportPreview(
 
     if (!existing) {
       const slugTaken = localProfiles.some((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
-      if (slugTaken) blockedProfiles.push(incoming.name);
+      const clash = resolvableSkillClashError(incoming.name, sortMembers(incoming.members).map(portableMemberToLocal), localPackMap);
+      if (clash) clashWarnings.push(clash);
+      const blocked = slugTaken || clash !== null;
+      if (blocked) blockedProfiles.push(incoming.name);
       profiles.push({
         name: incoming.name,
         action: "create",
         existingOn: false,
-        blockedByActive: slugTaken,
+        blockedByActive: blocked,
         membersAdded: incoming.members.length,
         membersRemoved: 0,
         missingPackRefs,
@@ -1269,7 +1334,9 @@ function computeImportPreview(
 
     const merged = mergeMembers(existing.members, incoming.members, mode);
     const action = merged.added === 0 && merged.removed === 0 ? "unchanged" : "update";
-    const blockedByActive = existing.on && action === "update";
+    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
+    if (clash) clashWarnings.push(clash);
+    const blockedByActive = (existing.on && action === "update") || clash !== null;
     if (blockedByActive) blockedProfiles.push(incoming.name);
     profiles.push({
       name: incoming.name,
@@ -1311,9 +1378,12 @@ function computeImportPreview(
   if (freshNeeded > 0) {
     warnings.push(`${freshNeeded} executable part(s) require fresh local exact-byte approval on this computer before they can run.`);
   }
+  for (const clash of clashWarnings) {
+    warnings.push(clash);
+  }
   if (blockedProfiles.length > 0) {
     const activeBlocked = profiles.filter((p) => p.existingOn && p.blockedByActive).map((p) => p.name);
-    const slugBlocked = profiles.filter((p) => p.action === "create" && p.blockedByActive).map((p) => p.name);
+    const slugBlocked = profiles.filter((p) => p.action === "create" && p.blockedByActive && !clashWarnings.some((w) => w.startsWith(`${p.name} `))).map((p) => p.name);
     if (activeBlocked.length > 0) {
       warnings.push(`Turn off active profile(s) before importing changes into them: ${activeBlocked.join(", ")}.`);
     }
@@ -1366,6 +1436,8 @@ export function applyPortableProfileImport(
     throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");
   }
   if (!preview.canApply) {
+    const clash = preview.warnings.find((w) => w.includes("already holds"));
+    if (clash) throw new PackdeckError(clash);
     const activeBlocked = preview.profiles.filter((p) => p.existingOn && p.blockedByActive).map((p) => p.name);
     if (activeBlocked.length > 0) {
       throw new PackdeckError(`turn off active profile(s) before importing changes: ${activeBlocked.join(", ")}`);
