@@ -33,6 +33,7 @@ export {
   ScanLineIcon,
   SearchIcon,
   SendIcon,
+  ServerIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldIcon,
