@@ -176,8 +176,8 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
-          // Quoted as a hook names a Windows path: one left bare runs through a shell, where Packdeck sees no script to
-          // check for edits after the preview.
+          // Quoted because a program path can hold a space, as Node's does under Program Files on Windows, and an
+          // unquoted space splits it into two words.
           PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${scriptPath}"`, timeout: 15 }] }],
         },
       }, null, 2),

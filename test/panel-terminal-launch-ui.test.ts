@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-import { makeCli, makeExecutable, noStandInTerminal, windows } from "./terminal-stand-ins.ts";
+import { makeCli, recordedLaunch, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -25,16 +25,7 @@ async function setupTerminalPanel(
   for (const bin of detectedClis) makeCli(binDir, bin);
 
   const launchLog = path.join(dir, "launch-log.json");
-  const fakeTerminal = includeTerminal
-    ? makeExecutable(
-        binDir,
-        "fake-terminal",
-        `#!${process.execPath}
-import fs from "node:fs";
-fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }, null, 2));
-`,
-      )
-    : undefined;
+  const terminalEnv = includeTerminal ? standInTerminal(binDir, launchLog) : {};
 
   const workspace = path.join(dir, "my-workspace");
   const pickedWorkspace = path.join(dir, "picked-workspace");
@@ -72,7 +63,7 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
     PATH: binDir,
-    ...(fakeTerminal ? { PACKDECK_TERMINAL: fakeTerminal } : {}),
+    ...terminalEnv,
     // Windows PowerShell is found in the Windows folder; one without it leaves Windows with no terminal.
     ...(windows && !includeTerminal ? { SystemRoot: path.join(dir, "windows") } : {}),
     PACKDECK_HOME: packdeckHome,
@@ -201,26 +192,12 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "launch enabled", () => doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')?.disabled === false ? true : null);
 
   // 5. Launch terminal -> spawns detached stand-in terminal and closes dialog
-  if (windows) {
-    t.diagnostic(noStandInTerminal);
-    ([...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement).click();
-    await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
-  } else {
-    doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
-    await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
+  doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
+  await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
-    let recorded: { argv: string[]; cwd: string } | null = null;
-    for (let i = 0; i < 40; i += 1) {
-      if (fs.existsSync(launchLog)) {
-        recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(recorded);
-    assert.equal(recorded.cwd, pickedWorkspace);
-    assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Verify ub-mode triggers cleanly'")));
-  }
+  const recorded = await recordedLaunch(launchLog);
+  assert.equal(recorded.cwd, pickedWorkspace);
+  assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Verify ub-mode triggers cleanly'")));
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
