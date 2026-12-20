@@ -57,6 +57,7 @@ test("a folder moved for an agent that is no longer found switches back on throu
 
   moveForKimi();
   assert.equal(listed().quarantined, true);
+  assert.deepEqual(engine.installed({ status: "off" }).map((item) => item.name), ["tdd"], "the moved folder is listed as off");
   engine.skillSwitch("tdd", true, "installed:agents");
   assert.ok(fs.existsSync(path.join(folder, "SKILL.md")), "the command line put the folder back");
 

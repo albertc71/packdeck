@@ -122,3 +122,13 @@ test("a folder moved for an agent that has since gone is switched back on by the
   enable.click();
   await back();
 });
+
+test("a folder moved for an agent that has since gone is switched back on by its pack's switch", async (t) => {
+  const { doc, nav, back } = await movedForGoneAgent(t);
+  nav("library");
+  const toggle = () => doc.querySelector<HTMLButtonElement>('[aria-label="Switch Shared agents"]');
+  await waitForDom(doc, "the pack's switch", toggle);
+  assert.equal(toggle()!.getAttribute("aria-checked"), "false");
+  toggle()!.click();
+  await back();
+});
