@@ -1162,9 +1162,9 @@ export function standaloneJsRuntime(
   return versions.electron ? "node" : execPath;
 }
 
-function resolveStandaloneScriptArgv(scriptPath: string): string[] {
+export function resolveStandaloneScriptArgv(scriptPath: string, platform: NodeJS.Platform = process.platform): string[] {
   const ext = path.extname(scriptPath).toLowerCase();
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     if (ext === ".ps1") return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath];
     // .cmd/.bat scripts are wrapped with cmd.exe /d /s /c by buildWindowsJobCommandLine so quoting happens in one place.
     if (ext === ".cmd" || ext === ".bat") return [scriptPath];
