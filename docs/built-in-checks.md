@@ -42,7 +42,7 @@ Hooks and tool servers are listed as warnings, each with the exact command it st
 
 ### `switchOnBlocked`
 
-A tool server started through a package runner is listed under `switchOnBlocked` by its config file, kind and server name, and Packdeck will not switch it on. Package runners include `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` and a `create` subcommand, started directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`.
+A tool server started through a package runner is listed under `switchOnBlocked` by its config file, kind and server name, and Packdeck will not switch it on. Package runners include `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` and a `create` subcommand, started directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`. When Allow package runners is turned on in Settings (`packdeck setting package-runners on`, off by default), direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations without unsafe pre-package options or runner-redirecting environment variables leave `switchOnBlocked` for review and still emit a warning requiring an exact-byte yes for the command and pack files before switching on; unpinned, wrapped, and non-opt-in runner invocations remain in `switchOnBlocked` in all modes. Downloaders and non-runner subcommands listed in `FETCHERS` are refused by `packdeck parts` (not listed in `switchOnBlocked`).
 
 ### `unverified`
 

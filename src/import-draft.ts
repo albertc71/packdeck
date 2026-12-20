@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { checkImportSlot, checkPackSlot, describePack, loadPacks, PackdeckError } from "./store.ts";
+import { checkImportSlot, checkPackSlot, describePack, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -86,7 +86,7 @@ interface Retained {
   declaring: string[];
 }
 
-function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}): Retained {
+function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}, allowPackageRunners = false): Retained {
   const reader = new PackReader(files, step);
   const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
   const spell = (relative: string) => {
@@ -140,7 +140,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
     // A part is kept when the file declaring it is: a chosen skill, or a manifest, config, command or subagent Save
     // keeps; and it brings only the files Save keeps.
     const declares = (config: string) => skillFiles.includes(config) || !leftBehind(relative(config));
-    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, skillsOnly, { declares, takes: (file) => !leftBehind(relative(file)) });
+    const parts = readPluginParts(draft.packId, root, files, reader, skillFiles, skillsOnly, { declares, takes: (file) => !leftBehind(relative(file)) }, allowPackageRunners);
     const keep = new Set(parts.declarations.filter(declares).map(relative));
     for (const file of parts.declarations) declaring.add(relative(file));
     // Parts naming the same files share one map of them, which is visited once.
@@ -174,10 +174,18 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
   };
 }
 
+// During staging, an unreadable settings.json must not abort an in-flight import; fail closed to false
+// so package runners stay refused until settings can be read again.
+function importPackageRunnersAllowed(home: string): boolean {
+  try { return packageRunnersAllowed(home); } catch { return false; }
+}
+
 // What Save keeps of the plugin parts of a draft's files as they stand, for its selection or every skill before one is
-// made. A build's files are in its revision folder, and it selects every skill.
+// made. A build's files are in its revision folder, and it selects every skill. Judge opt-in runner parts as if the
+// switch were on so files they reference outside chosen skill folders are retained when importing while the switch is
+// off; keeping files runs nothing, and exact-byte yes approval still binds their hash once the switch is turned on.
 function retainedOf(home: string, draft: ImportDraft, step?: () => void): Retained {
-  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step);
+  return retainedParts(path.join(directory(home, draft.id), draft.filesFolder ?? "files"), draft, draft.selection ?? draft.choices.map((choice) => choice.code), step, true);
 }
 
 // Sets what Save keeps of the draft's plugin parts and what it only lists, worked out from its files and current
@@ -199,7 +207,7 @@ function scanDraft(home: string, draft: ImportDraft, step?: () => void, embedded
   const skills = [...draft.choices.map((choice) => ({ key: choice.code, folder: choice.folder })), ...(draft.hidden ?? []).map((folder, index) => ({ key: `hidden-${index + 1}`, folder }))]
     .map((skill) => ({ ...skill, folderName: skill.folder ? path.posix.basename(skill.folder) : null }));
   const manifests = draft.manifests.map((manifest) => manifest.replaceAll("\\", "/"));
-  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step }) };
+  return { files, manifests, scan: scanTree(files, skills, { links: draft.links, parts: { under: draft.subpath, also: manifests, embedded }, step, allowPackageRunners: importPackageRunnersAllowed(home) }) };
 }
 
 // The files the checks read as plugin parts, by the same rules, and the files a hook or tool server names or that sit

@@ -13,7 +13,7 @@ import { normalizePath } from "./harness-state.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadState, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -313,9 +313,10 @@ function scanCodexInlineAgents(codexHome: string, records: AgentRecord[]): void 
 function scanLibraryAgents(home: string, records: AgentRecord[]): void {
   const packs = loadPacks(home);
   const inventory: Inventory = new Map();
+  const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of packs) {
     const filesRoot = packFilesRoot(home, pack.id);
-    for (const parts of packParts(filesRoot, pack, inventory)) {
+    for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
       for (const agent of parts.agents) {
         const meta = parseMarkdownMetadata(agent.bytes, stemAgentName(agent.name));
         const harnesses: HarnessId[] = ["claude", "antigravity", "grok"];
