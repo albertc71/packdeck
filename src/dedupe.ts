@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
-import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -321,12 +321,12 @@ export function needsShellExecution(rawCommand: string, platform: NodeJS.Platfor
   return false;
 }
 
-// Whether a POSIX shell reads a word, quotes removed, as splitShellWords gives it: outside quotes a backslash escapes the
-// next character, and inside double quotes one before $, `, ", \ or a line end does. A $ outside single quotes is read
-// as a variable, the plugin root variables the restricted grammar lets through included.
+// Whether a POSIX shell reads a word, quotes removed, as splitShellWords gives it: outside quotes only the characters
+// Packdeck's emitter leaves unquoted, so no escape, variable or ~, and inside double quotes no variable and no
+// backslash before `, ", \ or a line end.
 function literalShellWord(word: string): boolean {
   for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
-    if (bare?.includes("\\") || bare?.includes("$") || (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double))) return false;
+    if ((bare !== undefined && !PLAIN_WORD.test(bare)) || (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double))) return false;
   }
   return true;
 }
