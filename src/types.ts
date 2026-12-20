@@ -379,6 +379,7 @@ export interface SlashCommandRecord {
   skillCollision?: CommandSkillCollision;
   loadedBy?: string[];
   activeInProfiles?: string[];
+  activeHarnesses?: HarnessId[];
   notWritten?: string;
   leftOut?: string[];
 }
