@@ -99,6 +99,7 @@ test("bounded check: parseCliInvocation enters headless CLI mode only for a lead
     { userArgs: ["--cli", "list", "--json"], expected: { mode: "cli", args: ["list", "--json"] } },
     { userArgs: ["--cli", "--", "--flag", "value"], expected: { mode: "cli", args: ["--flag", "value"] } },
     { userArgs: ["--cli", "stage", "build", "--text", "--cli"], expected: { mode: "cli", args: ["stage", "build", "--text", "--cli"] } },
+    { userArgs: ["--cli", "stage", "build", "--text", "--disable-gpu"], expected: { mode: "cli", args: ["stage", "build", "--text", "--disable-gpu"] } },
     { userArgs: ["open-file", "--cli"], expected: { mode: "gui" } },
     { userArgs: ["--remote-debugging-port=0", "--cli", "list"], expected: { mode: "gui" } },
   ];
@@ -108,6 +109,22 @@ test("bounded check: parseCliInvocation enters headless CLI mode only for a lead
       assert.deepEqual(parseCliInvocation([...prefix, ...item.userArgs], isPackaged), item.expected);
     }
   }
+  assert.deepEqual(
+    parseCliInvocation(["/app/Packdeck", "--ozone-platform=headless", "--disable-gpu", "--cli", "confirm", "draft-1"], true),
+    { mode: "cli", args: ["confirm", "draft-1"] },
+  );
+  assert.deepEqual(
+    parseCliInvocation(["/app/electron", "--ozone-platform=headless", "--disable-gpu", "/app/desktop", "--cli", "confirm", "draft-1"], false),
+    { mode: "cli", args: ["confirm", "draft-1"] },
+  );
+  assert.deepEqual(
+    parseCliInvocation(["/app/electron", "/app/desktop", "--ozone-platform=headless", "--disable-gpu", "--cli", "confirm", "draft-1"], false),
+    { mode: "cli", args: ["confirm", "draft-1"] },
+  );
+  assert.deepEqual(
+    parseCliInvocation(["/app/Packdeck", "--ozone-platform=headless", "--disable-gpu", "--remote-debugging-port=0", "--cli", "list"], true),
+    { mode: "gui" },
+  );
 });
 
 test("resolveDesktopTarget prefers an existing APPIMAGE on packaged Linux and keeps appPath in dev mode", () => {
@@ -164,6 +181,10 @@ test("buildShimContent quotes safely across Linux, macOS, and Windows, disables 
   assert.ok(posix.includes(POSIX_SHIM_MARKER));
   assert.ok(posix.includes("unset ELECTRON_RUN_AS_NODE\n"));
   assert.ok(posix.includes("exec '/Applications/Jane'\\''s App/Packdeck' --cli \"$@\"\n"));
+  assert.ok(!posix.includes("--ozone-platform=headless"));
+
+  const linux = buildShimContent({ executable: "/opt/Packdeck/packdeck", args: [] }, "linux");
+  assert.ok(linux.includes("exec '/opt/Packdeck/packdeck' '--ozone-platform=headless' '--disable-gpu' --cli \"$@\"\n"));
 
   const win = buildShimContent(
     { executable: "C:\\Users\\Jane %DOE%!\\AppData\\Local\\Programs\\Packdeck\\Packdeck.exe", args: [] },

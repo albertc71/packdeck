@@ -7,10 +7,16 @@ export interface DesktopTarget {
   args: string[];
 }
 
-// Only a leading --cli switches the desktop binary into headless CLI mode, so GUI launches and later arguments
-// (such as a skill name or prompt containing "--cli") never hijack startup.
+const HEADLESS_SWITCHES = new Set(["--ozone-platform=headless", "--disable-gpu"]);
+
+// Only a leading --cli (optionally preceded by the shim's headless Linux Chromium switches) enters CLI mode,
+// so GUI launches and later arguments (such as a skill name or prompt containing "--cli") never hijack startup.
 export function parseCliInvocation(argv: string[], isPackaged: boolean): CliInvocation {
-  const userArgs = argv.slice(isPackaged ? 1 : 2);
+  let index = 1;
+  while (index < argv.length && HEADLESS_SWITCHES.has(argv[index])) index += 1;
+  if (!isPackaged) index += 1;
+  while (index < argv.length && HEADLESS_SWITCHES.has(argv[index])) index += 1;
+  const userArgs = argv.slice(index);
   if (userArgs[0] !== "--cli") return { mode: "gui" };
   const rest = userArgs.slice(1);
   return { mode: "cli", args: rest[0] === "--" ? rest.slice(1) : rest };
