@@ -442,7 +442,8 @@ test("native command management only reaches supported harness folders", () => {
         assert.equal(fs.existsSync(file), false);
         assert.equal(engine.toggleCommand(id, true).changed, true);
       } else {
-        assert.throws(() => engine.readCommand(id), /no slash command found|outside allowed command folders/);
+        const refusal = harness === "pi" ? /outside allowed command folders/ : /no slash command found/;
+        assert.throws(() => engine.readCommand(id), refusal);
         for (const enabled of [true, false]) assert.throws(() => engine.toggleCommand(id, enabled), /no slash command found/);
         assert.throws(() => engine.addToProfile("Review", `installed:${rootId}`, undefined, `${folder}/${fileName}`, { kind: "command", memberId: id }), /no slash command found/);
       }
