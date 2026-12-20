@@ -927,6 +927,107 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   return [...servers.values()];
 }
 
+export interface TomlMcpServerDefinition {
+  mainBlock: TableBlock;
+  fullCanonical: string;
+  nonFlagCanonical: string;
+  ambiguous: boolean;
+  ambiguousReason?: string;
+  hasEnabled: boolean;
+  enabledRaw: string | null;
+}
+
+// Single lexical locator and complete canonical representation for `[mcp_servers.<name>]` and all its subtables,
+// matching indented, spaced, and quoted headers through tableBlocks + headerKey/keyName.
+export function tomlMcpServerDefinition(text: string, serverName: string): TomlMcpServerDefinition | null {
+  if (!text.trim()) return null;
+  const mainBlocks: TableBlock[] = [];
+  const subBlocks: Array<{ pathKey: string; body: string }> = [];
+  const seenSubKeys = new Set<string>();
+  let ambiguousReason: string | undefined;
+
+  for (const block of tableBlocks(text)) {
+    const isArray = block.header.startsWith("[[");
+    const inner = isArray ? block.header.slice(2, -2) : block.header.slice(1, -1);
+    const parts = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token)).filter((v): v is string => v !== null);
+    if (parts.length < 2 || parts[0] !== "mcp_servers" || parts[1] !== serverName) continue;
+    const body = text.slice(block.headerEnd, block.end);
+    if (parts.length === 2) {
+      if (isArray) {
+        ambiguousReason ??= `array-of-tables [[mcp_servers.${serverName}]] is not supported`;
+      } else {
+        mainBlocks.push(block);
+      }
+    } else {
+      const pathKey = `${isArray ? "array:" : "table:"}${parts.map(formatTomlKey).join(".")}`;
+      if (!isArray && seenSubKeys.has(pathKey)) {
+        ambiguousReason ??= `duplicate subtable ${parts.join(".")} under mcp_servers.${serverName}`;
+      }
+      seenSubKeys.add(pathKey);
+      subBlocks.push({ pathKey, body: body.replace(/\r\n/g, "\n").trim() });
+    }
+  }
+
+  let hasDotted = false;
+  let current: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+      continue;
+    }
+    if (!statement.keys || statement.keys.length === 0) continue;
+    const full = [...current, ...statement.keys];
+    if (full[0] === "mcp_servers" && full[1] === serverName && current.length < 2) {
+      hasDotted = true;
+      break;
+    }
+  }
+  if (hasDotted || hasDottedTableConflict(text, ["mcp_servers", serverName])) {
+    ambiguousReason ??= "defined as a dotted key or inline table";
+  }
+
+  if (mainBlocks.length === 0) return null;
+  if (mainBlocks.length > 1) {
+    ambiguousReason ??= `duplicate [mcp_servers.${serverName}] table headers`;
+  }
+
+  const mainBlock = mainBlocks[0];
+  const mainBody = text.slice(mainBlock.headerEnd, mainBlock.end);
+  const enabledMatches = findAssignments(mainBody, "enabled");
+  if (enabledMatches.length > 1) {
+    ambiguousReason ??= `duplicate "enabled" key in [mcp_servers.${serverName}]`;
+  }
+  const hasEnabled = enabledMatches.length === 1;
+  const enabledRaw = hasEnabled
+    ? enabledMatches[0].raw.replace(/[ \t]*#[^\r\n]*$/, "").trim()
+    : null;
+
+  const strippedMain = hasEnabled
+    ? (mainBody.slice(0, enabledMatches[0].start) + mainBody.slice(enabledMatches[0].end)).replace(/\r\n/g, "\n").trim()
+    : mainBody.replace(/\r\n/g, "\n").trim();
+
+  const sortedSubs = [...subBlocks].sort((a, b) => a.pathKey.localeCompare(b.pathKey) || a.body.localeCompare(b.body));
+  const fullCanonical = JSON.stringify({
+    main: mainBody.replace(/\r\n/g, "\n").trim(),
+    subs: sortedSubs,
+  });
+  const nonFlagCanonical = JSON.stringify({
+    main: strippedMain,
+    subs: sortedSubs,
+  });
+
+  return {
+    mainBlock,
+    fullCanonical,
+    nonFlagCanonical,
+    ambiguous: Boolean(ambiguousReason),
+    ...(ambiguousReason ? { ambiguousReason } : {}),
+    hasEnabled,
+    enabledRaw,
+  };
+}
+
 // Parses TOML hooks in both Grok Build style ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]])
 // and Kimi Code style ([[hooks]] with event/matcher/command/url fields).
 export function parseTomlHooks(text: string): ParsedTomlHook[] {

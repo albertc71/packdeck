@@ -166,7 +166,7 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - removes a settings file Packdeck created when nothing but its entries is in it;
 - puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
 - preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
-- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks, agents and commands), re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`, and restores stashed or disabled installed MCP server entries recorded in `~/.packdeck/disabled-mcp.json`; if a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash in place;
+- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks, agents and commands), re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`, and restores stashed or disabled installed MCP server entries recorded in `~/.packdeck/disabled-mcp.json`; unrelated edits elsewhere in the config file are preserved while an unchanged Packdeck-owned entry is restored, and if the owned entry itself was modified, removed, replaced, or its flag changed by hand, Restore reports the conflict and leaves both that entry and its stash in place;
 - turns saved profiles off;
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
