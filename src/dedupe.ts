@@ -226,11 +226,107 @@ export function splitShellWords(command: string): string[] {
   return words;
 }
 
+const SHELL_KEYWORDS = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "fi",
+  "for",
+  "while",
+  "until",
+  "do",
+  "done",
+  "case",
+  "esac",
+  "eval",
+  "export",
+  "source",
+  "cd",
+  "set",
+  "unset",
+  "exec",
+  "{",
+  "(",
+]);
+
+export function needsShellExecution(rawCommand: string, platform: NodeJS.Platform = process.platform): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "\\") {
+        // splitShellWords does not unescape backslashes inside double quotes.
+        if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      } else if (ch === "`" || ch === "\n" || ch === "\r") {
+        return true;
+      } else if (platform === "win32" && ch === "%") {
+        return true;
+      } else if (ch === "$" && rawCommand[i + 1] === "(") {
+        return true;
+      } else if (ch === "$") {
+        const rest = rawCommand.slice(i);
+        if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      // POSIX backslashes escape the following character (spaces, quotes, metacharacters), which splitShellWords cannot parse.
+      if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (
+      ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`"
+      || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[" || ch === "]"
+      || ch === "(" || ch === ")" || ch === "{" || ch === "}"
+    ) {
+      return true;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(rawCommand[i - 1]))) {
+      return true;
+    }
+    if (platform === "win32" && (ch === "%" || ch === "^" || ch === "!")) {
+      return true;
+    }
+    if (ch === "$") {
+      const rest = rawCommand.slice(i);
+      if (rest.startsWith("$(")) return true;
+      if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+        return true;
+      }
+    }
+  }
+  if (inSingle || inDouble) return true;
+  const words = splitShellWords(rawCommand);
+  if (words.length === 0) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return true;
+  if (SHELL_KEYWORDS.has(words[0])) return true;
+  return false;
+}
+
 // Whether a POSIX shell reads a word, quotes removed, as splitShellWords gives it: outside quotes a backslash escapes the
-// next character, and inside double quotes one before $, `, ", \ or a line end does.
+// next character, and inside double quotes one before $, `, ", \ or a line end does. A $ outside single quotes is read
+// as a variable, the plugin root variables the restricted grammar lets through included.
 function literalShellWord(word: string): boolean {
   for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
-    if (bare?.includes("\\") || (double !== undefined && /\\([$`"\\\n]|$)/.test(double))) return false;
+    if (bare?.includes("\\") || bare?.includes("$") || (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double))) return false;
   }
   return true;
 }
@@ -250,11 +346,11 @@ function normalizeHookTarget(hookType: string, target: string): string {
 
 // The words of a hook command as a POSIX shell gives them, spaces inside quotes and the bounds between words kept, with
 // the program path in the forward-slash spelling Packdeck's emitter writes on Windows, which reads either separator.
-// Null when a word holds a backslash the shell reads as an escape: the words it gives cannot be read from here, so the
-// hook is compared as written.
+// Null unless the whole command is literal: shell syntax such as a glob, a variable or an escape gives words that cannot
+// be read from here, so the hook is compared as written.
 function windowsComparisonWords(target: string): string | null {
   const written = target.trim().match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g);
-  if (!written || !written.every(literalShellWord)) return null;
+  if (!written || needsShellExecution(target, "win32") || !written.every(literalShellWord)) return null;
   const [first, ...rest] = splitShellWords(target.trim());
   const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
   return JSON.stringify([(resolved ?? first).replaceAll("\\", "/"), ...rest]);

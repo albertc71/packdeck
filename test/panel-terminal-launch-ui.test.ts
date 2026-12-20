@@ -105,12 +105,13 @@ async function setupTerminalPanel(
     return pickedWorkspace;
   };
 
-  const terminalLaunches: { pid: number | null }[] = [];
+  // Each launch request as it is sent, so a second one counts even while the first is still starting the terminal.
+  const terminalLaunches: Promise<{ pid: number | null }>[] = [];
   mount(async (name, input) => {
     const fn = (handlers as Record<string, (arg: unknown) => unknown>)[name];
     if (!fn) throw new Error(`Unknown request: ${name}`);
-    const result = await fn(input);
-    if (name === "packdeck.terminal.launch") terminalLaunches.push(result as { pid: number | null });
+    const result = (async () => fn(input))();
+    if (name === "packdeck.terminal.launch") terminalLaunches.push(result as Promise<{ pid: number | null }>);
     return result;
   });
 
@@ -199,7 +200,7 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
   assert.equal(terminalLaunches.length, 1, "one submit asked for more than one launch");
-  await assertLaunch(launchLog, terminalLaunches[0].pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
+  await assertLaunch(launchLog, (await terminalLaunches[0]).pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();

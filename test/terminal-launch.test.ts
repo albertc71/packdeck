@@ -24,7 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { assertLaunch, makeCli, makeExecutable, standInTerminal } from "./terminal-stand-ins.ts";
+import { assertLaunch, makeCli, makeExecutable, standInTerminal, windowsLaunchScript } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -350,10 +350,12 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   let spawns = 0;
   let capturedExe = "";
   let capturedArgs: string[] = [];
-  const okSpawn: TerminalSpawnFn = (exe, args) => {
+  let capturedCwd: unknown;
+  const okSpawn: TerminalSpawnFn = (exe, args, options) => {
     spawns += 1;
     capturedExe = exe;
     capturedArgs = args;
+    capturedCwd = options.cwd;
     const emitter = new EventEmitter();
     queueMicrotask(() => emitter.emit("spawn"));
     return Object.assign(emitter, {
@@ -388,6 +390,30 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   assert.equal(unrefCalled, true);
   assert.equal(capturedExe, term.executable);
   assert.ok(capturedArgs.includes(preview.command));
+
+  // On Windows the launch opens Windows Terminal running PowerShell, which reads the previewed command in the folder.
+  const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const windowsTerminal = "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+  const windowsOpts = {
+    ...baseOpts,
+    platform: "win32" as const,
+    env: { Path: "C:\\Users\\dev\\.local\\bin", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local", SystemRoot: "C:\\Windows" },
+    isExecutable: (p: string) => ["C:\\Users\\dev\\.local\\bin\\claude.exe", windowsTerminal, powershell].includes(p),
+  };
+  const windowsPreview = buildTerminalLaunchPreview(windowsOpts);
+  spawns = 0;
+  const windowsResult = await executeTerminalLaunch({
+    ...windowsOpts,
+    confirmed: true,
+    previewHash: windowsPreview.previewHash,
+    spawnFn: okSpawn,
+  });
+  assert.equal(windowsResult.terminal.id, "windows-terminal");
+  assert.equal(spawns, 1, "one Windows launch started more than one terminal");
+  assert.equal(capturedExe, windowsTerminal);
+  assert.equal(capturedCwd, workspace);
+  assert.deepEqual(capturedArgs.slice(0, -1), ["-d", workspace, powershell, "-NoExit", "-EncodedCommand"]);
+  assert.deepEqual(windowsLaunchScript(capturedArgs.at(-1)!), { cwd: workspace, command: windowsPreview.command });
 
   // Spawn ENOENT error rejects cleanly as PackdeckError without crashing
   const failSpawn: TerminalSpawnFn = () => {

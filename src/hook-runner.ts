@@ -7,7 +7,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { normalizeHookEvent, splitShellWords } from "./dedupe.ts";
+import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
 import { loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -302,30 +302,6 @@ const PLUGIN_ROOT_VARS = [
   "${PLUGIN_ROOT}",
   "$PLUGIN_ROOT",
 ] as const;
-
-const SHELL_KEYWORDS = new Set([
-  "if",
-  "then",
-  "else",
-  "elif",
-  "fi",
-  "for",
-  "while",
-  "until",
-  "do",
-  "done",
-  "case",
-  "esac",
-  "eval",
-  "export",
-  "source",
-  "cd",
-  "set",
-  "unset",
-  "exec",
-  "{",
-  "(",
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -1076,77 +1052,6 @@ function findLibraryPart(home: string, hook: HookRecord): { part: ExecPart; root
     if (found) return { part: found, root: parts.root };
   }
   return null;
-}
-
-export function needsShellExecution(rawCommand: string, platform: NodeJS.Platform = process.platform): boolean {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < rawCommand.length; i += 1) {
-    const ch = rawCommand[i];
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false;
-      } else if (ch === "\\") {
-        // splitShellWords does not unescape backslashes inside double quotes.
-        if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
-      } else if (ch === "`" || ch === "\n" || ch === "\r") {
-        return true;
-      } else if (platform === "win32" && ch === "%") {
-        return true;
-      } else if (ch === "$" && rawCommand[i + 1] === "(") {
-        return true;
-      } else if (ch === "$") {
-        const rest = rawCommand.slice(i);
-        if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
-          return true;
-        }
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      // POSIX backslashes escape the following character (spaces, quotes, metacharacters), which splitShellWords cannot parse.
-      if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (
-      ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`"
-      || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[" || ch === "]"
-      || ch === "(" || ch === ")" || ch === "{" || ch === "}"
-    ) {
-      return true;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(rawCommand[i - 1]))) {
-      return true;
-    }
-    if (platform === "win32" && (ch === "%" || ch === "^" || ch === "!")) {
-      return true;
-    }
-    if (ch === "$") {
-      const rest = rawCommand.slice(i);
-      if (rest.startsWith("$(")) return true;
-      if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
-        return true;
-      }
-    }
-  }
-  if (inSingle || inDouble) return true;
-  const words = splitShellWords(rawCommand);
-  if (words.length === 0) return true;
-  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return true;
-  if (SHELL_KEYWORDS.has(words[0])) return true;
-  return false;
 }
 
 function formatCommandDisplay(argv: string[]): string {
