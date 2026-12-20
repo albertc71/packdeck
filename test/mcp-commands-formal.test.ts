@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { parseJsonOrJsonc } from "../src/hooks.ts";
-import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl, redactShownEntry, toggleMcpServer } from "../src/mcp.ts";
+import { HIDDEN_VALUE, loadStashedMcp, redactMcpArg, redactMcpUrl, redactShownEntry, saveStashedMcp, toggleMcpServer } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { parseTomlMcpServers } from "../src/toml-edit.ts";
@@ -1125,6 +1125,129 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
     assert.equal(addRes.status, 0, addRes.stderr);
     const rmRes = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "profile", "remove", "ColonProf", "--mcp", "alpha:beta"], { env: cliEnv, encoding: "utf8" });
     assert.equal(rmRes.status, 0, rmRes.stderr);
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-6: stashed record redaction, pre-write journal validation, and bad source bindings", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const cursorFile = path.join(homes.cursor!, "mcp.json");
+    writeFile(cursorFile, JSON.stringify({ mcpServers: { s1: { url: "https://example.com/mcp" } } }, null, 2) + "\n");
+    const engine = openTestEngine(homes, binDir);
+    engine.toggleMcpServer("cursor:mcp:s1", false);
+
+    // Rewrite snapshot fields inside disabled-mcp.json with legacy unredacted non-web URL + secret arg.
+    const stashPath = path.join(homes.packdeck, "disabled-mcp.json");
+    const journal = JSON.parse(fs.readFileSync(stashPath, "utf8")) as { version: number; entries: Array<Record<string, unknown>> };
+    const snap = journal.entries[0].serverSnapshot as Record<string, unknown>;
+    snap.url = "data:text/plain,OLD_BACKUP_SECRET";
+    snap.host = "should-not-leak";
+    snap.args = ["--token", "OLD_ARG_SECRET"];
+    fs.writeFileSync(stashPath, JSON.stringify(journal, null, 2) + "\n");
+
+    const scanned = engine.mcpServers().find((s) => s.id === "cursor:mcp:s1")!;
+    assert.equal(scanned.url, "(unparsed address hidden)");
+    assert.equal(scanned.host, null);
+    assert.equal(JSON.stringify(scanned).includes("OLD_BACKUP_SECRET"), false);
+    assert.equal(JSON.stringify(scanned).includes("OLD_ARG_SECRET"), false);
+
+    const direct = engine.readMcpServer("cursor:mcp:s1").mcp;
+    assert.equal(direct.url, "(unparsed address hidden)");
+    assert.equal(direct.host, null);
+    assert.equal(JSON.stringify(direct).includes("OLD_BACKUP_SECRET"), false);
+
+    // Pre-write validation: invalid entryValue and bad format/source binding must refuse BEFORE overwriting disk.
+    const beforeBytes = fs.readFileSync(stashPath, "utf8");
+    const badEntry = structuredClone(journal.entries[0]);
+    badEntry.entryValue = "not-an-object";
+    assert.throws(() => saveStashedMcp(homes.packdeck, [badEntry as never]), /invalid entry/i);
+    assert.equal(fs.readFileSync(stashPath, "utf8"), beforeBytes);
+
+    const badBinding = structuredClone(journal.entries[0]);
+    badBinding.action = "set-enabled";
+    badBinding.previousEnabled = { existed: false, value: null };
+    assert.throws(() => saveStashedMcp(homes.packdeck, [badBinding as never]), /invalid entry/i);
+    assert.equal(fs.readFileSync(stashPath, "utf8"), beforeBytes);
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-6: TOML array-of-tables reorder fails both guarded Off and drift Restore; enabled subtable is read-only", () => {
+  const { homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const codexToml = path.join(homes.codex, "config.toml");
+    const orig = `[mcp_servers.ord]\ncommand = "echo"\n[[mcp_servers.ord.items]]\nk = "first"\n[[mcp_servers.ord.items]]\nk = "second"\n`;
+    const reordered = `[mcp_servers.ord]\ncommand = "echo"\n[[mcp_servers.ord.items]]\nk = "second"\n[[mcp_servers.ord.items]]\nk = "first"\n`;
+    writeFile(codexToml, orig);
+    const engine = openTestEngine(homes, binDir);
+
+    // Capture scanned sha256 BEFORE reordering, then reorder and attempt guarded Off -> MUST refuse.
+    const preScan = engine.mcpServers().find((s) => s.id === "codex:mcp:ord")!;
+    writeFile(codexToml, reordered);
+    assert.throws(
+      () => toggleMcpServer(homes.packdeck, { homes, allowRoots: entityAllowRoots(homes) }, "codex:mcp:ord", false, undefined, { expectedSha256: preScan.sha256 }),
+      /changed since it was scanned/i,
+    );
+
+    // Fresh Off succeeds; reordering while disabled MUST refuse drift Restore and keep stash.
+    writeFile(codexToml, orig);
+    engine.toggleMcpServer("codex:mcp:ord", false);
+    const disabled = fs.readFileSync(codexToml, "utf8");
+    writeFile(codexToml, disabled.replace('k = "first"\n[[mcp_servers.ord.items]]\nk = "second"', 'k = "second"\n[[mcp_servers.ord.items]]\nk = "first"'));
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:ord", true), /replaced|edited/i);
+    assert.equal(loadStashedMcp(homes.packdeck).length, 1);
+
+    // Empty subtable named "enabled" marks server read-only without inserting a conflicting scalar.
+    writeFile(codexToml, `[mcp_servers.en]\ncommand = "echo"\n[mcp_servers.en.enabled]\n`);
+    const enRec = engine.mcpServers().find((s) => s.id === "codex:mcp:en")!;
+    assert.equal(enRec.states[0].canToggle, false);
+    assert.match(enRec.readOnlyReason ?? "", /subtable|enabled/i);
+    assert.throws(() => engine.toggleMcpServer("codex:mcp:en", false), /subtable|enabled/i);
+  } finally {
+    cleanup();
+  }
+});
+
+test("round-6: recreated symlink conflict refuses read/toggle; identical library commands only mark winner active", () => {
+  const { root, homes, binDir, cleanup } = makeTempHomes();
+  try {
+    const cmdPath = path.join(homes.claude, "commands", "sym.md");
+    const outside = path.join(root, "outside-secret.md");
+    writeFile(outside, "TOP_SECRET_LINK_TARGET\n");
+    writeFile(cmdPath, "---\ndescription: orig\n---\norig\n");
+    const engine = openTestEngine(homes, binDir);
+
+    engine.toggleCommand("claude:command:sym.md", false);
+    // Point recreated symlink at a nonexistent target so only lstatSync (not existsSync) sees destination occupancy.
+    fs.symlinkSync(path.join(root, "does-not-exist.md"), cmdPath);
+
+    // Reading the live ID must report the conflict rather than returning the quarantined backup.
+    assert.throws(() => engine.readCommand("claude:command:sym.md"), /Conflict:/);
+    // Toggling the #quarantined ID must report the conflict rather than missing-record.
+    assert.throws(() => engine.toggleCommand("claude:command:sym.md#quarantined", true), /Conflict:/);
+
+    // Identical same-name library commands in two packs -> only the published winner claims activeInProfiles.
+    const makePack = (id: string) => {
+      const pr = path.join(homes.packdeck, "library", id);
+      const fr = path.join(pr, "files");
+      writeFile(path.join(fr, ".claude-plugin", "plugin.json"), JSON.stringify({ name: id }));
+      writeFile(path.join(fr, "commands", "dup-win.md"), "---\ndescription: same\n---\nsame body\n");
+      writeFile(path.join(pr, "pack.json"), JSON.stringify({ id, source: fr, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
+    };
+    makePack("win-a");
+    makePack("win-b");
+    engine.createProfile("WinProf");
+    engine.addToProfile("WinProf", "win-a", undefined, undefined, { kind: "command", memberId: "library:win-a:.:commands/dup-win.md", memberName: "dup-win" });
+    engine.addToProfile("WinProf", "win-b", undefined, undefined, { kind: "command", memberId: "library:win-b:.:commands/dup-win.md", memberName: "dup-win" });
+    engine.on("WinProf");
+    const allCmds = engine.commands();
+    const recA = allCmds.find((c) => c.id === "library:win-a:.:commands/dup-win.md")!;
+    const recB = allCmds.find((c) => c.id === "library:win-b:.:commands/dup-win.md")!;
+    const winners = [recA, recB].filter((r) => r.activeInProfiles?.includes("WinProf"));
+    assert.equal(winners.length, 1, "exactly one identical same-name command may claim activeInProfiles");
   } finally {
     cleanup();
   }

@@ -36,6 +36,48 @@ function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+// Single safe renderer projection for stashed MCP records so redaction rules apply to previously saved backups too.
+function projectStashedMcpRecord(entry: StashedMcpEntry, detail?: string): McpServerRecord {
+  const harnesses = entry.harnesses?.length ? entry.harnesses : [entry.harness];
+  const snap = entry.serverSnapshot;
+  const envRedacted = snap.envKeys?.length ? Object.fromEntries(snap.envKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
+  const headerRedacted = snap.headerKeys?.length ? Object.fromEntries(snap.headerKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
+  const relativePath = path.basename(entry.sourceFile) === ".claude.json" ? ".claude.json" : path.basename(entry.sourceFile);
+  const safeUrl = snap.url !== undefined ? redactMcpUrl(snap.url) : undefined;
+  const safeCommand = snap.command !== undefined ? redactCommandString(snap.command) : undefined;
+  const safeArgs = snap.args !== undefined ? redactMcpArgs(snap.args) : undefined;
+  return {
+    id: entry.id,
+    name: snap.name,
+    transport: snap.transport,
+    storage: entry.format === "toml" ? "toml-mcp-servers" : "json-mcp-servers",
+    sourceKind: "installed",
+    rootId: entry.rootId,
+    packId: `installed:${entry.rootId}`,
+    ...(safeCommand !== undefined ? { command: safeCommand } : {}),
+    ...(safeArgs !== undefined ? { args: safeArgs } : {}),
+    ...(safeUrl !== undefined ? { url: safeUrl.url } : {}),
+    host: safeUrl ? safeUrl.host : null,
+    ...(snap.envKeys?.length ? { envKeys: snap.envKeys, env: envRedacted } : {}),
+    ...(snap.headerKeys?.length ? { headerKeys: snap.headerKeys, headers: headerRedacted } : {}),
+    sourceFile: entry.sourceFile,
+    relativePath,
+    harnesses,
+    states: harnesses.map((harness) => ({
+      harness,
+      status: "stashed",
+      canToggle: true,
+      mode: "stash",
+      ...(detail ? { detail } : {}),
+    })),
+    enabled: false,
+    effectiveActive: false,
+    stashed: true,
+    sha256: sha256Text(JSON.stringify(sortKeysDeep(snap))),
+    duplicateStatus: { status: "unique" },
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -314,6 +356,38 @@ function isValidDelta(delta: unknown): delta is NonNullable<StashedMcpEntry["del
   return true;
 }
 
+const VALID_SOURCE_BINDINGS: Record<string, { rootId: string; format: "json" | "toml"; action: "stash" | "set-enabled"; container: string; basenames: string[] }> = {
+  "codex": { rootId: "codex", format: "toml", action: "set-enabled", container: "mcp_servers", basenames: ["config.toml"] },
+  "grok": { rootId: "grok", format: "toml", action: "set-enabled", container: "mcp_servers", basenames: ["config.toml"] },
+  "opencode": { rootId: "opencode", format: "json", action: "set-enabled", container: "mcp", basenames: ["opencode.json"] },
+  "opencode-jsonc": { rootId: "opencode", format: "json", action: "set-enabled", container: "mcp", basenames: ["opencode.jsonc"] },
+  "claude-json": { rootId: "claude", format: "json", action: "stash", container: "mcpServers", basenames: [".claude.json"] },
+  "claude-settings": { rootId: "claude", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
+  "cursor": { rootId: "cursor", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
+  "gemini": { rootId: "gemini", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp_config.json"] },
+  "copilot": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp-config.json"] },
+  "copilot-mcp": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
+  "pi": { rootId: "pi", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
+  "pi-settings": { rootId: "pi", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
+};
+
+function isValidSourceBinding(entry: StashedMcpEntry): boolean {
+  const marker = ":mcp:";
+  const at = entry.id.indexOf(marker);
+  if (at <= 0) return false;
+  const prefix = entry.id.slice(0, at);
+  const keyFromId = entry.id.slice(at + marker.length);
+  const spec = VALID_SOURCE_BINDINGS[prefix];
+  if (!spec) return false;
+  if (keyFromId !== entry.serverKey) return false;
+  if (entry.rootId !== spec.rootId) return false;
+  if (entry.format !== spec.format) return false;
+  if (entry.action !== spec.action) return false;
+  if (entry.containerPath.join(".") !== spec.container) return false;
+  if (!spec.basenames.includes(path.basename(entry.sourceFile))) return false;
+  return true;
+}
+
 function isValidStashEntry(value: unknown): value is StashedMcpEntry {
   if (!isRecord(value)) return false;
   if (
@@ -338,6 +412,7 @@ function isValidStashEntry(value: unknown): value is StashedMcpEntry {
   ) {
     return false;
   }
+  if (!isValidSourceBinding(value as unknown as StashedMcpEntry)) return false;
   if (value.harnesses !== undefined && (!Array.isArray(value.harnesses) || value.harnesses.length === 0 || !value.harnesses.every(isNonEmptyString))) {
     return false;
   }
@@ -351,13 +426,17 @@ function isValidStashEntry(value: unknown): value is StashedMcpEntry {
   if (snap.definitionHash !== undefined && (typeof snap.definitionHash !== "string" || !SHA256_HEX_RE.test(snap.definitionHash))) {
     return false;
   }
-  const pathKey = (value.containerPath as string[]).join(".");
-  if (value.format === "toml" && pathKey !== "mcp_servers") return false;
-  if (value.format === "json" && pathKey !== "mcp" && pathKey !== "mcpServers") return false;
   if (value.delta !== undefined && !isValidDelta(value.delta)) return false;
   if (value.action === "stash") {
     if (value.format !== "json" || !isValidDelta(value.delta)) return false;
+    if (value.entryValue !== undefined && !isRecord(value.entryValue)) return false;
     if (value.backup !== undefined && !isRecord(value.backup)) return false;
+    try {
+      const extracted = extractEntryValueFromStash(value as unknown as StashedMcpEntry);
+      if (!isRecord(extracted)) return false;
+    } catch {
+      return false;
+    }
   }
   if (value.action === "set-enabled") {
     if (!isValidDelta(value.delta)) return false;
@@ -370,6 +449,20 @@ function isValidStashEntry(value: unknown): value is StashedMcpEntry {
     if (value.previousEnabled.existed && typeof value.previousEnabled.value !== "boolean") return false;
   }
   return true;
+}
+
+function validateStashEntries(entries: unknown[], label: string): StashedMcpEntry[] {
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (!isValidStashEntry(entry)) {
+      throw new PackdeckError(`MCP ownership record ${label} contains an invalid entry; refusing to overwrite backups`);
+    }
+    if (seen.has(entry.id)) {
+      throw new PackdeckError(`MCP ownership record ${label} contains duplicate id "${entry.id}"; refusing to overwrite backups`);
+    }
+    seen.add(entry.id);
+  }
+  return entries as StashedMcpEntry[];
 }
 
 // Distinguish missing (ENOENT -> []) from unreadable, linked, oversized, or corrupt stash records so backups are never dropped.
@@ -398,17 +491,7 @@ export function loadStashedMcp(home: string): StashedMcpEntry[] {
   if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
     throw new PackdeckError(`MCP ownership record ${stashPath} has an unexpected format or version; refusing to overwrite backups`);
   }
-  const seen = new Set<string>();
-  for (const entry of parsed.entries) {
-    if (!isValidStashEntry(entry)) {
-      throw new PackdeckError(`MCP ownership record ${stashPath} contains an invalid entry; refusing to overwrite backups`);
-    }
-    if (seen.has(entry.id)) {
-      throw new PackdeckError(`MCP ownership record ${stashPath} contains duplicate id "${entry.id}"; refusing to overwrite backups`);
-    }
-    seen.add(entry.id);
-  }
-  return parsed.entries as StashedMcpEntry[];
+  return validateStashEntries(parsed.entries, stashPath);
 }
 
 function safeLoadStashedMcpForScan(home: string): { entries: StashedMcpEntry[]; error?: string } {
@@ -421,6 +504,7 @@ function safeLoadStashedMcpForScan(home: string): { entries: StashedMcpEntry[]; 
 
 export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
   const stashPath = stashFilePath(home);
+  validateStashEntries(entries, stashPath);
   const serialized = JSON.stringify({ version: 1, entries }, null, 2) + "\n";
   if (Buffer.byteLength(serialized, "utf8") > MAX_STASH_FILE_BYTES) {
     throw new PackdeckError(`MCP ownership record would exceed ${MAX_STASH_FILE_BYTES} bytes; refusing to write an unreadable backup`);
@@ -986,41 +1070,7 @@ export function scanMcpAndPartSummaries(
 
   for (const entry of stashed) {
     if (seenIds.has(entry.id) || entry.action !== "stash") continue;
-    const harnesses = entry.harnesses?.length ? entry.harnesses : [entry.harness];
-    const snap = entry.serverSnapshot;
-    const envRedacted = snap.envKeys?.length ? Object.fromEntries(snap.envKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
-    const headerRedacted = snap.headerKeys?.length ? Object.fromEntries(snap.headerKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
-    const relativePath = path.basename(entry.sourceFile) === ".claude.json" ? ".claude.json" : path.basename(entry.sourceFile);
-    records.push({
-      id: entry.id,
-      name: snap.name,
-      transport: snap.transport,
-      storage: entry.format === "toml" ? "toml-mcp-servers" : "json-mcp-servers",
-      sourceKind: "installed",
-      rootId: entry.rootId,
-      packId: `installed:${entry.rootId}`,
-      ...(snap.command !== undefined ? { command: snap.command } : {}),
-      ...(snap.args !== undefined ? { args: snap.args } : {}),
-      ...(snap.url !== undefined ? { url: snap.url } : {}),
-      host: snap.host ?? null,
-      ...(snap.envKeys?.length ? { envKeys: snap.envKeys, env: envRedacted } : {}),
-      ...(snap.headerKeys?.length ? { headerKeys: snap.headerKeys, headers: headerRedacted } : {}),
-      sourceFile: entry.sourceFile,
-      relativePath,
-      harnesses,
-      states: harnesses.map((harness) => ({
-        harness,
-        status: "stashed",
-        canToggle: true,
-        mode: "stash",
-        detail: "Disabled by Packdeck; toggle on or run Restore to put back exact bytes",
-      })),
-      enabled: false,
-      effectiveActive: false,
-      stashed: true,
-      sha256: sha256Text(JSON.stringify(sortKeysDeep(snap))),
-      duplicateStatus: { status: "unique" },
-    });
+    records.push(projectStashedMcpRecord(entry, "Disabled by Packdeck; toggle on or run Restore to put back exact bytes"));
   }
 
   const active = audit.audited.filter((item) => !item.kept);
@@ -1558,11 +1608,13 @@ export function toggleMcpServer(
     allowPart?: (partId: string, hash: string) => { effects: string[] };
     denyPart?: (partId: string) => { effects: string[] };
     approvalHash?: string;
+    expectedSha256?: string;
   },
 ): McpToggleResult {
   const all = scanMcpServers(options.homes, home);
-  const target = all.find((item) => item.id === id);
-  if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
+  const foundTarget = all.find((item) => item.id === id);
+  if (!foundTarget) throw new PackdeckError(`no MCP server found: ${id}`);
+  const target = partActions?.expectedSha256 ? { ...foundTarget, sha256: partActions.expectedSha256 } : foundTarget;
 
   if (target.sourceKind === "library") {
     const partId = target.partId ?? target.id;
@@ -1826,15 +1878,6 @@ function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): S
   };
 }
 
-function serverMatchesSnapshot(current: McpServerRecord, snap: StashedMcpEntry["serverSnapshot"]): boolean {
-  if (current.name !== snap.name) return false;
-  if (current.transport !== snap.transport) return false;
-  if ((current.command ?? undefined) !== (snap.command ?? undefined)) return false;
-  if (JSON.stringify(current.args ?? []) !== JSON.stringify(snap.args ?? [])) return false;
-  if ((current.url ?? undefined) !== (snap.url ?? undefined)) return false;
-  return true;
-}
-
 type RestoreOutcome = { kind: "write"; nextText: string } | { kind: "drop-stale-stash"; notice: string };
 
 function assertSameDestination(stash: StashedMcpEntry, place: string): void {
@@ -1931,8 +1974,7 @@ function restoreMcpInText(
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", true) };
 }
 
-function extractEntryValueFromStash(stash: StashedMcpEntry): unknown {
-  if (stash.entryValue !== undefined) return stash.entryValue;
+function parseDeltaEntryValue(stash: StashedMcpEntry): unknown {
   const delta = stash.delta;
   if (!delta?.removed) throw new PackdeckError(`stash record for ${stash.serverKey} is missing backup data`);
   // Use the recorded lexical value span when present so quoted text inside preceding comments cannot mislead parsing.
@@ -1954,6 +1996,23 @@ function extractEntryValueFromStash(stash: StashedMcpEntry): unknown {
   const parsed = parseJsonOrJsonc(cleaned.slice(colonAt + 1));
   if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from delta`);
   return parsed.value;
+}
+
+function extractEntryValueFromStash(stash: StashedMcpEntry): Record<string, unknown> {
+  const fromDelta = stash.delta?.removed ? parseDeltaEntryValue(stash) : undefined;
+  if (stash.entryValue !== undefined) {
+    if (!isRecord(stash.entryValue)) {
+      throw new PackdeckError(`stash record for ${stash.serverKey} has a non-object entryValue; refusing to restore`);
+    }
+    if (fromDelta !== undefined && JSON.stringify(sortKeysDeep(stash.entryValue)) !== JSON.stringify(sortKeysDeep(fromDelta))) {
+      throw new PackdeckError(`stash record for ${stash.serverKey} entryValue does not match its saved delta; refusing to restore`);
+    }
+    return stash.entryValue;
+  }
+  if (!isRecord(fromDelta)) {
+    throw new PackdeckError(`stash record for ${stash.serverKey} backup is not a server object; refusing to restore`);
+  }
+  return fromDelta;
 }
 
 function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, place: string): RestoreOutcome {
@@ -2119,34 +2178,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
     // Check stashed entries directly without scanning all configs/packs.
     const stashEntry = safeLoadStashedMcpForScan(home).entries.find((item) => item.id === id && item.action === "stash");
     if (stashEntry) {
-      const snap = stashEntry.serverSnapshot;
-      const harnesses = stashEntry.harnesses?.length ? stashEntry.harnesses : [stashEntry.harness];
-      const envRedacted = snap.envKeys?.length ? Object.fromEntries(snap.envKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
-      const headerRedacted = snap.headerKeys?.length ? Object.fromEntries(snap.headerKeys.map((k) => [k, HIDDEN_VALUE])) : undefined;
-      mcp = {
-        id: stashEntry.id,
-        name: snap.name,
-        transport: snap.transport,
-        storage: stashEntry.format === "toml" ? "toml-mcp-servers" : "json-mcp-servers",
-        sourceKind: "installed",
-        rootId: stashEntry.rootId,
-        packId: `installed:${stashEntry.rootId}`,
-        ...(snap.command !== undefined ? { command: snap.command } : {}),
-        ...(snap.args !== undefined ? { args: snap.args } : {}),
-        ...(snap.url !== undefined ? { url: snap.url } : {}),
-        host: snap.host ?? null,
-        ...(snap.envKeys?.length ? { envKeys: snap.envKeys, env: envRedacted } : {}),
-        ...(snap.headerKeys?.length ? { headerKeys: snap.headerKeys, headers: headerRedacted } : {}),
-        sourceFile: stashEntry.sourceFile,
-        relativePath: path.basename(stashEntry.sourceFile),
-        harnesses,
-        states: harnesses.map((harness) => ({ harness, status: "stashed", canToggle: true, mode: "stash" })),
-        enabled: false,
-        effectiveActive: false,
-        stashed: true,
-        sha256: sha256Text(JSON.stringify(sortKeysDeep(snap))),
-        duplicateStatus: { status: "unique" },
-      };
+      mcp = projectStashedMcpRecord(stashEntry);
     }
   }
   if (!mcp) {

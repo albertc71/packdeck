@@ -1177,6 +1177,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
 
 // Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
 export const PARTS_RECORD = ".packdeck-parts.json";
+export const COMMANDS_RECORD = ".packdeck-commands.json";
 // Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
 // hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
 const CODEX_HOOKS = "hooks/codex-hooks.json";
@@ -1266,6 +1267,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // by the file's full path.
     const inText = new Map<string, { hooks: Map<string, unknown[]>; servers: Map<string, unknown> }>();
     const written: { id: string; hash: string }[] = [];
+    const writtenCommands: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string }[] = [];
     // Each part file to write, with the bytes read and hashed in this pass, never a later read of the pack. A file
     // several parts bring is written once, executable when any of them starts it directly.
     const partFiles = new Map<string, { bytes: Buffer; executable: boolean }>();
@@ -1505,7 +1507,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
           if (!bytes) continue;
           const published = claim("command", found.name, `the command ${found.name}`);
-          if (published) write(`commands/${found.name}`, bytes);
+          let cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } | null = null;
+          if (published) {
+            const fileRel = `commands/${found.name}`;
+            write(fileRel, bytes);
+            cmdRec = { id: cmdId, file: fileRel, sha256: digest(bytes) };
+            writtenCommands.push(cmdRec);
+          }
           // Codex reads no hooks or tool servers from a skill's front matter, so its command skill has none.
           const offered = commandSkill({ ...found, bytes: found.written! });
           // Codex 26.1201 turns a plugin command that no skill covers into a skill named source-command-<name>, while
@@ -1524,7 +1532,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           if (codexShadow && agyShadow || !claim("commandSkill", offered.name, `the command skill ${offered.name}`)) continue;
           const root = codexShadow ? scopedSkillRoot("antigravity") : agyShadow ? scopedSkillRoot("codex") : "command-skills";
           if (root === "command-skills") sharedCommandSkills = true;
-          write(`${root}/${offered.name}/SKILL.md`, offered.text);
+          const skillRel = `${root}/${offered.name}/SKILL.md`;
+          write(skillRel, offered.text);
+          if (cmdRec) { cmdRec.skillFile = skillRel; cmdRec.skillSha256 = digest(offered.text); }
         }
         for (const part of parts.agents) {
           const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
@@ -1625,12 +1635,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         continue;
       }
       taken.command.set(partName.toLowerCase(), member.packId);
-      write(`commands/${partName}`, bytes);
-      const offered = commandSkill({ file: `commands/${partName}`, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
+      const fileRel = `commands/${partName}`;
+      write(fileRel, bytes);
+      const cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } = { id: member.memberId ?? member.packId, file: fileRel, sha256: digest(bytes) };
+      writtenCommands.push(cmdRec);
+      const offered = commandSkill({ file: fileRel, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
       if (offered && !skillNames.get("codex")!.has(offered.name) && !skillNames.get("antigravity")!.has(offered.name) && !taken.commandSkill.has(offered.name.toLowerCase())) {
         taken.commandSkill.set(offered.name.toLowerCase(), member.packId);
         sharedCommandSkills = true;
-        write(`command-skills/${offered.name}/SKILL.md`, offered.text);
+        const skillRel = `command-skills/${offered.name}/SKILL.md`;
+        write(skillRel, offered.text);
+        cmdRec.skillFile = skillRel;
+        cmdRec.skillSha256 = digest(offered.text);
       }
     }
     if (hooks.size > 0) write("hooks/hooks.json", JSON.stringify({ hooks: Object.fromEntries(hooks) }, null, 2) + "\n");
@@ -1656,6 +1672,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (antigravityHooks.size > 0) write("hooks.json", JSON.stringify(Object.fromEntries(antigravityHooks), null, 2) + "\n");
     if (antigravityServers.size > 0) write("mcp_config.json", JSON.stringify({ mcpServers: Object.fromEntries(antigravityServers) }, null, 2) + "\n");
     if (written.length > 0) write(PARTS_RECORD, JSON.stringify({ parts: written }, null, 2) + "\n");
+    if (writtenCommands.length > 0) write(COMMANDS_RECORD, JSON.stringify({ commands: writtenCommands }, null, 2) + "\n");
     const skillPaths = (harness: Target) => {
       const paths = ["./skills/"];
       if (scoped.has(harness)) paths.push(`./${harness}-skills/`);

@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { ApplyOptions } from "./apply.ts";
+import { COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
 import { PACKDECK_WRITES } from "./compatibility.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
-import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -227,30 +227,56 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
   }
 }
 
-function normalizedCommandOutputName(relUnderCommands: string): string {
-  const clean = relUnderCommands.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
-  return `${clean.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+interface EmittedCommandRecord {
+  id: string;
+  file: string;
+  sha256: string;
+  skillFile?: string;
+  skillSha256?: string;
+}
+
+function loadEmittedCommands(home: string, profileName: string): EmittedCommandRecord[] {
+  const dir = path.join(home, "generated", "marketplace", "plugins", pluginSlug(profileName));
+  const recPath = path.join(dir, COMMANDS_RECORD);
+  const bytes = safeReadPlainBytes(recPath, path.join(home, "generated"), 256 * 1024);
+  if (!bytes) return [];
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8")) as { commands?: unknown };
+    if (!Array.isArray(parsed.commands)) return [];
+    return parsed.commands.filter(
+      (item): item is EmittedCommandRecord =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as EmittedCommandRecord).id === "string" &&
+        typeof (item as EmittedCommandRecord).file === "string" &&
+        typeof (item as EmittedCommandRecord).sha256 === "string",
+    );
+  } catch {
+    return [];
+  }
 }
 
 function emittedProfilesForCommand(
   home: string,
   profiles: ReturnType<typeof loadProfiles>,
+  commandId: string,
   matchMember: (p: ReturnType<typeof loadProfiles>[number]) => boolean,
-  emittedFileName: string,
-  expectedBytes: Buffer | null,
-  normalizeInstalledName = true,
 ): string[] {
-  if (!expectedBytes) return [];
-  const fileName = normalizeInstalledName ? normalizedCommandOutputName(emittedFileName) : emittedFileName;
-  const expectedSha = sha256Buffer(expectedBytes);
   const out: string[] = [];
+  const generatedRoot = path.join(home, "generated");
   for (const p of profiles) {
     if (!p.on || !matchMember(p)) continue;
-    const candidate = path.join(home, "generated", "marketplace", "plugins", pluginSlug(p.name), "commands", fileName);
-    const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_COMMAND_BYTES) continue;
-    const actual = safeReadPlainBytes(candidate, path.join(home, "generated"), MAX_COMMAND_BYTES);
-    if (actual && sha256Buffer(actual) === expectedSha) out.push(p.name);
+    const winner = loadEmittedCommands(home, p.name).find((item) => item.id === commandId);
+    if (!winner) continue;
+    const pluginDir = path.join(generatedRoot, "marketplace", "plugins", pluginSlug(p.name));
+    const candidate = path.join(pluginDir, winner.file);
+    const actual = safeReadPlainBytes(candidate, generatedRoot, MAX_COMMAND_BYTES);
+    if (!actual || sha256Buffer(actual) !== winner.sha256) continue;
+    if (winner.skillFile && winner.skillSha256) {
+      const skillActual = safeReadPlainBytes(path.join(pluginDir, winner.skillFile), generatedRoot, MAX_COMMAND_BYTES);
+      if (!skillActual || sha256Buffer(skillActual) !== winner.skillSha256) continue;
+    }
+    out.push(p.name);
   }
   return out;
 }
@@ -260,19 +286,26 @@ const QUARANTINE_CONFLICT_LIVE_DETAIL =
 const QUARANTINE_CONFLICT_BACKUP_DETAIL =
   "Conflict: a new command file was recreated at the original path; both files are kept until resolved";
 
-function installedCommandExists(homes: Homes, id: string): boolean {
-  const spec = commandRoots(homes).find((s) => id.startsWith(`${s.rootId}:command:`));
+// No-follow occupancy check: detects recreated symlinks as well as plain files without reading link targets.
+function installedCommandOccupied(homes: Homes, id: string): boolean {
+  const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
+  const spec = commandRoots(homes).find((s) => baseId.startsWith(`${s.rootId}:command:`));
   if (!spec) return false;
-  const relUnderCommands = id.slice(`${spec.rootId}:command:`.length);
-  const relFromHome = path.join(path.basename(spec.folder), relUnderCommands).split(path.sep).join("/");
-  return Boolean(resolveInstalledCommandFile(homes, spec.packId, relFromHome, entityAllowRoots(homes)));
+  const relUnderCommands = baseId.slice(`${spec.rootId}:command:`.length);
+  if (!relUnderCommands || relUnderCommands.includes("..") || path.isAbsolute(relUnderCommands)) return false;
+  const homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
+  if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) return false;
+  const rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+  const candidate = path.join(spec.folder, relUnderCommands);
+  return fs.lstatSync(candidate, { throwIfNoEntry: false }) !== undefined;
 }
 
 function commandQuarantineConflict(homes: Homes, home: string, id: string): boolean {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const hasQuarantined = loadEntityQuarantine(home).some((item) => item.entityKind === "command" && item.id === baseId);
   if (!hasQuarantined) return false;
-  return installedCommandExists(homes, baseId);
+  return installedCommandOccupied(homes, baseId);
 }
 
 function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): Buffer | null {
@@ -319,9 +352,8 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       const activeInProfiles = emittedProfilesForCommand(
         home,
         profiles,
+        id,
         (p) => p.members.some((m) => m.kind === "command" && m.memberId === id),
-        file.rel,
-        bytes,
       );
       const states: HarnessEntityState[] = [
         {
@@ -368,13 +400,11 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
     const subRel = entry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = entry.harnesses?.length ? entry.harnesses : entry.harness ? [entry.harness] : spec ? [spec.harness] : ["claude"];
-    const quarantinedBytes = safeReadPlainBytes(entry.quarantinePath, path.join(home, "disabled"), MAX_COMMAND_BYTES);
     const activeInProfiles = emittedProfilesForCommand(
       home,
       profiles,
+      entry.id,
       (p) => p.members.some((m) => m.kind === "command" && m.memberId === entry.id),
-      subRel,
-      quarantinedBytes,
     );
     const hasLiveConflict = liveIds.has(entry.id);
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
@@ -424,15 +454,13 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
         const activeInProfiles = emittedProfilesForCommand(
           home,
           profiles,
+          id,
           (p) =>
             p.members.some(
               (m) =>
                 (isWholePackMember(m) && m.packId === pack.id) ||
                 (m.kind === "command" && m.memberId === id),
             ),
-          cmd.name,
-          cmd.written,
-          false,
         );
         records.push({
           id,
@@ -566,7 +594,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   const lookupQuarantineId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const isQuarantineConflict = commandQuarantineConflict(homes, home, id);
   const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === lookupQuarantineId);
-  if (quarantinedEntry && (id.endsWith("#quarantined") || !installedCommandExists(homes, lookupQuarantineId))) {
+  if (quarantinedEntry && (id.endsWith("#quarantined") || !installedCommandOccupied(homes, lookupQuarantineId))) {
     const isConflict = isQuarantineConflict || id.endsWith("#quarantined");
     const disabledRoot = path.join(home, "disabled");
     const bytes = safeReadPlainBytes(quarantinedEntry.quarantinePath, disabledRoot, MAX_COMMAND_BYTES);
@@ -576,7 +604,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const subRel = quarantinedEntry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = quarantinedEntry.harnesses?.length ? quarantinedEntry.harnesses : quarantinedEntry.harness ? [quarantinedEntry.harness] : ["claude"];
-    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId), subRel, bytes);
+    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), lookupQuarantineId, (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId));
     return {
       command: {
         id,
@@ -613,6 +641,9 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const relFromHome = path.join(path.basename(spec.folder), relUnderCommands).split(path.sep).join("/");
     const resolved = resolveInstalledCommandFile(homes, spec.packId, relFromHome, entityAllowRoots(homes));
     if (!resolved) {
+      if (isQuarantineConflict) {
+        throw new PackdeckError(`command ${id}: ${QUARANTINE_CONFLICT_LIVE_DETAIL} (recreated path is linked or not a plain markdown file)`);
+      }
       throw new PackdeckError(`command ${id} is outside allowed command folders, linked, or not a plain markdown file`);
     }
     const bytes = safeReadPlainBytes(resolved.file, spec.relativeBase, MAX_COMMAND_BYTES);
@@ -621,7 +652,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     }
     const { name, slashName } = commandDisplayName(relUnderCommands);
     const description = extractDescription(bytes.toString("utf8"));
-    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), (p) => p.members.some((m) => m.kind === "command" && m.memberId === id), relUnderCommands, bytes);
+    const activeInProfiles = emittedProfilesForCommand(home, loadProfiles(home), id, (p) => p.members.some((m) => m.kind === "command" && m.memberId === id));
     return {
       command: {
         id,
@@ -672,10 +703,8 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
           const activeInProfiles = emittedProfilesForCommand(
             home,
             profiles,
+            id,
             (p) => p.members.some((m) => (isWholePackMember(m) && m.packId === pack.id) || (m.kind === "command" && m.memberId === id)),
-            cmd.name,
-            cmd.written,
-            false,
           );
           return {
             command: {
