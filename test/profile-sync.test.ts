@@ -610,6 +610,36 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
       })),
       /must not include local-only fields: token/,
     );
+    // Export leaves out what an agent's own folders hold; a member naming it would turn on whatever the importing
+    // computer keeps under that name, so a bundle naming it is refused whatever the member's kind.
+    for (const member of [
+      { packId: "installed:claude", kind: "command", memberId: "claude:command:deploy.md", memberName: "deploy", relativePath: "commands/deploy.md" },
+      { packId: "installed:claude", kind: "mcp", memberId: "claude-json:mcp:github", memberName: "github" },
+      { packId: "installed:codex", kind: "agent", memberId: "codex:agent:helper", memberName: "helper", relativePath: "agents/helper.toml" },
+      { packId: "installed:claude", kind: "skill", skillName: "notes" },
+    ]) {
+      assert.throws(
+        () => parsePortableProfileBundle(JSON.stringify({
+          format: PORTABLE_PROFILE_FORMAT,
+          version: PORTABLE_PROFILE_VERSION,
+          packs: [],
+          profiles: [{ name: "Local", members: [member] }],
+          tags: {},
+        })),
+        /profiles\[0\]\.members\[0\]\.packId names what one computer has installed/,
+        member.kind,
+      );
+    }
+    assert.throws(
+      () => parsePortableProfileBundle(JSON.stringify({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [{ id: "installed:claude", source: null, sourceKind: "local", commit: null, branch: null, defaultBranch: null, author: "", skills: [], parts: [] }],
+        profiles: [],
+        tags: {},
+      })),
+      /packs\[0\]\.id names what one computer has installed/,
+    );
 
     const bundleJson = JSON.stringify({
       format: PORTABLE_PROFILE_FORMAT,
@@ -1254,6 +1284,55 @@ test("a folder Packdeck cannot list sets aside only the parts it could hide: a p
   }
 });
 
+test("a part member a folder Packdeck cannot list may hold is not called missing: the import preview says it was not looked for", { skip: UNLISTABLE_SKIP }, () => {
+  // Intent: the import preview names part differences (task goal), and a folder that cannot be listed is named rather
+  // than taken for an absence (VISION.md). A slash command's id names the plugin that holds it; a subagent's does not,
+  // so any folder this computer could not list may hold it.
+  const sourceEnv = makeTempEnv("packdeck-src-");
+  const targetEnv = makeTempEnv("packdeck-dst-");
+  const locks = folderLocks();
+  const suite: Array<[string, string, string]> = [["plugins/open", "Write", "lint.js"], ["plugins/locked", "Edit", "guard.js"]];
+  const writeTexts = (files: string, withOpen: boolean) => {
+    for (const [folder, name] of [["plugins/open", "lint"], ["plugins/locked", "guard"]]) {
+      if (!withOpen && folder === "plugins/open") continue;
+      fs.mkdirSync(path.join(files, folder, "commands"), { recursive: true });
+      fs.writeFileSync(path.join(files, folder, "commands", `${name}.md`), `---\ndescription: ${name}\n---\nRun the ${name} check.\n`);
+    }
+    if (!withOpen) return;
+    fs.mkdirSync(path.join(files, "plugins", "open", "agents"), { recursive: true });
+    fs.writeFileSync(path.join(files, "plugins", "open", "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change\n---\nReview the change.\n");
+  };
+  try {
+    writeTexts(writeSuite(sourceEnv.packdeckHome, suite), true);
+    const targetFiles = writeSuite(targetEnv.packdeckHome, suite);
+    writeTexts(targetFiles, false);
+    sourceEnv.engine.createProfile("Work");
+    for (const command of sourceEnv.engine.commands().filter((item) => item.packId === "acme/suite")) {
+      sourceEnv.engine.addToProfile("Work", "acme/suite", undefined, undefined, { kind: "command", memberId: command.id, memberName: command.name });
+    }
+    const agent = sourceEnv.engine.agents().find((item) => item.packId === "acme/suite")!;
+    sourceEnv.engine.addToProfile("Work", "acme/suite", undefined, undefined, { kind: "agent", memberId: agent.id, memberName: agent.name });
+    const json = sourceEnv.engine.exportProfiles().json;
+    const partRefs = () => {
+      const entry = targetEnv.engine.previewProfileImport(json).profiles.find((item) => item.name === "Work")!;
+      return { missing: entry.missingPartRefs, unchecked: entry.uncheckedPartRefs };
+    };
+
+    assert.deepEqual(partRefs(), { missing: ["acme/suite slash command lint", "acme/suite subagent reviewer"], unchecked: [] });
+    locks.lock(path.join(targetFiles, "plugins", "locked"));
+    assert.deepEqual(partRefs(), { missing: ["acme/suite slash command lint"], unchecked: ["acme/suite slash command guard", "acme/suite subagent reviewer"] });
+    const printed = runCli(["profile", "import", "-", "--preview"], targetEnv, json);
+    assert.equal(printed.status, 0, printed.stderr);
+    const lines = printed.stdout.split("\n");
+    assert.ok(lines.includes("      missing parts: acme/suite slash command lint"), printed.stdout);
+    assert.ok(lines.includes("      not looked for, a folder could not be listed: acme/suite slash command guard, acme/suite subagent reviewer"), printed.stdout);
+  } finally {
+    locks.unlock();
+    sourceEnv.cleanup();
+    targetEnv.cleanup();
+  }
+});
+
 test("the CLI import preview tells apart two parts of one pack that share a label, and names a part whose label is its own by the label alone", () => {
   // Intent: the import preview names part differences (task goal). Editing only a hook's command keeps its event and
   // matcher, so the hook the bundle holds and the one this computer holds share a label and must not read as one part.
@@ -1608,6 +1687,128 @@ test("a profile's MCP server and slash command travel with it, without a false s
       { packId: "acme/tools", kind: "mcp", memberId: server.id, memberName: "issues" },
     ]);
     assert.deepEqual(loadTags(target.packdeckHome), { [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
+test("a selected profile's export keeps the tags of its packs' hooks, MCP servers and slash commands, and leaves out other packs' and installed ones'", () => {
+  // Intent: export carries a profile's tags with its memberships (task goal). A library hook's or MCP server's tag key
+  // is its part id, which names no pack, and what an agent's own folders hold belongs to this computer alone.
+  const env = makeTempEnv("packdeck-tags-");
+  try {
+    writeHookPack(env.packdeckHome, { id: "acme/tools", source: "https://github.com/acme/tools", commit: "2".repeat(40), skills: ["notes"], hookCommand: "node check.js" });
+    writeHookPack(env.packdeckHome, { id: "acme/other", source: "https://github.com/acme/other", commit: "3".repeat(40), skills: ["memo"], hookCommand: "node other.js", extraServer: true });
+    fs.writeFileSync(
+      path.join(packFilesRoot(env.packdeckHome, "acme/tools"), ".mcp.json"),
+      JSON.stringify({ mcpServers: { issues: { command: "node", args: ["issues.js"] }, spare: { command: "node", args: ["spare.js"] } } }, null, 2) + "\n",
+    );
+    for (const [packId, name] of [["acme/tools", "triage"], ["acme/other", "chore"]]) {
+      const folder = path.join(packFilesRoot(env.packdeckHome, packId), "commands");
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, `${name}.md`), `---\ndescription: ${name}\n---\nDo the ${name}.\n`);
+    }
+    fs.mkdirSync(path.join(env.homes.claude, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(env.homes.claude, "commands", "deploy-local.md"), "---\ndescription: Deploy from this computer\n---\nDeploy.\n");
+    fs.writeFileSync(path.join(env.userHome, ".claude.json"), JSON.stringify({ mcpServers: { "local-db": { command: "node", args: ["db.js"] } } }, null, 2) + "\n");
+
+    const server = (packId: string, name: string) => env.engine.mcpServers().find((item) => item.packId === packId && item.name === name)!;
+    const command = (packId: string) => env.engine.commands().find((item) => item.packId === packId)!;
+    const hook = (packId: string) => env.engine.hooks().find((item) => item.packId === packId)!;
+    const issues = server("acme/tools", "issues");
+    saveProfiles(env.packdeckHome, [
+      {
+        name: "Work",
+        on: false,
+        members: [
+          { packId: "acme/tools", kind: "hook", memberId: hook("acme/tools").id, memberName: hook("acme/tools").name },
+          { packId: "acme/tools", kind: "mcp", memberId: issues.id, memberName: issues.name },
+          { packId: "acme/tools", kind: "command", memberId: command("acme/tools").id, memberName: command("acme/tools").name },
+          // A server of a pack this computer no longer has, kept as an imported profile keeps it.
+          { packId: "acme/gone", kind: "mcp", memberId: "server-0123456789ab", memberName: "gone" },
+        ],
+      },
+      { name: "Other", on: false, members: [{ packId: "acme/other" }] },
+    ]);
+    const work = {
+      [`hook:${hook("acme/tools").id}`]: ["lint"],
+      [`mcp:${issues.id}`]: ["issues"],
+      [`mcp:${server("acme/tools", "spare").id}`]: ["spare"],
+      [`command:${command("acme/tools").id}`]: ["triage"],
+      "mcp:server-0123456789ab": ["gone"],
+    };
+    const other = {
+      [`hook:${hook("acme/other").id}`]: ["other"],
+      [`mcp:${server("acme/other", "helper").id}`]: ["other"],
+      [`command:${command("acme/other").id}`]: ["other"],
+    };
+    saveTags(env.packdeckHome, {
+      ...work,
+      ...other,
+      [`mcp:${server("installed:claude", "local-db").id}`]: ["local-only"],
+      [`command:${command("installed:claude").id}`]: ["local-only"],
+    });
+
+    assert.deepEqual(env.engine.exportProfiles({ profiles: ["Work"] }).bundle.tags, work);
+    assert.deepEqual(env.engine.exportProfiles({ profiles: ["Other"] }).bundle.tags, other);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("the import preview names a hook, subagent, MCP server or slash command a profile picks that this computer's copy of its pack does not hold, and import keeps the pick", () => {
+  // Intent: the import preview names skill or part differences (task goal). A member this computer's copy of its pack
+  // does not hold brings nothing when the profile is turned on, and import keeps it as the bundle chose it, as it keeps a
+  // missing pack's members.
+  const source = makeTempEnv("packdeck-parts-src-");
+  const target = makeTempEnv("packdeck-parts-dst-");
+  const writeTools = (home: string, servers: string[], texts: boolean) => {
+    writeHookPack(home, { id: "acme/tools", source: "https://github.com/acme/tools", commit: "2".repeat(40), skills: ["notes"], hookCommand: "node check.js", hookEvent: texts ? "PostToolUse" : "PreToolUse" });
+    const files = packFilesRoot(home, "acme/tools");
+    fs.writeFileSync(
+      path.join(files, ".mcp.json"),
+      JSON.stringify({ mcpServers: Object.fromEntries(servers.map((name) => [name, { command: "node", args: [`${name}.js`] }])) }, null, 2) + "\n",
+    );
+    if (!texts) return;
+    fs.mkdirSync(path.join(files, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(files, "commands", "triage.md"), "---\ndescription: Triage open issues\n---\nList the open issues and sort them.\n");
+    fs.mkdirSync(path.join(files, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(files, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change\n---\nReview the change.\n");
+  };
+  try {
+    writeTools(source.packdeckHome, ["issues", "stale"], true);
+    source.engine.createProfile("Work");
+    const hook = source.engine.hooks().find((item) => item.packId === "acme/tools")!;
+    source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "hook", memberId: hook.id, memberName: hook.name });
+    for (const server of source.engine.mcpServers().filter((item) => item.packId === "acme/tools")) {
+      source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
+    }
+    const command = source.engine.commands().find((item) => item.packId === "acme/tools")!;
+    source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "command", memberId: command.id, memberName: command.name });
+    const agent = source.engine.agents().find((item) => item.packId === "acme/tools")!;
+    source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "agent", memberId: agent.id, memberName: agent.name });
+    // The stale server leaves the pack after the profile picked it, so neither computer holds it.
+    writeTools(source.packdeckHome, ["issues"], true);
+    const json = source.engine.exportProfiles().json;
+    const partRefs = (env: ReturnType<typeof makeTempEnv>) => {
+      const entry = env.engine.previewProfileImport(json).profiles.find((item) => item.name === "Work")!;
+      return { missing: entry.missingPartRefs, unchecked: entry.uncheckedPartRefs };
+    };
+
+    assert.deepEqual(partRefs(source), { missing: ["acme/tools MCP server stale"], unchecked: [] });
+
+    writeTools(target.packdeckHome, ["issues"], false);
+    const missing = ["acme/tools MCP server stale", "acme/tools hook on PostToolUse matching Write", "acme/tools slash command triage", "acme/tools subagent reviewer"];
+    assert.deepEqual(partRefs(target), { missing, unchecked: [] });
+    const printed = runCli(["profile", "import", "-", "--preview"], target, json);
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.ok(printed.stdout.split("\n").includes(`      missing parts: ${missing.join(", ")}`), printed.stdout);
+
+    const preview = target.engine.previewProfileImport(json);
+    target.engine.importProfiles(json, { digest: preview.digest });
+    const members = (env: ReturnType<typeof makeTempEnv>) => loadProfiles(env.packdeckHome).find((profile) => profile.name === "Work")!.members.map((member) => JSON.stringify(member)).sort();
+    assert.deepEqual(members(target), members(source));
   } finally {
     source.cleanup();
     target.cleanup();

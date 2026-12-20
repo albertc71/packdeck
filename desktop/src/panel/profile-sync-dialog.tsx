@@ -373,6 +373,12 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                       {entry.missingSkillRefs.length ? (
                         <span className="text-warning-foreground">Missing skill: {entry.missingSkillRefs.join(", ")}</span>
                       ) : null}
+                      {entry.missingPartRefs.length ? (
+                        <span className="text-warning-foreground">Missing part: {entry.missingPartRefs.join(", ")}</span>
+                      ) : null}
+                      {entry.uncheckedPartRefs.length ? (
+                        <span className="text-warning-foreground">Not looked for, a folder could not be listed: {entry.uncheckedPartRefs.join(", ")}</span>
+                      ) : null}
                     </li>
                     )
                   })}

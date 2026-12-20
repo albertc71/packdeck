@@ -1680,6 +1680,8 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   for (const profile of preview.profiles) {
     const status = profile.blockReason ? "BLOCKED" : profile.action;
     console.log(`  [${status}] ${literal(profile.name)} (+${profile.membersAdded}${profile.membersRemoved ? ` / -${profile.membersRemoved}` : ""})${profile.existingOn ? " (currently on)" : ""}`);
+    if (profile.missingPartRefs.length > 0) console.log(`      missing parts: ${profile.missingPartRefs.map(literal).join(", ")}`);
+    if (profile.uncheckedPartRefs.length > 0) console.log(`      not looked for, a folder could not be listed: ${profile.uncheckedPartRefs.map(literal).join(", ")}`);
   }
   if (preview.missingPacks.length > 0) {
     console.log(`Missing packs (${preview.missingPacks.length}, never auto-fetched):`);
