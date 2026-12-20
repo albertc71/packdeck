@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-import { assertLaunch, launchesIn, makeCli, recordedLaunches, standInTerminal, windows } from "./terminal-stand-ins.ts";
+import { assertLaunch, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -105,10 +105,13 @@ async function setupTerminalPanel(
     return pickedWorkspace;
   };
 
+  const terminalLaunches: { pid: number | null }[] = [];
   mount(async (name, input) => {
     const fn = (handlers as Record<string, (arg: unknown) => unknown>)[name];
     if (!fn) throw new Error(`Unknown request: ${name}`);
-    return await fn(input);
+    const result = await fn(input);
+    if (name === "packdeck.terminal.launch") terminalLaunches.push(result as { pid: number | null });
+    return result;
   });
 
   const doc = dom.window.document;
@@ -131,11 +134,11 @@ async function setupTerminalPanel(
     el.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
   };
 
-  return { dir, dom, doc, workspace, pickedWorkspace, launchLog, copied, type, getPickerCalls: () => pickerCalls };
+  return { dir, dom, doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls: () => pickerCalls };
 }
 
 test("Skill card, Compact List, Agent card, and Inspector drawers open Test in terminal dialog with editing, Copy fallback, Browse, and launch", async (t) => {
-  const { doc, workspace, pickedWorkspace, launchLog, copied, type, getPickerCalls } = await setupTerminalPanel(t);
+  const { doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls } = await setupTerminalPanel(t);
 
   // 1. Open from Skill card in Card Grid
   const skillTestBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]');
@@ -195,7 +198,8 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
   await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
-  assertLaunch(await recordedLaunches(launchLog), pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
+  assert.equal(terminalLaunches.length, 1, "one submit asked for more than one launch");
+  await assertLaunch(launchLog, terminalLaunches[0].pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
@@ -241,8 +245,7 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "agent terminal closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "agent inspector closed", () => !doc.querySelector(".inspector-drawer") ? true : null);
-  // A second start would record after the first, so the count is read again once the later steps have run.
-  assert.equal(launchesIn(launchLog).length, 1, "the terminal was started again");
+  assert.equal(terminalLaunches.length, 1, "a later dialog launched the terminal");
 });
 
 test("Unsaved staged draft opened in Skill Inspector hides Test in terminal button", async (t) => {
