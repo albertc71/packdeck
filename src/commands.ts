@@ -6,7 +6,7 @@ import { PACKDECK_WRITES } from "./compatibility.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
-import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
+import { entityAllowRoots, harnessesForRoot, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, skillLinkName } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, PackdeckError } from "./store.ts";
@@ -167,7 +167,11 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
         realPaths[i] !== null &&
         others.some((other) => other.sourceKind === "installed" && !other.isSymlink && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
       const overlapping = [...new Set(others.flatMap((o) => o.harnesses.filter((h) => current.harnesses.includes(h))))];
-      const activeBoth = (!current.quarantined || Boolean(current.activeInProfiles?.length)) && others.some((o) => !o.quarantined || Boolean(o.activeInProfiles?.length));
+      const isLiveCmd = (item: SlashCommandRecord) =>
+        item.sourceKind === "library"
+          ? Boolean(item.activeInProfiles?.length)
+          : !item.quarantined || Boolean(item.activeInProfiles?.length);
+      const activeBoth = isLiveCmd(current) && others.some(isLiveCmd);
       if (sameReal || current.isSymlink) {
         current.duplicateStatus = {
           status: "symlink-alias",
@@ -221,11 +225,17 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
   }
 }
 
+function normalizedCommandOutputName(relUnderCommands: string): string {
+  const clean = relUnderCommands.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
+  return `${clean.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+}
+
 function emittedProfilesForCommand(home: string, profiles: ReturnType<typeof loadProfiles>, matchMember: (p: ReturnType<typeof loadProfiles>[number]) => boolean, emittedFileName: string): string[] {
+  const normalized = normalizedCommandOutputName(emittedFileName);
   const out: string[] = [];
   for (const p of profiles) {
     if (!p.on || !matchMember(p)) continue;
-    const candidate = path.join(home, "generated", "marketplace", "plugins", pluginSlug(p.name), "commands", emittedFileName);
+    const candidate = path.join(home, "generated", "marketplace", "plugins", pluginSlug(p.name), "commands", normalized);
     const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
     if (stat && !stat.isSymbolicLink() && stat.isFile()) out.push(p.name);
   }
@@ -245,6 +255,8 @@ function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): B
 export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   const records: SlashCommandRecord[] = [];
   const quarantined = loadEntityQuarantine(home).filter((item) => item.entityKind === "command");
+  const quarantinedIds = new Set(quarantined.map((item) => item.id));
+  const liveIds = new Set<string>();
   const profiles = loadProfiles(home);
   const roots = commandRoots(homes);
 
@@ -260,6 +272,8 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
     for (const file of found) {
       const { name, slashName } = commandDisplayName(file.rel);
       const id = `${spec.rootId}:command:${file.rel}`;
+      liveIds.add(id);
+      const hasQuarantineConflict = quarantinedIds.has(id);
       const relFromHome = path.relative(spec.relativeBase, file.full).split(path.sep).join("/");
       let bytes: Buffer | null = null;
       let description: string | undefined;
@@ -283,11 +297,13 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
           mode: file.isSymlink ? "read-only" : "quarantine",
           ...(file.isSymlink
             ? { detail: "Symbolic link metadata only; Packdeck does not read its target" }
-            : readError
-              ? { detail: readError }
-              : spec.deprecated
-                ? { detail: "Codex deprecated custom prompts; consider using a skill" }
-                : {}),
+            : hasQuarantineConflict
+              ? { detail: "Conflict: a quarantined backup also exists for this command path; resolve before disabling again" }
+              : readError
+                ? { detail: readError }
+                : spec.deprecated
+                  ? { detail: "Codex deprecated custom prompts; consider using a skill" }
+                  : {}),
         },
       ];
       records.push({
@@ -324,8 +340,10 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       (p) => p.members.some((m) => m.kind === "command" && m.memberId === entry.id),
       subRel,
     );
+    const hasLiveConflict = liveIds.has(entry.id);
+    const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
     records.push({
-      id: entry.id,
+      id: recordId,
       name,
       slashName,
       ...(entry.metadata?.description ? { description: entry.metadata.description } : {}),
@@ -342,11 +360,13 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
       states: harnesses.map((harness) => ({
         harness,
         status: "quarantined",
-        canToggle: true,
+        canToggle: !hasLiveConflict,
         mode: "quarantine",
-        detail: activeInProfiles.length > 0
-          ? `Standalone file quarantined; generated copy remains active in profile(s): ${activeInProfiles.join(", ")}`
-          : "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes",
+        detail: hasLiveConflict
+          ? "Conflict: a new command file was recreated at the original path; both files are kept"
+          : activeInProfiles.length > 0
+            ? `Standalone file quarantined; generated copy remains active in profile(s): ${activeInProfiles.join(", ")}`
+            : "Moved to Packdeck quarantine; toggle on or run Restore to put back exact bytes",
       })),
       quarantined: true,
       sha256: entry.sha256,
@@ -437,6 +457,9 @@ export function toggleCommand(
   const allowRoots = [...new Set([...options.allowRoots, ...entityAllowRoots(options.homes)])];
   if (!enabled) {
     if (target.quarantined) return { command: target, changed: false, effects: [] };
+    if (loadEntityQuarantine(home).some((item) => item.entityKind === "command" && item.id === target.id)) {
+      throw new PackdeckError(`cannot disable ${target.slashName}: a quarantined backup already exists at that path; restore or remove the conflict first`);
+    }
     quarantineEntity(
       home,
       {
@@ -492,9 +515,10 @@ export function toggleCommandsMany(
 }
 
 export function readCommandSource(homes: Homes, home: string, id: string): CommandSourceRead {
-  // Check quarantine first without scanning every harness and pack.
-  const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === id);
-  if (quarantinedEntry) {
+  // Check quarantine first without scanning every harness and pack (supports conflict IDs ending in #quarantined).
+  const lookupQuarantineId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
+  const quarantinedEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === lookupQuarantineId);
+  if (quarantinedEntry && (id.endsWith("#quarantined") || !commandRoots(homes).some((s) => id.startsWith(`${s.rootId}:command:`) && fs.existsSync(path.join(s.folder, id.slice(`${s.rootId}:command:`.length)))))) {
     const disabledRoot = path.join(home, "disabled");
     const bytes = safeReadPlainBytes(quarantinedEntry.quarantinePath, disabledRoot, MAX_COMMAND_BYTES);
     if (!bytes) {

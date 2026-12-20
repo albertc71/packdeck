@@ -1496,7 +1496,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
-      const index = profile.members.findIndex((item) => {
+      const matchMember = (item: ProfileMember) => {
         if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
           if (item.kind !== member.kind) return false;
           if (packId && item.packId !== packId) return false;
@@ -1505,7 +1505,18 @@ export function openEngine(options: EngineOptions) {
           return true;
         }
         return (item.kind === undefined || item.kind === "skill") && item.packId === packId && item.skillName === skillName;
-      });
+      };
+      let index = -1;
+      if ((member?.kind === "command" || member?.kind === "mcp") && !member.memberId && member.memberName) {
+        const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
+        if (matches.length > 1) {
+          const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
+          throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
+        }
+        index = matches[0] ?? -1;
+      } else {
+        index = profile.members.findIndex(matchMember);
+      }
       if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
       const previousProfiles = structuredClone(profiles);
       profile.members.splice(index, 1);
@@ -2569,9 +2580,13 @@ export function openEngine(options: EngineOptions) {
         const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite);
         notices.push(...stashedResult.notices);
         if (includeReloads && stashedResult.effects.length > 0) reloads.push(...stashedResult.effects);
-        const stashedMcpResult = restoreAllStashedMcpServers(options.home, current.homes, current.allowRoots, options.beforeWrite);
-        notices.push(...stashedMcpResult.notices);
-        if (includeReloads && stashedMcpResult.effects.length > 0) reloads.push(...stashedMcpResult.effects);
+        try {
+          const stashedMcpResult = restoreAllStashedMcpServers(options.home, current.homes, current.allowRoots, options.beforeWrite);
+          notices.push(...stashedMcpResult.notices);
+          if (includeReloads && stashedMcpResult.effects.length > 0) reloads.push(...stashedMcpResult.effects);
+        } catch (err) {
+          notices.push(`Packdeck could not restore stashed MCP servers: ${err instanceof Error ? err.message : String(err)}`);
+        }
         const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
