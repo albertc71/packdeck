@@ -348,11 +348,18 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       mcp.duplicateStatus.status !== "unique" ? "duplicate" : "",
       mcp.declaredIn ? "embedded" : "",
     ].filter(Boolean)
+    const seenFlags = new Set<string>()
+    const uniqueFlags = flags.filter((f) => {
+      const norm = f.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
+      if (!norm || seenFlags.has(norm)) return false
+      seenFlags.add(norm)
+      return true
+    })
     allItems.push({
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       badge: `MCP · ${stateBadge ?? status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },

@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
 import { summarizeContents } from "./hub-shared"
-import type { AgentRecord, HookRecord, McpServerRecord, PartItem, SlashCommandRecord } from "./model"
+import { count, type AgentRecord, type HookRecord, type McpServerRecord, type PartItem, type SlashCommandRecord } from "./model"
 import { usePanel } from "./panel-state"
 
 export function ContentsSummary({
@@ -52,11 +52,11 @@ export function ContentsSummary({
       >
         {open ? <ChevronDownIcon className="size-3.5 text-muted-foreground" /> : <ChevronRightIcon className="size-3.5 text-muted-foreground" />}
         <span className="font-semibold">{label}</span>
-        <Badge variant="secondary" className="font-normal tabular-nums">{counts.skills} skills</Badge>
-        {counts.hooks > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{counts.hooks} hooks</Badge> : null}
-        {counts.agents > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{counts.agents} agents</Badge> : null}
+        <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.skills, "skill")}</Badge>
+        {counts.hooks > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.hooks, "hook")}</Badge> : null}
+        {counts.agents > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.agents, "agent")}</Badge> : null}
         {counts.mcp > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{counts.mcp} MCP</Badge> : null}
-        {counts.commands > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{counts.commands} commands</Badge> : null}
+        {counts.commands > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.commands, "command")}</Badge> : null}
         {counts.needsApproval > 0 ? (
           <Badge variant="warning" className="gap-1 tabular-nums">
             <ShieldAlertIcon className="size-3" />{counts.needsApproval} needs approval
