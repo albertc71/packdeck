@@ -563,7 +563,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (value !== "on" && value !== "off") throw new PackdeckError("package-runners needs on or off");
     const result = engine.setPackageRunners(value === "on");
     emit({ packageRunners: result.packageRunners });
-    for (const line of result.effects) console.error(line);
+    printReport(result);
     return;
   }
   if (command === "setting" && rest[0] === "grok-dedupe") {

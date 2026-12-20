@@ -2,7 +2,7 @@
 // direct, version-pinned npx, uvx, bunx, pnpm dlx, and pipx run invocations while refusing them when off,
 // refusing downloaders/wrappers/non-opt-in runners in all modes, and keeping exact-byte SHA-256 approval.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -185,13 +185,13 @@ test("case check: opt-in setting permits only direct exact-version-pinned invoca
   const expectedBlockedOn = cases.filter((c) => c.expectedWhenOn === "refused" && !fetcherOnly.has(c.name)).map((c) => c.name).sort();
   assert.deepEqual(scanOn.switchOnBlocked.map((b) => b.server).sort(), expectedBlockedOn);
 
-  // Every opted-in pinned server still emits a warning requiring exact-byte yes.
+  // Every opted-in pinned server still emits a warning stating what the yes covers.
   for (const c of cases.filter((item) => item.expectedWhenOn === "needs-yes")) {
     const finding = scanOn.findings.find((f) => f.rule === "tool-server" && f.server === c.name);
     assert.ok(finding, c.name);
     assert.equal(finding.severity, "warning", c.name);
     assert.equal(finding.blocksSwitchOn, undefined, c.name);
-    assert.match(finding.message, /requires an exact-byte yes/, c.name);
+    assert.match(finding.message, /requires a yes for the exact command and pack files, not the downloaded package or its dependencies/, c.name);
   }
 
   // 3. Check engine.parts() with setting off, then on.
@@ -415,8 +415,24 @@ test("importing a pack while package runners are off still retains files referen
   assert.deepEqual(afterOn.files, ["config/server.json"]);
 });
 
-test("CLI setting package-runners toggles the setting cleanly", { skip: process.platform === "win32" }, (t) => {
-  const { root, homes } = makeWorkspace(t);
+test("CLI setting package-runners toggles the setting and prints apply report clashes on disable", { skip: process.platform === "win32" }, (t) => {
+  const { root, homes, packSrc, open } = makeWorkspace(t);
+  const otherSrc = path.join(root, "other-pack");
+  fs.mkdirSync(otherSrc, { recursive: true });
+  writeFiles(packSrc, {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "cli-runner-pack", description: "CLI report test.", version: "1.0.0" }),
+    "skills/shared-skill/SKILL.md": "---\nname: shared-skill\ndescription: Skill.\n---\nBody.\n",
+    ".mcp.json": JSON.stringify({
+      mcpServers: {
+        gh: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8"] },
+      },
+    }),
+  });
+  writeFiles(otherSrc, {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "cli-clash-pack", description: "Clash test.", version: "1.0.0" }),
+    "skills/shared-skill/SKILL.md": "---\nname: shared-skill\ndescription: Duplicate skill.\n---\nOther body.\n",
+  });
+
   const env = {
     ...process.env,
     PACKDECK_HOME: homes.packdeck,
@@ -427,12 +443,33 @@ test("CLI setting package-runners toggles the setting cleanly", { skip: process.
     PACKDECK_REGISTER_CLI: "0",
   };
   const bin = path.resolve(import.meta.dirname, "../src/bin.js");
-  const runCli = (...args: string[]) =>
-    JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", bin, ...args], { env, encoding: "utf8", cwd: root }));
+  const runCli = (...args: string[]) => {
+    const res = spawnSync(process.execPath, ["--experimental-strip-types", bin, ...args], { env, encoding: "utf8", cwd: root });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return { json: JSON.parse(res.stdout), stderr: res.stderr };
+  };
 
-  assert.equal(runCli("status").packageRunners, "off");
-  assert.equal(runCli("setting", "package-runners", "on").packageRunners, "on");
-  assert.equal(runCli("status").packageRunners, "on");
-  assert.equal(runCli("setting", "package-runners", "off").packageRunners, "off");
-  assert.equal(runCli("status").packageRunners, "off");
+  assert.equal(runCli("status").json.packageRunners, "off");
+  assert.equal(runCli("setting", "package-runners", "on").json.packageRunners, "on");
+  assert.equal(runCli("status").json.packageRunners, "on");
+
+  const engine = open();
+  const runnerPackId = stageAndSave(engine, packSrc);
+  const clashPackId = stageAndSave(engine, otherSrc);
+  engine.createProfile("Alpha");
+  engine.addToProfile("Alpha", runnerPackId);
+  engine.on("Alpha");
+  engine.createProfile("Beta");
+  engine.addToProfile("Beta", clashPackId);
+  engine.on("Beta");
+  const gh = engine
+    .parts()
+    .filter((item): item is Extract<(typeof item), { id: string }> => "id" in item && item.packId === runnerPackId)
+    .find((item) => item.label === "tool server gh")!;
+  engine.allowPart(gh.id, gh.hash);
+
+  const off = runCli("setting", "package-runners", "off");
+  assert.equal(off.json.packageRunners, "off");
+  assert.match(off.stderr, /same name shared-skill is in Alpha and Beta/);
+  assert.equal(runCli("status").json.packageRunners, "off");
 });
