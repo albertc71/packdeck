@@ -3906,26 +3906,59 @@ journey("Settings packdeck command installs a working headless shim, runs built-
     ELECTRON_RUN_AS_NODE: "1",
   };
   delete cliEnv.DISPLAY;
-  const runShim = (cliArgs: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
+  // Run asynchronously so sibling journeys in Independent desktop windows keep their event loop.
+  const runShim = (cliArgs: string[], extraEnv: NodeJS.ProcessEnv = {}) => new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
     const command = windows ? (process.env.ComSpec || "cmd.exe") : shimPath;
     const args = windows ? ["/d", "/s", "/c", shimPath, ...cliArgs] : cliArgs;
-    return spawnSync(command, args, { cwd: workDir, env: { ...cliEnv, ...extraEnv }, encoding: "utf8", timeout: 30_000 });
-  };
+    const child = spawn(command, args, { cwd: workDir, env: { ...cliEnv, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (windows && child.pid) spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], { stdio: "ignore" }).once("error", () => { child.kill(); });
+      else child.kill("SIGTERM");
+      killTimer = setTimeout(() => { child.kill("SIGKILL"); }, 5_000);
+      killTimer.unref();
+    }, 30_000);
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    };
+    child.once("error", (error) => {
+      clearTimers();
+      reject(error);
+    });
+    child.once("close", (status, sig) => {
+      clearTimers();
+      if (timedOut) {
+        reject(new Error(`packdeck shim timed out after 30 s: ${cliArgs.join(" ")}\n${stderr}`));
+        return;
+      }
+      resolve({ status, signal: sig, stdout, stderr });
+    });
+  });
 
   // Refused command must exit nonzero without creating PACKDECK_HOME.
   const absentHome = path.join(root, "absent-packdeck-home");
-  const refused = runShim(["account", "connect", "antigravity"], { PACKDECK_HOME: absentHome });
+  const refused = await runShim(["account", "connect", "antigravity"], { PACKDECK_HOME: absentHome });
+  assert.equal(refused.signal, null);
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /Antigravity/);
   assert.equal(fs.existsSync(absentHome), false);
 
   // packdeck-build flow through only the installed shim.
-  const stagedBuild = runShim(["stage", "build", "--text", "Format release notes", "--for", "claude", "--kind", "skill", "--json"]);
+  const stagedBuild = await runShim(["stage", "build", "--text", "Format release notes", "--for", "claude", "--kind", "skill", "--json"]);
   assert.equal(stagedBuild.status, 0, stagedBuild.stderr);
   const draftId = (JSON.parse(stagedBuild.stdout) as { id: string }).id;
   assert.ok(draftId);
 
-  const buildReq = runShim(["request", draftId]);
+  const buildReq = await runShim(["request", draftId]);
   assert.equal(buildReq.status, 0, buildReq.stderr);
   assert.ok(buildReq.stdout.includes("Format release notes"));
 
@@ -3933,24 +3966,24 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   fs.mkdirSync(skillDir, { recursive: true });
   fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: release-notes\ndescription: Format release notes concisely.\n---\n\nSummarize grouped changes clearly.\n");
 
-  const validated = runShim(["validate", draftId, "--folder", path.join(workDir, "packdeck-draft"), "--json"]);
+  const validated = await runShim(["validate", draftId, "--folder", path.join(workDir, "packdeck-draft"), "--json"]);
   assert.equal(validated.status, 0, validated.stderr);
   JSON.parse(validated.stdout);
 
-  const checked = runShim(["check", draftId, "--json"]);
+  const checked = await runShim(["check", draftId, "--json"]);
   assert.equal(checked.status, 0, checked.stderr);
   JSON.parse(checked.stdout);
 
-  const inspected = runShim(["inspect", draftId, "--json"]);
+  const inspected = await runShim(["inspect", draftId, "--json"]);
   assert.equal(inspected.status, 0, inspected.stderr);
   assert.equal((JSON.parse(inspected.stdout) as { id: string }).id, draftId);
 
   // packdeck-change flow through only the installed shim.
-  const pluginsList = runShim(["plugins", "list", "--json"]);
+  const pluginsList = await runShim(["plugins", "list", "--json"]);
   assert.equal(pluginsList.status, 0, pluginsList.stderr);
   assert.ok(Array.isArray(JSON.parse(pluginsList.stdout)));
 
-  const skillList = runShim(["list", "--json"]);
+  const skillList = await runShim(["list", "--json"]);
   assert.equal(skillList.status, 0, skillList.stderr);
   assert.ok(Array.isArray(JSON.parse(skillList.stdout)));
 
@@ -3959,11 +3992,11 @@ journey("Settings packdeck command installs a working headless shim, runs built-
     title: "Create Demo profile",
     operations: [{ op: "add", id: "profile:Demo" }],
   }));
-  const changeCheck = runShim(["plugins", "check", changeFile, "--json"]);
+  const changeCheck = await runShim(["plugins", "check", changeFile, "--json"]);
   assert.equal(changeCheck.status, 0, changeCheck.stderr);
   assert.equal((JSON.parse(changeCheck.stdout) as { ok: boolean }).ok, true);
 
-  const changeStage = runShim(["plugins", "stage", changeFile, "--json"]);
+  const changeStage = await runShim(["plugins", "stage", changeFile, "--json"]);
   assert.equal(changeStage.status, 0, changeStage.stderr);
   assert.equal((JSON.parse(changeStage.stdout) as { changed: boolean }).changed, false);
 
@@ -3972,11 +4005,11 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const hookScript = path.join(copilotHome, "hooks", "check.js");
   fs.mkdirSync(path.dirname(hookScript), { recursive: true });
   fs.writeFileSync(hookScript, "console.log(JSON.stringify({ permissionDecision: 'allow' }));\n", { mode: 0o644 });
-  const hookList = runShim(["hooks", "list", "--harness", "copilot", "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  const hookList = await runShim(["hooks", "list", "--harness", "copilot", "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
   assert.equal(hookList.status, 0, hookList.stderr);
   const hooks = JSON.parse(hookList.stdout) as Array<{ id: string }>;
   assert.equal(hooks.length, 1);
-  const hookPreview = runShim(["hooks", "test", hooks[0].id, "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
+  const hookPreview = await runShim(["hooks", "test", hooks[0].id, "--json"], { PACKDECK_COPILOT_HOME: copilotHome });
   assert.equal(hookPreview.status, 0, hookPreview.stderr);
   const preview = JSON.parse(hookPreview.stdout) as { runnable: boolean; argv: string[] };
   assert.equal(preview.runnable, true);
