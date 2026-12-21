@@ -530,6 +530,12 @@ function interpreterLine(bytes: Buffer): { refused: string } | { program: string
   return found ? { program: found, options: words.slice(at + 1), ...(at === 1 || windows ? { pinned: true as const } : {}) } : { refused: `its first line starts ${words[at]}, which is not installed on this computer` };
 }
 
+export function pinnedScriptLauncher(bytes: Buffer): string[] {
+  const first = interpreterLine(bytes);
+  if ("refused" in first || !first.pinned || !first.program) return [];
+  return [first.program, ...(first.options ?? [])];
+}
+
 // One launch policy for hooks and tool servers: the program the agent starts, and the code that program runs, must
 // each be either a file in the pack, which the person's yes covers byte for byte, or an installed program that runs
 // no code Packdeck cannot see. Package runners, programs that fetch code, wrappers and inline code are refused.

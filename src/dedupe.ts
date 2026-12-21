@@ -10,7 +10,7 @@ import { HARNESSES } from "./harness-registry.ts";
 import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
-import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { installedAt, packParts, pinnedScriptLauncher, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -393,6 +393,11 @@ function normalizeProgramPath(token: string): string {
   return process.platform === "win32" ? program.replaceAll("\\", "/") : program;
 }
 
+function normalizeLauncher(launcher: readonly string[] | null | undefined): string[] {
+  if (!launcher || launcher.length === 0) return [];
+  return [normalizeProgramPath(launcher[0]), ...launcher.slice(1)];
+}
+
 function explicitComparisonWords(argv: readonly string[]): string {
   const [first, ...rest] = argv;
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
@@ -423,7 +428,7 @@ export function comparableHookIdentity(
   scriptArgs = "",
   scriptArgv?: readonly string[] | null,
   commandArgv?: readonly string[] | null,
-  scriptLauncher?: string | null,
+  scriptLauncher?: readonly string[] | null,
 ): CanonicalIdentity {
   return hookIdentity(true, event, matcher, hookType, target, realPath, scriptBytes, scriptArgs, scriptArgv, commandArgv, scriptLauncher);
 }
@@ -439,7 +444,7 @@ function hookIdentity(
   scriptArgs = "",
   scriptArgv?: readonly string[] | null,
   commandArgv?: readonly string[] | null,
-  scriptLauncher?: string | null,
+  scriptLauncher?: readonly string[] | null,
 ): CanonicalIdentity {
   const normEvent = normalizeHookEvent(event);
   const normMatcher = matcher.trim();
@@ -464,7 +469,7 @@ function hookIdentity(
     if (comparable && scriptArgv) {
       if (scriptLauncher !== undefined && scriptLauncher !== null) {
         hashText(hash, "launcher");
-        hashText(hash, scriptLauncher);
+        hashText(hash, JSON.stringify(scriptLauncher));
       }
       hashText(hash, "argv");
       hashText(hash, JSON.stringify(scriptArgv));
@@ -1317,7 +1322,7 @@ function extractHooksFromObject(
 function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
   baseDir: string,
-): { bytes: Buffer; args: string; argv: string[]; launcher: string } | null {
+): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
@@ -1327,9 +1332,12 @@ function resolveLocalScriptBytesFromTokens(
   try {
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
+    const bytes = fs.readFileSync(resolved);
     const argv = tokens.slice(scriptIndex + 1);
-    const launcher = hasInterpreter ? normalizeProgramPath(tokens[0]) : "";
-    return { bytes: fs.readFileSync(resolved), args: argv.join(" "), argv, launcher };
+    const launcher = hasInterpreter
+      ? normalizeLauncher([tokens[0]])
+      : normalizeLauncher(pinnedScriptLauncher(bytes));
+    return { bytes, args: argv.join(" "), argv, launcher };
   } catch {
     return null;
   }
@@ -1341,7 +1349,7 @@ export function resolveLocalScriptBytes(
   command: string,
   baseDir: string,
   options?: { posixBlanks?: boolean },
-): { bytes: Buffer; args: string; argv: string[]; launcher: string } | null {
+): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
   const input = options?.posixBlanks ? command : command.trim();
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir);
@@ -1890,19 +1898,19 @@ export function buildProfileItems(
           let scriptBytes: Buffer | null = null;
           let scriptArgs = "";
           let scriptArgv: string[] | null = null;
-          let scriptLauncher: string | null = null;
+          let scriptLauncher: string[] | null = null;
           if (hook.entryPoints.length === 1) {
             scriptBytes = hook.support.get(hook.entryPoints[0]) ?? null;
             scriptArgv = hook.launch ? hook.launch.slice(1) : null;
             scriptArgs = scriptArgv ? scriptArgv.join(" ") : "";
-            scriptLauncher = "";
+            scriptLauncher = normalizeLauncher(hook.runWith);
           } else if (hook.launch && hook.launch.length >= 2 && isInterpreterName(hook.launch[0]) && hook.named.length > 0) {
             const argPath = hook.launch[1].replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "").replaceAll("\\", "/");
             const matched = hook.named.find((rel) => rel === argPath) ?? hook.named[0];
             scriptBytes = hook.support.get(matched) ?? null;
             scriptArgv = hook.launch.slice(2);
             scriptArgs = scriptArgv.join(" ");
-            scriptLauncher = normalizeProgramPath(hook.program ?? hook.launch[0]);
+            scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
           const identity = comparableHookIdentity(
             hook.event ?? "",
