@@ -11,7 +11,7 @@ export { HARNESSES, configReadersOfRoot, readersOfRoot, type HarnessSpec } from 
 export function blockedSettingsAgents(homes: Homes, specs = HARNESSES): Set<HarnessId> {
   return new Set(
     specs
-      .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!))
+      .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!, homes.userHome))
       .map((spec) => spec.id),
   );
 }

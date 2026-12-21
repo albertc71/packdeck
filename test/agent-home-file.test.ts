@@ -11,6 +11,8 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { blockedByPlainFile, defaultHomes } from "../src/paths.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { loadSwitches } from "../src/store.ts";
+import { fileOnlyEnv, standInPath, watcherTools } from "./agent-env.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 // Intent (PACK-439): CLI skill and profile switches, multi-blocker homes, panel snapshot/hooks/agents,
 // Plugins change sets, and restore succeed when confirmed plain files occupy agent homes, while broken or
@@ -23,13 +25,10 @@ const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
 function runCli(root: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    HOME: root,
-    USERPROFILE: root,
+    ...fileOnlyEnv(root),
     XDG_CONFIG_HOME: path.join(root, ".config"),
     PACKDECK_HOME: path.join(root, ".packdeck"),
     PACKDECK_GROK_SYSTEM_DIR: "",
-    PACKDECK_REGISTER_CLI: "0",
     ...extraEnv,
   };
   const res = spawnSync(process.execPath, [bin, ...args], { cwd: root, env, encoding: "utf8" });
@@ -237,26 +236,80 @@ test("redirected saved homes with plain files keep audit warnings and a symlinke
     assert.ok(items.some((item) => item.id === notice && item.where === savedHome), `${kind}: expected saved-home link warning, got ${JSON.stringify(items)}`);
   }
 
-  const grokSub = path.join(root, "grok-link-to-file");
-  fs.mkdirSync(grokSub, { recursive: true });
-  const grokHomes = defaultHomes(grokSub);
-  fs.mkdirSync(grokHomes.claude, { recursive: true });
-  fs.writeFileSync(path.join(grokHomes.claude, "settings.json"), "{}\n");
-  const targetFile = path.join(grokSub, "regular-file");
-  fs.writeFileSync(targetFile, "not a directory\n");
-  fs.symlinkSync(targetFile, grokHomes.grok, "file");
-  assert.equal(blockedByPlainFile(grokHomes.grok), false);
+  if (canLinkFiles(t, root)) {
+    const grokSub = path.join(root, "grok-link-to-file");
+    fs.mkdirSync(grokSub, { recursive: true });
+    const grokHomes = defaultHomes(grokSub);
+    fs.mkdirSync(grokHomes.claude, { recursive: true });
+    fs.writeFileSync(path.join(grokHomes.claude, "settings.json"), "{}\n");
+    const targetFile = path.join(grokSub, "regular-file");
+    fs.writeFileSync(targetFile, "not a directory\n");
+    fs.symlinkSync(targetFile, grokHomes.grok, "file");
+    assert.equal(blockedByPlainFile(grokHomes.grok), false);
 
-  const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokSub], registerWithCli: false });
-  const pack = grokEngine.add(matt);
-  grokEngine.createProfile("Daily");
-  grokEngine.addToProfile("Daily", pack.id, "tdd");
-  assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
-  assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
-  assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+    const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokSub], registerWithCli: false });
+    const pack = grokEngine.add(matt);
+    grokEngine.createProfile("Daily");
+    grokEngine.addToProfile("Daily", pack.id, "tdd");
+    assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
+    assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
+    assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+  }
 });
 
-test("a recorded Grok copy under a plain-file home gives no false removal advice while linked or unreadable homes keep their warning", (t) => {
+test("a plain file below an aliased home directory is skipped while links below that home stay refused", (t) => {
+  const outer = mkRoot("packdeck-home-alias-");
+  t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+  const realHome = path.join(outer, "real-home");
+  const aliasHome = path.join(outer, "home-alias");
+  fs.mkdirSync(realHome, { recursive: true });
+  fs.symlinkSync(realHome, aliasHome, process.platform === "win32" ? "junction" : "dir");
+
+  const homes = defaultHomes(aliasHome);
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  const notesFile = path.join(homes.claude, "skills", "notes", "SKILL.md");
+  fs.mkdirSync(path.dirname(notesFile), { recursive: true });
+  fs.writeFileSync(claudeSettings, '{"theme":"dark"}\n');
+  fs.writeFileSync(notesFile, "---\nname: notes\ndescription: Notes.\n---\n# Notes\n");
+  fs.writeFileSync(homes.kimi!, "");
+  fs.writeFileSync(homes.codex, "keep codex\n");
+  fs.writeFileSync(homes.grok, "keep grok\n");
+
+  const redirectTarget = path.join(outer, "redirect-target");
+  fs.mkdirSync(redirectTarget, { recursive: true });
+  fs.writeFileSync(path.join(redirectTarget, ".codex"), "behind link\n");
+  const redirectParent = path.join(aliasHome, "redirected");
+  fs.symlinkSync(redirectTarget, redirectParent, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(blockedByPlainFile(path.join(redirectParent, ".codex"), homes.userHome), false);
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [aliasHome], registerWithCli: false });
+  const snap = createPanelRequests(engine)["packdeck.snapshot"]();
+  assert.equal(snap.dedupe.warnings.length, 0);
+  assert.equal(snap.agents.find((agent) => agent.id === "kimi")?.folderFound, false);
+  assert.equal(snap.agents.find((agent) => agent.id === "codex")?.folderFound, false);
+  assert.equal(snap.agents.find((agent) => agent.id === "grok")?.folderFound, false);
+
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  assert.equal(engine.skillSwitch("tdd", false, pack.id).effects.some((line) => line.includes("Codex:")), false);
+  assert.equal(engine.skillSwitch("notes", false, "installed:claude").effects.some((line) => line.includes("Codex:")), false);
+  const onReport = engine.on("Daily");
+  const offReport = engine.off("Daily");
+  assert.ok(!onReport.effects.some((line) => line.includes("Codex:") || line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+  assert.ok(!offReport.effects.some((line) => line.includes("Codex:") || line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+  const saved = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
+  assert.equal(saved.skillOverrides?.tdd, "off");
+  assert.equal(saved.skillOverrides?.notes, "off");
+  assert.equal(saved.enabledPlugins?.["pd-daily@packdeck"], false);
+  const restored = engine.restore();
+  assert.ok(!restored.some((line) => /ENOTDIR|cannot check|could not be checked/i.test(line)), restored.join("\n"));
+  assert.equal(fs.readFileSync(homes.kimi!, "utf8"), "");
+  assert.equal(fs.readFileSync(homes.codex, "utf8"), "keep codex\n");
+  assert.equal(fs.readFileSync(homes.grok, "utf8"), "keep grok\n");
+});
+
+test("a recorded Grok copy under a plain-file home gives no false removal advice, survives restore for retry, and keeps warnings for linked or unreadable homes", (t) => {
   const root = mkRoot("packdeck-recorded-grok-plain-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const makePublished = (name: string, customGrok?: string) => {
@@ -278,9 +331,11 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
     return { sub, base, homes, engine, copy };
   };
 
-  // Current ~/.grok replaced by a plain file: copy provably cannot exist, so no false removal advice.
+  // Current ~/.grok temporarily moved aside and replaced by a plain file: no false removal advice, and a later Restore
+  // after putting the original folder back still removes the plugin copy and its config.toml activation.
   const plain = makePublished("plain");
-  fs.rmSync(plain.homes.grok, { recursive: true, force: true });
+  const movedAside = path.join(plain.sub, "grok-aside");
+  fs.renameSync(plain.homes.grok, movedAside);
   fs.writeFileSync(plain.homes.grok, "keep plain grok\n");
   const offReport = plain.engine.off("Daily");
   assert.equal(JSON.parse(fs.readFileSync(path.join(plain.homes.claude, "settings.json"), "utf8")).enabledPlugins?.["pd-daily@packdeck"], false);
@@ -290,22 +345,42 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   assert.ok(!restored.some((line) => line.includes("pd-daily") || line.includes("Grok Build:")), restored.join("\n"));
   assert.equal(fs.readFileSync(plain.homes.grok, "utf8"), "keep plain grok\n");
 
+  fs.unlinkSync(plain.homes.grok);
+  fs.renameSync(movedAside, plain.homes.grok);
+  const retried = plain.engine.restore();
+  assert.ok(!retried.some((line) => line.includes("not one Packdeck published") || line.includes("did not publish")), retried.join("\n"));
+  assert.equal(fs.existsSync(plain.copy), false, "second restore removes the unchanged Grok plugin copy");
+  assert.doesNotMatch(fs.readFileSync(path.join(plain.homes.grok, "config.toml"), "utf8"), /pd-daily/);
+
   // Earlier recorded Grok home replaced by a plain file while current home is healthy: skipped cleanly.
   const earlierPlain = makePublished("earlier-plain", "old-grok");
   fs.rmSync(earlierPlain.homes.grok, { recursive: true, force: true });
   fs.writeFileSync(earlierPlain.homes.grok, "plain\n");
   assert.deepEqual(activeCopies(earlierPlain.homes.packdeck, earlierPlain.base, loadApprovals(earlierPlain.homes.packdeck)), []);
 
-  // Earlier recorded Grok home replaced by a symlink to a regular file: recorded-copy warning stays.
-  const linked = makePublished("linked", "old-grok");
-  fs.rmSync(linked.homes.grok, { recursive: true, force: true });
-  const target = path.join(linked.sub, "plain-target");
-  fs.writeFileSync(target, "target\n");
-  fs.symlinkSync(target, linked.homes.grok, "file");
-  const linkedItems = activeCopies(linked.homes.packdeck, linked.base, loadApprovals(linked.homes.packdeck));
-  assert.ok(linkedItems.some((item) => item.where === linked.copy && item.id.includes("cannot verify")), JSON.stringify(linkedItems));
-  const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
-  assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+  // Earlier recorded Grok home reached through a redirected parent junction holding a plain file: warning stays.
+  const redirected = makePublished("redirected", path.join("saved-parent", "grok"));
+  const savedParent = path.dirname(redirected.homes.grok);
+  const elsewhere = path.join(redirected.sub, "elsewhere");
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(path.join(elsewhere, "grok"), "plain behind link\n");
+  fs.renameSync(savedParent, path.join(redirected.sub, "moved-parent"));
+  fs.symlinkSync(elsewhere, savedParent, process.platform === "win32" ? "junction" : "dir");
+  const redirectedItems = activeCopies(redirected.homes.packdeck, redirected.base, loadApprovals(redirected.homes.packdeck));
+  assert.ok(redirectedItems.some((item) => item.where === redirected.copy && item.id.includes("cannot verify")), JSON.stringify(redirectedItems));
+
+  // Earlier recorded Grok home replaced by a file symlink to a regular file: recorded-copy warning stays.
+  if (canLinkFiles(t, root)) {
+    const linked = makePublished("linked", "old-grok");
+    fs.rmSync(linked.homes.grok, { recursive: true, force: true });
+    const target = path.join(linked.sub, "plain-target");
+    fs.writeFileSync(target, "target\n");
+    fs.symlinkSync(target, linked.homes.grok, "file");
+    const linkedItems = activeCopies(linked.homes.packdeck, linked.base, loadApprovals(linked.homes.packdeck));
+    assert.ok(linkedItems.some((item) => item.where === linked.copy && item.id.includes("cannot verify")), JSON.stringify(linkedItems));
+    const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
+    assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+  }
 
   // Earlier recorded Grok home inside an unreadable parent: recorded-copy fallback keeps its warning (POSIX non-root).
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
@@ -322,7 +397,7 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   }
 });
 
-test("CLI profile round trip with registration enabled skips a plain-file Codex home while updating Claude Code", (t) => {
+test("CLI profile round trip with registration enabled skips a plain-file Codex home while updating Claude Code", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
   const root = mkRoot("packdeck-cli-codex-file-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const claudeSettings = path.join(root, ".claude", "settings.json");
@@ -336,7 +411,7 @@ test("CLI profile round trip with registration enabled skips a plain-file Codex 
     fs.writeFileSync(script, `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "${logFile}"\nexit 0\n`, { mode: 0o755 });
   }
   const env: NodeJS.ProcessEnv = {
-    PATH: `${tools}${path.delimiter}${process.env.PATH ?? ""}`,
+    PATH: standInPath(tools, ...watcherTools),
     PACKDECK_REGISTER_CLI: "1",
   };
   for (const args of [

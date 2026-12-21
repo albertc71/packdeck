@@ -1762,8 +1762,8 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
   const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
-  const grokDisabled = readGrokDisabledHookNames(homes.grok);
-  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"));
+  const grokDisabled = readGrokDisabledHookNames(homes.grok, homes.userHome);
+  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homes.userHome);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
   const grokExists = isDirectory(homes.grok);
 
