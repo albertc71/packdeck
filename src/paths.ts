@@ -514,17 +514,39 @@ export function isDirectory(dir: string): boolean {
   }
 }
 
+// Stable macOS root aliases (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc) that an explicitly
+// configured home outside the login home may sit below, without relaxing checks on redirected agent paths.
+function systemAliasPrefix(full: string): string | null {
+  if (process.platform !== "darwin") return null;
+  for (const name of ["var", "tmp", "etc"]) {
+    const alias = `/${name}`;
+    if (full === alias || !insideSource(full, alias)) continue;
+    try {
+      if (fs.lstatSync(alias).isSymbolicLink() && fs.realpathSync.native(alias) === `/private${alias}` && isDirectory(alias)) {
+        return alias;
+      }
+    } catch {
+      // Unreadable root entry is not a confirmed system alias.
+    }
+  }
+  return null;
+}
+
 // True only when dir itself, or an ancestor down to it, is a plain regular file with no symbolic link on or above it.
-// When within is an existing directory containing dir (such as a home prefix below an OS directory alias like macOS
-// /var -> /private/var), the walk starts below within so the accepted home prefix does not hide a plain blocker while
-// links along the agent route and above saved canonical homes still return false.
+// Pass within (such as homes.userHome, or "" when no login home is set) for configured homes so an accepted home
+// directory alias or a stable macOS /var, /tmp, or /etc alias does not hide a plain blocker while links along the
+// agent route still return false. Omit within for saved canonical homes so any link from the root down returns false.
 export function blockedByPlainFile(dir: string, within?: string): boolean {
   if (!dir) return false;
   const full = path.resolve(dir);
   let current = path.parse(full).root;
-  if (within) {
-    const base = path.resolve(within);
-    if (full !== base && insideSource(full, base) && isDirectory(base)) current = base;
+  if (within !== undefined) {
+    const base = within ? path.resolve(within) : "";
+    if (base && full !== base && insideSource(full, base) && isDirectory(base)) {
+      current = base;
+    } else {
+      current = systemAliasPrefix(full) ?? current;
+    }
   }
   const rest = full.slice(current.length).split(path.sep).filter(Boolean);
   for (const step of rest) {
