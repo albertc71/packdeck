@@ -172,6 +172,7 @@ function runEmittedClaudeCommand(
 
 function readGeneratedClaudeCommands(pluginDir: string, matcher: string): string[] {
   const hooksFile = path.join(pluginDir, "hooks", "hooks.json");
+  if (!fs.existsSync(hooksFile)) return [];
   const parsed = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as {
     hooks?: { PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ command?: string }> }> };
   };
@@ -467,6 +468,13 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
     { matcher: "Edit", command: `node "\${CLAUDE_PLUGIN_ROOT}/scripts/record-args.mjs" ${label} --dry-run` },
     { matcher: "Edit", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/record-args.mjs" report summary --dry-run' },
     { matcher: "Edit", command: `node "\${CLAUDE_PLUGIN_ROOT}/scripts/record-args.mjs" "${label}" --dry-run` },
+    { matcher: "Write", command: '"${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" --dry-run\u00a0' },
+    { matcher: "Write", command: '"${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" --dry-run' },
+    { matcher: "Read", command: `"\${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" ${label} --dry-run` },
+    { matcher: "Grep", command: `"\${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" ${label} --dry-run` },
+    { matcher: "Grep", command: '"${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" report summary --dry-run' },
+    { matcher: "Glob", command: "echo report\u00a0#tag" },
+    { matcher: "Glob", command: "echo report '#tag'" },
   ]);
 
   const engine = openHookEngine(homes);
@@ -479,6 +487,7 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   engine.on("Work");
 
   const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const grokPluginDir = path.join(homes.grok, "plugins", "pd-work");
   const shCommands = readGeneratedClaudeCommands(pluginDir, "Bash");
   assert.equal(shCommands.length, 2, `expected distinct NBSP and ASCII sh hooks with true duplicate omitted, got ${JSON.stringify(shCommands)}`);
   const shVectors = shCommands.map((cmd) =>
@@ -511,6 +520,92 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   assert.deepEqual(
     parseNulArgs(execFileSync("/bin/sh", ["-c", remainingSh[0]], { env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginDir }, encoding: "utf8" })),
     [label, "--dry-run"],
+  );
+
+  // Unquoted trailing U+00A0 stays part of the installed argument during POSIX dedupe rather than trimming away.
+  const claudeSettingsPath = path.join(homes.claude, "settings.json");
+  fs.writeFileSync(
+    claudeSettingsPath,
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Write", hooks: [{ type: "command", command: `"${installedScript}" --dry-run\u00a0` }] },
+          { matcher: "Read", hooks: [{ type: "command", command: installedScript, args: [`${label} --dry-run`] }] },
+          { matcher: "Glob", hooks: [{ type: "command", command: "echo report\u00a0#tag" }] },
+        ],
+      },
+    }),
+  );
+  const grokConfigPath = path.join(homes.grok, "config.toml");
+  fs.writeFileSync(
+    grokConfigPath,
+    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(`${label} --dry-run`)}] }]\n`,
+  );
+  engine.on("Work");
+
+  const writeAfterTrailingNbsp = readGeneratedClaudeCommands(pluginDir, "Write");
+  assert.equal(writeAfterTrailingNbsp.length, 1, `expected trailing-NBSP installed hook to omit only the trailing-NBSP library hook, got ${JSON.stringify(writeAfterTrailingNbsp)}`);
+  assert.deepEqual(
+    parseNulArgs(execFileSync("/bin/sh", ["-c", writeAfterTrailingNbsp[0]], { env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginDir }, encoding: "utf8" })),
+    ["--dry-run"],
+  );
+
+  assert.equal(
+    readGeneratedClaudeCommands(pluginDir, "Read").length,
+    1,
+    "single-item native JSON explicit args must not cover a two-argument library hook",
+  );
+  assert.equal(
+    readGeneratedClaudeCommands(grokPluginDir, "Grep").length,
+    2,
+    "single-item native Grok TOML explicit args must not cover a two-argument library hook",
+  );
+
+  const globAfterLiteralHash = readGeneratedClaudeCommands(pluginDir, "Glob");
+  assert.equal(globAfterLiteralHash.length, 1, `expected installed literal NBSP-# hook to omit its quoted library twin, got ${JSON.stringify(globAfterLiteralHash)}`);
+  assert.ok(globAfterLiteralHash[0].includes("'#tag'"));
+
+  fs.writeFileSync(
+    claudeSettingsPath,
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Write", hooks: [{ type: "command", command: `"${installedScript}" --dry-run` }] },
+          { matcher: "Read", hooks: [{ type: "command", command: installedScript, args: [label, "--dry-run"] }] },
+          { matcher: "Glob", hooks: [{ type: "command", command: "echo report #tag" }] },
+        ],
+      },
+    }),
+  );
+  fs.writeFileSync(
+    grokConfigPath,
+    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(label)}, "--dry-run"] }]\n`,
+  );
+  engine.on("Work");
+
+  const writeAfterPlain = readGeneratedClaudeCommands(pluginDir, "Write");
+  assert.equal(writeAfterPlain.length, 1, `expected plain installed hook to keep the trailing-NBSP library hook, got ${JSON.stringify(writeAfterPlain)}`);
+  assert.deepEqual(
+    parseNulArgs(execFileSync("/bin/sh", ["-c", writeAfterPlain[0]], { env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginDir }, encoding: "utf8" })),
+    ["--dry-run\u00a0"],
+  );
+
+  assert.equal(
+    readGeneratedClaudeCommands(pluginDir, "Read").length,
+    0,
+    "matching two-item native JSON explicit args must omit its true duplicate library hook",
+  );
+  const grepAfterMatch = readGeneratedClaudeCommands(grokPluginDir, "Grep");
+  assert.equal(grepAfterMatch.length, 1, `expected matching native Grok TOML explicit args to omit only the NBSP library hook, got ${JSON.stringify(grepAfterMatch)}`);
+  assert.deepEqual(
+    parseNulArgs(execFileSync("/bin/sh", ["-c", grepAfterMatch[0]], { env: { ...process.env, CLAUDE_PLUGIN_ROOT: grokPluginDir }, encoding: "utf8" })),
+    ["report", "summary", "--dry-run"],
+  );
+
+  assert.equal(
+    readGeneratedClaudeCommands(pluginDir, "Glob").length,
+    2,
+    "a real POSIX # comment must not be treated as a literal data argument",
   );
 
   // Target-only POSIX dedupe distinguishes U+00A0 from ASCII split, matches quoted equivalents, and preserves shell expansions.
