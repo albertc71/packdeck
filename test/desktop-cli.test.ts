@@ -24,6 +24,7 @@ import {
   type WinUserPathAdapter,
 } from "../desktop/src/cli-shim.ts";
 import { resolveStandaloneScriptArgv, standaloneJsRuntime } from "../src/hook-runner.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 function fakeWinPath(initial: string, options: { failWrite?: boolean } = {}): WinUserPathAdapter & { value: string; writes: number } {
@@ -228,6 +229,8 @@ test("Windows user PATH helpers preserve empty segments and trailing separators 
   }
   assert.deepEqual(removeDirFromPathValue("C:\\a;;C:\\b;", dir, "win32"), { next: "C:\\a;;C:\\b;", removed: false });
 
+  assert.equal(isDirInPath("/home/jane/.local/bin", "/home/jane/.local/bin:/usr/bin", "linux"), true);
+  assert.equal(isDirInPath("/home/jane/.local/bin", "/usr/bin", "linux"), false);
   assert.equal(posixPathHint("/home/jane/.local/bin", "/home/jane"), 'export PATH="$HOME/.local/bin:$PATH"');
   assert.equal(posixPathHint("/tmp/other's/bin", "/home/jane"), "export PATH='/tmp/other'\\''s/bin':\"$PATH\"");
 });
@@ -241,6 +244,13 @@ test("bounded check: shim install and remove preserve unowned files and restore 
   const fileStates = ["missing", "owned-intact", "owned-modified", "foreign-file", "foreign-symlink", "foreign-dir"] as const;
   const recordStates = ["none", "matching", "different-hash", "different-path"] as const;
   const winPathStates = ["empty", "has-other", "empty-and-trailing", "already-has-dir"] as const;
+
+  const probeRoot = scratchFolder(t, "packdeck-shim-link-probe-");
+  const fileLinks = canLinkFiles(t, probeRoot);
+  if (!fileLinks) {
+    // Standard Windows accounts cannot create file symlinks; an NTFS junction still hits lstatSync().isSymbolicLink().
+    t.diagnostic("using an NTFS junction to verify foreign-symlink shim refusal on this account");
+  }
 
   let checked = 0;
   for (const platform of platforms) {
@@ -257,6 +267,8 @@ test("bounded check: shim install and remove preserve unowned files and restore 
           const localAppData = path.join(root, "localappdata");
           const recordPath = path.join(root, "user-data", "cli-shim.json");
           const outside = path.join(root, "outside-target");
+          const outsideDir = path.join(root, "outside-dir");
+          const outsideDirFile = path.join(outsideDir, "do-not-touch.txt");
           fs.mkdirSync(home, { recursive: true });
           fs.writeFileSync(outside, "do-not-touch");
 
@@ -307,7 +319,13 @@ test("bounded check: shim install and remove preserve unowned files and restore 
             originalBytes = Buffer.from("#!/bin/sh\necho foreign\n", "utf8");
             fs.writeFileSync(shimPath, originalBytes);
           } else if (fileState === "foreign-symlink") {
-            fs.symlinkSync(outside, shimPath);
+            if (fileLinks) {
+              fs.symlinkSync(outside, shimPath);
+            } else {
+              fs.mkdirSync(outsideDir, { recursive: true });
+              fs.writeFileSync(outsideDirFile, "do-not-touch");
+              fs.symlinkSync(outsideDir, shimPath, "junction");
+            }
           } else if (fileState === "foreign-dir") {
             fs.mkdirSync(shimPath);
             fs.writeFileSync(path.join(shimPath, "keep.txt"), "keep");
@@ -326,17 +344,18 @@ test("bounded check: shim install and remove preserve unowned files and restore 
           const canMutate = fileState === "missing" || fileState === "owned-intact";
 
           const installCase = `${platform}/${fileState}/${recordState}/${pathMode}/install`;
+          const matchesRefusal = (error: unknown): boolean => (
+            error instanceof Error
+            && error.message.includes(shimPath)
+            && (fileState !== "foreign-symlink" || error.message.includes("symbolic link"))
+          );
           if (!canMutate) {
-            await assert.rejects(
-              () => installCliShim(options),
-              (error: unknown) => error instanceof Error && error.message.includes(shimPath),
-              installCase,
-            );
+            await assert.rejects(() => installCliShim(options), matchesRefusal, installCase);
             if (fileState === "owned-modified" || fileState === "foreign-file") {
               assert.deepEqual(fs.readFileSync(shimPath), originalBytes, installCase);
             } else if (fileState === "foreign-symlink") {
               assert.equal(fs.lstatSync(shimPath).isSymbolicLink(), true, installCase);
-              assert.equal(fs.readFileSync(outside, "utf8"), "do-not-touch", installCase);
+              assert.equal(fs.readFileSync(fileLinks ? outside : outsideDirFile, "utf8"), "do-not-touch", installCase);
             } else if (fileState === "foreign-dir") {
               assert.equal(fs.readFileSync(path.join(shimPath, "keep.txt"), "utf8"), "keep", installCase);
             }
@@ -345,7 +364,8 @@ test("bounded check: shim install and remove preserve unowned files and restore 
             const installed = await installCliShim(options);
             assert.equal(installed.state, "installed", installCase);
             assert.equal(fs.readFileSync(shimPath, "utf8"), expectedContent, installCase);
-            if (platform !== "win32") {
+            // Windows NTFS stores no POSIX execute bits on a regular file without a Windows executable extension.
+            if (platform !== "win32" && process.platform !== "win32") {
               assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111, installCase);
             }
             const removed = await removeCliShim(options);
@@ -359,16 +379,12 @@ test("bounded check: shim install and remove preserve unowned files and restore 
 
           if (!canMutate) {
             const removeCase = `${platform}/${fileState}/${recordState}/${pathMode}/remove`;
-            await assert.rejects(
-              () => removeCliShim(options),
-              (error: unknown) => error instanceof Error && error.message.includes(shimPath),
-              removeCase,
-            );
+            await assert.rejects(() => removeCliShim(options), matchesRefusal, removeCase);
             if (fileState === "owned-modified" || fileState === "foreign-file") {
               assert.deepEqual(fs.readFileSync(shimPath), originalBytes, removeCase);
             } else if (fileState === "foreign-symlink") {
               assert.equal(fs.lstatSync(shimPath).isSymbolicLink(), true, removeCase);
-              assert.equal(fs.readFileSync(outside, "utf8"), "do-not-touch", removeCase);
+              assert.equal(fs.readFileSync(fileLinks ? outside : outsideDirFile, "utf8"), "do-not-touch", removeCase);
             } else if (fileState === "foreign-dir") {
               assert.equal(fs.readFileSync(path.join(shimPath, "keep.txt"), "utf8"), "keep", removeCase);
             }
@@ -474,6 +490,40 @@ test("defaultWinPathAdapter uses PACKDECK_WIN_PATH_FILE when set", async (t) => 
 });
 
 test("cliShimStatus flags installed-stale when the executable path changes and updates cleanly", async (t) => {
+  // Windows executable-move check runs on every OS because Windows PATH uses ';' rather than ':'.
+  {
+    const root = scratchFolder(t, "packdeck-shim-stale-win-");
+    const localAppData = path.join(root, "localappdata");
+    const recordPath = path.join(root, "user-data", "cli-shim.json");
+    const env = { LOCALAPPDATA: localAppData };
+    const first = { executable: "C:\\Apps\\Packdeck-1\\Packdeck.exe", args: [] };
+    const second = { executable: "C:\\Apps\\Packdeck-2\\Packdeck.exe", args: [] };
+    const winAdapter = fakeWinPath("C:\\Windows\\System32");
+
+    const installed = await installCliShim({ platform: "win32", home: root, env, recordPath, target: first, winPathAdapter: winAdapter });
+    assert.equal(installed.state, "installed");
+    assert.equal(installed.inPath, true);
+    assert.equal(installed.pathHint, undefined);
+
+    const stale = await cliShimStatus({ platform: "win32", home: root, env, recordPath, target: second, winPathAdapter: winAdapter });
+    assert.equal(stale.state, "installed-stale");
+    assert.equal(stale.inPath, true);
+    assert.equal(stale.pathHint, undefined);
+    assert.equal(stale.canInstall, true);
+    assert.equal(stale.canRemove, true);
+    assert.match(stale.message ?? "", /executable moved or changed/);
+
+    const updated = await installCliShim({ platform: "win32", home: root, env, recordPath, target: second, winPathAdapter: winAdapter });
+    assert.equal(updated.state, "installed");
+    assert.ok(fs.readFileSync(updated.shimPath, "utf8").includes("C:\\Apps\\Packdeck-2\\Packdeck.exe"));
+  }
+
+  // POSIX PATH entries are ':'-delimited, so a Windows scratch home containing a drive colon cannot sit in a Linux PATH.
+  if (process.platform === "win32") {
+    t.diagnostic("POSIX colon-delimited PATH stale check runs only on POSIX hosts where scratch home has no drive colon");
+    return;
+  }
+
   const root = scratchFolder(t, "packdeck-shim-stale-");
   const home = path.join(root, "home");
   const recordPath = path.join(root, "user-data", "cli-shim.json");
@@ -492,6 +542,7 @@ test("cliShimStatus flags installed-stale when the executable path changes and u
   assert.equal(stale.pathHint, undefined);
   assert.equal(stale.canInstall, true);
   assert.equal(stale.canRemove, true);
+  assert.match(stale.message ?? "", /executable moved or changed/);
 
   const updated = await installCliShim({ platform: "linux", home, env, pathEnv: "/usr/bin", recordPath, target: second });
   assert.equal(updated.state, "installed");
