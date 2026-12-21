@@ -23,7 +23,7 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
-import { previewHookTest, runHookTest, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
+import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
@@ -2272,6 +2272,24 @@ export function openEngine(options: EngineOptions) {
         ...hookOptions,
         baseEnv: hookOptions.baseEnv ?? options.crewEnv,
       });
+    },
+    hookGuardrails(id: string) {
+      return hookGuardrails(options.homes, options.home, id);
+    },
+    saveHookGuardrail(id: string, input: HookGuardrailInput) {
+      return draftStep("save a hook guardrail", () => saveHookGuardrail(options.homes, options.home, id, input, options.crewEnv));
+    },
+    removeHookGuardrail(id: string, caseId: string) {
+      return draftStep("remove a hook guardrail", () => {
+        removeHookGuardrail(options.homes, options.home, id, caseId);
+        return { removed: true };
+      });
+    },
+    previewHookGuardrails(id: string) {
+      return previewHookGuardrails(options.homes, options.home, id, options.crewEnv);
+    },
+    verifyHookGuardrails(id: string, previewHash: string, signal?: AbortSignal) {
+      return verifyHookGuardrails(options.homes, options.home, id, previewHash, signal, options.crewEnv);
     },
     toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): HookToggleResult {
       return toggleHook(options.home, options, id, enabled, harness, {

@@ -42,6 +42,7 @@ import {
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
+import { CapabilityReach } from "./reach-card"
 
 const MCP_TABS: Array<[InspectorTab, string]> = [
   ["overview", "Overview"],
@@ -199,6 +200,8 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                 Packdeck never executes or probes an MCP server when you inspect it. Environment and header values are hidden.
               </AlertDescription>
             </Alert>
+
+            {state.mcpRead?.mcp.reach ? <CapabilityReach reach={state.mcpRead.mcp.reach} scope="This check reads the server configuration, not the server or its tools." /> : null}
 
             {mcp.sourceKind === "library" || mcp.approvalHash || mcp.approvalStatus ? (
               <section data-testid="mcp-approval-panel" className="flex flex-col gap-2">
