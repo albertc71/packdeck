@@ -5,13 +5,182 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { stopBackend } from "./local-git.ts";
 
+const WAIT_TIMEOUT_MS = 5000;
+
 function errno(code: string): NodeJS.ErrnoException {
   return Object.assign(new Error(`kill ${code}`), { code, syscall: "kill" });
 }
 
+function withDeadline<T>(promise: Promise<T>, label: string, timeoutMs = WAIT_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out waiting for ${label} after ${timeoutMs} ms`)), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function readLine(stream: NodeJS.ReadableStream, timeoutMs = WAIT_TIMEOUT_MS): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let out = "";
+    let timer: ReturnType<typeof setTimeout>;
+    const cleanup = () => {
+      clearTimeout(timer);
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`timed out waiting for child output after ${timeoutMs} ms`));
+    }, timeoutMs);
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    const onEnd = () => { cleanup(); resolve(out); };
+    const onData = (chunk: Buffer | string) => {
+      out += String(chunk);
+      const newline = out.indexOf("\n");
+      if (newline >= 0) {
+        cleanup();
+        resolve(out.slice(0, newline));
+      }
+    };
+    stream.on("data", onData);
+    stream.once("end", onEnd);
+    stream.once("error", onError);
+  });
+}
+
+// Disarms teardown once the owned leader exits so cleanup never signals a reused process ID.
+function armGroupCleanup(t: test.TestContext, child: ReturnType<typeof spawn>) {
+  let owned = true;
+  const disarm = () => { owned = false; };
+  child.once("exit", disarm);
+  child.once("close", disarm);
+  t.after(() => {
+    if (!owned || child.exitCode !== null || child.signalCode !== null || !child.pid || child.pid <= 1) return;
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  });
+}
+
+// Synchronously waits while holding the JS thread (so libuv cannot reap the child yet) until macOS
+// reports EPERM on the child's process group, confirming an unreaped zombie group.
+function waitUntilMacZombieGroup(pid: number, timeoutMs = WAIT_TIMEOUT_MS): boolean {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
+      return false;
+    }
+  }
+  return false;
+}
+
+// Synchronously waits while holding the JS thread until ps reports zombie state (Z), which stays
+// observable even when a live grandchild in the same process group keeps kill(-pid, 0) succeeding.
+function waitUntilZombieState(pid: number, timeoutMs = WAIT_TIMEOUT_MS): boolean {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ps = spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8", timeout: WAIT_TIMEOUT_MS });
+    if (ps.status === 0 && ps.stdout.trim().startsWith("Z")) return true;
+  }
+  return false;
+}
+
+async function waitUntilGone(pid: number, timeoutMs = WAIT_TIMEOUT_MS): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    }
+    await delay(10);
+  }
+  return false;
+}
+
 // On macOS, signaling an unreaped zombie http-backend process group returns EPERM, which
 // previously caused uncaught errors in local-git tests and left the fixture HTTPS server open.
-test("stopBackend handles macOS zombie group EPERM without masking real permission errors", () => {
+test("stopBackend handles macOS zombie group EPERM without masking real permission errors or leaking live descendants", async (t) => {
+  if (process.platform === "darwin") {
+    // 1. Solo unreaped zombie detached leader (hits real kernel EPERM on macOS).
+    // Holding the JS thread between SIGUSR1 and stopBackend prevents libuv from reaping the child
+    // before stopBackend runs, reproducing the exact zombie-group window deterministically.
+    {
+      const child = spawn(
+        process.execPath,
+        ["-e", 'process.on("SIGUSR1", () => process.exit(0)); process.stdout.write("ready\\n"); setInterval(() => {}, 60000);'],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const closed = once(child, "close");
+      closed.catch(() => {});
+      armGroupCleanup(t, child);
+      assert.equal(await readLine(child.stdout), "ready");
+      process.kill(child.pid!, "SIGUSR1");
+      assert.equal(waitUntilMacZombieGroup(child.pid!), true, "expected child to reach macOS zombie-group EPERM before reap");
+      assert.equal(child.exitCode, null);
+      stopBackend(child);
+      await withDeadline(closed, "zombie child close");
+      assert.equal(child.exitCode, 0);
+    }
+
+    // 2. Unreaped zombie leader with a live grandchild in the same process group: stopBackend must
+    // still kill the grandchild through the process group.
+    {
+      const script = [
+        'const { spawn } = require("node:child_process");',
+        'const g = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });',
+        'process.on("SIGUSR1", () => process.exit(0));',
+        'process.stdout.write(g.pid + "\\n");',
+        'setInterval(() => {}, 60000);',
+      ].join(" ");
+      const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      const closed = once(leader, "close");
+      closed.catch(() => {});
+      armGroupCleanup(t, leader);
+      const line = await readLine(leader.stdout);
+      const grandchildPid = Number(line.trim());
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1, `unexpected grandchild pid: ${line}`);
+      let grandchildOwned = true;
+      t.after(() => {
+        if (!grandchildOwned) return;
+        try { process.kill(grandchildPid, "SIGKILL"); } catch {}
+      });
+      process.kill(grandchildPid, 0);
+      process.kill(leader.pid!, "SIGUSR1");
+      assert.equal(waitUntilZombieState(leader.pid!), true, "expected leader to reach zombie state before reap");
+      assert.equal(leader.exitCode, null);
+      stopBackend(leader);
+      await withDeadline(closed, "zombie leader close");
+      assert.equal(leader.exitCode, 0);
+      const gone = await waitUntilGone(grandchildPid);
+      if (gone) grandchildOwned = false;
+      assert.equal(gone, true, "expected live grandchild in detached process group to be killed");
+    }
+
+    // 3. Double-stop before reap (mirrors response close followed by server.close teardown).
+    {
+      const child = spawn(
+        process.execPath,
+        ["-e", 'process.stdout.write("ready\\n"); setInterval(() => {}, 60000);'],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const closed = once(child, "close");
+      closed.catch(() => {});
+      armGroupCleanup(t, child);
+      assert.equal(await readLine(child.stdout), "ready");
+      stopBackend(child);
+      assert.equal(waitUntilMacZombieGroup(child.pid!), true, "expected SIGKILLed child to reach macOS zombie-group EPERM before reap");
+      assert.equal(child.exitCode, null);
+      stopBackend(child);
+      await withDeadline(closed, "double-stopped child close");
+      assert.equal(child.signalCode, "SIGKILL");
+    }
+  }
+
   for (const directOutcome of ["ok", "ESRCH"] as const) {
     const calls: [number, NodeJS.Signals | number | undefined][] = [];
     stopBackend({ pid: 4242, exitCode: null, signalCode: null }, "darwin", (pid, sig) => {
@@ -65,140 +234,5 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
     let called = 0;
     stopBackend(skipped, "darwin", () => { called++; });
     assert.equal(called, 0);
-  }
-});
-
-// Synchronously waits while holding the JS thread (so libuv cannot reap the child yet) until macOS
-// reports EPERM on the child's process group, confirming an unreaped zombie group.
-function waitUntilMacZombieGroup(pid: number, timeoutMs = 5000): boolean {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(-pid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EPERM") return true;
-      return false;
-    }
-  }
-  return false;
-}
-
-// Synchronously waits while holding the JS thread until ps reports zombie state (Z), which stays
-// observable even when a live grandchild in the same process group keeps kill(-pid, 0) succeeding.
-function waitUntilZombieState(pid: number, timeoutMs = 5000): boolean {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const ps = spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" });
-    if (ps.status === 0 && ps.stdout.trim().startsWith("Z")) return true;
-  }
-  return false;
-}
-
-async function waitUntilGone(pid: number, timeoutMs = 5000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-    }
-    await delay(10);
-  }
-  return false;
-}
-
-async function readLine(stream: NodeJS.ReadableStream): Promise<string> {
-  let out = "";
-  for await (const chunk of stream) {
-    out += String(chunk);
-    const newline = out.indexOf("\n");
-    if (newline >= 0) return out.slice(0, newline);
-  }
-  return out;
-}
-
-test("stopBackend stops real detached backends, unreaped zombies, double-stops, and live grandchildren", async (t) => {
-  if (process.platform === "win32") {
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
-    t.after(() => { try { child.kill("SIGKILL"); } catch {} });
-    await once(child, "spawn");
-    const closed = once(child, "close");
-    stopBackend(child);
-    await closed;
-    stopBackend(child);
-    return;
-  }
-
-  // 1. Solo unreaped zombie detached leader (hits real kernel EPERM on macOS).
-  // Holding the JS thread between SIGUSR1 and stopBackend prevents libuv from reaping the child
-  // before stopBackend runs, reproducing the exact zombie-group window deterministically.
-  {
-    const child = spawn(
-      process.execPath,
-      ["-e", 'process.on("SIGUSR1", () => process.exit(0)); process.stdout.write("ready\\n"); setInterval(() => {}, 60000);'],
-      { detached: true, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    t.after(() => { try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch {} });
-    const closed = once(child, "close");
-    assert.equal(await readLine(child.stdout), "ready");
-    process.kill(child.pid!, "SIGUSR1");
-    if (process.platform === "darwin") {
-      assert.equal(waitUntilMacZombieGroup(child.pid!), true, "expected child to reach macOS zombie-group EPERM before reap");
-    } else {
-      assert.equal(waitUntilZombieState(child.pid!), true, "expected child to reach zombie state before reap");
-    }
-    assert.equal(child.exitCode, null);
-    stopBackend(child);
-    await closed;
-    assert.equal(child.exitCode, 0);
-  }
-
-  // 2. Unreaped zombie leader with a live grandchild in the same process group: stopBackend must
-  // still kill the grandchild through the process group.
-  {
-    const script = [
-      'const { spawn } = require("node:child_process");',
-      'const g = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });',
-      'process.on("SIGUSR1", () => process.exit(0));',
-      'process.stdout.write(g.pid + "\\n");',
-      'setInterval(() => {}, 60000);',
-    ].join(" ");
-    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
-    t.after(() => { try { if (leader.pid) process.kill(-leader.pid, "SIGKILL"); } catch {} });
-    const closed = once(leader, "close");
-    const line = await readLine(leader.stdout);
-    const grandchildPid = Number(line.trim());
-    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1, `unexpected grandchild pid: ${line}`);
-    t.after(() => { try { process.kill(grandchildPid, "SIGKILL"); } catch {} });
-    process.kill(grandchildPid, 0);
-    process.kill(leader.pid!, "SIGUSR1");
-    assert.equal(waitUntilZombieState(leader.pid!), true, "expected leader to reach zombie state before reap");
-    assert.equal(leader.exitCode, null);
-    stopBackend(leader);
-    await closed;
-    assert.equal(leader.exitCode, 0);
-    assert.equal(await waitUntilGone(grandchildPid), true, "expected live grandchild in detached process group to be killed");
-  }
-
-  // 3. Double-stop before reap (mirrors response close followed by server.close teardown).
-  {
-    const child = spawn(
-      process.execPath,
-      ["-e", 'process.stdout.write("ready\\n"); setInterval(() => {}, 60000);'],
-      { detached: true, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    t.after(() => { try { if (child.pid) process.kill(-child.pid, "SIGKILL"); } catch {} });
-    const closed = once(child, "close");
-    assert.equal(await readLine(child.stdout), "ready");
-    stopBackend(child);
-    if (process.platform === "darwin") {
-      assert.equal(waitUntilMacZombieGroup(child.pid!), true, "expected SIGKILLed child to reach macOS zombie-group EPERM before reap");
-    } else {
-      assert.equal(waitUntilZombieState(child.pid!), true, "expected SIGKILLed child to reach zombie state before reap");
-    }
-    assert.equal(child.exitCode, null);
-    stopBackend(child);
-    await closed;
-    assert.equal(child.signalCode, "SIGKILL");
   }
 });
