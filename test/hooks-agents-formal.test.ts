@@ -12,6 +12,9 @@ import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Inventory } from "../src/plugin-parts.ts";
 import { loadPacks, loadProfiles, loadSwitches } from "../src/store.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
+import { installStandIns } from "./agent-env.ts";
+
+installStandIns("sh");
 
 function makeTempHomes(): { root: string; homes: Homes; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-formal-"));

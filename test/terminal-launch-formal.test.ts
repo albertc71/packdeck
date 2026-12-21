@@ -316,7 +316,7 @@ test("Formal Rule 1 (bounded check): launch gate requires every safety condition
   assert.equal(spawnCount, 1);
 });
 
-test("Formal Rule 2 (seeded property test): quoting and cross-platform spawn plans preserve cwd and argv without injection", () => {
+test("Formal Rule 2 (seeded property test): quoting and cross-platform spawn plans preserve cwd and argv without injection", (t) => {
   const SEED = 0x5041434b; // "PACK"
   const CASES = Number(process.env.PACKDECK_FORMAL_CASES || "200");
   const next = createPrng(SEED);
@@ -417,6 +417,10 @@ test("Formal Rule 2 (seeded property test): quoting and cross-platform spawn pla
 
   // Invariant E: Real POSIX shell evaluates the ENTIRE macOS shell line (both `cd -- <cwd>` and `<posixCmd>`)
   // and verifies byte-for-byte round-trip of both cwd and harness argv without variable expansion or injection.
+  if (process.platform === "win32") {
+    t.diagnostic("Windows has no POSIX shell, so the macOS shell lines are not run");
+    return;
+  }
   const harnessNames = new Set(TERMINAL_HARNESS_IDS.map((id) => buildHarnessArgv(id, "")[0]));
   const cdStub = `cd() { printf 'CD\\0'; printf '%s\\0' "$@"; }`;
   const fnDefs = [cdStub, ...[...harnessNames].map((bin) => `${bin}() { printf 'CMD\\0'; printf '%s\\0' "${bin}" "$@"; printf '\\37'; }`)].join("\n");

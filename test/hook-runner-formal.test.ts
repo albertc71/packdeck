@@ -206,7 +206,7 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
             {
               matcher: "Bash",
               hooks: [
-                { type: "command", command: `${process.execPath} ${cmdScript}` },
+                { type: "command", command: `"${process.execPath}" "${cmdScript}"` },
                 { type: "http", url: `http://127.0.0.1:${port}/dry` },
                 { type: "prompt", prompt: "Verify command" },
               ],
@@ -217,7 +217,7 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
     );
     fs.writeFileSync(
       path.join(homes.grokSystem!, "requirements.toml"),
-      `[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = "${process.execPath.replace(/\\/g, "\\\\")} ${cmdScript.replace(/\\/g, "\\\\")}" }]\n`,
+      `[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = ${JSON.stringify(`"${process.execPath}" "${cmdScript}"`)} }]\n`,
     );
     fs.mkdirSync(path.join(homes.pi!, "extensions"), { recursive: true });
     fs.writeFileSync(path.join(homes.pi!, "extensions", "ext.ts"), "export default function() {}\n");
@@ -242,10 +242,10 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
       allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
       registerWithCli: false,
     });
-    engine.add(makePack("lib-needs-yes", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-allowed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-changed", `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
-    engine.add(makePack("lib-refused", `env ${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-needs-yes", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-allowed", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-changed", `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
+    engine.add(makePack("lib-refused", `env "${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/run.mjs"`), []);
 
     // Approve lib-allowed and lib-changed so approvals.json exists with real bytes, then mutate lib-changed's script
     // so it enters approvalStatus === "changed".
@@ -271,7 +271,7 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
     if (process.platform !== "win32") fs.chmodSync(activeScript, 0o755);
     fs.writeFileSync(
       path.join(homes.codex, "hooks.json"),
-      JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${activeScript}` }] }] } }),
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${activeScript}"` }] }] } }),
     );
 
     const panel = createPanelRequests(engine);

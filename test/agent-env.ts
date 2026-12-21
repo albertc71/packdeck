@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
 
@@ -28,6 +29,21 @@ export function useStandInPath(t: TestContext, bin: string, ...utilities: string
     if (previous === undefined) delete process.env.PATH;
     else process.env.PATH = previous;
   });
+}
+
+// Packdeck switches a pack's hook on only when the program it runs, or its script's first line names, is installed.
+// Windows has no sh or echo, so there a copy of a Windows program stands in under each name, first on PATH for the
+// rest of the test process, and which program is found does not depend on what this computer has installed. Nothing
+// starts them. Returns the stand-ins' folder, or undefined where the system's own programs are used.
+export function installStandIns(...names: string[]): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-programs-"));
+  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
+  for (const name of names) {
+    fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(folder, `${name}.exe`));
+  }
+  process.env.PATH = `${folder}${path.delimiter}${process.env.PATH}`;
+  return folder;
 }
 
 // Settings-only switches still apply a whole profile, including marketplace registration by default.
