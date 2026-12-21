@@ -3809,20 +3809,27 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
       return Boolean(el?.value.includes("Check ub-mode skill trigger") && btn && !btn.disabled);
     });
 
-    await page.locator('[data-testid="terminal-launch-submit"]').click();
-    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+    if (process.platform === "darwin") {
+      // On macOS Packdeck opens Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so stop before Launch.
+      await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+      await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+      assert.equal(fs.existsSync(launchLog), false);
+    } else {
+      await page.locator('[data-testid="terminal-launch-submit"]').click();
+      await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
 
-    let recorded: { argv: string[]; cwd: string } | null = null;
-    for (let i = 0; i < 40; i += 1) {
-      if (fs.existsSync(launchLog)) {
-        recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-        break;
+      let recorded: { argv: string[]; cwd: string } | null = null;
+      for (let i = 0; i < 40; i += 1) {
+        if (fs.existsSync(launchLog)) {
+          recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
+          break;
+        }
+        await delay(50);
       }
-      await delay(50);
+      assert.ok(recorded, "stand-in native terminal should have been launched");
+      assert.equal(recorded.cwd, workspace);
+      assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Check ub-mode skill trigger'")));
     }
-    assert.ok(recorded, "stand-in native terminal should have been launched");
-    assert.equal(recorded.cwd, workspace);
-    assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Check ub-mode skill trigger'")));
   } else {
     await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
     await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
