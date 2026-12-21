@@ -7,7 +7,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isDirectory, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -1062,13 +1062,6 @@ export function checkProfileOwnership(home: string, options: ApplyOptions, profi
 
 export function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
   if (files.length === 0) return;
-  try {
-    const grokHome = fs.statSync(options.homes.grok, { throwIfNoEntry: false });
-    if (grokHome && !grokHome.isDirectory()) return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return;
-    throw error;
-  }
   const identity = (file: string): string => {
     let current = path.resolve(file);
     const rest: string[] = [];
@@ -1091,9 +1084,18 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
       }
     }
   };
-  if (blockedByPlainFile(options.homes.grok, options.homes.userHome ?? "")) {
-    for (const file of files) identity(file);
-    return;
+  try {
+    const grokHome = fs.statSync(options.homes.grok, { throwIfNoEntry: false });
+    if (grokHome && !grokHome.isDirectory()) {
+      for (const file of files) identity(file);
+      return;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") {
+      for (const file of files) identity(file);
+      return;
+    }
+    throw error;
   }
   const grokFile = path.join(options.homes.grok, "config.toml");
   const grok = identity(grokFile);
