@@ -2290,7 +2290,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
           .replaceAll("${CLAUDE_PLUGIN_ROOT}", hook.pluginRoot)
           .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
       : hook.command;
-    const tokens = splitShellWords(expanded);
+    const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
     const candidate = tokens.length >= 2 && /^(?:sh|bash|zsh|node|python3?|pwsh|powershell)$/i.test(path.basename(tokens[0]))
       ? tokens[1]
       : tokens[0];
