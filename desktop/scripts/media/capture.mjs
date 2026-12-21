@@ -116,8 +116,8 @@ async function record(page) {
     }
     Object.assign(pointer, { x, y });
   };
-  const press = async (target) => {
-    await moveTo(target);
+  const press = async (target, steps = 28) => {
+    await moveTo(target, steps);
     await wait(150);
     await page.mouse.down();
     await wait(90);
@@ -126,8 +126,12 @@ async function record(page) {
   const confirmImpactIfOpen = async (usePress = false) => {
     const confirm = page.getByRole("button", { name: "Confirm switch", exact: true });
     if (await confirm.waitFor({ timeout: 1500 }).then(() => true, () => false)) {
-      await wait(300);
-      if (usePress) await press(confirm);
+      await page.waitForFunction(() => {
+        const button = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "Confirm switch");
+        return Boolean(button && !button.disabled);
+      }, { timeout: 30_000 });
+      await wait(100);
+      if (usePress) await press(confirm, 16);
       else await confirm.click();
       await confirm.waitFor({ state: "detached" });
     }
@@ -259,29 +263,29 @@ async function record(page) {
 
   await recordScene("skills-hub-and-toggle", async () => {
     const started = Date.now();
-    await wait(1600);
-    await moveTo(page.locator(".skill-card").nth(1));
     await wait(700);
-    await press(page.locator("[data-filters-trigger]"));
+    await moveTo(page.locator(".skill-card").nth(1), 20);
+    await wait(300);
+    await press(page.locator("[data-filters-trigger]"), 20);
     const agentFilter = page.getByLabel("Filter by agent");
-    await moveTo(agentFilter);
+    await moveTo(agentFilter, 20);
     await agentFilter.selectOption("codex");
-    await wait(900);
+    await wait(600);
     await agentFilter.selectOption("all");
     await page.keyboard.press("Escape");
-    await wait(300);
-    await press(page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "commit-message" }));
+    await wait(200);
+    await press(page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "commit-message" }), 20);
     await page.locator(".inspector-drawer").waitFor();
-    await wait(1700);
-    await press(page.getByRole("button", { name: "Close inspector" }));
-    await wait(300);
+    await wait(1100);
+    await press(page.getByRole("button", { name: "Close inspector" }), 20);
+    await wait(200);
     const claude = page.getByRole("button", { name: /^Toggle commit-message for Claude: currently/ });
-    await press(claude);
+    await press(claude, 20);
     await idle();
     // Switched back on only when the scene has time left to show it.
-    if (Date.now() - started < (scene["skills-hub-and-toggle"].duration - 3) * 1000) {
-      await wait(900);
-      await press(claude);
+    if (Date.now() - started < (scene["skills-hub-and-toggle"].duration - 4) * 1000) {
+      await wait(700);
+      await press(claude, 20);
       await idle();
     }
     await holdUntil(started, scene["skills-hub-and-toggle"].duration, 0.3);
@@ -289,17 +293,17 @@ async function record(page) {
 
   await recordScene("stack-profiles", async () => {
     const started = Date.now();
-    await press(section("Profiles"));
-    await wait(700);
-    await press(page.locator(".list .row-main", { hasText: "Daily" }));
-    await wait(1600);
-    await press(page.locator(".list").getByRole("switch", { name: "Switch Daily" }));
+    await press(section("Profiles"), 20);
+    await wait(250);
+    await press(page.locator(".list .row-main", { hasText: "Daily" }), 20);
+    await wait(350);
+    await press(page.locator(".list").getByRole("switch", { name: "Switch Daily" }), 20);
     await confirmImpactIfOpen(true);
     await idle();
-    await wait(1900);
-    await press(page.locator(".list .row-main", { hasText: "Review" }));
-    await wait(1000);
-    await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }));
+    await wait(450);
+    await press(page.locator(".list .row-main", { hasText: "Review" }), 20);
+    await wait(250);
+    await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }), 20);
     await confirmImpactIfOpen(true);
     await idle();
     await holdUntil(started, scene["stack-profiles"].duration, 0.3);
@@ -308,24 +312,33 @@ async function record(page) {
   await recordScene("add-a-pack", async () => {
     const started = Date.now();
     // Add link or folder opens the Add pack modal to review and save the folder.
-    await press(page.locator("#open-add"));
+    await press(page.locator("#open-add"), 12);
     const field = page.locator("#input-source");
     await field.waitFor();
     await field.focus();
-    await page.keyboard.type(folderPack, { delay: 22 });
-    await wait(150);
-    await press(page.getByRole("button", { name: "Stage for review", exact: true }));
+    await page.keyboard.type(folderPack, { delay: 5 });
+    await wait(60);
+    await press(page.getByRole("button", { name: "Stage for review", exact: true }), 12);
     const review = page.locator('[aria-label="Review"]');
     await review.waitFor({ timeout: 60_000 });
     await idle();
-    await moveTo(review.getByText("readme-polish", { exact: true }));
-    await wait(1200);
+    await moveTo(review.getByText("readme-polish", { exact: true }), 10);
+    await wait(150);
     const checkChoices = review.getByRole("button", { name: "Check choices", exact: true });
-    if (await checkChoices.isVisible()) { await press(checkChoices); await idle(); }
+    if (await checkChoices.isVisible()) {
+      await checkChoices.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "instant" }));
+      await wait(60);
+      await press(checkChoices, 10);
+      await idle();
+    }
     const save = review.getByRole("button", { name: "Save to library", exact: true });
-    await save.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "smooth" }));
-    await wait(500);
-    await press(save);
+    await save.evaluate((node) => node.scrollIntoView({ block: "center", behavior: "instant" }));
+    await page.waitForFunction(() => {
+      const button = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "Save to library");
+      return Boolean(button && !button.disabled);
+    }, { timeout: 30_000 });
+    await wait(80);
+    await press(save, 10);
     await page.locator('[aria-label="Saved"]').waitFor();
     await holdUntil(started, scene["add-a-pack"].duration, 0.3);
   });
