@@ -280,11 +280,8 @@ test("redirected saved homes with plain files keep audit warnings and a symlinke
     const pack = grokEngine.add(matt);
     grokEngine.createProfile("Daily");
     grokEngine.addToProfile("Daily", pack.id, "tdd");
-    if (process.platform === "win32") {
-      // On Windows lstat/realpath return ENOENT under a file symlink, so apply reaches Grok publish and reports refusal instead of silently skipping Grok.
-      const winReport = grokEngine.on("Daily");
-      assert.ok(winReport.effects.some((line) => line.includes("Packdeck did not publish pd-daily for Grok Build")), winReport.effects.join("\n"));
-    }
+
+    // Strict ENOTDIR checks: native OS ENOTDIR on POSIX, targeted ENOTDIR injection on Windows.
     const restoreGrokLink = withEnotdirOnWindows(t, [path.join(grokHomes.grok, "config.toml")], true);
     try {
       assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
@@ -292,6 +289,46 @@ test("redirected saved homes with plain files keep audit warnings and a symlinke
       assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
     } finally {
       restoreGrokLink();
+    }
+
+    // When the OS reports ENOENT rather than ENOTDIR beneath a file symlink (native on Windows), apply still refuses
+    // to publish to the linked Grok home (either at the plugins folder check or publish) and leaves link and target intact.
+    const grokRefusal = /Packdeck (?:left Grok Build's plugin folders as they are|did not publish pd-daily for Grok Build)/;
+    const mapChildEnotdirToEnoent = () => {
+      if (process.platform === "win32") return () => {};
+      const prefixes = [path.resolve(grokHomes.grok) + path.sep, path.resolve(targetFile) + path.sep];
+      const under = (p: fs.PathLike) => prefixes.some((prefix) => path.resolve(String(p)).startsWith(prefix));
+      const wrap = <F extends (...args: never[]) => unknown>(fn: F) => ((p: fs.PathLike, ...rest: unknown[]) => {
+        try {
+          return (fn as (...a: unknown[]) => unknown)(p, ...rest);
+        } catch (error) {
+          if (under(p) && (error as NodeJS.ErrnoException).code === "ENOTDIR") {
+            throw Object.assign(new Error(`ENOENT: no such file or directory, '${p}'`), { code: "ENOENT" });
+          }
+          throw error;
+        }
+      }) as unknown as F;
+      const origLstat = fs.lstatSync;
+      const origStat = fs.statSync;
+      const origRealpath = fs.realpathSync;
+      const m1 = t.mock.method(fs, "lstatSync", wrap(origLstat));
+      const m2 = t.mock.method(fs, "statSync", wrap(origStat));
+      const m3 = t.mock.method(fs, "realpathSync", wrap(origRealpath));
+      fs.realpathSync.native = origRealpath.native;
+      return () => {
+        m3.mock.restore();
+        m2.mock.restore();
+        m1.mock.restore();
+      };
+    };
+    const restoreEnoentMap = mapChildEnotdirToEnoent();
+    try {
+      const refusalReport = grokEngine.on("Daily");
+      assert.ok(refusalReport.effects.some((line) => grokRefusal.test(line)), refusalReport.effects.join("\n"));
+      assert.equal(fs.lstatSync(grokHomes.grok).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(targetFile, "utf8"), "not a directory\n");
+    } finally {
+      restoreEnoentMap();
     }
   }
 });
