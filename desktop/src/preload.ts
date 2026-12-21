@@ -49,16 +49,12 @@ contextBridge.exposeInMainWorld("packdeckZoom", {
 });
 
 contextBridge.exposeInMainWorld("packdeckTray", {
-  onSnapshot: (listener: (payload: { snapshot?: unknown; effects?: string[]; error?: string }) => void): (() => void) => {
-    const handler = (_event: unknown, payload: { snapshot?: unknown; effects?: string[]; error?: string }) => listener(payload);
-    ipcRenderer.on("packdeck:snapshot-updated", handler);
-    return () => ipcRenderer.removeListener("packdeck:snapshot-updated", handler);
+  onCommand: (listener: (command: unknown) => void): (() => void) => {
+    const handler = (_event: unknown, command: unknown) => listener(command);
+    ipcRenderer.on("packdeck:tray-command", handler);
+    return () => ipcRenderer.removeListener("packdeck:tray-command", handler);
   },
-  onOpenProfileImpact: (listener: (impact: { name: string; enabled: boolean; exclusive?: boolean }) => void): (() => void) => {
-    const handler = (_event: unknown, impact: { name: string; enabled: boolean; exclusive?: boolean }) => listener(impact);
-    ipcRenderer.on("packdeck:open-profile-impact", handler);
-    return () => ipcRenderer.removeListener("packdeck:open-profile-impact", handler);
-  },
+  takePending: (): Promise<unknown[]> => ipcRenderer.invoke("packdeck:tray-take-pending"),
 });
 
 // This isolated world sees real input before page handlers. A call through

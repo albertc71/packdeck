@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
-import { buildTrayMenuTemplate, trayProfileNeedsPreview, trayTooltip, type TraySnapshot } from "./tray.ts";
+import { createTrayController } from "./tray.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -44,9 +44,7 @@ let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let latestTraySnapshot: TraySnapshot | null = null;
-let trayBusy = false;
-let pendingImpact: { name: string; enabled: boolean; exclusive?: boolean } | null = null;
+let rendererReadyForTray = false;
 const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
 
@@ -150,10 +148,6 @@ function createWindow(): void {
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("did-finish-load", () => {
     window?.webContents.setZoomFactor(currentZoom);
-    if (pendingImpact && window && !window.isDestroyed()) {
-      window.webContents.send("packdeck:open-profile-impact", pendingImpact);
-      pendingImpact = null;
-    }
   });
   window.webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || input.alt || !(input.control || input.meta)) return;
@@ -168,9 +162,20 @@ function createWindow(): void {
       applyZoom("reset");
     }
   });
-  window.webContents.on("did-start-navigation", local.close);
-  window.webContents.on("render-process-gone", local.close);
-  window.on("closed", () => { local.close(); window = null; });
+  window.webContents.on("did-start-navigation", (event) => {
+    local.close();
+    if (event.isMainFrame) rendererReadyForTray = false;
+  });
+  window.webContents.on("render-process-gone", () => {
+    local.close();
+    rendererReadyForTray = false;
+  });
+  window.on("closed", () => {
+    local.close();
+    rendererReadyForTray = false;
+    window = null;
+  });
+  rendererReadyForTray = false;
   void window.loadURL(panelUrl);
 }
 
@@ -184,106 +189,24 @@ function showMainWindow(): void {
   window.focus();
 }
 
-function sendProfileImpact(impact: { name: string; enabled: boolean; exclusive?: boolean }): void {
-  if (!window || window.isDestroyed() || window.webContents.isLoading()) {
-    pendingImpact = impact;
-    showMainWindow();
-    return;
-  }
-  showMainWindow();
-  window.webContents.send("packdeck:open-profile-impact", impact);
-}
-
-function refreshTrayMenu(): void {
-  if (!tray) return;
-  try {
-    const template = buildTrayMenuTemplate(
-      latestTraySnapshot,
-      {
-        toggleProfile: (name, nextEnabled) => {
-          const snap = latestTraySnapshot;
-          const profile = snap?.profiles.find((item) => item.name === name);
-          if (!snap || !profile) return;
-          if (trayProfileNeedsPreview(profile, snap, nextEnabled, { exclusive: false })) {
-            sendProfileImpact({ name, enabled: nextEnabled, exclusive: false });
-            return;
-          }
-          void runTraySwitch(() => requests.request("packdeck.profile.switch", { name, enabled: nextEnabled }));
-        },
-        useBinding: (profileName) => {
-          const snap = latestTraySnapshot;
-          const profile = snap?.profiles.find((item) => item.name === profileName);
-          if (!snap || !profile) return;
-          if (trayProfileNeedsPreview(profile, snap, true, { exclusive: true })) {
-            sendProfileImpact({ name: profileName, enabled: true, exclusive: true });
-            return;
-          }
-          void runTraySwitch(() => requests.request("packdeck.profile.use", { name: profileName, exclusive: true }));
-        },
-        allProfilesOff: () => {
-          void runTraySwitch(() => requests.request("packdeck.profile.allOff", {}));
-        },
-        showWindow: () => showMainWindow(),
-        quit: () => app.quit(),
-      },
-      { busy: trayBusy },
-    );
-    tray.setToolTip(trayTooltip(latestTraySnapshot));
-    tray.setContextMenu(Menu.buildFromTemplate(template));
-  } catch {
-    // Keep desktop app running if the host tray cannot update menus.
-  }
-}
-
-function updateTraySnapshot(value: unknown): void {
-  if (!value || typeof value !== "object") return;
-  const candidate = value as Partial<TraySnapshot>;
-  if (!Array.isArray(candidate.profiles)) return;
-  latestTraySnapshot = candidate as TraySnapshot;
-  refreshTrayMenu();
-}
-
-async function runTraySwitch(work: () => Promise<Awaited<ReturnType<typeof requests.request>>>): Promise<void> {
-  if (trayBusy) return;
-  trayBusy = true;
-  refreshTrayMenu();
-  let errorMessage = "";
-  let effects: string[] = [];
-  try {
-    const result = await work();
-    if (!result.ok) {
-      errorMessage = result.message;
-      if (result.notes?.length) effects.push(...result.notes);
-    } else {
-      if (result.value && typeof result.value === "object") {
-        const val = result.value as { effects?: unknown; report?: { effects?: unknown } };
-        const raw = Array.isArray(val.report?.effects) ? val.report.effects : Array.isArray(val.effects) ? val.effects : [];
-        effects = raw.filter((item): item is string => typeof item === "string");
-      }
-      if (result.notes?.length) effects.push(...result.notes);
+const trayController = createTrayController({
+  showWindow: showMainWindow,
+  sendIfReady: (command) => {
+    if (!window || window.isDestroyed() || !rendererReadyForTray) return false;
+    window.webContents.send("packdeck:tray-command", command);
+    return true;
+  },
+  onMenuChange: () => {
+    if (!tray) return;
+    try {
+      tray.setToolTip(trayController.tooltip());
+      tray.setContextMenu(Menu.buildFromTemplate(trayController.menuTemplate()));
+    } catch {
+      // Keep desktop app running if the host tray cannot update menus.
     }
-    const snap = await requests.request("packdeck.snapshot", {});
-    if (snap.ok) {
-      updateTraySnapshot(snap.value);
-      if (window && !window.isDestroyed() && !window.webContents.isLoading()) {
-        window.webContents.send("packdeck:snapshot-updated", {
-          snapshot: snap.value,
-          ...(errorMessage ? { error: errorMessage } : {}),
-          ...(effects.length ? { effects } : {}),
-        });
-      }
-    } else if (errorMessage || snap.message) {
-      if (window && !window.isDestroyed() && !window.webContents.isLoading()) {
-        window.webContents.send("packdeck:snapshot-updated", {
-          error: errorMessage || snap.message,
-        });
-      }
-    }
-  } finally {
-    trayBusy = false;
-    refreshTrayMenu();
-  }
-}
+  },
+  quit: () => app.quit(),
+});
 
 function createTray(): void {
   try {
@@ -293,7 +216,7 @@ function createTray(): void {
     tray = new Tray(trayIcon);
     tray.setToolTip("Packdeck");
     tray.on("click", () => showMainWindow());
-    refreshTrayMenu();
+    tray.setContextMenu(Menu.buildFromTemplate(trayController.menuTemplate()));
   } catch {
     tray = null;
   }
@@ -314,8 +237,13 @@ else {
     ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       const answer = await requests.request(name, input);
-      if (name === "packdeck.snapshot" && answer.ok) updateTraySnapshot(answer.value);
+      if (name === "packdeck.snapshot" && answer.ok) trayController.updateSnapshot(answer.value);
       return answer;
+    });
+    ipcMain.handle("packdeck:tray-take-pending", (event) => {
+      if (!isFromPanel(event)) return [];
+      rendererReadyForTray = true;
+      return trayController.takePending();
     });
     ipcMain.handle("packdeck:local-view", async (event, action: string, value: string) => {
       if (!isFromPanel(event)) return { error: "Unknown sender" };

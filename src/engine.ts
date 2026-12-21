@@ -20,6 +20,7 @@ import {
   resolveBindingReadOnly,
   saveBindings,
   setBinding,
+  toBindingView,
   type BindingView,
 } from "./bindings.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
@@ -1619,12 +1620,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const result = setBinding(options.home, directory, profileName, profiles);
       return {
-        binding: listBindingViews(options.home, profiles).find((item) => item.directory === result.binding.directory) ?? {
-          ...result.binding,
-          exists: true,
-          profileExists: true,
-          active: profiles.some((item) => item.name === profileName && item.on),
-        },
+        binding: toBindingView(result.binding, profiles),
         previousProfile: result.previousProfile,
         bindings: listBindingViews(options.home, profiles),
       };

@@ -1,13 +1,15 @@
-// Intent: PACK-417 / PACK-393 folder_bindings — tray menu quick switcher model, approval/clash
-// preview gating, ampersand escaping, bound-folder submenu state, and busy/empty behavior.
+// Intent: PACK-417 / PACK-393 folder_bindings + captain PACK-488 one-rule decision —
+// tray menu quick switcher template, ampersand escaping, bound-folder submenu state,
+// and controller routing every switch and Turn off all through the window's shared rules.
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildTrayMenuTemplate,
+  createTrayController,
   escapeMenuLabel,
-  trayProfileNeedsPreview,
   trayTooltip,
   type TrayActions,
+  type TrayCommand,
   type TraySnapshot,
 } from "../desktop/src/tray.ts";
 
@@ -28,7 +30,7 @@ test("escapeMenuLabel escapes ampersands so Electron menus do not consume them a
   assert.equal(escapeMenuLabel("Daily"), "Daily");
 });
 
-test("buildTrayMenuTemplate renders loading, empty, active, bound folders, and busy states cleanly", () => {
+test("buildTrayMenuTemplate renders loading, empty, active, clash, and bound folders cleanly", () => {
   const { calls, actions } = recordActions();
 
   const loading = buildTrayMenuTemplate(null, actions);
@@ -43,15 +45,14 @@ test("buildTrayMenuTemplate renders loading, empty, active, bound folders, and b
 
   const snap: TraySnapshot = {
     profiles: [
-      { name: "Daily & Core", on: true, members: [{ packId: "matt" }] },
-      { name: "API", on: false, members: [{ packId: "api-pack" }] },
+      { name: "Daily & Core", on: true },
+      { name: "API", on: false },
     ],
     bindings: [
       { directory: "/home/dev/work/alpha", profile: "Daily & Core", exists: true, profileExists: true, active: true },
       { directory: "/home/dev/work/missing", profile: "API", exists: false, profileExists: true, active: false },
       { directory: "/home/dev/work/gone", profile: "Deleted", exists: true, profileExists: false, active: false },
     ],
-    partSummaries: [{ id: "hook:1", packId: "api-pack", status: "needs-yes" }],
     clashes: [{ name: "tdd", profiles: ["Daily & Core"] }],
   };
 
@@ -65,7 +66,7 @@ test("buildTrayMenuTemplate renders loading, empty, active, bound folders, and b
   assert.equal(daily.checked, true);
   daily.click?.();
 
-  const api = menu.find((item) => item.label === "API (review needed)");
+  const api = menu.find((item) => item.label === "API");
   assert.ok(api);
   assert.equal(api.checked, false);
   api.click?.();
@@ -98,22 +99,14 @@ test("buildTrayMenuTemplate renders loading, empty, active, bound folders, and b
     "show",
     "quit",
   ]);
-
-  // While busy, switching actions are disabled while Show/Quit stay available.
-  const busyMenu = buildTrayMenuTemplate(snap, actions, { busy: true });
-  assert.equal(busyMenu.find((item) => item.label === "Daily && Core (clash)")?.enabled, false);
-  assert.equal(busyMenu.find((item) => item.label === "Bound folders")?.enabled, false);
-  assert.equal(busyMenu.find((item) => item.label === "Turn off all profiles")?.enabled, false);
-  assert.notEqual(busyMenu.find((item) => item.label === "Show Packdeck")?.enabled, false);
-  assert.notEqual(busyMenu.find((item) => item.label === "Quit Packdeck")?.enabled, false);
 });
 
 test("stacked active bindings clear the exclusive checkmark and label themselves stacked", () => {
   const { actions } = recordActions();
   const snap: TraySnapshot = {
     profiles: [
-      { name: "Daily", on: true, members: [] },
-      { name: "Review", on: true, members: [] },
+      { name: "Daily", on: true },
+      { name: "Review", on: true },
     ],
     bindings: [
       { directory: "/work/daily", profile: "Daily", exists: true, profileExists: true, active: true },
@@ -124,33 +117,62 @@ test("stacked active bindings clear the exclusive checkmark and label themselves
   assert.equal(bound?.label, "daily → Daily (stacked)");
 });
 
-test("trayProfileNeedsPreview gates unapproved/changed/refused parts, errors, clashes, and single-skill takeover", () => {
-  const baseProfile = { name: "Safe", on: false, members: [{ packId: "matt", skillName: "tdd" }] };
-  const packProfile = { name: "WithHook", on: false, members: [{ packId: "hooks-pack" }] };
-  const memberProfile = { name: "DirectMcp", on: false, members: [{ packId: "hooks-pack", kind: "mcp", memberId: "mcp:1" }] };
+test("createTrayController routes every action to the window and queues commands while loading", () => {
+  let windowReady = false;
+  let shown = 0;
+  let menuUpdates = 0;
+  let quitCalls = 0;
+  const sent: TrayCommand[] = [];
+  const controller = createTrayController({
+    showWindow: () => { shown += 1; },
+    sendIfReady: (command) => {
+      if (!windowReady) return false;
+      sent.push(command);
+      return true;
+    },
+    onMenuChange: () => { menuUpdates += 1; },
+    quit: () => { quitCalls += 1; },
+  });
 
-  const safeSnap: TraySnapshot = { profiles: [baseProfile], partSummaries: [{ id: "mcp:1", packId: "hooks-pack", status: "allowed" }], clashes: [] };
-  assert.equal(trayProfileNeedsPreview(baseProfile, safeSnap, true), false);
-  assert.equal(trayProfileNeedsPreview(packProfile, safeSnap, true), false);
-  assert.equal(trayProfileNeedsPreview(baseProfile, safeSnap, false), false);
+  const snap: TraySnapshot = {
+    profiles: [
+      { name: "Daily", on: false },
+      { name: "Review", on: true },
+    ],
+  };
+  controller.updateSnapshot(snap);
+  assert.equal(menuUpdates, 1);
 
-  // Turning on with single-skill takeover always previews.
-  assert.equal(trayProfileNeedsPreview(baseProfile, { ...safeSnap, singleSkillSwitch: "on" }, true), true);
-  assert.equal(trayProfileNeedsPreview(baseProfile, { ...safeSnap, singleSkillSwitch: "on" }, false), true);
+  // Unknown profile clicks are ignored.
+  controller.actions.toggleProfile("Missing", true);
+  controller.actions.useBinding("Missing", "/nowhere");
+  assert.equal(shown, 0);
 
-  // Unapproved, changed, or refused parts always preview in both stacked and exclusive modes.
-  for (const status of ["needs-yes", "changed", "refused"]) {
-    const snap: TraySnapshot = { profiles: [packProfile, memberProfile], partSummaries: [{ id: "mcp:1", packId: "hooks-pack", status }] };
-    assert.equal(trayProfileNeedsPreview(packProfile, snap, true, { exclusive: false }), true, status);
-    assert.equal(trayProfileNeedsPreview(packProfile, snap, true, { exclusive: true }), true, status);
-    assert.equal(trayProfileNeedsPreview(memberProfile, snap, true, { exclusive: true }), true, status);
-  }
+  // While window is loading, every action opens the window and queues in order.
+  controller.actions.toggleProfile("Daily", true);
+  controller.actions.useBinding("Review", "/work/review");
+  controller.actions.allProfilesOff();
+  assert.equal(shown, 3);
+  assert.deepEqual(sent, []);
 
-  // Unavailable part status fails closed to preview.
-  assert.equal(trayProfileNeedsPreview(baseProfile, { ...safeSnap, partsError: "unreadable" }, true, { exclusive: true }), true);
+  assert.deepEqual(controller.takePending(), [
+    { kind: "toggle", name: "Daily", enabled: true },
+    { kind: "use", name: "Review", exclusive: true },
+    { kind: "confirmOff" },
+  ]);
+  // Draining twice returns empty.
+  assert.deepEqual(controller.takePending(), []);
 
-  // Active clashes preview when stacking on, not when switching exclusively (other profiles turn off).
-  const clashSnap: TraySnapshot = { ...safeSnap, clashes: [{ name: "tdd", profiles: ["Safe", "Other"] }] };
-  assert.equal(trayProfileNeedsPreview(baseProfile, clashSnap, true, { exclusive: false }), true);
-  assert.equal(trayProfileNeedsPreview(baseProfile, clashSnap, true, { exclusive: true }), false);
+  // Once ready, actions deliver straight to the renderer.
+  windowReady = true;
+  controller.actions.toggleProfile("Review", false);
+  controller.actions.useBinding("Daily", "/work/daily");
+  controller.actions.allProfilesOff();
+  controller.actions.quit();
+  assert.deepEqual(sent, [
+    { kind: "toggle", name: "Review", enabled: false },
+    { kind: "use", name: "Daily", exclusive: true },
+    { kind: "confirmOff" },
+  ]);
+  assert.equal(quitCalls, 1);
 });

@@ -3,7 +3,6 @@ import path from "node:path";
 export interface TrayProfile {
   name: string;
   on: boolean;
-  members: Array<{ packId: string; skillName?: string; kind?: string; memberId?: string }>;
 }
 
 export interface TrayBinding {
@@ -12,12 +11,6 @@ export interface TrayBinding {
   exists: boolean;
   profileExists: boolean;
   active: boolean;
-}
-
-export interface TrayPartSummary {
-  id?: string;
-  packId?: string;
-  status?: string;
 }
 
 export interface TrayClash {
@@ -29,10 +22,12 @@ export interface TraySnapshot {
   profiles: TrayProfile[];
   bindings?: TrayBinding[];
   clashes?: TrayClash[];
-  partSummaries?: TrayPartSummary[];
-  partsError?: string;
-  singleSkillSwitch?: "on" | "off";
 }
+
+export type TrayCommand =
+  | { kind: "toggle"; name: string; enabled: boolean }
+  | { kind: "use"; name: string; exclusive: true }
+  | { kind: "confirmOff" };
 
 export interface TrayMenuItem {
   label?: string;
@@ -62,40 +57,6 @@ function activeLabel(count: number): string {
   return count === 1 ? "1 profile on" : `${count} profiles on`;
 }
 
-function isWholePackMember(member: TrayProfile["members"][number]): boolean {
-  return (!member.kind || member.kind === "skill") && member.skillName === undefined;
-}
-
-function hasRiskyParts(profile: TrayProfile, snapshot: TraySnapshot): boolean {
-  if (snapshot.partsError) return true;
-  const parts = snapshot.partSummaries ?? [];
-  const wholePacks = new Set(profile.members.filter(isWholePackMember).map((member) => member.packId));
-  return parts.some((part) => {
-    const inProfile =
-      (part.packId && wholePacks.has(part.packId)) ||
-      profile.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id);
-    return inProfile && (part.status === "needs-yes" || part.status === "changed" || part.status === "refused");
-  });
-}
-
-// Routes any switch that would touch unapproved/changed/refused executable parts, active clashes,
-// or single-skill takeover mode through the desktop ProfileImpact preview instead of bypassing prompts.
-export function trayProfileNeedsPreview(
-  profile: TrayProfile,
-  snapshot: TraySnapshot,
-  nextEnabled: boolean,
-  options: { exclusive?: boolean } = {},
-): boolean {
-  if (snapshot.singleSkillSwitch === "on") return true;
-  if (!nextEnabled) return false;
-  if (hasRiskyParts(profile, snapshot)) return true;
-  if (!options.exclusive) {
-    const clashes = snapshot.clashes ?? [];
-    if (clashes.some((clash) => clash.profiles.includes(profile.name))) return true;
-  }
-  return false;
-}
-
 export function trayTooltip(snapshot: TraySnapshot | null): string {
   if (!snapshot) return "Packdeck";
   const count = snapshot.profiles.filter((profile) => profile.on).length;
@@ -105,9 +66,7 @@ export function trayTooltip(snapshot: TraySnapshot | null): string {
 export function buildTrayMenuTemplate(
   snapshot: TraySnapshot | null,
   actions: TrayActions,
-  options: { busy?: boolean } = {},
 ): TrayMenuItem[] {
-  const busy = options.busy === true;
   const profiles = snapshot?.profiles ?? [];
   const bindings = snapshot?.bindings ?? [];
   const clashes = snapshot?.clashes ?? [];
@@ -122,13 +81,11 @@ export function buildTrayMenuTemplate(
   } else {
     for (const profile of profiles) {
       const hasClash = clashes.some((clash) => clash.profiles.includes(profile.name));
-      const needsReview = Boolean(snapshot && !profile.on && hasRiskyParts(profile, snapshot));
-      const suffix = needsReview ? " (review needed)" : hasClash ? " (clash)" : "";
+      const suffix = hasClash ? " (clash)" : "";
       items.push({
         label: escapeMenuLabel(`${profile.name}${suffix}`),
         type: "checkbox",
         checked: profile.on,
-        enabled: !busy,
         click: () => actions.toggleProfile(profile.name, !profile.on),
       });
     }
@@ -138,7 +95,6 @@ export function buildTrayMenuTemplate(
     items.push({ type: "separator" });
     items.push({
       label: "Bound folders",
-      enabled: !busy,
       submenu: bindings.map((binding) => {
         const folder = path.basename(binding.directory) || binding.directory;
         const notes = [
@@ -153,7 +109,7 @@ export function buildTrayMenuTemplate(
           toolTip: binding.directory,
           type: "checkbox",
           checked: binding.active && activeCount === 1,
-          enabled: !busy && binding.profileExists,
+          enabled: binding.profileExists,
           click: () => actions.useBinding(binding.profile, binding.directory),
         };
       }),
@@ -163,7 +119,7 @@ export function buildTrayMenuTemplate(
   items.push({ type: "separator" });
   items.push({
     label: "Turn off all profiles",
-    enabled: !busy && activeCount > 0,
+    enabled: activeCount > 0,
     click: () => actions.allProfilesOff(),
   });
   items.push({ type: "separator" });
@@ -176,4 +132,58 @@ export function buildTrayMenuTemplate(
     click: () => actions.quit(),
   });
   return items;
+}
+
+export interface TrayControllerHost {
+  showWindow: () => void;
+  sendIfReady: (command: TrayCommand) => boolean;
+  onMenuChange: () => void;
+  quit: () => void;
+}
+
+// Routes every tray switch through the window's own profile-switching handlers so preview rules,
+// ConfirmOff, error reporting, reload notices, and write serialization live in one place.
+export function createTrayController(host: TrayControllerHost) {
+  let snapshot: TraySnapshot | null = null;
+  const pending: TrayCommand[] = [];
+
+  const updateSnapshot = (value: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const candidate = value as Partial<TraySnapshot>;
+    if (!Array.isArray(candidate.profiles)) return;
+    snapshot = candidate as TraySnapshot;
+    host.onMenuChange();
+  };
+
+  const dispatch = (command: TrayCommand) => {
+    host.showWindow();
+    if (!host.sendIfReady(command)) {
+      pending.push(command);
+    }
+  };
+
+  const actions: TrayActions = {
+    toggleProfile: (name, nextEnabled) => {
+      if (!snapshot?.profiles.some((item) => item.name === name)) return;
+      dispatch({ kind: "toggle", name, enabled: nextEnabled });
+    },
+    useBinding: (profileName) => {
+      if (!snapshot?.profiles.some((item) => item.name === profileName)) return;
+      dispatch({ kind: "use", name: profileName, exclusive: true });
+    },
+    allProfilesOff: () => {
+      dispatch({ kind: "confirmOff" });
+    },
+    showWindow: () => host.showWindow(),
+    quit: () => host.quit(),
+  };
+
+  return {
+    actions,
+    updateSnapshot,
+    menuTemplate: () => buildTrayMenuTemplate(snapshot, actions),
+    tooltip: () => trayTooltip(snapshot),
+    takePending: (): TrayCommand[] => pending.splice(0),
+    get snapshot() { return snapshot; },
+  };
 }
