@@ -703,14 +703,12 @@ export function openEngine(options: EngineOptions) {
     const byId = new Map(packs.filter((pack) => pack.disabledOnSave?.length).map((pack) => [pack.id, pack]));
     return ({ packId, name }: SkillSwitch) => isSavedCopy(byId.get(packId), name);
   };
-  // A skill switch writes only found agents' settings and names only their reload steps. A library switch is still kept
-  // for every reader, so an agent installed later gets it with its first profile switch.
+  // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
+  // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
   const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[]) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
-    const missing = absentAgents(options.homes);
-    const homes = missing.size ? { ...options.homes, inactiveAgents: [...new Set([...(options.homes.inactiveAgents ?? []), ...missing])] } : options.homes;
-    return apply(options.home, { ...options, homes }, {
+    return apply(options.home, options, {
       switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)),
     });
   };

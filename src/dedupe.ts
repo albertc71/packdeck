@@ -607,8 +607,17 @@ function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeW
   warnings.push(warning);
 }
 
+function lstatIf(target: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
 function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]): string {
-  const lstat = fs.lstatSync(grokConfigPath, { throwIfNoEntry: false });
+  const lstat = lstatIf(grokConfigPath);
   if (!lstat) return "";
   try {
     const stat = fs.statSync(grokConfigPath);
@@ -987,7 +996,7 @@ function isInterpreterName(token: string): boolean {
 }
 
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId): Record<string, unknown> | null {
-  const lstat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  const lstat = lstatIf(filePath);
   if (!lstat) return null;
   if (lstat.isSymbolicLink()) {
     try {
@@ -1091,7 +1100,7 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
 ): void {
-  const dirLstat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  const dirLstat = lstatIf(dir);
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
     try {
@@ -1155,7 +1164,7 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId): void {
-  const rootLstat = fs.lstatSync(rootPath, { throwIfNoEntry: false });
+  const rootLstat = lstatIf(rootPath);
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
     try {
@@ -1299,7 +1308,7 @@ export function scanRootItems(
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const diskCompat = readGrokCompatState(grokConfig, warnings);
+  const diskCompat = homes.inactiveAgents?.includes("grok") ? readGrokCompatStateFromText("") : readGrokCompatState(grokConfig, warnings);
   const grokCompat = grokCompatOverride ?? diskCompat;
   if (grokCompat.dottedConflict) {
     warnings.push({
