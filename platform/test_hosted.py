@@ -104,7 +104,7 @@ class MacBlocked(unittest.TestCase):
             cache.mkdir()
             (cache / 'ready').write_text('ready\n', encoding='ascii')
             for machine in ('arm64', 'x86_64'):
-                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'):
+                for mode in ('smoke', 'full', 'broad', 'unpacked', 'installed', 'portable', 'guards', 'cli'):
                     argv = ['check.py', str(cache), mode]
                     if mode == 'installed':
                         argv.extend(['--manifest', str(Path(tmp) / 'manifest.json')])

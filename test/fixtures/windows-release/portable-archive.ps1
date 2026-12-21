@@ -32,15 +32,23 @@ try {
     if ($Exe -eq 'match') { Copy-Item $goodExe $inZipExe }
     if ($Exe -eq 'changed') { Copy-Item $otherExe $inZipExe }
     if ($Dll -eq 'match') { Copy-Item $goodDll $inZipDll }
-    if ($Dll -eq 'changed') { Copy-Item $otherDll $inZipDll }
+    if ($Dll -in @('changed', 'unlisted')) { Copy-Item $otherDll $inZipDll }
     $dlls = @()
-    if ($Dll -ne 'unlisted') { $dlls += @{ name = 'owned-0000.dll'; relative = 'resources/version.dll' } }
+    if ($Dll -notin @('unlisted', 'none')) { $dlls += @{ name = 'owned-0000.dll'; relative = 'resources/version.dll' } }
     @{ dlls = $dlls } | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $appSigning 'request.json')
     [System.IO.Compression.ZipFile]::CreateFromDirectory($package, $zip)
+    if ($Dll -eq 'unlisted') {
+      $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+      try {
+        if (-not ($archive.Entries | Where-Object { $_.FullName -ieq 'resources/version.dll' -or $_.FullName -ieq 'resources\version.dll' })) {
+          throw 'Unlisted DLL fixture missing from archive'
+        }
+      } finally { $archive.Dispose() }
+    }
     $calls.Clear()
     $problem = $null
     try { Confirm-SignedPortableZip $zip $root $verify } catch { $problem = $_ }
-    $wantSuccess = $Exe -eq 'match' -and $Dll -in @('match', 'unlisted') -and -not $RejectSignature
+    $wantSuccess = $Exe -eq 'match' -and $Dll -in @('match', 'unlisted', 'none') -and -not $RejectSignature
     if (($null -eq $problem) -ne $wantSuccess) { throw "Wrong verdict for exe=$Exe dll=$Dll verifier=$RejectSignature : $problem" }
     if ($RejectSignature -and $problem.Exception.Message -cne 'Fixture verifier rejected a signature') { throw $problem }
     $expectedCalls = @()
@@ -52,11 +60,11 @@ try {
     if (@(Get-ChildItem -LiteralPath $root -Directory -Filter 'portable-*').Count) { throw 'ZIP extraction directory survived verification' }
   }
   foreach ($exe in @('match', 'changed', 'missing')) {
-    foreach ($dll in @('match', 'changed', 'missing', 'unlisted')) { Check-Archive $exe $dll '' }
+    foreach ($dll in @('match', 'changed', 'missing', 'unlisted', 'none')) { Check-Archive $exe $dll '' }
   }
   Check-Archive 'match' 'match' 'Packdeck.exe'
   Check-Archive 'match' 'match' 'version.dll'
-  '12 byte-matching cases and 2 signature rejections passed'
+  '15 byte-matching cases and 2 signature rejections passed'
 } finally {
   if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

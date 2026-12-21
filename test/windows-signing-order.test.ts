@@ -51,6 +51,23 @@ test('PACK-391 release build does not package the third-party elevation helper',
   assert.equal(config.nsis.packElevateHelper, false);
 });
 
+test('protected release runner locks build targets to x64 NSIS and ZIP regardless of package.json win.target', () => {
+  const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
+  const builder = desktopRequire('electron-builder');
+  const builderRequire = createRequire(desktopRequire.resolve('electron-builder'));
+  const { computeArchToTargetNamesMap } = builderRequire('app-builder-lib/out/targets/targetFactory');
+  const { releaseTargets } = require('../desktop/scripts/signpath-runner.cjs');
+  const targetMap = releaseTargets(builder);
+  const raw = targetMap.get(builder.Platform.WINDOWS);
+  assert.ok(raw, 'release targets must configure Windows');
+  const resolved = computeArchToTargetNamesMap(
+    raw,
+    { platformSpecificBuildOptions: { target: [{ target: 'portable', arch: ['ia32', 'arm64'] }] }, defaultTarget: ['nsis'] },
+    builder.Platform.WINDOWS,
+  );
+  assert.deepEqual([...resolved.entries()], [[builder.Arch.x64, ['nsis', 'zip']]]);
+});
+
 test('PACK-391 signing bridge waits for the pre-sign check and each matching result', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'packdeck-signing-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

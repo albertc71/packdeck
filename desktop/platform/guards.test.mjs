@@ -184,6 +184,12 @@ test('an unexpected root skip identifies the rejected test and still fails', () 
   assert.deepEqual(unexpected, ['missing prerequisite']);
 });
 
+test('portable-release requires passing tests and rejects any skip', () => {
+  assert.doesNotThrow(() => report('ok 1 - signing order\n# tests 1\n# pass 1\n# skipped 0', 'portable-release', undefined, undefined, 'win32'));
+  assert.throws(() => report('ok 1 - signing order\nok 2 - skipped # SKIP only Windows runs the release ZIP verifier\n# tests 2\n# pass 1\n# skipped 1', 'portable-release', undefined, undefined, 'win32'), /skipped safety checks/);
+  assert.throws(() => report('# tests 0\n# pass 0\n# skipped 0', 'portable-release', undefined, undefined, 'win32'), assert.AssertionError);
+});
+
 // A numbered X display alone no longer identifies the private launcher used by the clipboard check.
 test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
   for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {
