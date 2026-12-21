@@ -54,13 +54,27 @@ function recoverDeadWriter(home: string, lock: string): boolean | typeof BUSY | 
     try { fs.closeSync(fd); } catch { /* the move or the claim's removal below reports what it stops */ }
   };
   try {
-    const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
+    let raw: string;
+    try {
+      raw = fs.readFileSync(path.join(lock, "owner.json"), "utf8");
+    } catch (error) {
+      // A holder that releases .write-lock after the claim opens vanishes before owner.json is read;
+      // treat ENOENT as BUSY so polling retries (and a truly broken lock still refuses as busy at the deadline).
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return BUSY;
+      throw error;
+    }
+    const owner = JSON.parse(raw) as { pid: number };
     if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return BUSY;
     if (owner.pid === process.pid && held > 0) return SELF_BUSY;
     if (owner.pid !== process.pid && alive(owner.pid)) return BUSY;
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     close();
-    fs.renameSync(lock, retired);
+    try {
+      fs.renameSync(lock, retired);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return BUSY;
+      throw error;
+    }
     moved = true;
     // The lock is retired once moved; a retired folder left behind is removed by the next write.
     try {

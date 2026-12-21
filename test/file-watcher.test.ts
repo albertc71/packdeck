@@ -278,6 +278,14 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
   }
   assert.ok(events.some((e) => e.paths.some((p) => p.endsWith("after-recreate"))), `expected after-recreate change in ${JSON.stringify(events)}`);
 
+  // A CLI change to ~/.packdeck/bindings.json must trigger a live refresh event.
+  fs.writeFileSync(path.join(homes.packdeck, "bindings.json.tmp"), "[]\n");
+  fs.renameSync(path.join(homes.packdeck, "bindings.json.tmp"), path.join(homes.packdeck, "bindings.json"));
+  for (let i = 0; i < 40 && !events.some((e) => e.paths.some((p) => p.endsWith("bindings.json"))); i++) {
+    await delay(50);
+  }
+  assert.ok(events.some((e) => e.paths.some((p) => p.endsWith("bindings.json"))), `expected bindings.json change in ${JSON.stringify(events)}`);
+
   watcher.dispose();
   assert.equal(watcher.activeCount(), 0);
 });
