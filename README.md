@@ -321,6 +321,7 @@ packdeck setting package-runners on|off
 packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
+packdeck blind-spots [--workspace <dir>] [--context-window <tokens>] [--json]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
@@ -375,6 +376,10 @@ packdeck account disconnect codex|grok
 ```
 
 `packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
+
+`packdeck blind-spots` lists skill folders a detected agent does not read, skills past the default description cap, skill lists estimated to run out of room, plugins that ship skills beside an MCP config, and likely competing enabled MCP servers within an agent. Add `--workspace` to include the loadout's supported project overrides or `--json` for the full findings. The audit works before a Packdeck library exists and never starts agents or servers, contacts an endpoint, or changes a file.
+
+The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size; otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and a running session's state can change the actual listing. Codex's 32 KiB `AGENTS.md` instruction limit is separate. MCP overlap is inferred from recognized launch metadata; skills served only through a live MCP connection are unknown, not counted as absent.
 
 `packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (in the desktop Hook Inspector or via `packdeck parts allow`).
 
