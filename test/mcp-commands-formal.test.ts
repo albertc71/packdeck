@@ -1035,16 +1035,15 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
     assert.equal(badHttp.command, undefined);
     assert.equal(JSON.stringify(engine.readMcpServer(badHttp.id)).includes(secret), false);
 
-    // Default off: pinned runner is refused in MCP scan and read.
     const pinnedOff = engine.mcpServers().find((s) => s.name === "pinned-runner")!;
     assert.equal(pinnedOff.approvalStatus, "refused");
-    // Opt-in on: pinned PE/POSIX runner becomes needs-yes; Windows .cmd batch runners stay refused.
     engine.setPackageRunners(true);
     const pinnedOn = engine.mcpServers().find((s) => s.name === "pinned-runner")!;
     assert.equal(pinnedOn.approvalStatus, "needs-yes");
     assert.equal(engine.readMcpServer(pinnedOn.id).mcp.approvalStatus, "needs-yes");
     assert.match(pinnedOn.id, /^server-/);
     if (process.platform === "win32") {
+      // docs/plugin-parts.md keeps .cmd batch runners such as npx refused on Windows even after opt-in.
       const cmdNpx = engine.mcpServers().find((s) => s.name === "cmd-npx")!;
       assert.equal(cmdNpx.approvalStatus, "refused");
       assert.match(cmdNpx.refused ?? "", /not a Windows program Packdeck can check/);
@@ -1201,6 +1200,7 @@ test("round-5: package-runner withdrawal refreshes an enabled profile with an in
     assert.equal(off.packageRunners, "off");
     assert.equal(Array.isArray(off.commands), true, "turning off package runners must invoke apply for individual MCP members");
     assert.equal(fs.existsSync(generatedMcp), false, "generated .mcp.json must be removed when package runners turn off");
+    assert.equal(loadApprovals(homes.packdeck).some((a) => a.id === gh.id), false, "saved approval for withdrawn package runner must be removed");
     assert.equal(engine.mcpServers().find((s) => s.id === gh.id)!.approvalStatus, "refused");
   } finally {
     if (prevPath === undefined) delete process.env[pathKey];
@@ -1708,9 +1708,7 @@ test("round-10: moved-and-aliased stash location refusal, JSON stash enabled fla
     const mvNotices = engine.restore(false);
     assert.ok(mvNotices.some((n) => /points to .* instead of configured source/i.test(n)));
     assert.equal(loadStashedMcp(homes.packdeck).length, 1);
-    // Windows removes a directory junction with rmdirSync without touching its target; unlinkSync fails with EPERM.
-    if (process.platform === "win32") fs.rmdirSync(origCursor);
-    else fs.unlinkSync(origCursor);
+    fs.unlinkSync(origCursor);
     fs.renameSync(movedTarget, origCursor);
     saveStashedMcp(homes.packdeck, []);
 
