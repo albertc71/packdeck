@@ -347,12 +347,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.profile.duplicate": ({ name, nextName }: { name: string; nextName: string }) => engine.duplicateProfile(name, nextName),
     "packdeck.profile.delete": ({ name }: { name: string }) => engine.deleteProfile(name),
     "packdeck.profile.capture.preview": () => engine.previewCurrentStateProfile(),
-    "packdeck.profile.capture.save": ({ name, digest }: { name: string; digest?: string }) => {
-      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
-        throw new PackdeckError("packdeck.profile.capture.save requires the exact 64-character digest returned by packdeck.profile.capture.preview");
-      }
-      return engine.saveCurrentStateProfile(name, digest);
-    },
+    "packdeck.profile.capture.save": ({ name, digest }: { name: string; digest?: string }) => engine.saveCurrentStateProfile(name, digest as string),
     "packdeck.profile.export": ({ profiles }: { profiles?: string[] } = {}) => engine.exportProfiles({ ...(profiles ? { profiles } : {}) }),
     "packdeck.profile.import.preview": ({ json, mode }: { json: string; mode?: "merge" | "replace" }) => {
       if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.preview needs JSON text");
