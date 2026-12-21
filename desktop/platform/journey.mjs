@@ -12,6 +12,7 @@ import { assertFilesIntact, defaultUserData, digest, snapshotFiles } from './pac
 
 const win = process.platform === 'win32';
 const mac = process.platform === 'darwin';
+const macHost = mac && process.env.PACKDECK_UNISOLATED_MAC_HOST === '1';
 const home = process.env.HOME;
 const repo = path.resolve(import.meta.dirname, '../..');
 const actionMode = process.argv[2];
@@ -51,7 +52,8 @@ async function windowCheck(action, dataName = scope + '-electron') {
   const executable = exe || createRequire(import.meta.url)('electron');
   const args = [
     ...(exe ? [] : [path.join(repo, 'desktop')]), `--user-data-dir=${data}`, '--remote-debugging-port=0',
-    ...offlineArgs, '--disable-background-networking', '--disable-component-update', '--password-store=basic', '--use-mock-keychain',
+    ...offlineArgs, '--disable-background-networking', '--disable-component-update',
+    ...(mac ? [] : ['--password-store=basic', '--use-mock-keychain']),
   ];
   const options = { cwd: outside, stdio: 'ignore' };
   let main;
@@ -111,12 +113,18 @@ async function windowCheck(action, dataName = scope + '-electron') {
 }
 
 async function run() {
-  assert.ok(win ? home === 'C:\\Trial\\home' && repo === 'C:\\Trial\\repo'
-    : process.platform === 'linux' && home === '/trial/home' && repo === '/trial/repo');
+  const root = win ? 'C:\\Trial' : macHost ? path.resolve(repo, '..') : process.platform === 'linux' && '/trial';
+  assert.ok(root && home === path.join(root, 'home') && repo === path.join(root, 'repo'));
   const boundary = JSON.parse(fs.readFileSync(path.join(home, 'boundary.json')));
-  assert.equal(boundary.contained, true);
-  await requireDenied(boundary.port);
-  results.contained = boundary.contained;
+  if (macHost) {
+    assert.equal(boundary.contained, false);
+    assert.equal(boundary.unisolatedHost, true);
+    results.unisolatedHost = true;
+  } else {
+    assert.equal(boundary.contained, true);
+    await requireDenied(boundary.port);
+    results.contained = boundary.contained;
+  }
   if (upgradeStep) {
     const upgradeRoot = path.join(home, 'upgrade-data');
     const upgradeElectron = defaultUserData('Packdeck');
@@ -217,6 +225,6 @@ async function run() {
     record('preserved');
   });
   record('quit');
-  complete(results, !!process.env.PACKDECK_DESKTOP_EXE);
+  complete(results, !!process.env.PACKDECK_DESKTOP_EXE, macHost);
 }
 await run();

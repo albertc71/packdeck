@@ -22,9 +22,9 @@ def checked(line):
     version = r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?'
     if re.fullmatch(rf'artifact (Packdeck Setup {version}\.exe|Packdeck-{version}-win\.zip) [0-9a-f]{{64}}', event):
         return line
-    if re.fullmatch(r'(npm|git|rustc|cargo|contained (linux|win32) x64 v) ?\d{1,3}\.\d{1,3}\.\d{1,3}|Electron \d{1,3}\.\d{1,3}\.\d{1,3} display=(Xvfb|Windows)|fuses 6', event):
+    if re.fullmatch(r'(npm|git|rustc|cargo|contained (linux|win32) x64 v|unisolated-host darwin arm64 v) ?\d{1,3}\.\d{1,3}\.\d{1,3}|Electron \d{1,3}\.\d{1,3}\.\d{1,3} display=(Xvfb|Windows|Aqua)|fuses 6', event):
         return line
-    if re.fullmatch(r'OS ((ubuntu|debian|fedora|arch|omarchy)-(rolling|[0-9.]{1,16})|windows-[0-9.]{1,16}) x64', event):
+    if re.fullmatch(r'OS (((ubuntu|debian|fedora|arch|omarchy)-(rolling|[0-9.]{1,16})|windows-[0-9.]{1,16}) x64|macos-[0-9.]{1,16} arm64)', event):
         return line
     totals = re.fullmatch(r'(guards|worker|portable-release|root|icons|ui|e2e) passed=([1-9]\d{0,6}) skipped=(\d{1,7}) (\{.*\})', event)
     if totals:

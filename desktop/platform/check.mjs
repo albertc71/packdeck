@@ -16,6 +16,8 @@ const cache = path.join(root, 'cache');
 const home = path.join(root, 'home');
 const linux = process.platform === 'linux';
 const win = process.platform === 'win32';
+const mac = process.platform === 'darwin';
+const macHost = mac && process.env.PACKDECK_UNISOLATED_MAC_HOST === '1';
 let localLookups = 0;
 let phase = 'containment';
 function run(label, args, env = process.env) {
@@ -51,8 +53,12 @@ function run(label, args, env = process.env) {
 }
 
 async function isolate() {
-  // A Windows guest has no namespaces to compare: its controller removes the network device and traces every attempt.
-  assert.ok(process.arch === 'x64' && (linux ? home === '/trial/home' : win && home === 'C:\\Trial\\home'));
+  // Linux checks namespaces; a Windows guest removes the network device and traces attempts; an explicit
+  // --unisolated-mac-host run stays unisolated on the host OS and checks scratch home, scrubbed PATH and mock keychain.
+  assert.ok(linux ? process.arch === 'x64' && home === '/trial/home'
+    : win ? process.arch === 'x64' && home === 'C:\\Trial\\home'
+      : macHost && process.arch === 'arm64' && home === path.join(root, 'home')
+        && path.resolve(home) !== path.resolve(os.userInfo().homedir));
   assert.equal(process.env.HOME, home);
   assert.notEqual(process.getuid?.(), 0);
   assert.match(revision, /^[a-f0-9]{40}$/);
@@ -81,7 +87,13 @@ async function isolate() {
     // The guest agent runs commands as SYSTEM; its channel must stay closed to the check.
     assert.throws(() => fs.openSync('\\\\.\\Global\\org.qemu.guest_agent.0', 'r+'));
   }
-  await requireDenied(port);
+  if (macHost) {
+    const entries = process.env.PATH.split(path.delimiter).map(entry => path.resolve(entry));
+    const realLocalBin = path.resolve(os.userInfo().homedir, '.local', 'bin');
+    assert.ok(!entries.includes('/opt/homebrew/bin') && !entries.includes(realLocalBin), 'unscrubbed PATH');
+  } else {
+    await requireDenied(port);
+  }
   Object.assign(process.env, {
     PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
@@ -96,7 +108,7 @@ async function isolate() {
   for (const name of ['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI', 'AGENTS', 'CURSOR', 'CURSOR_SYSTEM', 'COPILOT', 'KIMI', 'KIMI_CODE', 'CONFIG_AGENTS', 'OPENCODE']) {
     process.env[`PACKDECK_${name}_SKILLS`] = path.join(home, 'skills', name);
   }
-  const paths = [...process.env.PATH.split(path.delimiter), path.join(home, '.local/bin'), '/usr/local/bin', '/opt/homebrew/bin'];
+  const paths = [...process.env.PATH.split(path.delimiter), path.join(home, '.local/bin'), '/usr/local/bin', ...(macHost ? [] : ['/opt/homebrew/bin'])];
   if (win) paths.push(path.join(process.env.LOCALAPPDATA, 'agy/bin'));
   for (const dir of paths) for (const name of ['agy', 'claude', 'codex', 'grok']) {
     for (const suffix of win ? ['', '.exe', '.cmd', '.bat', '.com'] : ['']) assert.ok(!fs.existsSync(path.join(dir, name + suffix)));
@@ -109,7 +121,7 @@ async function isolate() {
     process.env.SHELL = shell;
     assert.equal(run('login-path', [shell, '-ilc', 'printf %s "$PATH"']), process.env.PATH);
   }
-  console.log(`CHECK contained ${process.platform} ${process.arch} ${process.version}`);
+  console.log(`CHECK ${macHost ? 'unisolated-host' : 'contained'} ${process.platform} ${process.arch} ${process.version}`);
 }
 
 async function main() {
@@ -124,7 +136,7 @@ async function main() {
     phase = 'cleanup';
     if (linux) await requireDrained();
     checkDecoys();
-    // In a Windows guest the controller traces the drain and every attempt after this process ends, and reports both.
+    // In a guest the controller checks the drain after this process ends and reports it.
     if (linux) {
       requireNoAttempts(routes + localLookups);
       console.log('CHECK workers-drained');
@@ -136,7 +148,8 @@ async function main() {
     console.log(`CHECK ${tool} ${version}`);
   }
   run('root-install', ['npm', 'ci']);
-  fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify({ contained: true, port, revision }));
+  fs.writeFileSync(path.join(home, 'boundary.json'), JSON.stringify(
+    macHost ? { contained: false, unisolatedHost: true, port: 0, revision } : { contained: true, port, revision }));
   if (mode === 'cli') {
     journey();
     return finish();
@@ -173,8 +186,8 @@ async function main() {
       console.log(`CHECK ${key}`);
     }
   }
-  // On Windows electron-builder checks %LOCALAPPDATA%\electron\Cache for SHASUMS256.txt instead of electron_config_cache.
-  const dist = () => run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
+  // On Windows and macOS electron-builder checks the OS cache folder for SHASUMS256.txt instead of electron_config_cache.
+  const dist = () => run('dist', npm('run', 'dist', ...(win || mac ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
   if (mode === 'portable') {
     assert.ok(win);
     report(run('portable-release', [node, '--test', '--test-reporter=tap', 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']), 'portable-release');
@@ -203,7 +216,8 @@ async function main() {
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
-      if (!win) {
+      // Only the Linux packages carry the runner's binary, so only they build and test it.
+      if (linux) {
         for (const tool of ['rustc', 'cargo']) {
           const version = run(tool, [tool, '--version']).match(/^\w+ (\d+\.\d+\.\d+) /)[1];
           console.log(`CHECK ${tool} ${version}`);
@@ -242,7 +256,7 @@ async function main() {
     } else {
       candidate = await install(input, run);
     }
-    if (!win && (mode !== 'installed' || input.kind === 'deb')) {
+    if (linux && (mode !== 'installed' || input.kind === 'deb')) {
       const dir = path.join(path.dirname(mode === 'installed' ? candidate.exe : input.unpacked), 'resources/runner');
       console.log(`CHECK worker-binary ${digest(path.join(dir, 'packdeck-worker'))}`);
       console.log(`CHECK worker-client ${digest(path.join(dir, 'client.mjs'))}`);
