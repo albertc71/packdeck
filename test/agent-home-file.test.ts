@@ -163,19 +163,41 @@ test("multiple blocked agent homes leave every plain file intact across switches
 test("a broken symlink at an agent home is still refused rather than skipped as a plain file", (t) => {
   const root = mkRoot("packdeck-symlink-home-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const homes = defaultHomes(root);
+  const base = defaultHomes(root);
+  const separateCodexSkills = path.join(root, "codex-skills");
+  const homes = {
+    ...base,
+    skillRoots: base.skillRoots.map((item) => (item.id === "codex" ? { ...item, path: separateCodexSkills } : item)),
+  };
   fs.mkdirSync(homes.claude, { recursive: true });
   fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+  fs.mkdirSync(separateCodexSkills, { recursive: true });
   const missing = path.join(root, "gone");
   fs.mkdirSync(missing);
   fs.symlinkSync(missing, homes.codex, process.platform === "win32" ? "junction" : "dir");
   fs.rmdirSync(missing);
 
+  assert.equal(blockedByPlainFile(homes.codex, root), false);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = engine.add(matt);
   engine.createProfile("Daily");
   engine.addToProfile("Daily", pack.id, "tdd");
   assert.throws(() => engine.on("Daily"), /link/);
+
+  const grokRoot = mkRoot("packdeck-symlink-grok-");
+  t.after(() => fs.rmSync(grokRoot, { recursive: true, force: true }));
+  const grokHomes = defaultHomes(grokRoot);
+  fs.mkdirSync(grokHomes.claude, { recursive: true });
+  fs.writeFileSync(path.join(grokHomes.claude, "settings.json"), "{}\n");
+  const goneGrok = path.join(grokRoot, "gone-grok");
+  fs.mkdirSync(goneGrok);
+  fs.symlinkSync(goneGrok, grokHomes.grok, process.platform === "win32" ? "junction" : "dir");
+  fs.rmdirSync(goneGrok);
+  const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokRoot], registerWithCli: false });
+  const grokPack = grokEngine.add(matt);
+  grokEngine.createProfile("Daily");
+  grokEngine.addToProfile("Daily", grokPack.id, "tdd");
+  assert.throws(() => grokEngine.on("Daily"), /Grok settings are protected/);
 });
 
 test("a separate skill root does not make a settings-backed agent with a plain-file home switchable", (t) => {
@@ -229,7 +251,7 @@ test("a separate skill root does not make a settings-backed agent with a plain-f
   assert.equal(fs.readFileSync(homes.codex, "utf8"), "keep codex blocker\n");
 });
 
-test("redirected saved homes with plain files keep audit warnings and a symlinked Grok home to a plain file is not treated as absent", (t) => {
+test("redirected saved homes with plain files keep audit warnings and a file-linked Grok home is not classified as a plain blocker", (t) => {
   const root = mkRoot("packdeck-linked-plain-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const direct = path.join(root, "direct-plain");
@@ -276,60 +298,21 @@ test("redirected saved homes with plain files keep audit warnings and a symlinke
     fs.symlinkSync(targetFile, grokHomes.grok, "file");
     assert.equal(blockedByPlainFile(grokHomes.grok), false);
 
+    // With present-agent profile switches on main, a Grok home linked to a regular file is skipped cleanly
+    // without touching the symlink or target, while removing the target makes it a dangling link that stays protected.
     const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokSub], registerWithCli: false });
     const pack = grokEngine.add(matt);
     grokEngine.createProfile("Daily");
     grokEngine.addToProfile("Daily", pack.id, "tdd");
+    grokEngine.on("Daily");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(grokHomes.claude, "settings.json"), "utf8")).enabledPlugins?.["pd-daily@packdeck"], true);
+    assert.ok(grokEngine.dedupe({ fix: true }).applied);
+    assert.equal(fs.lstatSync(grokHomes.grok).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(targetFile, "utf8"), "not a directory\n");
 
-    // Strict ENOTDIR checks: native OS ENOTDIR on POSIX, targeted ENOTDIR injection on Windows.
-    const restoreGrokLink = withEnotdirOnWindows(t, [path.join(grokHomes.grok, "config.toml")], true);
-    try {
-      assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
-      assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
-      assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
-    } finally {
-      restoreGrokLink();
-    }
-
-    // When the OS reports ENOENT rather than ENOTDIR beneath a file symlink (native on Windows), apply still refuses
-    // to publish to the linked Grok home (either at the plugins folder check or publish) and leaves link and target intact.
-    const grokRefusal = /Packdeck (?:left Grok Build's plugin folders as they are|did not publish pd-daily for Grok Build)/;
-    const mapChildEnotdirToEnoent = () => {
-      if (process.platform === "win32") return () => {};
-      const prefixes = [path.resolve(grokHomes.grok) + path.sep, path.resolve(targetFile) + path.sep];
-      const under = (p: fs.PathLike) => prefixes.some((prefix) => path.resolve(String(p)).startsWith(prefix));
-      const wrap = <F extends (...args: never[]) => unknown>(fn: F) => ((p: fs.PathLike, ...rest: unknown[]) => {
-        try {
-          return (fn as (...a: unknown[]) => unknown)(p, ...rest);
-        } catch (error) {
-          if (under(p) && (error as NodeJS.ErrnoException).code === "ENOTDIR") {
-            throw Object.assign(new Error(`ENOENT: no such file or directory, '${p}'`), { code: "ENOENT" });
-          }
-          throw error;
-        }
-      }) as unknown as F;
-      const origLstat = fs.lstatSync;
-      const origStat = fs.statSync;
-      const origRealpath = fs.realpathSync;
-      const m1 = t.mock.method(fs, "lstatSync", wrap(origLstat));
-      const m2 = t.mock.method(fs, "statSync", wrap(origStat));
-      const m3 = t.mock.method(fs, "realpathSync", wrap(origRealpath));
-      fs.realpathSync.native = origRealpath.native;
-      return () => {
-        m3.mock.restore();
-        m2.mock.restore();
-        m1.mock.restore();
-      };
-    };
-    const restoreEnoentMap = mapChildEnotdirToEnoent();
-    try {
-      const refusalReport = grokEngine.on("Daily");
-      assert.ok(refusalReport.effects.some((line) => grokRefusal.test(line)), refusalReport.effects.join("\n"));
-      assert.equal(fs.lstatSync(grokHomes.grok).isSymbolicLink(), true);
-      assert.equal(fs.readFileSync(targetFile, "utf8"), "not a directory\n");
-    } finally {
-      restoreEnoentMap();
-    }
+    fs.rmSync(targetFile);
+    assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), /Grok settings are protected/);
+    assert.throws(() => grokEngine.off("Daily"), /Grok settings are protected/);
   }
 });
 
@@ -581,14 +564,14 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
     } finally {
       restoreLinked();
     }
-    if (process.platform === "win32") {
-      const nativeCurrent = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
-      assert.ok(nativeCurrent.some((line) => line.includes(savedHomeNotice) && line.includes(linked.homes.grok)), nativeCurrent.join("\n"));
-    }
-    const restoreCurrentLinked = withEnotdirOnWindows(t, [path.join(linked.homes.grok, "config.toml")]);
+    const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
+    assert.ok(currentLinkedLines.some((line) => line.includes(savedHomeNotice) && line.includes(linked.homes.grok)), currentLinkedLines.join("\n"));
+    const restoreCurrentLinked = withEnotdirOnWindows(t, [linked.copy]);
     try {
-      const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
-      assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+      const lines = process.platform === "win32"
+        ? stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck))
+        : currentLinkedLines;
+      assert.ok(lines.some((line) => line.includes("cannot verify") && line.includes(linked.copy)), lines.join("\n"));
     } finally {
       restoreCurrentLinked();
     }
