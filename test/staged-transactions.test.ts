@@ -1168,7 +1168,7 @@ test("concurrent profile saves refuse a competing writer without losing either s
   assert.deepEqual(profiles.map((profile: { name: string }) => profile.name).sort(), ["First", "Second", "Source"]);
 });
 
-// Intent: PACK-487 watch-snapshot-busy-race (captain chose lock-wait up to 2 s on card-67e91ade-review-pack-414-busy-race).
+// Intent: allow CLI and app writes to wait out a brief competing library refresh without refusing as busy.
 test("a write waits out a brief competing library lock and refuses same-process re-entrancy immediately", async (t) => {
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -1216,4 +1216,39 @@ test("a write waits out a brief competing library lock and refuses same-process 
     /Packdeck is writing this library; try again/,
   );
   assert.ok(Date.now() - startedAt < LOCK_WAIT_MS / 2, "same-process re-entrancy must not wait out the lock deadline");
+});
+
+// Intent: avoid repeatedly opening a recovery claim file inside a live .write-lock folder while polling on Windows.
+test("a waiting write opens the recovery claim only once during a live lock wait", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const script = `import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,350)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+  });
+
+  const claimPath = path.resolve(env.PACKDECK_HOME, ".write-lock", "recovery");
+  const openSync = fs.openSync;
+  let recoveryOpens = 0;
+  fs.openSync = ((target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(target)) === claimPath) recoveryOpens += 1;
+    return (openSync as (...args: unknown[]) => number)(target, ...rest);
+  }) as typeof fs.openSync;
+  const startedAt = Date.now();
+  try {
+    withWriteLock(env.PACKDECK_HOME, () => undefined);
+  } finally {
+    fs.openSync = openSync;
+  }
+  const waitedMs = Date.now() - startedAt;
+  const holderExit = child.exitCode !== null ? Promise.resolve(child.exitCode) : new Promise<number | null>((resolve) => child.once("exit", resolve));
+  assert.equal(await holderExit, 0);
+  assert.ok(waitedMs >= 150, `expected wait to span multiple polls, waited ${waitedMs} ms`);
+  assert.equal(recoveryOpens, 1, `expected a single recovery claim during contention, got ${recoveryOpens}`);
 });

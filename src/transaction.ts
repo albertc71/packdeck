@@ -155,26 +155,32 @@ function takeLibraryLock(home: string) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   try {
     fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
+    let checkedRecovery = false;
     for (;;) {
       try {
         fs.renameSync(candidate, lock);
         break;
       } catch (error) {
         if (!fs.existsSync(lock)) throw error;
-        const recovered = recoverDeadWriter(home, lock);
-        if (recovered === SELF_BUSY) return busy();
-        if (recovered !== BUSY) {
-          troubled = recovered;
-          try {
-            fs.renameSync(candidate, lock);
-            break;
-          } catch (next) {
-            if (!fs.existsSync(lock)) throw next;
-          }
-        }
         const remaining = deadline - Date.now();
-        if (remaining <= 0) return busy();
-        sleepSync(Math.min(LOCK_POLL_MS, remaining));
+        // Open a recovery claim only on first contention and once more at the deadline;
+        // polling with renameSync avoids holding an open file inside a live lock on Windows.
+        if (!checkedRecovery || remaining <= 0) {
+          checkedRecovery = true;
+          const recovered = recoverDeadWriter(home, lock);
+          if (recovered === SELF_BUSY) return busy();
+          if (recovered !== BUSY) {
+            troubled = recovered;
+            try {
+              fs.renameSync(candidate, lock);
+              break;
+            } catch (next) {
+              if (!fs.existsSync(lock)) throw next;
+            }
+          }
+          if (remaining <= 0) return busy();
+        }
+        sleepSync(Math.min(LOCK_POLL_MS, Math.max(0, deadline - Date.now())));
       }
     }
     held += 1;
