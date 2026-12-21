@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -352,6 +352,10 @@ function usePanelState() {
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const currentReader = React.useRef<State["reader"]>(state.reader)
   currentReader.current = state.reader
+  const currentHookRead = React.useRef<State["hookRead"]>(state.hookRead)
+  currentHookRead.current = state.hookRead
+  const currentData = React.useRef<State["data"]>(state.data)
+  currentData.current = state.data
   const hasSnapshot = React.useRef(false)
   hasSnapshot.current = state.data !== null
   const writeEpoch = React.useRef(0)
@@ -365,9 +369,10 @@ function usePanelState() {
     const open = currentReader.current
     if (!open || !data) return {}
     if (open.kind === "hook") {
-      const stillThere = (data.hooks ?? []).some((h) => h.id === open.hookId)
-      if (!stillThere) return isCurrent() && currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId ? { hookRead: null, text: "" } : {}
-      const hookRead = await request("packdeck.hooks.read", { id: open.hookId }).catch(() => null) as HookSourceRead | null
+      const previous = currentHookRead.current?.hook ?? currentData.current?.hooks?.find((h) => h.id === open.hookId)
+      const matched = findOpenHook(data.hooks ?? [], open.hookId, previous)
+      if (!matched) return isCurrent() && currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId ? { hookRead: null, text: "" } : {}
+      const hookRead = await request("packdeck.hooks.read", { id: matched.id }).catch(() => null) as HookSourceRead | null
       if (!isCurrent() || currentReader.current?.kind !== "hook" || currentReader.current.hookId !== open.hookId) return {}
       return hookRead
         ? { hookRead, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" }

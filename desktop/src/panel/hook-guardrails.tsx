@@ -14,25 +14,40 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
   const [fixtures, setFixtures] = React.useState<HookGuardrail[] | null>(null)
   const [name, setName] = React.useState("")
   const [expect, setExpect] = React.useState<HookExpectation>("deny")
-  const [review, setReview] = React.useState<{ version: string; value: HookGuardrailReview } | null>(null)
+  const [review, setReview] = React.useState<{ baseVersion: string; previewVersion: string; value: HookGuardrailReview } | null>(null)
   const [results, setResults] = React.useState<HookGuardrailResult[] | null>(null)
   const [error, setError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const [running, setRunning] = React.useState(false)
   const active = React.useRef<string | null>(null)
   const mounted = React.useRef(false)
-  const current = review?.version === hookVersion ? review.value : null
+  // Keep a preview made against newer disk bytes visible while the snapshot catches up,
+  // then normalize so a later edit or revert clears it cleanly.
+  const current = review && (review.previewVersion === hookVersion || review.baseVersion === hookVersion) ? review.value : null
 
   React.useEffect(() => {
+    if (review && review.baseVersion !== review.previewVersion && review.previewVersion === hookVersion) {
+      setReview({ ...review, baseVersion: hookVersion })
+    }
+  }, [hookVersion, review])
+
+  // Track mount lifetime separately from hookId so a live-watch hook.id rotation after a script edit
+  // never flips mounted=false or cancels an in-flight guardrail verification.
+  React.useEffect(() => {
     mounted.current = true
-    void request("packdeck.hook.guardrails", { id: hookId }).then(
-      (cases: HookGuardrail[]) => { if (mounted.current) setFixtures(cases) },
-      (err: Error) => { if (mounted.current) setError(err.message) },
-    )
     return () => {
       mounted.current = false
       if (active.current) void request("packdeck.hook.cancel", { runId: active.current }).catch(() => undefined)
     }
+  }, [])
+
+  React.useEffect(() => {
+    let stale = false
+    void request("packdeck.hook.guardrails", { id: hookId }).then(
+      (cases: HookGuardrail[]) => { if (mounted.current && !stale) setFixtures(cases) },
+      (err: Error) => { if (mounted.current && !stale) setError(err.message) },
+    )
+    return () => { stale = true }
   }, [hookId])
 
   const work = async (action: () => Promise<void>) => {
@@ -57,7 +72,9 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
     setResults(null)
     await reload()
     const value: HookGuardrailReview = await request("packdeck.hook.guardrail.preview", { id: hookId })
-    if (mounted.current) setReview({ version: hookVersion, value })
+    const previewHook = value.cases[0]?.preview.hook
+    const previewVersion = previewHook ? `${previewHook.sha256}:${previewHook.approvalHash ?? ""}` : hookVersion
+    if (mounted.current) setReview({ baseVersion: hookVersion, previewVersion, value })
   })
   const verify = () => work(async () => {
     if (!current) return
