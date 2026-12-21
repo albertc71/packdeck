@@ -5,7 +5,7 @@ import { homesFromEnv } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
-import { engineFromEnv } from "./engine.ts";
+import { blindSpotsFromEnv, engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
@@ -18,6 +18,7 @@ import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
+import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
@@ -40,6 +41,19 @@ async function main(): Promise<void> {
     } finally {
       for (const line of views.notices()) console.error(visible(line));
     }
+    return;
+  }
+  if (command === "blind-spots") {
+    const workspaceDir = flag(rest, "--workspace");
+    const windowText = flag(rest, "--context-window");
+    const contextWindowTokens = windowText === undefined ? undefined : Number(windowText);
+    if (rest.includes("--context-window") && (!windowText || !/^[1-9]\d*$/.test(windowText) || !Number.isSafeInteger(contextWindowTokens))) {
+      throw new PackdeckError("--context-window needs a positive whole number of tokens");
+    }
+    if (rest.includes("--workspace") && (!workspaceDir || workspaceDir.startsWith("--"))) throw new PackdeckError("--workspace needs a folder");
+    const audit = blindSpotsFromEnv({ workspaceDir, contextWindowTokens });
+    if (asJson) emit(audit);
+    else console.log(visible(formatBlindSpotsText(audit)));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
