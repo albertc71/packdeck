@@ -459,6 +459,7 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   const scriptFiles: Record<string, { content: string; executable?: boolean }> = {
     "scripts/record-args.sh": { content: shRecorder, executable: true },
     "scripts/record-args.mjs": { content: jsRecorder },
+    "scripts/record args.mjs": { content: jsRecorder },
   };
   const label = "report\u00a0summary";
   const packDir = createLibraryHookPack(root, "nbsp-dedupe-pack", scriptFiles, [
@@ -475,6 +476,8 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
     { matcher: "Grep", command: '"${CLAUDE_PLUGIN_ROOT}/scripts/record-args.sh" report summary --dry-run' },
     { matcher: "Glob", command: "echo report\u00a0#tag" },
     { matcher: "Glob", command: "echo report '#tag'" },
+    { matcher: "WebFetch", command: `node "\${CLAUDE_PLUGIN_ROOT}/scripts/record args.mjs" ${label} --dry-run` },
+    { matcher: "Task", command: `node "\${CLAUDE_PLUGIN_ROOT}/scripts/record args.mjs" ${label} --dry-run` },
   ]);
 
   const engine = openHookEngine(homes);
@@ -523,6 +526,8 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   );
 
   // Unquoted trailing U+00A0 stays part of the installed argument during POSIX dedupe rather than trimming away.
+  const installedSpacedJs = path.join(homes.claude, "record args.mjs");
+  fs.writeFileSync(installedSpacedJs, jsRecorder);
   const claudeSettingsPath = path.join(homes.claude, "settings.json");
   fs.writeFileSync(
     claudeSettingsPath,
@@ -532,6 +537,7 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
           { matcher: "Write", hooks: [{ type: "command", command: `"${installedScript}" --dry-run\u00a0` }] },
           { matcher: "Read", hooks: [{ type: "command", command: installedScript, args: [`${label} --dry-run`] }] },
           { matcher: "Glob", hooks: [{ type: "command", command: "echo report\u00a0#tag" }] },
+          { matcher: "WebFetch", hooks: [{ type: "command", command: "sh", args: [installedSpacedJs, label, "--dry-run"] }] },
         ],
       },
     }),
@@ -539,7 +545,8 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   const grokConfigPath = path.join(homes.grok, "config.toml");
   fs.writeFileSync(
     grokConfigPath,
-    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(`${label} --dry-run`)}] }]\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(`${label} --dry-run`)}] }]\n` +
+      `[[hooks.PreToolUse]]\nmatcher = "Task"\nhooks = [{ type = "command", command = "sh", args = [${JSON.stringify(installedSpacedJs)}, ${JSON.stringify(label)}, "--dry-run"] }]\n`,
   );
   engine.on("Work");
 
@@ -560,6 +567,16 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
     2,
     "single-item native Grok TOML explicit args must not cover a two-argument library hook",
   );
+  assert.equal(
+    readGeneratedClaudeCommands(pluginDir, "WebFetch").length,
+    1,
+    "native sh invocation of a spaced JS script must not suppress an approved node hook",
+  );
+  assert.equal(
+    readGeneratedClaudeCommands(grokPluginDir, "Task").length,
+    1,
+    "native Grok sh invocation of a spaced JS script must not suppress an approved node hook",
+  );
 
   const globAfterLiteralHash = readGeneratedClaudeCommands(pluginDir, "Glob");
   assert.equal(globAfterLiteralHash.length, 1, `expected installed literal NBSP-# hook to omit its quoted library twin, got ${JSON.stringify(globAfterLiteralHash)}`);
@@ -573,13 +590,15 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
           { matcher: "Write", hooks: [{ type: "command", command: `"${installedScript}" --dry-run` }] },
           { matcher: "Read", hooks: [{ type: "command", command: installedScript, args: [label, "--dry-run"] }] },
           { matcher: "Glob", hooks: [{ type: "command", command: "echo report #tag" }] },
+          { matcher: "WebFetch", hooks: [{ type: "command", command: "node", args: [installedSpacedJs, label, "--dry-run"] }] },
         ],
       },
     }),
   );
   fs.writeFileSync(
     grokConfigPath,
-    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(label)}, "--dry-run"] }]\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Grep"\nhooks = [{ type = "command", command = ${JSON.stringify(installedScript)}, args = [${JSON.stringify(label)}, "--dry-run"] }]\n` +
+      `[[hooks.PreToolUse]]\nmatcher = "Task"\nhooks = [{ type = "command", command = "node", args = [${JSON.stringify(installedSpacedJs)}, ${JSON.stringify(label)}, "--dry-run"] }]\n`,
   );
   engine.on("Work");
 
@@ -600,6 +619,16 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   assert.deepEqual(
     parseNulArgs(execFileSync("/bin/sh", ["-c", grepAfterMatch[0]], { env: { ...process.env, CLAUDE_PLUGIN_ROOT: grokPluginDir }, encoding: "utf8" })),
     ["report", "summary", "--dry-run"],
+  );
+  assert.equal(
+    readGeneratedClaudeCommands(pluginDir, "WebFetch").length,
+    0,
+    "matching native node invocation of a spaced JS script must omit its true duplicate library hook",
+  );
+  assert.equal(
+    readGeneratedClaudeCommands(grokPluginDir, "Task").length,
+    0,
+    "matching native Grok node invocation of a spaced JS script must omit its true duplicate library hook",
   );
 
   assert.equal(
