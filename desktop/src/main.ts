@@ -7,8 +7,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, session, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
+import { createTrayController } from "./tray.ts";
+import { TRAY_COMMAND_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -42,6 +44,8 @@ function saveZoomFactor(zoomFactor: number): void {
 let currentZoom = 1;
 
 let window: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let rendererReadyForTray = false;
 const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
 
@@ -159,10 +163,64 @@ function createWindow(): void {
       applyZoom("reset");
     }
   });
-  window.webContents.on("did-start-navigation", local.close);
-  window.webContents.on("render-process-gone", local.close);
-  window.on("closed", () => { local.close(); window = null; });
+  window.webContents.on("did-start-navigation", (event) => {
+    local.close();
+    if (event.isMainFrame) rendererReadyForTray = false;
+  });
+  window.webContents.on("render-process-gone", () => {
+    local.close();
+    rendererReadyForTray = false;
+  });
+  window.on("closed", () => {
+    local.close();
+    rendererReadyForTray = false;
+    window = null;
+  });
+  rendererReadyForTray = false;
   void window.loadURL(panelUrl);
+}
+
+function showMainWindow(): void {
+  if (!window || window.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+const trayController = createTrayController({
+  showWindow: showMainWindow,
+  sendIfReady: (command) => {
+    if (!window || window.isDestroyed() || !rendererReadyForTray) return false;
+    window.webContents.send(TRAY_COMMAND_CHANNEL, command);
+    return true;
+  },
+  onMenuChange: () => {
+    if (!tray) return;
+    try {
+      tray.setToolTip(trayController.tooltip());
+      tray.setContextMenu(Menu.buildFromTemplate(trayController.menuTemplate()));
+    } catch {
+      // Keep desktop app running if the host tray cannot update menus.
+    }
+  },
+  quit: () => app.quit(),
+});
+
+function createTray(): void {
+  try {
+    const baseIcon = nativeImage.createFromPath(windowIcon);
+    const size = process.platform === "linux" ? 22 : 16;
+    const trayIcon = baseIcon.isEmpty() ? baseIcon : baseIcon.resize({ width: size, height: size });
+    tray = new Tray(trayIcon);
+    tray.setToolTip("Packdeck");
+    tray.on("click", () => showMainWindow());
+    tray.setContextMenu(Menu.buildFromTemplate(trayController.menuTemplate()));
+  } catch {
+    tray = null;
+  }
 }
 
 if (!locked) app.quit();
@@ -177,9 +235,17 @@ else {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
-    ipcMain.handle("packdeck:request", (event, name: unknown, input: unknown) =>
-      isFromPanel(event) ? requests.request(name, input) : { ok: false, message: "Unknown sender" },
-    );
+    ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
+      if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
+      const answer = await requests.request(name, input);
+      if (name === "packdeck.snapshot" && answer.ok) trayController.updateSnapshot(answer.value);
+      return answer;
+    });
+    ipcMain.handle(TRAY_TAKE_PENDING_CHANNEL, (event) => {
+      if (!isFromPanel(event)) return [];
+      rendererReadyForTray = true;
+      return trayController.takePending();
+    });
     ipcMain.handle("packdeck:local-view", async (event, action: string, value: string) => {
       if (!isFromPanel(event)) return { error: "Unknown sender" };
       // The lock warning travels beside the answer, never in its data.
@@ -244,6 +310,7 @@ else {
       { role: "windowMenu" },
     ]));
     createWindow();
+    createTray();
     app.on("activate", () => { if (!window) createWindow(); });
   });
   app.on("window-all-closed", () => {
@@ -254,6 +321,8 @@ else {
     if (requests.beginQuit()) event.preventDefault();
   });
   app.on("will-quit", () => {
+    tray?.destroy();
+    tray = null;
     lookup?.kill("SIGKILL");
     requests.stop();
   });

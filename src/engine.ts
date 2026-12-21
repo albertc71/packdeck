@@ -12,6 +12,17 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import {
+  listBindingViews,
+  prepareBindingProfileDelete,
+  prepareBindingProfileRename,
+  removeBinding,
+  resolveBindingReadOnly,
+  saveBindings,
+  setBinding,
+  toBindingView,
+  type BindingView,
+} from "./bindings.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
@@ -69,6 +80,7 @@ import {
   loadPack,
   loadPacks,
   loadProfiles,
+  readProfiles,
   profilesVersion,
   loadQuarantine,
   loadSettings,
@@ -92,7 +104,7 @@ import {
   type SwitchReceiptKind,
 } from "./store.ts";
 import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
-import { LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
+import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
@@ -1557,12 +1569,22 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     renameProfile(name: string, nextName: string): Profile {
-      const profiles = loadProfiles(options.home);
+      const { profiles, version: beforeProfiles } = readProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`);
-      profile.name = validateProfileName(profiles, nextName, profile);
+      const trimmed = validateProfileName(profiles, nextName, profile);
+      const bindingPlan = prepareBindingProfileRename(options.home, name, trimmed);
+      profile.name = trimmed;
       saveProfiles(options.home, profiles);
+      if (bindingPlan.changed) {
+        try {
+          saveBindings(options.home, bindingPlan.next);
+        } catch (error) {
+          if (beforeProfiles !== null) atomicWrite(path.join(options.home, "profiles.json"), beforeProfiles);
+          throw error;
+        }
+      }
       return profile;
     },
     duplicateProfile(name: string, nextName: string): Profile {
@@ -1576,11 +1598,43 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     deleteProfile(name: string): void {
-      const profiles = loadProfiles(options.home);
+      const { profiles, version: beforeProfiles } = readProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
+      const bindingPlan = prepareBindingProfileDelete(options.home, name);
       saveProfiles(options.home, profiles.filter((item) => item !== profile));
+      if (bindingPlan.changed) {
+        try {
+          saveBindings(options.home, bindingPlan.next);
+        } catch (error) {
+          if (beforeProfiles !== null) atomicWrite(path.join(options.home, "profiles.json"), beforeProfiles);
+          throw error;
+        }
+      }
+    },
+    bindings(): BindingView[] {
+      return listBindingViews(options.home, loadProfiles(options.home));
+    },
+    bindFolder(directory: string, profileName: string) {
+      const profiles = loadProfiles(options.home);
+      const result = setBinding(options.home, directory, profileName, profiles);
+      return {
+        binding: toBindingView(result.binding, profiles),
+        previousProfile: result.previousProfile,
+        bindings: listBindingViews(options.home, profiles),
+      };
+    },
+    unbindFolder(directory: string) {
+      const profiles = loadProfiles(options.home);
+      const result = removeBinding(options.home, directory);
+      return {
+        removed: result.removed,
+        bindings: listBindingViews(options.home, profiles),
+      };
+    },
+    resolveBinding(directory: string) {
+      return resolveBindingReadOnly(options.home, loadProfiles(options.home), directory);
     },
     previewCurrentStateProfile(resolved = effectiveHomes()): CurrentStateProfilePreview {
       const { homes, allowRoots } = resolved;
@@ -2023,6 +2077,32 @@ export function openEngine(options: EngineOptions) {
       const report = apply(options.home, options, { profiles, previousProfiles });
       saveProfiles(options.home, profiles);
       return report;
+    },
+    useProfile(name: string, opts: { exclusive?: boolean } = {}): {
+      profile: string;
+      activated: boolean;
+      deactivated: string[];
+      report: ApplyReport;
+    } {
+      const exclusive = opts.exclusive !== false;
+      const profiles = loadProfiles(options.home);
+      const target = profiles.find((item) => item.name === name);
+      if (!target) throw new PackdeckError(`no profile ${name}`);
+      const previousProfiles = structuredClone(profiles);
+      const activated = !target.on;
+      const deactivated: string[] = [];
+      target.on = true;
+      if (exclusive) {
+        for (const profile of profiles) {
+          if (profile !== target && profile.on) {
+            deactivated.push(profile.name);
+            profile.on = false;
+          }
+        }
+      }
+      const report = apply(options.home, options, { profiles, previousProfiles });
+      saveProfiles(options.home, profiles);
+      return { profile: target.name, activated, deactivated, report };
     },
     packSwitch(packId: string, enabled: boolean): ApplyReport {
       const packs = loadPacks(options.home);
@@ -3138,6 +3218,8 @@ export function openEngine(options: EngineOptions) {
     renameProfile: (...args: Parameters<typeof engine.renameProfile>) => locked(() => engine.renameProfile(...args)),
     duplicateProfile: (...args: Parameters<typeof engine.duplicateProfile>) => locked(() => engine.duplicateProfile(...args)),
     deleteProfile: (...args: Parameters<typeof engine.deleteProfile>) => locked(() => engine.deleteProfile(...args)),
+    bindFolder: (...args: Parameters<typeof engine.bindFolder>) => locked(() => engine.bindFolder(...args)),
+    unbindFolder: (...args: Parameters<typeof engine.unbindFolder>) => locked(() => engine.unbindFolder(...args)),
     previewCurrentStateProfile: () => engine.previewCurrentStateProfile(),
     saveCurrentStateProfile: (...args: Parameters<typeof engine.saveCurrentStateProfile>) => locked(() => engine.saveCurrentStateProfile(...args)),
     importProfiles: (...args: Parameters<typeof engine.importProfiles>) => locked(() => engine.importProfiles(...args)),
@@ -3162,6 +3244,17 @@ export function openEngine(options: EngineOptions) {
       const report = engine.allProfilesOff();
       recordDirectReceipt(options.home, "profile", "Turn off all profiles", report.effects, "Turn individual profiles back on, or use Restore agent settings.");
       return report;
+    }),
+    useProfile: (...args: Parameters<typeof engine.useProfile>) => locked(() => {
+      const [name, opts] = args;
+      const exclusive = opts?.exclusive !== false;
+      const result = engine.useProfile(name, opts);
+      const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
+      const recovery = result.deactivated.length
+        ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
+        : `Switch ${name} off to reverse, or use Restore agent settings.`;
+      recordDirectReceipt(options.home, "profile", action, result.report.effects, recovery);
+      return result;
     }),
     packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => {
       const report = engine.packSwitch(...args);

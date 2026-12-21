@@ -3,7 +3,7 @@ import * as React from "react"
 import { Popover } from "@base-ui/react/popover"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { BotIcon, CommandIcon, FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
+import { BotIcon, CommandIcon, FileIcon, FolderIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -136,12 +136,13 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
 }
 
 export function Profiles() {
-  const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const { state, set, run, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const [syncMode, setSyncMode] = React.useState<ProfileSyncMode | null>(null)
   const [profileAction, setProfileAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
   const [actionName, setActionName] = React.useState("")
   const [pickerPack, setPickerPack] = React.useState("")
-  React.useEffect(() => { setProfileAction(null) }, [state.selected])
+  const [bindInput, setBindInput] = React.useState("")
+  React.useEffect(() => { setProfileAction(null); setBindInput("") }, [state.selected])
   const busy = state.busy
   const summary = (p: Profile) => {
     const wholeCount = p.members.filter(isWholePackMember).length
@@ -174,6 +175,8 @@ export function Profiles() {
     )
   }
   const p = profileFor(state.selected) ?? profiles[0]
+  const profileBindings = bindings.filter((item) => item.profile === p.name)
+  const othersOn = profiles.some((item) => item.name !== p.name && item.on)
   const remove = (m: Member) => () => {
     const pack = packFor(m.packId)
     const what = m.memberName ?? m.skillName ?? (pack ? packTitle(pack) : m.packId)
@@ -286,7 +289,7 @@ export function Profiles() {
             setProfileAction(null)
           }, `${operation === "delete" ? "Deleting" : operation === "rename" ? "Renaming" : "Duplicating"} ${name}`)
         }}>
-          {profileAction === "delete" ? <p className="flex-1 text-sm">Delete {p.name}? Its packs remain in the library.</p> : <label className="flex min-w-40 flex-1 flex-col gap-1 text-xs">{profileAction === "rename" ? "New profile name" : "Name of copy"}<Input autoFocus value={actionName} onChange={(event) => setActionName(event.target.value)} /></label>}
+          {profileAction === "delete" ? <p className="flex-1 text-sm">{`Delete ${p.name}? Its packs remain in the library.${profileBindings.length ? ` ${count(profileBindings.length, "folder binding")} will be removed.` : ""}`}</p> : <label className="flex min-w-40 flex-1 flex-col gap-1 text-xs">{profileAction === "rename" ? "New profile name" : "Name of copy"}<Input autoFocus value={actionName} onChange={(event) => setActionName(event.target.value)} /></label>}
           {p.on && profileAction !== "duplicate" ? <p className="w-full text-xs text-muted-foreground">Turn this profile off first; this action does not change agent settings.</p> : null}
           <Button type="button" variant="outline" size="sm" onClick={() => setProfileAction(null)}>Cancel</Button>
           <Button type="submit" variant={profileAction === "delete" ? "destructive" : "brand"} size="sm" disabled={busy || (p.on && profileAction !== "duplicate") || (profileAction !== "delete" && !actionName.trim())}>{profileAction === "delete" ? "Confirm delete" : profileAction === "rename" ? "Save name" : "Create copy"}</Button>
@@ -302,6 +305,91 @@ export function Profiles() {
           parts={profileParts}
           partsError={partsError}
         />
+        <section className="flex flex-col gap-2" data-testid="profile-folder-bindings">
+          <div className="flex flex-wrap items-center gap-2">
+            <Cap>Folder bindings</Cap>
+            <span className="text-[11px] text-muted-foreground">Stored in ~/.packdeck/bindings.json · never in project repos</span>
+            {othersOn || !p.on ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="ml-auto"
+                disabled={busy}
+                onClick={() => actions.useProfile(p.name, true)}
+              >
+                {`Switch to ${p.name} only`}
+              </Button>
+            ) : null}
+          </div>
+          <Card size="sm" className="gap-0 py-0">
+            {bindingsError ? (
+              <p className="border-b px-3.5 py-2.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]" role="alert">{bindingsError}</p>
+            ) : null}
+            {profileBindings.length ? (
+              <ul className="m-0 flex list-none flex-col divide-y p-0" aria-label={`Bound folders for ${p.name}`}>
+                {profileBindings.map((binding) => (
+                  <li key={binding.directory} className="flex flex-wrap items-center gap-2 px-3.5 py-2 text-xs">
+                    <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1 font-mono [overflow-wrap:anywhere]">{binding.directory}</span>
+                    {!binding.exists ? <Badge variant="warning">Missing folder</Badge> : null}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-muted-foreground hover:text-destructive-foreground"
+                      data-focus-key={`binding-remove:${binding.directory}`}
+                      aria-label={`Unbind ${binding.directory}`}
+                      disabled={busy}
+                      onClick={() => void run(() => request("packdeck.bindings.remove", { directory: binding.directory }), `Unbinding ${binding.directory}`)}
+                    >
+                      Unbind
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            ) : !bindingsError ? (
+              <p className="px-3.5 py-2.5 text-xs text-muted-foreground">No folders bound yet. Run <code className="font-mono">packdeck use</code> inside a bound folder to switch to this profile.</p>
+            ) : null}
+            <form
+              className="flex flex-wrap items-center gap-2 border-t px-3.5 py-2.5"
+              onSubmit={(event) => {
+                event.preventDefault()
+                const directory = bindInput.trim()
+                if (!directory) return
+                void run(async () => {
+                  const result = await request("packdeck.bindings.set", { profile: p.name, directory }) as { previousProfile?: string | null; binding?: { directory: string } }
+                  setBindInput("")
+                  return result.previousProfile
+                    ? { effects: [`Rebound ${result.binding?.directory ?? directory} from ${result.previousProfile} to ${p.name}.`] }
+                    : { effects: [`Bound ${result.binding?.directory ?? directory} to ${p.name}.`] }
+                }, `Binding folder to ${p.name}`)
+              }}
+            >
+              <Input
+                className="h-8 flex-[1_1_220px] font-mono text-xs"
+                placeholder="/path/to/project (supports ~)"
+                aria-label={`Directory to bind to ${p.name}`}
+                value={bindInput}
+                onChange={(event) => setBindInput(event.target.value)}
+              />
+              {window.packdeckPickDirectory ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void window.packdeckPickDirectory?.(bindInput).then((folder) => { if (folder) setBindInput(folder) }).catch((error) => set({ error: error instanceof Error ? error.message : String(error) }))}
+                >
+                  Browse folder
+                </Button>
+              ) : null}
+              <Button type="submit" variant="outline" size="sm" disabled={busy || !bindInput.trim()}>
+                Bind folder
+              </Button>
+            </form>
+          </Card>
+        </section>
         {whole.length ? (
           <section className="flex flex-col gap-2">
             <Cap>Whole packs</Cap>
