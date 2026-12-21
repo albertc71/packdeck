@@ -1252,3 +1252,26 @@ test("a waiting write opens the recovery claim only once during a live lock wait
   assert.ok(waitedMs >= 150, `expected wait to span multiple polls, waited ${waitedMs} ms`);
   assert.equal(recoveryOpens, 1, `expected a single recovery claim during contention, got ${recoveryOpens}`);
 });
+
+// Intent: a rename failing with ENOTEMPTY right as a competing holder releases .write-lock must retry instead of throwing.
+test("takeLibraryLock retries when .write-lock disappears right as renameSync fails with ENOTEMPTY", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const lock = path.resolve(env.PACKDECK_HOME, ".write-lock");
+  const renameSync = fs.renameSync;
+  let simulated = false;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (!simulated && path.resolve(String(to)) === lock) {
+      simulated = true;
+      throw Object.assign(new Error(`ENOTEMPTY: directory not empty, rename '${String(from)}' -> '${String(to)}'`), { code: "ENOTEMPTY" });
+    }
+    return renameSync(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.equal(withWriteLock(env.PACKDECK_HOME, () => "ok"), "ok");
+  } finally {
+    fs.renameSync = renameSync;
+  }
+  assert.equal(simulated, true);
+});
