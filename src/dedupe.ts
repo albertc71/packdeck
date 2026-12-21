@@ -7,6 +7,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
+import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
@@ -749,8 +750,17 @@ function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeW
   warnings.push(warning);
 }
 
+function lstatIf(target: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
 function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]): string {
-  const lstat = fs.lstatSync(grokConfigPath, { throwIfNoEntry: false });
+  const lstat = lstatIf(grokConfigPath);
   if (!lstat) return "";
   try {
     const stat = fs.statSync(grokConfigPath);
@@ -1129,7 +1139,7 @@ function isInterpreterName(token: string): boolean {
 }
 
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId): Record<string, unknown> | null {
-  const lstat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  const lstat = lstatIf(filePath);
   if (!lstat) return null;
   if (lstat.isSymbolicLink()) {
     try {
@@ -1233,7 +1243,7 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
 ): void {
-  const dirLstat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  const dirLstat = lstatIf(dir);
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
     try {
@@ -1297,7 +1307,7 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId): void {
-  const rootLstat = fs.lstatSync(rootPath, { throwIfNoEntry: false });
+  const rootLstat = lstatIf(rootPath);
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
     try {
@@ -1933,7 +1943,7 @@ export function evaluateGrokFallbacks(
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
-  if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
+  if (!isFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
   const text = readGrokConfigText(grokConfig, warnings);
   const safeArray = (table: string, key: string): Set<string> => {
@@ -2376,7 +2386,7 @@ export function runDedupeCheck(
         if (!profile.on) continue;
         const slug = pluginSlug(profile.name);
         if (copyHarness === "grok") {
-          if (!fs.existsSync(homes.grok) || grokDisabledSet.has(slug)) continue;
+          if (!isFolder(homes.grok) || grokDisabledSet.has(slug)) continue;
           const grokDir = path.join(grokPluginsResolved, slug);
           if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
             publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
@@ -2436,7 +2446,7 @@ export function runDedupeCheck(
   }
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
-  if (grokMode === "disable-compat" && fs.existsSync(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
+  if (grokMode === "disable-compat" && isFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
     const grokConfig = path.join(homes.grok, "config.toml");
     let configText = "";
     try {

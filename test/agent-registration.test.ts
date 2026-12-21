@@ -16,6 +16,7 @@ function prepare(t: TestContext, runner: CommandRunner) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-registration-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  for (const dir of [homes.claude, homes.codex, homes.grok]) fs.mkdirSync(dir, { recursive: true });
   const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
   const engine = open();
   const pack = engine.add(matt);
