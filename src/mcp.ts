@@ -245,10 +245,8 @@ export function redactMcpUrl(raw: string): { url: string; host: string | null } 
 export function redactMcpMap(value: unknown): { keys: string[]; redacted: Record<string, string> } {
   if (!isRecord(value)) return { keys: [], redacted: {} };
   const keys = Object.keys(value).sort();
-  const redacted: Record<string, string> = {};
-  for (const key of keys) {
-    redacted[key] = HIDDEN_VALUE;
-  }
+  // Object.fromEntries defines __proto__ as an own masked entry instead of invoking Object.prototype's setter.
+  const redacted = Object.fromEntries(keys.map((key) => [key, HIDDEN_VALUE]));
   return { keys, redacted };
 }
 
@@ -605,7 +603,12 @@ function makeRedactedRecordFromEntry(
   const urlInfo = rawUrl ? redactMcpUrl(rawUrl) : { url: undefined, host: null };
   const transport = detectTransport(entry, rawUrl, command);
   const envInfo = redactMcpMap(meta.opencodeStyle ? entry.environment : entry.env);
-  const headersRaw = entry.headers ?? entry.http_headers;
+  // TOML servers can populate both headers and http_headers; keep the union so dotted headers never shadow http_headers.
+  const headersRaw = meta.storage === "toml-mcp-servers"
+    ? (isRecord(entry.http_headers) && isRecord(entry.headers)
+      ? { ...entry.http_headers, ...entry.headers }
+      : isRecord(entry.http_headers) ? entry.http_headers : entry.headers)
+    : (entry.headers ?? entry.http_headers);
   const headerInfo = redactMcpMap(headersRaw);
   const canToggle = !meta.readOnlyReason;
   const mode = meta.readOnlyReason
