@@ -127,6 +127,7 @@ test("doctor writes nothing, including no Packdeck folder, and --check exits 2 o
   const clean = cli(home, ["--check"]);
   assert.equal(clean.status, 0, clean.stderr);
   assert.match(clean.stdout, /No problems found/);
+  assert.match(clean.stdout, /Checked 0 MCP server entries, 1 skill and 1 folder for links\./);
   assert.equal(digest(home), before);
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
 

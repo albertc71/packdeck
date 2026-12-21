@@ -541,7 +541,9 @@ export function formatDoctorText(report: DoctorReport): string {
     lines.push(`${finding.severity.padEnd(7)} ${finding.kind.padEnd(11)} ${finding.message}${finding.file && finding.kind === "secret" ? ` [${finding.file}]` : ""}`);
   }
   const { error, warning, info } = report.summary;
-  lines.push(error + warning + info === 0 ? "No problems found." : `${error} error${error === 1 ? "" : "s"}, ${warning} warning${warning === 1 ? "" : "s"}, ${info} note${info === 1 ? "" : "s"}`);
-  lines.push(`Checked ${report.scanned.mcpServers} MCP server entries, ${report.scanned.skills} skills and ${report.scanned.linkFolders} folders for links.`);
+  const count = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+  lines.push(error + warning + info === 0 ? "No problems found." : `${count(error, "error")}, ${count(warning, "warning")}, ${count(info, "note")}`);
+  const { mcpServers, skills, linkFolders } = report.scanned;
+  lines.push(`Checked ${count(mcpServers, "MCP server entry", "MCP server entries")}, ${count(skills, "skill")} and ${count(linkFolders, "folder")} for links.`);
   return lines.join("\n");
 }
