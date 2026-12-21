@@ -374,7 +374,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleHooksMany(items),
     "packdeck.hooks.read": ({ id }: { id: string }) => {
       const read = engine.readHook(id);
-      return { ...read, reach: hookReach(read.hook, read.scriptContent) };
+      const code = read.hook.storage === "standalone-file" || read.hook.storage === "extension"
+        ? { file: read.hook.relativePath, text: read.content }
+        : read.scriptPath !== undefined && read.scriptContent !== undefined ? { file: read.scriptPath, text: read.scriptContent } : undefined;
+      return { ...read, reach: hookReach(read.hook, code) };
     },
     "packdeck.hook.guardrails": ({ id }: { id: string }) => engine.hookGuardrails(id),
     "packdeck.hook.guardrail.save": ({ id, input }: { id: string; input: HookGuardrailInput }) => engine.saveHookGuardrail(id, input),

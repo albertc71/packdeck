@@ -1967,17 +1967,27 @@ function writeGuardrails(home: string, cases: HookGuardrail[]): void {
 
 function guardrailHookKey(hook: HookRecord): string {
   // A runner ID can change with the script bytes. Keep the case tied to the same declaration, not the old bytes or a different command at that position.
+  // Antigravity numbers hooks within each named group, so the group name tells two groups' hooks apart.
   return sha256Text(JSON.stringify([
-    hook.rootId, hook.sourceFile, hook.partId, hook.rawEvent ?? hook.event, hook.matcher,
+    hook.rootId, hook.sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, hook.matcher,
     hook.groupIndex, hook.hookIndex, hook.grokHookName, hook.kind, hook.command, hook.argv,
   ]));
 }
+
+// An inline hook's ID ends in a short hash of its declaration and script bytes, plus a count when two are alike (see
+// makeStableInlineId in hooks.ts), so each script edit gives it a new ID. What comes before names its root, file and event.
+const INLINE_ID_HASH = /:[0-9a-f]{8}(?::\d+)?$/;
 
 function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookGuardrail[]): { id: string; key: string } {
   const hooks = scanHooks(homes, home);
   const exact = hooks.find((hook) => hook.id === id);
   if (exact) return { id, key: guardrailHookKey(exact) };
-  const prior = new Set(fixtures.filter((fixture) => fixture.hookId === id).map((fixture) => fixture.hookKey));
+  // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
+  // only shares the file and event, so it resolves when exactly one declaration there holds saved cases.
+  const stem = (hookId: string) => hookId.replace(INLINE_ID_HASH, "");
+  const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
+  const prior = new Set((savedUnder.length || !INLINE_ID_HASH.test(id) ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
+    .map((fixture) => fixture.hookKey));
   const matches = hooks.filter((hook) => prior.has(guardrailHookKey(hook)));
   if (matches.length !== 1) throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
   return { id: matches[0].id, key: guardrailHookKey(matches[0]) };

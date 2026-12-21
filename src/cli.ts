@@ -534,9 +534,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           console.log("Saved guardrail preview (nothing was run)");
           for (const { fixture, preview } of review.cases) {
             console.log(`\n${visible(fixture.name)} (expect ${fixture.expect})`);
-            printHookPreview(preview);
+            printHookPreview(preview, false);
           }
           console.log(`\nGuardrail preview hash: ${review.previewHash}`);
+          console.error(`Nothing was run. Pass --verify --run --preview-hash ${review.previewHash} to verify these guardrails.`);
         }
         return;
       }
@@ -1382,7 +1383,8 @@ function parseHookTestArgs(argv: string[]): {
   return { id, run, verify, listCases, saveCase, removeCase, previewHash, options };
 }
 
-function printHookPreview(preview: HookTestPreview): void {
+// A guardrail preview passes runHint false: its cases run together under the guardrail hash, never one case's own.
+function printHookPreview(preview: HookTestPreview, runHint = true): void {
   console.log(`Hook test preview (nothing was run)`);
   console.log(`  id:       ${visible(preview.hook.id)}`);
   console.log(`  name:     ${visible(preview.hook.name)}`);
@@ -1412,7 +1414,7 @@ function printHookPreview(preview: HookTestPreview): void {
   }
   if (!preview.runnable) {
     console.error(`refused: ${visible(preview.refusedReason ?? "hook cannot be executed")}`);
-  } else {
+  } else if (runHint) {
     console.error(`Nothing was run. Pass --run --preview-hash ${preview.previewHash} to execute this hook test.`);
   }
 }
