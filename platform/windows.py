@@ -659,7 +659,7 @@ class Guest:
             self.agent.write(CONTROL + '\\stage.tar', stream)
         archive.unlink()
         self.agent.powershell(UNPACK, timeout=1800, trial=TRIAL, archive=CONTROL + '\\stage.tar', sid=self.guest['sid'],
-                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full', 'installed', 'broad') else '')
+                              runtime=VC_RUNTIME.split('/')[-2] if mode in ('smoke', 'full', 'installed', 'portable', 'broad') else '')
         self.agent.write(CONTROL + '\\launch.mjs', io.BytesIO(LAUNCHER.lstrip().encode()))
         # Process starts and ends, every socket call a program makes, every name lookup, and Task Scheduler's
         # record of the process it started for the trial.

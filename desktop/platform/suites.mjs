@@ -77,7 +77,7 @@ export function report(text, suite, exe, unexpectedSkip, platform = process.plat
   const passed = count('pass');
   const skipped = count('skipped');
   assert.ok(passed > 0 && passed + skipped === count('tests'));
-  if (suite === 'guards' || suite === 'worker') assert.equal(skipped, 0, 'skipped safety checks');
+  if (suite === 'guards' || suite === 'worker' || suite === 'portable-release') assert.equal(skipped, 0, 'skipped safety checks');
   const reasons = {};
   for (const { name, kind } of skips(text, suite, exe, platform)) {
     if (!kind) {

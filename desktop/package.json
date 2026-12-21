@@ -81,11 +81,16 @@
       "resetAdHocDarwinSignature": true
     },
     "win": {
-      "target": "nsis",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "zip", "arch": ["x64"] }
+      ],
+      "artifactName": "Packdeck-${version}-win.${ext}",
       "icon": "assets/icon.ico",
       "signExecutable": false
     },
     "nsis": {
+      "artifactName": "${productName} Setup ${version}.${ext}",
       "oneClick": true,
       "perMachine": false
     },
