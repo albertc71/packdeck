@@ -7,9 +7,9 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { absentAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
+import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
@@ -20,6 +20,12 @@ import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedT
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
+
+function withoutBlockedHomes(homes: Homes): Homes {
+  const blocked = [...blockedSettingsAgents(homes)];
+  if (!blocked.length) return homes;
+  return { ...homes, inactiveAgents: [...new Set([...(homes.inactiveAgents ?? []), ...blocked])] };
+}
 const profileAgents = HARNESSES.filter((spec) => spec.profile !== "none" && spec.profile !== "grok-copy");
 export const EFFECTS = profileAgents.map(reloadLine);
 export const GROK_EFFECT = reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!);
@@ -658,7 +664,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
-  for (const profile of profiles ?? loadProfiles(home)) {
+  for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") ? [] : (profiles ?? loadProfiles(home))) {
     const slug = pluginSlug(profile.name);
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
@@ -958,6 +964,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   });
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
+    // Keep the custody record while a plain file temporarily blocks the path so a later Restore can still clean it up once the folder returns.
+    if (blockedByPlainFile(path.dirname(dest))) continue;
     const existed = pathExists(dest);
     const taken = removeGrokPlugin(options, state, dest);
     if (taken.notice) notices.push(taken.notice);
@@ -995,7 +1003,8 @@ function restoreTrouble(file: string, roots: string[]): string | null {
 type SettingsDestination = { file: string; agent?: "codex" | "antigravity" };
 
 export function profileSettingsFiles(homes: Homes): SettingsDestination[] {
-  return profileAgents.filter((spec) => active(homes, spec)).flatMap((spec): SettingsDestination[] => {
+  const effective = withoutBlockedHomes(homes);
+  return profileAgents.filter((spec) => active(effective, spec)).flatMap((spec): SettingsDestination[] => {
     const { home, file } = spec.settings!;
     const primary = path.join(homes[home]!, file);
     if (spec.profile === "installed-settings") return [{ file: path.join(homes.gemini, "config.json"), agent: "antigravity" }, { file: primary }];
@@ -1010,7 +1019,7 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
   let journal: StateFile | undefined;
   let texts = new Map<string, string>();
   return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] } => {
-    const options = { ...base, homes };
+    const options = { ...base, homes: withoutBlockedHomes(homes) };
     assertCommandsStopped(home, { readOnly: true });
     for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
     const state = journal === undefined ? loadState(home) : structuredClone(journal);
@@ -1043,22 +1052,16 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
+  const effectiveHomes = withoutBlockedHomes(options.homes);
   assertGrokSettingsProtected(options, [
-    ...(options.homes.pi && !options.homes.inactiveAgents?.includes("pi") ? [path.join(options.homes.pi, "settings.json")] : []),
-    ...profileSettingsFiles(options.homes).map(({ file }) => file),
+    ...(effectiveHomes.pi && !effectiveHomes.inactiveAgents?.includes("pi") ? [path.join(effectiveHomes.pi, "settings.json")] : []),
+    ...profileSettingsFiles(effectiveHomes).map(({ file }) => file),
   ]);
-  if (!options.homes.inactiveAgents?.includes("codex")) assertCodexCopiesOwned(options, state, bookKey(path.join(options.homes.codex, "config.toml")), profiles);
+  if (!effectiveHomes.inactiveAgents?.includes("codex")) assertCodexCopiesOwned(options, state, bookKey(path.join(effectiveHomes.codex, "config.toml")), profiles);
 }
 
 export function assertGrokSettingsProtected(options: ApplyOptions, files: string[]): void {
   if (files.length === 0) return;
-  try {
-    const grokHome = fs.statSync(options.homes.grok, { throwIfNoEntry: false });
-    if (grokHome && !grokHome.isDirectory()) return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return;
-    throw error;
-  }
   const identity = (file: string): string => {
     let current = path.resolve(file);
     const rest: string[] = [];
@@ -1081,6 +1084,19 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
       }
     }
   };
+  try {
+    const grokHome = fs.statSync(options.homes.grok, { throwIfNoEntry: false });
+    if (grokHome && !grokHome.isDirectory()) {
+      for (const file of files) identity(file);
+      return;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") {
+      for (const file of files) identity(file);
+      return;
+    }
+    throw error;
+  }
   const grokFile = path.join(options.homes.grok, "config.toml");
   const grok = identity(grokFile);
   const stat = (file: string) => {
@@ -2574,7 +2590,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
-    const kept = new Map<string, string>([[placeKey(now), placeKey(now)]]);
+    const kept = new Map<string, string>();
+    if (!blockedByPlainFile(now, homes.userHome ?? "")) {
+      const place = placeKey(now);
+      kept.set(place, place);
+    }
     for (const item of before) {
       if (kept.has(item)) continue;
       // A saved home now reached through a link that was not on its way then is another place: what is there is named,
@@ -2583,6 +2603,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         found.push({ id: "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read", where: item, unverified: true });
         continue;
       }
+      if (blockedByPlainFile(item)) continue;
       kept.set(item, item);
     }
     return [...kept.values()];
@@ -2661,7 +2682,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome]));
       // With no Grok home to anchor the route, a link higher up could lead anywhere, so the copy is named, not audited.
       if (within === undefined) {
-        if (pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
+        if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
         continue;
       }
       if (there(recorded, within)) folders.push({ folder: recorded, moved: false, grok: true });

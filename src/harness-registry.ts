@@ -62,3 +62,13 @@ export const HARNESSES: HarnessSpec[] = [
 export function reloadLine(spec: HarnessSpec): string {
   return `${spec.display}: ${spec.reload}`;
 }
+
+// Harnesses that load skills from a root, in registry order.
+export function readersOfRoot(rootId: string): HarnessId[] {
+  return HARNESSES.filter((spec) => spec.reads.includes(rootId)).map((spec) => spec.id);
+}
+
+// Harnesses that can switch a skill of a root off through their own settings.
+export function configReadersOfRoot(rootId: string): HarnessId[] {
+  return HARNESSES.filter((spec) => spec.configRoots.includes(rootId)).map((spec) => spec.id);
+}

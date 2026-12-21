@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
+import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
@@ -75,7 +76,9 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
 export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set()): InstalledSkillView[] {
-  const paused = new Set(homes.inactiveAgents);
+  const blocked = blockedSettingsAgents(homes);
+  const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
+  const unavailable = new Set([...absent, ...blocked]);
   const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"));
   const codexText = paused.has("codex") ? "" : readIf(path.join(homes.codex, "config.toml"));
   const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"));
@@ -93,8 +96,8 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
     const rel = skill.relativePath ?? path.basename(skill.directory);
     const meta = skillRootMeta(skill);
     const root = rootById.get(meta.rootId);
-    const harnesses = (root?.harnesses ?? meta.harnesses).filter((id) => !absent.has(id));
-    const configHarnesses = (root?.configHarnesses ?? meta.configHarnesses).filter((id) => !absent.has(id));
+    const harnesses = (root?.harnesses ?? meta.harnesses).filter((id) => !unavailable.has(id));
+    const configHarnesses = (root?.configHarnesses ?? meta.configHarnesses).filter((id) => !unavailable.has(id));
     const folderName = skill.folderName ?? path.basename(skill.directory);
     const key = skillKey(skill.packId, rel);
     const quarantinedEntry = quarantineByKey.get(key);
