@@ -2,8 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { computeLoadout, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { scanMcpServers } from "./mcp.ts";
-import { packFilesRoot, routeLeaf } from "./paths.ts";
+import { parseJsonOrJsonc } from "./hooks.ts";
+import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
+import { packFilesRoot } from "./paths.ts";
+import { packParts } from "./plugin-parts.ts";
+import { packageRunnersAllowed } from "./store.ts";
 import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
 
 // Codex's 32 KiB project_doc_max_bytes limits instruction files, not the skill catalog.
@@ -14,6 +17,8 @@ const SKILL_LISTING_LIMITS: Partial<Record<HarnessId, { perSkillChars: number; b
 const DEFAULT_CLAUDE_WINDOW_TOKENS = 200_000;
 const DEFAULT_CODEX_BUDGET_CHARS = 8000;
 const CHARS_PER_TOKEN = 4;
+// The loadout reads workspace configs up to this size, so a server it lists is classified from the same bytes.
+const CONFIG_READ_BYTES = 1024 * 1024;
 
 // Broad services such as databases are not grouped: two servers may be the only routes to different data.
 const MCP_CAPABILITY_GROUPS: ReadonlyArray<{ id: string; label: string; words: readonly string[] }> = [
@@ -89,21 +94,32 @@ export interface BlindSpotOptions {
   contextWindowTokens?: number;
 }
 
-function skillFileText(dir: string): string | null {
-  const file = path.join(dir, "SKILL.md");
+// Reads at most maxBytes, as the loadout does, so a long SKILL.md is still measured by its front matter.
+function readHead(file: string, maxBytes: number): string | null {
   let fd: number | undefined;
   try {
     if (!fs.statSync(file).isFile()) return null;
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    // Without O_NONBLOCK, a file swapped for a FIFO after the check above would block the audit; Windows has no such flag.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > SKILL_MD_BYTES) return null;
-    const buffer = Buffer.alloc(stat.size);
-    return buffer.toString("utf8", 0, fs.readSync(fd, buffer));
+    if (!stat.isFile()) return null;
+    const buffer = Buffer.alloc(Math.min(stat.size, maxBytes));
+    let filled = 0;
+    while (filled < buffer.length) {
+      const read = fs.readSync(fd, buffer, filled, buffer.length - filled, filled);
+      if (read === 0) break;
+      filled += read;
+    }
+    return buffer.toString("utf8", 0, filled);
   } catch {
     return null;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+function skillFileText(dir: string): string | null {
+  return readHead(path.join(dir, "SKILL.md"), SKILL_MD_BYTES);
 }
 
 function charLength(text: string): number {
@@ -122,14 +138,15 @@ function folderOf(rootId: string, rootPaths: Map<string, string>): string {
 
 function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillFolder[] {
   const rootPaths = new Map(homes.skillRoots.map((root) => [root.id, root.path]));
-  const sources = new Map<string, { entry: LoadoutEntry; readers: Set<HarnessId> }>();
+  const sources = new Map<string, { entry: LoadoutEntry; readers: Set<HarnessId>; enabledFor: Set<HarnessId> }>();
   const detected = new Map(agents.filter((agent) => agent.folderFound && !agent.paused).map((agent) => [agent.harness, agent.display]));
   for (const agent of agents) {
     for (const entry of skillEntries(agent)) {
       if (entry.scope !== "installed" && entry.scope !== "workspace") continue;
       const key = `${entry.rootId}\0${entry.sourcePath}`;
-      const found = sources.get(key) ?? { entry, readers: new Set<HarnessId>() };
+      const found = sources.get(key) ?? { entry, readers: new Set<HarnessId>(), enabledFor: new Set<HarnessId>() };
       found.readers.add(agent.harness);
+      if (entry.resolution !== "disabled") found.enabledFor.add(agent.harness);
       sources.set(key, found);
     }
   }
@@ -138,9 +155,12 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     if (!detected.has(agent.harness) || agent.harness === "custom") continue;
     // A disabled copy does not replace a skill the agent misses, but proves its own folder is recognized.
     const seen = new Set(skillEntries(agent).filter((entry) => entry.activeOnSession).map((entry) => entry.name.toLowerCase()));
-    for (const { entry, readers } of sources.values()) {
+    for (const { entry, readers, enabledFor } of sources.values()) {
       if (readers.has(agent.harness) || seen.has(entry.name.toLowerCase())) continue;
-      const readBy = [...readers].flatMap((harness) => detected.get(harness) ?? []);
+      // A quarantined skill is off for every reader, and one switched off in every detected reader was put away on purpose.
+      const detectedReaders = [...readers].filter((harness) => detected.has(harness));
+      if (enabledFor.size === 0 || (detectedReaders.length > 0 && !detectedReaders.some((harness) => enabledFor.has(harness)))) continue;
+      const readBy = detectedReaders.filter((harness) => enabledFor.has(harness)).map((harness) => detected.get(harness)!);
       const key = `${agent.harness}\0${entry.rootId}`;
       const found = findings.get(key) ?? {
         harness: agent.harness,
@@ -226,9 +246,31 @@ function recordText(record: McpServerRecord): string {
   return [record.name, record.command, ...(record.args ?? []), record.host].filter(Boolean).join(" ");
 }
 
+// The loadout keeps only an argument count, and a generically named server is told apart by its package or address.
+function workspaceServerText(entry: LoadoutEntry): string {
+  const fallback = `${entry.name} ${entry.commandSummary ?? ""}`;
+  const text = readHead(entry.sourcePath, CONFIG_READ_BYTES);
+  const parsed = text === null ? null : parseJsonOrJsonc(text);
+  const config = parsed?.value;
+  if (!config || typeof config !== "object" || Array.isArray(config)) return fallback;
+  const record = config as Record<string, unknown>;
+  const container = record.mcpServers ?? record.mcp;
+  const raw = container && typeof container === "object" && !Array.isArray(container) ? (container as Record<string, unknown>)[entry.name] : undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+  const server = raw as Record<string, unknown>;
+  // OpenCode gives the program and its arguments as one list.
+  const launch: unknown[] = Array.isArray(server.command)
+    ? server.command
+    : [server.command, ...(Array.isArray(server.args) ? server.args : [])];
+  const words = launch.filter((word): word is string => typeof word === "string");
+  const address = [server.url, server.serverUrl, server.httpUrl].find((value): value is string => typeof value === "string");
+  return [entry.name, ...(words.length > 0 ? [path.basename(words[0]), ...(redactMcpArgs(words.slice(1)) ?? [])] : []), address ? redactMcpUrl(address).host : null]
+    .filter(Boolean)
+    .join(" ");
+}
+
 function findCompeting(agents: AgentLoadout[], records: McpServerRecord[]): CompetingServers[] {
-  const libraryParts = new Map(records.filter((record) => record.sourceKind === "library")
-    .map((record) => [`${record.packId}/${record.sourceFile}\0${record.name}`, record]));
+  const library = records.filter((record) => record.sourceKind === "library");
   const findings: CompetingServers[] = [];
   for (const agent of agents) {
     if (!agent.folderFound || agent.paused) continue;
@@ -240,24 +282,36 @@ function findCompeting(agents: AgentLoadout[], records: McpServerRecord[]): Comp
       found.servers.push({ name, source });
       groups.set(group.id, found);
     };
+    // A project server replaces a user server of the same name, so the user one is not loaded beside it.
     const names = new Set<string>();
-    const parts = new Set<string>();
+    // Library servers the loadout placed for this agent, active or not; the inventory adds only the ones it left out.
+    const placed = new Set<string>();
+    const counted = new Set<string>();
     for (const entry of agent.entries) {
-      if (entry.kind !== "mcp" || !entry.activeOnSession) continue;
-      const name = entry.name.toLowerCase();
-      if (entry.scope === "workspace" && !names.has(name)) {
+      if (entry.kind !== "mcp") continue;
+      const record = entry.scope === "profile" ? library.find((item) => entry.id.endsWith(`:mcp:${agent.harness}:${item.id}`)) : undefined;
+      if (record) placed.add(record.id);
+      if (!entry.activeOnSession) continue;
+      if (entry.scope === "workspace") {
+        const name = entry.name.toLowerCase();
+        if (names.has(name)) continue;
         names.add(name);
-        add(entry.name, entry.sourceLabel, `${entry.name} ${entry.commandSummary ?? ""}`);
-      } else if (entry.scope === "profile") {
-        const record = libraryParts.get(`${entry.sourcePath}\0${entry.name}`);
-        if (record && !parts.has(record.id)) {
-          parts.add(record.id);
-          add(record.name, entry.sourceLabel, recordText(record));
-        }
+        add(entry.name, entry.sourceLabel, workspaceServerText(entry));
+      } else if (record && !counted.has(record.id)) {
+        counted.add(record.id);
+        add(record.name, entry.sourceLabel, recordText(record));
       }
     }
     for (const record of records) {
-      if (record.sourceKind !== "installed" || !record.harnesses.includes(agent.harness) || !record.enabled || record.stashed) continue;
+      if (!record.harnesses.includes(agent.harness)) continue;
+      if (record.sourceKind === "library") {
+        // The loadout places only whole-pack servers for Claude Code, Codex and Antigravity; Grok Build and single-server
+        // members reach the agent only through the generated plugin the inventory checks.
+        if (placed.has(record.id) || !record.activeInProfiles?.length) continue;
+        add(record.name, `${record.packId}/${path.posix.join(record.rootId, record.config ?? record.sourceFile)}`, recordText(record));
+        continue;
+      }
+      if (!record.enabled || record.stashed) continue;
       const name = record.name.toLowerCase();
       if (names.has(name)) continue;
       names.add(name);
@@ -277,49 +331,35 @@ function findCompeting(agents: AgentLoadout[], records: McpServerRecord[]): Comp
   return findings.sort((a, b) => a.display.localeCompare(b.display) || a.group.localeCompare(b.group));
 }
 
-const PLUGIN_CONFIG_FILES = new Set([".mcp.json", "mcp.json", "plugin.json"]);
-
-function skillsShippedWith(configFile: string, packRoot: string): string[] {
-  if (!PLUGIN_CONFIG_FILES.has(path.basename(configFile))) return [];
-  let folder = path.dirname(configFile);
-  if (path.basename(folder) === ".claude-plugin" || path.basename(folder) === ".codex-plugin") folder = path.dirname(folder);
-  const skillsDir = path.join(folder, "skills");
-  if (!routeLeaf(skillsDir, packRoot)?.isDirectory()) return [];
-  let dirs: fs.Dirent[];
-  try {
-    dirs = fs.readdirSync(skillsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const names: string[] = [];
-  for (const dir of dirs) {
-    const skillDir = path.join(skillsDir, dir.name);
-    if (!dir.isDirectory() || !routeLeaf(path.join(skillDir, "SKILL.md"), packRoot)?.isFile()) continue;
-    const text = skillFileText(skillDir);
-    if (text === null) continue;
-    names.push(frontMatterText(readFrontMatter(text), "name") ?? dir.name);
-  }
-  return names.sort();
-}
-
-function findBundled(home: string, records: McpServerRecord[]): BundledSkills[] {
+// A plugin's skills and tool servers are the ones the MCP inventory reads from the same plugin root.
+function findBundled(home: string, ctx: McpAuditContext): BundledSkills[] {
   const out: BundledSkills[] = [];
-  for (const record of records) {
-    // An installed settings file can sit beside personal skills without owning any of them.
-    if (record.sourceKind !== "library") continue;
-    const root = packFilesRoot(home, record.packId);
-    const skills = skillsShippedWith(path.join(root, record.sourceFile), root);
-    if (skills.length > 0) out.push({ server: record.name, serverId: record.id, config: `${record.packId}/${record.sourceFile}`, skills });
+  const policy = { allowPackageRunners: packageRunnersAllowed(home) };
+  for (const pack of ctx.packs) {
+    const filesRoot = packFilesRoot(home, pack.id);
+    for (const group of packParts(filesRoot, pack, ctx.inventory, policy)) {
+      if (group.servers.length === 0 || group.skills.length === 0) continue;
+      const skills = group.skills.map((skill) => {
+        const dir = path.resolve(group.root, path.dirname(skill.file));
+        const text = skillFileText(dir);
+        return (text === null ? undefined : frontMatterText(readFrontMatter(text), "name")) ?? path.basename(dir);
+      }).sort();
+      const root = path.relative(filesRoot, group.root).split(path.sep).join("/") || ".";
+      for (const server of group.servers) {
+        out.push({ server: server.key, serverId: server.id, config: `${pack.id}/${path.posix.join(root, server.config)}`, skills });
+      }
+    }
   }
   return out.sort((a, b) => a.server.localeCompare(b.server) || a.serverId.localeCompare(b.serverId));
 }
 
 export function computeBlindSpots(homes: Homes, home: string, options: BlindSpotOptions = {}): BlindSpotAudit {
   const loadout = computeLoadout(homes, home, options.workspaceDir ? { workspaceDir: options.workspaceDir } : {});
-  const records = scanMcpServers(homes, home);
+  const mcp = createMcpAuditContext(homes, home);
+  const records = scanMcpServers(homes, home, mcp);
   const skippedFolders = findSkippedFolders(loadout.agents, homes);
   const { clipped, budgets } = findClipping(loadout.agents, options.contextWindowTokens);
-  const bundledSkills = findBundled(home, records);
+  const bundledSkills = findBundled(home, mcp);
   const competingServers = findCompeting(loadout.agents, records);
   return {
     generatedAt: new Date().toISOString(),
@@ -332,7 +372,7 @@ export function computeBlindSpots(homes: Homes, home: string, options: BlindSpot
     bundledSkills,
     competingServers,
     notes: [
-      "Skills shipped beside an MCP configuration belong to the plugin. A server's live skill list (Claude Code 2.1.331+) is unknown: this audit never connects to or starts a server.",
+      "Skills listed with a server ship in the same plugin. A server's live skill list (Claude Code 2.1.331+) is unknown: this audit never connects to or starts a server.",
       "Claude Code and Codex use default limits here. Listing estimates count known names and description text, not paths, formatting, or settings overrides.",
       "Server overlap is inferred from recognized names and launch metadata, not advertised tools or connection status.",
       "A skill counts as skipped only when a detected agent neither reads its folder nor loads a skill of that name elsewhere.",
