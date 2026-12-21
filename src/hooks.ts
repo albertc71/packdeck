@@ -24,7 +24,7 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -1762,10 +1762,11 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
   const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
-  const grokDisabled = readGrokDisabledHookNames(homes.grok);
-  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"));
+  const homeScope = homes.userHome ?? "";
+  const grokDisabled = readGrokDisabledHookNames(homes.grok, homeScope);
+  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
-  const grokExists = fs.existsSync(homes.grok);
+  const grokExists = isDirectory(homes.grok);
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && !allowManagedOnly
     ? ["claude", "grok"]
