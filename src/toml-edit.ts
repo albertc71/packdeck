@@ -842,7 +842,13 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   };
 
   const addKeys = (target: string[], obj: Record<string, unknown>) => {
-    for (const k of Object.keys(obj)) if (!target.includes(k)) target.push(k);
+    const seen = new Set(target);
+    for (const k of Object.keys(obj)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        target.push(k);
+      }
+    }
   };
 
   const recordServerFields = (rec: ParsedTomlMcpServer, obj: Record<string, unknown>) => {
@@ -897,6 +903,7 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   }
 
   // Also detect dotted / inline definitions such as `mcp_servers.foo = { command = ... }` (marked read-only).
+  const dottedServers = new Set<ParsedTomlMcpServer>();
   let current: string[] = [];
   for (const statement of tomlStatements(text)) {
     if ("header" in statement) {
@@ -918,10 +925,13 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
           recordServerFields(rec, obj);
         } else if (full.length > 2 && val !== undefined) {
           setOwnPath(rec.rawValues, full.slice(2), val);
-          recordServerFields(rec, rec.rawValues);
+          dottedServers.add(rec);
         }
       }
     }
+  }
+  for (const rec of dottedServers) {
+    recordServerFields(rec, rec.rawValues);
   }
 
   for (const [name, rec] of servers) {
