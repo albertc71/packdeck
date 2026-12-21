@@ -1,4 +1,4 @@
-// Pure helpers shared by the unified Skills | Hooks | Agents hub, Sidebar, Settings,
+// Pure helpers shared by the unified Skills | Hooks | Subagents hub, Sidebar, Settings,
 // Dedupe banner, and Inspector safety gates. Kept side-effect free so bounded checks can exercise
 // every state combination directly.
 
@@ -6,7 +6,7 @@ import type { AgentIdentity } from "@/components/harness-icons"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
-import type { CatalogSkill, Member, PartItem, Profile } from "./model"
+import type { CatalogSkill, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
 
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
@@ -519,6 +519,77 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
   if (cmd.sourceKind === "installed" && cmd.quarantined) return false
   return !profile.members.some((m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
 }
+
+// A folder no agent Packdeck found reads has nothing to switch off; one Packdeck moved can still be put back, which needs
+// no agent. Every view of an installed skill asks these, so they all offer the same action.
+export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
+export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
+
+export function packSwitchState(
+  p: Pack,
+  installed: InstalledSkill[],
+  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
+  profiles: Profile[] = [],
+): { total: number; onCount: number; activeCount: number; systemCount: number; checked: boolean; statusText: string } {
+  if (p.id.startsWith("installed:")) {
+    const items = installed.filter((item) => item.packId === p.id)
+    if (items.length > 0) {
+      const toggleable = items.filter((item) => !item.system && (item.states.some((s) => s.canToggle) || restorable(item)))
+      const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
+      const systemCount = items.filter((item) => item.system).length
+      const total = toggleable.length
+      return {
+        total,
+        onCount,
+        activeCount: onCount,
+        systemCount,
+        checked: onCount > 0,
+        statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
+      }
+    }
+  }
+  if (p.libraryOnly) return { total: 0, onCount: 0, activeCount: 0, systemCount: 0, checked: false, statusText: "" }
+  const toggleable = p.skills.filter((s) => !s.system)
+  const onSkills = toggleable.filter((s) => enabled(p.id, s.name, undefined, s.relativePath))
+  const onCount = onSkills.length
+  const activeCount = onSkills.filter((s) => profiles.some((profile) => profile.on && inProfile(profile, p.id, s.name))).length
+  const total = toggleable.length
+  const statusText = total === 0
+    ? ""
+    : onCount === 0
+      ? "Excluded"
+      : activeCount > 0 && activeCount === onCount
+        ? `${activeCount}/${total} active in profile`
+        : activeCount > 0
+          ? `${activeCount} active · ${onCount}/${total} in library`
+          : `${onCount}/${total} in library`
+  return {
+    total,
+    onCount,
+    activeCount,
+    systemCount: p.skills.length - total,
+    checked: onCount > 0,
+    statusText,
+  }
+}
+
+// Row sizing and rendering must agree on the exact labels that take up space.
+export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile">) {
+  if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
+  if (!item.canToggle) return "Locked"
+  const toggleable = item.states.filter((s) => s.canToggle)
+  const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
+  if (on > 0 && on < toggleable.length) return `${on}/${toggleable.length} on`
+  if (!item.installed) return item.isOn ? (item.activeInProfile ? "Active in profile" : "In library") : "Excluded"
+  return item.isOn ? "On" : "Off"
+}
+
+export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
+  !pack.id.startsWith("installed:") &&
+  !pack.manifestHome &&
+  !pack.builtWithAi &&
+  pack.source !== "built into Packdeck" &&
+  pack.refresh?.kind !== "parser"
 
 export type ContentsCounts = {
   skills: number

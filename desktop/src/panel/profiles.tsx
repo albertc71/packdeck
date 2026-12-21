@@ -1,5 +1,6 @@
 // Profiles: the list of profiles beside the chosen one's whole packs and single skills.
 import * as React from "react"
+import { Popover } from "@base-ui/react/popover"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import { BotIcon, CommandIcon, FileIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
@@ -8,13 +9,16 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
+import { harnessCapabilities } from "./hub-shared"
 import { ContentsSummary } from "./contents-summary"
 import { count, installedPackInfo, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type Member, type Profile } from "./model"
-import { useKeepShown, usePanel, viewOn } from "./panel-state"
-import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows } from "./parts"
+import { useKeepShown, usePanel } from "./panel-state"
+import { Cap, IconButton, ListPane, PackBadge, PanelSwitch, Row, Rows, SwitchActions } from "./parts"
 import { ProfileSyncDialog, type ProfileSyncMode } from "./profile-sync-dialog"
+import { SaveCurrentProfileDialog } from "./save-current-profile-dialog"
 
 function ProfileForm() {
   const { state, set, run, actions } = usePanel()
@@ -52,8 +56,21 @@ function ProfileForm() {
 }
 
 function FirstProfile({ onImport }: { onImport: () => void }) {
-  const { state, packs, actions } = usePanel()
+  const { state, set, packs, installed, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
   const skills = packs.reduce((total, p) => total + p.skills.length, 0)
+  const detected = installed.length
+  const hasCurrentItems = detected > 0 || hooks.length > 0 || subagents.length > 0 || mcpServers.length > 0 || commands.length > 0
+  const foundAgents = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).detected).map((agent) => agent.display)
+  const agentListText = foundAgents.length > 1
+    ? `${foundAgents.slice(0, -1).join(", ")} and ${foundAgents.at(-1)}`
+    : foundAgents[0] ?? ""
+  const description = state.create
+    ? "Choose skills after you create the profile. You decide when to turn it on."
+    : detected
+      ? `Packdeck found ${count(detected, "installed skill")}${agentListText ? ` across ${agentListText}` : ""}. Create a profile, choose what it holds, then review its impact before switching it on.`
+      : skills
+        ? `Your library has ${count(skills, "skill")}. Create a profile, choose what it holds, then review its impact before switching it on.`
+        : "No skills found yet. Add a pack from a link or folder, or scan your agent skill folders, then group skills into a profile."
   return (
     <div className="flex w-full overflow-auto">
       <Empty className="m-auto max-w-md flex-none gap-5">
@@ -62,26 +79,54 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
             <LayersIcon className="size-7" />
           </EmptyMedia>
           <EmptyTitle className="text-xl font-semibold">{state.create ? "Name your first profile" : "Group skills into profiles"}</EmptyTitle>
-          <EmptyDescription>
-            {state.create ? "Choose skills after you create the profile. You decide when to turn it on." : "Keep skills for a task together. Turn them all on or off with one switch."}
-          </EmptyDescription>
+          <EmptyDescription>{description}</EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="max-w-xs">
           {state.create ? <ProfileForm /> : (
             <>
-              <Button variant="brand" size="lg" data-focus-key="first-profile" onClick={actions.startCreate}>
-                <PlusIcon />Create first profile
-              </Button>
-              <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
-                Import profiles
-              </Button>
-              {skills ? (
-                <Button variant="ghost" onClick={() => actions.go("skills", "all", "skills")}>
-                  <LibraryIcon />Browse {count(skills, "skill")}
-                </Button>
+              {!detected && !skills ? (
+                <>
+                  <Button variant="brand" size="lg" onClick={actions.startAdd}>
+                    <LinkIcon />Add pack
+                  </Button>
+                  <Button variant="outline" disabled={state.busy} onClick={actions.scan}>
+                    <ScanLineIcon />Scan installed skills
+                  </Button>
+                  <Button variant="outline" data-focus-key="first-profile" onClick={actions.startCreate}>
+                    <PlusIcon />Create first profile
+                  </Button>
+                  <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
+                    Import profiles
+                  </Button>
+                </>
               ) : (
-                <Button variant="ghost" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
+                <>
+                  <Button variant="brand" size="lg" data-focus-key="first-profile" onClick={actions.startCreate}>
+                    <PlusIcon />Create first profile
+                  </Button>
+                  {hasCurrentItems ? (
+                    <Button variant="outline" data-focus-key="save-current-profile" onClick={actions.startCaptureProfile}>
+                      Save current setup as profile
+                    </Button>
+                  ) : null}
+                  <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
+                    Import profiles
+                  </Button>
+                  <Button variant="outline" onClick={actions.startAdd}>
+                    <LinkIcon />Add pack
+                  </Button>
+                  {skills ? (
+                    <Button variant="ghost" onClick={() => actions.go("skills", "all", "skills")}>
+                      <LibraryIcon />Browse {count(skills, "skill")}
+                    </Button>
+                  ) : null}
+                </>
               )}
+              <div className="mt-1 flex flex-wrap justify-center gap-2 text-xs text-muted-foreground">
+                <Button variant="link" size="xs" className="h-auto p-0 text-xs text-muted-foreground" onClick={() => actions.go("skills", "all", "hooks")}>Hooks &amp; approvals</Button>
+                <span aria-hidden="true">·</span>
+                <Button variant="link" size="xs" className="h-auto p-0 text-xs text-muted-foreground" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+              </div>
             </>
           )}
         </EmptyContent>
@@ -93,6 +138,10 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
 export function Profiles() {
   const { state, set, run, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const [syncMode, setSyncMode] = React.useState<ProfileSyncMode | null>(null)
+  const [profileAction, setProfileAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
+  const [actionName, setActionName] = React.useState("")
+  const [pickerPack, setPickerPack] = React.useState("")
+  React.useEffect(() => { setProfileAction(null) }, [state.selected])
   const busy = state.busy
   const summary = (p: Profile) => {
     const wholeCount = p.members.filter(isWholePackMember).length
@@ -120,6 +169,7 @@ export function Profiles() {
       <>
         <FirstProfile onImport={() => setSyncMode("import")} />
         {syncMode ? <ProfileSyncDialog mode={syncMode} onClose={() => setSyncMode(null)} /> : null}
+        {state.captureProfileOpen ? <SaveCurrentProfileDialog onClose={() => set({ captureProfileOpen: false })} /> : null}
       </>
     )
   }
@@ -148,16 +198,31 @@ export function Profiles() {
   const profileMcp = mcpServers.filter((srv) => wholePackIds.has(srv.packId) || mcpMembers.some((m) => m.memberId === srv.id))
   const profileCommands = commands.filter((cmd) => wholePackIds.has(cmd.packId) || commandMembers.some((m) => (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName?.toLowerCase() === cmd.name.toLowerCase())))
   const profileParts = parts.filter((part) => (part.packId && wholePackIds.has(part.packId)) || hookMembers.some((m) => m.memberId === part.id) || mcpMembers.some((m) => m.memberId === part.id))
+  const availablePacks = packs.filter((pack) => !pack.libraryOnly)
+  const pickedPack = availablePacks.find((pack) => pack.id === pickerPack)
   const addSkills = (
-    <Button
-      variant={p.members.length ? "outline" : "brand"}
-      onClick={() => {
-        set({ target: p.name, search: "", filter: "all" })
-        actions.go("skills", "packs", "skills")
-      }}
-    >
-      <PlusIcon />Add skills
-    </Button>
+    <Popover.Root>
+      <Popover.Trigger render={<Button variant={p.members.length ? "outline" : "brand"} size="sm" />}>
+        <PlusIcon data-icon="inline-start" />Add skills
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner sideOffset={6} align="end" className="z-50">
+          <Popover.Popup aria-label="Add skills to profile" className="flex w-72 max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-lg border bg-popover p-3 text-popover-foreground shadow-md">
+            <NativeSelect aria-label="Pack to add from" value={pickedPack?.id ?? ""} onChange={(event) => setPickerPack(event.target.value)}>
+              <NativeSelectOption value="">Choose a pack</NativeSelectOption>
+              {availablePacks.map((pack) => <NativeSelectOption key={pack.id} value={pack.id}>{packTitle(pack)}</NativeSelectOption>)}
+            </NativeSelect>
+            {pickedPack ? <div className="flex max-h-48 flex-col gap-1 overflow-auto">
+              <Button size="xs" variant="outline" disabled={busy || p.members.some((member) => isWholePackMember(member) && member.packId === pickedPack.id)} onClick={() => void run(() => request("packdeck.profile.add", { name: p.name, pack: pickedPack.id }), `Adding ${packTitle(pickedPack)} to ${p.name}`)}>Add whole pack</Button>
+              {pickedPack.skills.map((skill) => <Button key={skill.relativePath ?? skill.name} size="xs" variant="ghost" className="justify-start" disabled={busy || p.members.some((member) => isSkillMember(member) && member.packId === pickedPack.id && (!member.skillName || member.skillName === skill.name))} onClick={() => void run(() => request("packdeck.profile.add", { name: p.name, pack: pickedPack.id, skill: skill.name, ...(skill.relativePath ? { relativePath: skill.relativePath } : {}) }), `Adding ${skill.name} to ${p.name}`)}>{skill.name}</Button>)}
+            </div> : null}
+            <Button size="xs" variant="ghost" className="justify-start border-t pt-2 text-muted-foreground" onClick={() => { set({ target: p.name, search: "", filter: "all" }); actions.go("skills", "packs", "skills") }}>
+              Browse all in Skills
+            </Button>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   )
   const active = profiles.filter((q) => q.on).length
   return (
@@ -166,12 +231,13 @@ export function Profiles() {
         <>
           <div className="flex flex-wrap items-center gap-2">
             <Cap>{active} of {profiles.length} on</Cap>
-            <Button variant="outline" size="xs" data-focus-key="profiles-all-off" disabled={busy || !active} onClick={actions.allProfilesOff} className="ml-auto">Turn all off</Button>
+            <span className="ml-auto"><SwitchActions label="Profile actions" action="Turn off all profiles" disabled={busy || !active} onAction={actions.allProfilesOff} /></span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="xs" data-focus-key="profiles-export" disabled={busy} onClick={() => setSyncMode("export")} className="flex-1">Export</Button>
             <Button variant="outline" size="xs" data-focus-key="profiles-import" disabled={busy} onClick={() => setSyncMode("import")} className="flex-1">Import</Button>
           </div>
+          <Button variant="outline" size="xs" data-focus-key="save-current-profile" disabled={busy} onClick={actions.startCaptureProfile} className="w-full">Save current setup</Button>
           {state.create ? <ProfileForm /> : null}
         </>
       }>
@@ -197,12 +263,34 @@ export function Profiles() {
             <h2 className="text-lg font-semibold tracking-tight [overflow-wrap:anywhere]">{p.name}</h2>
             <div className="sub text-xs text-muted-foreground">{summary(p)}</div>
           </div>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="xs" disabled={busy} onClick={() => { setActionName(p.name); setProfileAction("rename") }}>Rename</Button>
+            <Button variant="outline" size="xs" disabled={busy} onClick={() => { setActionName(`${p.name} copy`); setProfileAction("duplicate") }}>Duplicate</Button>
+            <Button variant="outline" size="xs" disabled={busy} onClick={() => setProfileAction("delete")}>Delete</Button>
             {p.members.length ? addSkills : null}
             <span className={`ml-1 text-xs font-medium ${p.on ? "text-success-foreground" : "text-muted-foreground"}`}>{p.on ? "On" : "Off"}</span>
             <PanelSwitch checked={p.on} label={`Switch ${p.name}`} disabled={busy} onChange={() => toggle(p)} />
           </div>
         </div>
+        {profileAction ? <form className="flex flex-wrap items-end gap-2 rounded-lg border p-3" onSubmit={(event) => {
+          event.preventDefault()
+          const name = p.name, nextName = actionName.trim(), operation = profileAction
+          void run(async () => {
+            if (operation === "delete") {
+              await request("packdeck.profile.delete", { name })
+              set({ selected: "", target: "" })
+            } else {
+              await request(`packdeck.profile.${operation}`, { name, nextName })
+              set({ selected: nextName, target: nextName })
+            }
+            setProfileAction(null)
+          }, `${operation === "delete" ? "Deleting" : operation === "rename" ? "Renaming" : "Duplicating"} ${name}`)
+        }}>
+          {profileAction === "delete" ? <p className="flex-1 text-sm">Delete {p.name}? Its packs remain in the library.</p> : <label className="flex min-w-40 flex-1 flex-col gap-1 text-xs">{profileAction === "rename" ? "New profile name" : "Name of copy"}<Input autoFocus value={actionName} onChange={(event) => setActionName(event.target.value)} /></label>}
+          {p.on && profileAction !== "duplicate" ? <p className="w-full text-xs text-muted-foreground">Turn this profile off first; this action does not change agent settings.</p> : null}
+          <Button type="button" variant="outline" size="sm" onClick={() => setProfileAction(null)}>Cancel</Button>
+          <Button type="submit" variant={profileAction === "delete" ? "destructive" : "brand"} size="sm" disabled={busy || (p.on && profileAction !== "duplicate") || (profileAction !== "delete" && !actionName.trim())}>{profileAction === "delete" ? "Confirm delete" : profileAction === "rename" ? "Save name" : "Create copy"}</Button>
+        </form> : null}
         <ContentsSummary
           label="Contents"
           focusKey={`profile-contents-toggle:${p.name}`}
@@ -221,7 +309,7 @@ export function Profiles() {
               const pack = packFor(m.packId)
               const info = pack ? installedPackInfo(pack) : null
               const title = pack ? packTitle(pack) : m.packId
-              const sw = pack ? packSwitchState(pack, installed, enabled) : { total: 0, checked: false, statusText: "" }
+              const sw = pack ? packSwitchState(pack, installed, enabled, profiles) : { total: 0, onCount: 0, activeCount: 0, systemCount: 0, checked: false, statusText: "" }
               return (
                 <Card key={m.packId} size="sm" className="gap-0 py-0">
                   <div className="flex flex-wrap items-center gap-2 border-b bg-surface px-3.5 py-2.5">
@@ -231,9 +319,9 @@ export function Profiles() {
                     {pack ? <PackBadge pack={pack} /> : null}
                     <span className="flex-1" />
                     {sw.total > 0 && pack ? (
-                      <div className="flex items-center gap-2" title="Switch this pack across all profiles">
+                      <div className="flex items-center gap-2" title="Allow or exclude this pack across all profiles">
                         <span className="text-xs text-muted-foreground">{sw.statusText}</span>
-                        <PanelSwitch checked={sw.checked} label={`Switch ${title} folder`} disabled={busy} onChange={() => actions.togglePack(pack.id, !sw.checked)} />
+                        <PanelSwitch checked={sw.checked} allowedOnly={!pack.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} label={`Switch ${title} folder`} disabled={busy} onChange={() => actions.togglePack(pack.id, !sw.checked)} />
                       </div>
                     ) : null}
                     <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive-foreground" aria-label={`Remove ${m.packId} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${m.packId}:`} disabled={busy} onClick={remove(m)}>Remove</Button>
@@ -323,7 +411,7 @@ export function Profiles() {
         ) : null}
         {agentMembers.length ? (
           <section className="flex flex-col gap-2">
-            <Cap>Agents</Cap>
+            <Cap>Subagents</Cap>
             <Card size="sm" className="py-0">
               <Table>
                 <TableBody>
@@ -422,19 +510,20 @@ export function Profiles() {
               <EmptyMedia variant="icon" className="size-10 bg-brand-soft text-brand-foreground"><LibraryIcon className="size-5" /></EmptyMedia>
               <EmptyTitle className="text-base font-semibold">No packs or skills in this profile yet.</EmptyTitle>
               <EmptyDescription>
-                {packs.length ? "Choose a whole pack or pick individual skills from your library." : viewOn(state.data, "studio") ? "Scan your agents’ skill folders or add a pack from a link or folder." : "Scan your agents’ skill folders, or switch AI Studio on in Plugins to add a pack."}
+                {packs.length ? "Choose a whole pack or pick individual skills from your library." : "Scan your agents’ skill folders or add a pack from a link or folder."}
               </EmptyDescription>
             </EmptyHeader>
             {packs.length ? addSkills : (
               <EmptyContent className="flex-row flex-wrap justify-center">
                 <Button variant="brand" disabled={busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
-                {viewOn(state.data, "studio") ? <Button variant="outline" onClick={actions.startAdd}><LinkIcon />Add pack</Button> : null}
+                <Button variant="outline" onClick={actions.startAdd}><LinkIcon />Add pack</Button>
               </EmptyContent>
             )}
           </Empty>
         ) : null}
       </div>
       {syncMode ? <ProfileSyncDialog mode={syncMode} onClose={() => setSyncMode(null)} /> : null}
+      {state.captureProfileOpen ? <SaveCurrentProfileDialog onClose={() => set({ captureProfileOpen: false })} /> : null}
     </>
   )
 }

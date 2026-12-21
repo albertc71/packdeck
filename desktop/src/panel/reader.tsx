@@ -188,7 +188,9 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
   const duplicate = getSkillDuplicates().get(key)
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
-  const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !enabled(r.pack, r.skill, undefined, r.relativePath)) : []
+  const skillEnabled = enabled(r.pack, r.skill, undefined, r.relativePath)
+  const activeInProfile = librarySkill && skillEnabled && holders.some((q) => q.on)
+  const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !skillEnabled) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
   const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
   const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
@@ -254,8 +256,10 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
+            {librarySkill ? <Badge variant={activeInProfile ? "success" : "secondary"}>{skillEnabled ? (activeInProfile ? "Active in profile" : "In library") : "Excluded"}</Badge> : null}
             {r.draft ? null : <PanelSwitch
-              checked={enabled(r.pack, r.skill, undefined, r.relativePath)}
+              checked={skillEnabled}
+              allowedOnly={librarySkill && skillEnabled && !activeInProfile}
               label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
               disabled={busy || Boolean(installedMatch?.system) || Boolean(installedMatch && readerless(installedMatch) && !installedMatch.quarantined)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
