@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { openEngine } from "../src/engine.ts";
+import type { NetworkOptions } from "../src/net-guard.ts";
+import type { PackRecord } from "../src/types.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
-import { plainRepository, runGit } from "./local-git.ts";
+import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -124,8 +127,8 @@ test("a folder added through a link keeps its source and library id", async (t) 
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
 
-// PACK-394: a pack taken from part of a monorepo must not report an update when only other folders changed.
-test("a Git pack updates only when a chosen skill's folder changed, not when the repository's HEAD moved", async (t) => {
+// PACK-394: with the saved selection and other retained content fixed, a Git pack reports an update exactly when a chosen tree changes.
+test("Git updates compare each selected tree across direct adds and staged imports", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-subtree-"));
   const repo = plainRepository(root);
   const transport = localGitTransport(repo);
@@ -135,25 +138,67 @@ test("a Git pack updates only when a chosen skill's folder changed, not when the
     t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
     process.env[key] = value;
   }
-  const homes = defaultHomes(root);
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  const pack = engine.add("example/skills", ["skills/tdd"]);
-  const record = path.join(packDir(homes.packdeck, pack.id), "pack.json");
-  const first = runGit(repo, ["rev-parse", "HEAD"]);
-  engine.setPackUpdates(true);
+  const folders = ["skills/tdd", "skills/release-notes", "skills/grill-with-docs"];
+  const chosen = folders.slice(0, 2);
+  fs.mkdirSync(path.join(repo, folders[1]));
+  fs.writeFileSync(path.join(repo, folders[1], "SKILL.md"), "---\nname: release-notes\ndescription: Write release notes.\n---\nGroup changes by feature.\n");
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "-qm", "Add the release-notes skill"]);
+  const server = await serveRepository(repo, { sent: 0 });
+  try {
+    const network: NetworkOptions = {
+      lookup: async () => [githubAddress],
+      connect: (_address, _port, servername) => tls.connect({ host: "127.0.0.1", port: server.port, servername, ca: githubCertificate().cert }),
+      transport: async (url) => answer(url.href === refList ? 200 : 404),
+    };
+    const directHomes = defaultHomes(path.join(root, "direct"));
+    const stagedHomes = defaultHomes(path.join(root, "staged"));
+    const direct = openEngine({ home: directHomes.packdeck, homes: directHomes, allowRoots: [root] });
+    const staged = openEngine({ home: stagedHomes.packdeck, homes: stagedHomes, allowRoots: [root], network });
+    const added = direct.add("example/skills", chosen);
+    const draft = await staged.stageImport("https://github.com/example/skills");
+    assert.equal(draft.kind, "import");
+    staged.validateDraft(draft.id, { selection: draft.choices.filter(({ folder }) => chosen.includes(folder)).map(({ code }) => code) });
+    const imported = await staged.confirmDraft(draft.id);
+    direct.setPackUpdates(true);
+    staged.setPackUpdates(true);
+    const installed = [[direct, added, directHomes], [staged, imported, stagedHomes]] as const;
+    const first = runGit(repo, ["rev-parse", "HEAD"]);
+    let current = first;
+    for (let mask = 0; mask < 2 ** folders.length; mask++) {
+      folders.forEach((folder, i) => {
+        if (mask & (1 << i)) fs.appendFileSync(path.join(repo, folder, "SKILL.md"), `\nCheck the result against the request (revision ${mask}).\n`);
+      });
+      runGit(repo, ["commit", "--allow-empty", "-qam", `Skill changes ${mask}`]);
+      const head = runGit(repo, ["rev-parse", "HEAD"]);
+      const expectedChanged = Boolean(mask & 0b011);
+      if (expectedChanged) current = head;
+      const trees = chosen.toSorted().map((folder) => ({ folder, sha: runGit(repo, ["rev-parse", `${current}:${folder}`]) }));
+      for (const [engine, pack, homes] of installed) {
+        const update = await engine.update(pack.id);
+        assert.equal(update.changed, expectedChanged, `${homes === directHomes ? "direct" : "staged"}, changed folders ${mask.toString(2)}`);
+        const saved: PackRecord = JSON.parse(fs.readFileSync(path.join(packDir(homes.packdeck, pack.id), "pack.json"), "utf8"));
+        assert.equal(saved.commit, current);
+        assert.deepEqual(saved.refresh?.gitTrees?.toSorted((a, b) => a.folder.localeCompare(b.folder)), trees);
+      }
+    }
+    assert.equal(fs.existsSync(path.join(packDir(stagedHomes.packdeck, imported.id), "files", ".git")), false);
+    assert.equal(fs.existsSync(path.join(packDir(stagedHomes.packdeck, imported.id), "files", folders[2])), false);
+    assert.deepEqual(server.errors, []);
 
-  fs.appendFileSync(path.join(repo, "skills/grill-with-docs/SKILL.md"), "\nAsk one question at a time.\n");
-  runGit(repo, ["commit", "-qam", "Change a skill this pack did not choose"]);
-  const unrelated = await engine.update(pack.id);
-  assert.equal(unrelated.changed, false);
-  assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, first);
+    // The manifest belongs to the selected skills' plugin, even though it sits outside both skill trees.
+    fs.writeFileSync(path.join(repo, "plugin.json"), '{"name":"mattpocock-skills","author":{"name":"Matt Pocock"},"description":"Skills for software development"}\n');
+    runGit(repo, ["commit", "-qam", "Describe the selected plugin"]);
+    for (const [engine, pack] of installed) assert.equal((await engine.update(pack.id)).changed, true);
 
-  fs.appendFileSync(path.join(repo, "skills/tdd/SKILL.md"), "\nRun the failing test first.\n");
-  runGit(repo, ["commit", "-qam", "Change the chosen skill"]);
-  const latest = runGit(repo, ["rev-parse", "HEAD"]);
-  const related = await engine.update(pack.id);
-  assert.equal(related.changed, true);
-  assert.equal(related.after, latest);
-  assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, latest);
-  assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(path.join(repo, "skills/tdd/SKILL.md"), "utf8"));
+    // Staged imports leave unchosen nested skills out, even when Git includes them in a selected parent tree.
+    const nested = path.join(repo, chosen[0], "review-tests");
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, "SKILL.md"), "---\nname: review-tests\ndescription: Review a project's tests.\n---\nCheck for a clear failure case.\n");
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-qm", "Add a nested test-review skill"]);
+    assert.equal((await staged.update(imported.id)).changed, false);
+  } finally {
+    await server.close();
+  }
 });

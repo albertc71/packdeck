@@ -42,7 +42,7 @@ export interface ImportDraft {
   manifests: string[];
   links: string[];
   hash: string;
-  choices: { code: string; name: string; folder: string; author: string }[];
+  choices: { code: string; name: string; folder: string; author: string; gitTree?: string }[];
   selection: string[] | null;
   prompts: Record<string, number>;
   checks: CheckReport | null;
@@ -682,7 +682,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   // are its commit's, so that commit is what the draft records.
   const fetched = (await git(["rev-parse", "FETCH_HEAD"], context.files)).trim();
   if (commitId.test(wanted) && fetched !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
-  const commit = (await git(["rev-parse", "FETCH_HEAD^{commit}"], context.files)).trim();
+  const [commit, rootTree] = (await git(["rev-parse", "FETCH_HEAD^{commit}", "FETCH_HEAD^{tree}"], context.files)).trim().split(/\r?\n/);
   if (target.catalog !== undefined) {
     // The entry, its kind and its folder all come from the marketplace file in the commit just
     // fetched, whatever a listing read earlier showed.
@@ -714,12 +714,15 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     throw error;
   }
   const links: string[] = [];
+  const trees = new Map([["", rootTree]]);
   let treeBytes = 0;
   let indexBytes = GIT_INDEX_FIXED_BYTES;
   for (const entry of tree.split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
-    const [mode, type, , size] = entry.slice(0, tab).split(/ +/);
-    indexBytes += GIT_INDEX_ENTRY_BYTES + Buffer.byteLength(entry.slice(tab + 1));
+    const [mode, type, oid, size] = entry.slice(0, tab).split(/ +/);
+    const file = entry.slice(tab + 1);
+    if (type === "tree") trees.set(file, oid);
+    indexBytes += GIT_INDEX_ENTRY_BYTES + Buffer.byteLength(file);
     // Folders and submodule placeholders, which Git lists as commits and checks out as empty
     // folders, count toward the 10,000 entries, as an archive's folders do.
     if (type !== "blob") {
@@ -728,7 +731,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     }
     countFile(context.totals, Number(size));
     treeBytes += Number(size);
-    if (mode === "120000") links.push(entry.slice(tab + 1));
+    if (mode === "120000") links.push(file);
   }
   // Checkout writes the files and Git's index while the pack is still kept, so all three share
   // the 100 MB. The attributes file, which outranks any in the source, turns off every conversion
@@ -741,6 +744,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   removeTree(path.join(context.files, ".git"), true);
   const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
   const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, label, defaultBranch, subpath, context.totals);
+  for (const choice of draft.choices) {
+    const sha = trees.get(choice.folder);
+    if (!sha) throw new PackdeckError(`Cannot verify the Git tree for ${choice.folder || "the root skill"}`);
+    choice.gitTree = sha;
+  }
   draft.links = links;
   draft.sourceKind = "git";
   draft.version = commit;
@@ -1391,7 +1399,14 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     }
     if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
     if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
-    pack.refresh = { kind: valid.parserSource ? "parser" : "import", digest: writeDigest(output), entry: valid.catalogEntry };
+    const gitTrees = selected.flatMap(({ folder, gitTree }) => gitTree ? [{
+      folder, sha: gitTree,
+      ...([...unselected].some((left) => insideSource(left, path.resolve(sourceFiles, folder))) ? { filtered: true as const } : {}),
+    }] : []);
+    pack.refresh = {
+      kind: valid.parserSource ? "parser" : "import", digest: writeDigest(output), entry: valid.catalogEntry,
+      ...(gitTrees.length > 0 ? { gitTrees } : {}),
+    };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
     if (!loadPacks(home).some((existing) => existing.id === valid.packId)) {
