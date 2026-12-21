@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { formatDoctorText, runDoctor } from "../src/doctor.ts";
+import { defaultHomes } from "../src/paths.ts";
+
+// Intent: the goal "flags plaintext MCP keys (never printing values) ... without editing settings". Rules checked
+// over generated settings, with a fixed seed so every run tries the same cases:
+// 1. Whatever field of an MCP server holds a literal credential, the doctor names that field and prints no part of
+//    the value, in text or JSON.
+// 2. A field that only refers to an environment variable is never named.
+// 3. The doctor leaves every file under the home byte-identical.
+const SEED = 0x5eed_d0c7;
+const CASES = 250;
+
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+type Harness = "claude" | "cursor" | "codex" | "opencode";
+type Placement =
+  | "env-named" | "env-shaped" | "header" | "flag-value" | "flag-assigned" | "arg-header" | "flag-env" | "flag-header" | "flag-url"
+  | "url-query" | "url-password" | "nested" | "top-level" | "key-list";
+const PLACEMENTS: Placement[] = [
+  "env-named", "env-shaped", "header", "flag-value", "flag-assigned", "arg-header", "flag-env", "flag-header", "flag-url",
+  "url-query", "url-password", "nested", "top-level", "key-list",
+];
+const SECRET_NAMES = ["API_KEY", "GITHUB_TOKEN", "DB_PASSWORD", "CLIENT_SECRET", "STRIPE_SECRET_KEY", "LINEAR_API_KEY", "SENTRY_AUTH_TOKEN", "X_AUTH"];
+const PLAIN_NAMES = ["NOTE", "WORKSPACE", "LABEL", "OWNER"];
+const PREFIXES = ["ghp_", "xoxb-", "github_pat_", "glpat-", "hf_", "npm_", "xai-"];
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+interface Server {
+  name: string;
+  entry: Record<string, unknown>;
+  expected: string[];
+  values: string[];
+}
+
+function generate(next: () => number): Map<Harness, Server[]> {
+  const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)];
+  const word = (length: number): string => Array.from({ length }, () => pick([...ALPHABET])).join("");
+  // Real keys mix cases and digits; some carry = or : inside, as base64 and joined keys do.
+  const value = (): string => {
+    const body = word(18 + Math.floor(next() * 18));
+    return next() < 0.3 ? `${body.slice(0, 9)}${pick(["=", ":", "-", "."])}${body.slice(9)}` : body;
+  };
+  const shaped = (): string => `${pick(PREFIXES)}${word(36)}`;
+  const reference = (name: string): string => pick([`\${${name}}`, `$${name}`, `{env:${name}}`]);
+  const byHarness = new Map<Harness, Server[]>();
+  let serial = 0;
+  for (let count = 1 + Math.floor(next() * 4); count > 0; count -= 1) {
+    const harness = pick(["claude", "cursor", "codex", "opencode"] as const);
+    const envKey = harness === "opencode" ? "environment" : "env";
+    const headerKey = harness === "codex" ? "http_headers" : "headers";
+    const argvKey = harness === "opencode" ? "command" : "args";
+    const argv: string[] = harness === "opencode" ? ["node", "server.js"] : ["server.js"];
+    const env: Record<string, string> = {};
+    const headers: Record<string, string> = {};
+    const entry: Record<string, unknown> = harness === "opencode" ? { type: "local" } : { command: "node" };
+    const server: Server = { name: `srv${(serial += 1)}${word(3)}`, entry, expected: [], values: [] };
+    let usedUrl = false;
+    for (let planted = 1 + Math.floor(next() * 3); planted > 0; planted -= 1) {
+      const n = planted;
+      const placement = pick(PLACEMENTS);
+      const secret = placement === "env-shaped" ? shaped() : value();
+      if ((placement === "url-query" || placement === "url-password") && usedUrl) continue;
+      server.values.push(secret);
+      if (placement === "env-named") {
+        const name = `${pick(SECRET_NAMES)}_${n}`;
+        env[name] = secret;
+        server.expected.push(`${envKey}.${name}`);
+      } else if (placement === "env-shaped") {
+        const name = `${pick(PLAIN_NAMES)}_${n}`;
+        env[name] = secret;
+        server.expected.push(`${envKey}.${name}`);
+      } else if (placement === "header") {
+        const name = pick(["Authorization", "X-Api-Key"]);
+        headers[name] = name === "Authorization" ? `Bearer ${secret}` : secret;
+        server.expected.push(`${headerKey}.${name}`);
+      } else if (placement === "flag-value") {
+        const flag = pick(["--api-key", "--token", "--password", "--client-secret"]);
+        argv.push(flag, secret);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (value of ${flag})`);
+      } else if (placement === "flag-assigned") {
+        const flag = pick(["--api-key", "--token", "--secret"]);
+        argv.push(`${flag}=${secret}`);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (${flag})`);
+      } else if (placement === "arg-header") {
+        argv.push("--header", `Authorization: Bearer ${secret}`);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (Authorization header)`);
+      } else if (placement === "flag-env") {
+        const name = `${pick(SECRET_NAMES)}_${n}`;
+        argv.push(`--env=${name}=${secret}`);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (${name} in --env)`);
+      } else if (placement === "flag-header") {
+        argv.push(`--header=Authorization: Bearer ${secret}`);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (Authorization header in --header)`);
+      } else if (placement === "flag-url") {
+        argv.push(`--url=https://bot:${encodeURIComponent(secret)}@mcp.example.com/v1`);
+        server.expected.push(`${argvKey}[${argv.length - 1}] (password in address in --url)`);
+      } else if (placement === "url-query") {
+        usedUrl = true;
+        const name = pick(["api_key", "token", "access_token"]);
+        entry.url = `https://mcp.example.com/v1?region=eu&${name}=${encodeURIComponent(secret)}`;
+        server.expected.push(`url (query ${name})`);
+      } else if (placement === "url-password") {
+        usedUrl = true;
+        entry.url = `https://bot:${encodeURIComponent(secret)}@mcp.example.com/v1`;
+        server.expected.push("url (password in address)");
+      } else if (placement === "key-list") {
+        entry.api_keys = [secret];
+        server.expected.push("api_keys[0]");
+      } else if (placement === "nested") {
+        entry.oauth = { clientId: `app-${word(6)}`, clientSecret: secret };
+        server.expected.push("oauth.clientSecret");
+      } else {
+        entry.bearer_token = secret;
+        server.expected.push("bearer_token");
+      }
+    }
+    // Decoys a correct audit must leave unnamed.
+    env.SAFE_TOKEN = reference("SAFE_TOKEN");
+    env.MAX_OUTPUT_TOKENS = "8000";
+    if (!("Authorization" in headers)) headers.Authorization = `Bearer ${reference("DOCS_TOKEN")}`;
+    argv.push("--api-key", reference("API_KEY"));
+    entry[envKey] = env;
+    entry[headerKey] = headers;
+    entry[argvKey] = argv;
+    // A field planted twice holds only its last value and is named once.
+    server.expected = [...new Set(server.expected)];
+    byHarness.set(harness, [...(byHarness.get(harness) ?? []), server]);
+  }
+  return byHarness;
+}
+
+function toml(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(toml).join(", ")}]`;
+  return `{ ${Object.entries(value as Record<string, unknown>).map(([key, inner]) => `${JSON.stringify(key)} = ${toml(inner)}`).join(", ")} }`;
+}
+
+// Codex reads a nested table written inline, as dotted keys under the server's header, or as its own [table].
+function codexServer(server: Server, next: () => number): string {
+  const head = [`[mcp_servers.${server.name}]`];
+  const dotted: string[] = [];
+  const tables: string[] = [];
+  for (const [key, inner] of Object.entries(server.entry)) {
+    const form = inner && typeof inner === "object" && !Array.isArray(inner) ? ["inline", "dotted", "table"][Math.floor(next() * 3)] : "inline";
+    const pairs = Object.entries((inner ?? {}) as Record<string, unknown>);
+    if (form === "inline") head.push(`${key} = ${toml(inner)}`);
+    else if (form === "dotted") dotted.push(...pairs.map(([name, value]) => `${key}.${JSON.stringify(name)} = ${toml(value)}`));
+    else tables.push("", `[mcp_servers.${server.name}.${key}]`, ...pairs.map(([name, value]) => `${JSON.stringify(name)} = ${toml(value)}`));
+  }
+  return [...head, ...dotted, ...tables, ""].join("\n");
+}
+
+function writeHome(home: string, servers: Map<Harness, Server[]>, next: () => number): void {
+  const write = (file: string, text: string): void => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  const map = (list: Server[]) => Object.fromEntries(list.map((server) => [server.name, server.entry]));
+  for (const [harness, list] of servers) {
+    if (harness === "claude") write(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: map(list) }, null, 2));
+    if (harness === "cursor") write(path.join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: map(list) }, null, 2));
+    if (harness === "opencode") write(path.join(home, ".config", "opencode", "opencode.json"), JSON.stringify({ mcp: map(list) }, null, 2));
+    if (harness === "codex") write(path.join(home, ".codex", "config.toml"), list.map((server) => codexServer(server, next)).join("\n"));
+  }
+}
+
+function digest(dir: string): string {
+  const rows: string[] = [];
+  const walk = (current: string): void => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const full = path.join(current, name);
+      const stat = fs.lstatSync(full);
+      if (stat.isDirectory()) {
+        rows.push(`d ${full}`);
+        walk(full);
+      } else rows.push(`f ${full} ${stat.mode} ${createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`);
+    }
+  };
+  walk(dir);
+  return rows.join("\n");
+}
+
+test(`property (seed ${SEED}, ${CASES} cases): each planted credential's field is named, no part of a value is printed, references are not named and nothing is written`, (t) => {
+  const next = random(SEED);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-doctor-property-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (let index = 0; index < CASES; index += 1) {
+    const home = path.join(root, `case-${index}`);
+    fs.mkdirSync(home);
+    const servers = generate(next);
+    writeHome(home, servers, next);
+    const before = digest(home);
+    const report = runDoctor(defaultHomes(home));
+    const printed = `${formatDoctorText(report)}\n${JSON.stringify(report)}`;
+    const where = `case ${index}`;
+
+    const found = report.findings.filter((finding) => finding.kind === "secret").map((finding) => `${finding.server}:${finding.field}`).sort();
+    const expected = [...servers.values()].flat().flatMap((server) => server.expected.map((field) => `${server.name}:${field}`)).sort();
+    assert.deepEqual(found, expected, where);
+
+    for (const secret of [...servers.values()].flat().flatMap((server) => server.values)) {
+      for (const form of new Set([secret, encodeURIComponent(secret)])) {
+        for (let start = 0; start + 8 <= form.length; start += 1) {
+          assert.equal(printed.includes(form.slice(start, start + 8)), false, `${where} printed part of a planted value`);
+        }
+      }
+    }
+    assert.equal(digest(home), before, `${where} changed the home`);
+  }
+});

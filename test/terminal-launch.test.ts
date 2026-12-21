@@ -24,6 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
+import { assertLaunch, launchFolder, makeCli, makeExecutable, standInTerminal, windowsLaunchScript } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -31,29 +32,15 @@ function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   return dir;
 }
 
-function makeExecutable(dir: string, name: string, body = "#!/bin/sh\nexit 0\n"): string {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, name);
-  fs.writeFileSync(file, body, { mode: 0o755 });
-  return file;
-}
-
 function setupFixtureEnv(t: test.TestContext, detectedClis: string[] = ["grok", "claude", "codex", "agy", "pi"]) {
-  const root = makeTempDir(t);
+  const root = launchFolder(t, "packdeck-term-");
   const binDir = path.join(root, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const bin of detectedClis) {
-    makeExecutable(binDir, bin);
+    makeCli(binDir, bin);
   }
   const launchLog = path.join(root, "terminal-launch.json");
-  const fakeTerminal = makeExecutable(
-    binDir,
-    "fake-terminal",
-    `#!${process.execPath}
-import fs from "node:fs";
-fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }, null, 2));
-`,
-  );
+  const terminalEnv = standInTerminal(binDir, launchLog);
 
   const claudeHome = path.join(root, ".claude");
   const codexHome = path.join(root, ".codex");
@@ -98,7 +85,7 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
   const env: NodeJS.ProcessEnv = {
     HOME: root,
     PATH: binDir,
-    PACKDECK_TERMINAL: fakeTerminal,
+    ...terminalEnv,
     PACKDECK_HOME: packdeckHome,
     PACKDECK_CLAUDE_HOME: claudeHome,
     PACKDECK_CODEX_HOME: codexHome,
@@ -128,7 +115,7 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
     crewEnv: env,
   });
 
-  return { root, binDir, workspace, fakeTerminal, launchLog, env, engine };
+  return { root, binDir, workspace, launchLog, env, engine };
 }
 
 test("normalizeTerminalHarnessId covers all 8 Infinitary CLIs including agy alias", () => {
@@ -148,18 +135,18 @@ test("normalizeTerminalHarnessId covers all 8 Infinitary CLIs including agy alia
 test("detectHarnessClis finds binaries on PATH, ignores relative entries, and handles Windows LocalAppData agy", (t) => {
   const root = makeTempDir(t);
   const binDir = path.join(root, "bin");
-  makeExecutable(binDir, "claude");
-  makeExecutable(binDir, "agy");
-  makeExecutable(binDir, "grok");
+  const claude = makeCli(binDir, "claude");
+  makeCli(binDir, "agy");
+  makeCli(binDir, "grok");
 
-  const posixFound = detectHarnessClis({
-    platform: "linux",
-    env: { PATH: `.:relative/path:${binDir}` },
+  const hostFound = detectHarnessClis({
+    platform: process.platform,
+    env: { PATH: [".", "relative/path", binDir].join(path.delimiter) },
   });
-  assert.equal(posixFound.length, TERMINAL_HARNESS_IDS.length);
-  const byId = Object.fromEntries(posixFound.map((h) => [h.id, h]));
+  assert.equal(hostFound.length, TERMINAL_HARNESS_IDS.length);
+  const byId = Object.fromEntries(hostFound.map((h) => [h.id, h]));
   assert.equal(byId.claude.detected, true);
-  assert.equal(byId.claude.binaryPath, path.join(binDir, "claude"));
+  assert.equal(byId.claude.binaryPath, claude);
   assert.equal(byId.antigravity.detected, true);
   assert.equal(byId.antigravity.binary, "agy");
   assert.equal(byId.grok.detected, true);
@@ -360,11 +347,15 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   };
 
   let unrefCalled = false;
+  let spawns = 0;
   let capturedExe = "";
   let capturedArgs: string[] = [];
-  const okSpawn: TerminalSpawnFn = (exe, args) => {
+  let capturedCwd: unknown;
+  const okSpawn: TerminalSpawnFn = (exe, args, options) => {
+    spawns += 1;
     capturedExe = exe;
     capturedArgs = args;
+    capturedCwd = options.cwd;
     const emitter = new EventEmitter();
     queueMicrotask(() => emitter.emit("spawn"));
     return Object.assign(emitter, {
@@ -395,9 +386,34 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
   });
   assert.equal(result.launched, true);
   assert.equal(result.pid, 42424);
+  assert.equal(spawns, 1, "one launch started more than one terminal");
   assert.equal(unrefCalled, true);
   assert.equal(capturedExe, term.executable);
   assert.ok(capturedArgs.includes(preview.command));
+
+  // On Windows the launch opens Windows Terminal running PowerShell, which reads the previewed command in the folder.
+  const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const windowsTerminal = "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+  const windowsOpts = {
+    ...baseOpts,
+    platform: "win32" as const,
+    env: { Path: "C:\\Users\\dev\\.local\\bin", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local", SystemRoot: "C:\\Windows" },
+    isExecutable: (p: string) => ["C:\\Users\\dev\\.local\\bin\\claude.exe", windowsTerminal, powershell].includes(p),
+  };
+  const windowsPreview = buildTerminalLaunchPreview(windowsOpts);
+  spawns = 0;
+  const windowsResult = await executeTerminalLaunch({
+    ...windowsOpts,
+    confirmed: true,
+    previewHash: windowsPreview.previewHash,
+    spawnFn: okSpawn,
+  });
+  assert.equal(windowsResult.terminal.id, "windows-terminal");
+  assert.equal(spawns, 1, "one Windows launch started more than one terminal");
+  assert.equal(capturedExe, windowsTerminal);
+  assert.equal(capturedCwd, workspace);
+  assert.deepEqual(capturedArgs.slice(0, -1), ["-d", workspace, powershell, "-NoExit", "-EncodedCommand"]);
+  assert.deepEqual(windowsLaunchScript(capturedArgs.at(-1)!), { cwd: workspace, command: windowsPreview.command });
 
   // Spawn ENOENT error rejects cleanly as PackdeckError without crashing
   const failSpawn: TerminalSpawnFn = () => {
@@ -424,7 +440,7 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(envInfo.harnesses.length, 8);
   assert.equal(envInfo.harnesses.find((h) => h.id === "antigravity")?.detected, true);
   assert.equal(envInfo.harnesses.find((h) => h.id === "copilot")?.detected, false);
-  assert.equal(envInfo.defaultTerminalId, "packdeck-terminal");
+  assert.equal(envInfo.defaultTerminalId, process.platform === "win32" ? "windows-terminal" : "packdeck-terminal");
 
   // Async rejection (never synchronous throw) when target does not exist
   const badPromise = engine.launchTerminalTest({ target: { kind: "agent", id: "missing:agent" }, confirmed: true, previewHash: "0".repeat(64) });
@@ -503,19 +519,7 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(launchResult.launched, true);
   assert.equal(launchResult.binary, "agy");
 
-  // Wait briefly for detached stand-in terminal script to flush its JSON log
-  let recorded: { argv: string[]; cwd: string } | null = null;
-  for (let i = 0; i < 40; i += 1) {
-    if (fs.existsSync(launchLog)) {
-      recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(recorded, "stand-in terminal should record launch invocation");
-  assert.equal(recorded.cwd, workspace);
-  assert.ok(recorded.argv.includes("agy -i 'Custom test prompt'"));
-  assert.ok(recorded.argv.includes(workspace));
+  await assertLaunch(launchLog, launchResult.pid, workspace, "agy -i 'Custom test prompt'");
 });
 
 test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces hash, and launches", async (t) => {
@@ -585,17 +589,7 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   assert.equal(launched.launched, true);
   assert.equal(launched.binary, "agy");
 
-  let recorded: { argv: string[]; cwd: string } | null = null;
-  for (let i = 0; i < 40; i += 1) {
-    if (fs.existsSync(launchLog)) {
-      recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(recorded);
-  assert.equal(recorded.cwd, workspace);
-  assert.ok(recorded.argv.includes(skillPreview.command));
+  await assertLaunch(launchLog, launched.pid, workspace, skillPreview.command);
 
   // 7. Sanitization of control chars in defaultTestPrompt
   const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });

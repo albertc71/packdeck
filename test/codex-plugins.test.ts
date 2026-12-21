@@ -251,6 +251,7 @@ test("a Codex removal that may still be running keeps restore's rollback away fr
     return undefined;
   });
   const { homes, config, engine } = context;
+  fs.mkdirSync(homes.claude, { recursive: true });
   const pack = engine.add(path.join(fixtures, "matt"));
   for (const name of ["Daily mix", "Matt Pocock"]) {
     engine.createProfile(name);

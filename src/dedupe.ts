@@ -7,9 +7,10 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
+import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
-import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -226,6 +227,111 @@ export function splitShellWords(command: string): string[] {
   return words;
 }
 
+const SHELL_KEYWORDS = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "fi",
+  "for",
+  "while",
+  "until",
+  "do",
+  "done",
+  "case",
+  "esac",
+  "eval",
+  "export",
+  "source",
+  "cd",
+  "set",
+  "unset",
+  "exec",
+  "{",
+  "(",
+]);
+
+export function needsShellExecution(rawCommand: string, platform: NodeJS.Platform = process.platform): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "\\") {
+        // splitShellWords does not unescape backslashes inside double quotes.
+        if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      } else if (ch === "`" || ch === "\n" || ch === "\r") {
+        return true;
+      } else if (platform === "win32" && ch === "%") {
+        return true;
+      } else if (ch === "$" && rawCommand[i + 1] === "(") {
+        return true;
+      } else if (ch === "$") {
+        const rest = rawCommand.slice(i);
+        if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      // POSIX backslashes escape the following character (spaces, quotes, metacharacters), which splitShellWords cannot parse.
+      if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (
+      ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<" || ch === "`"
+      || ch === "\n" || ch === "\r" || ch === "*" || ch === "?" || ch === "[" || ch === "]"
+      || ch === "(" || ch === ")" || ch === "{" || ch === "}"
+    ) {
+      return true;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(rawCommand[i - 1]))) {
+      return true;
+    }
+    if (platform === "win32" && (ch === "%" || ch === "^" || ch === "!")) {
+      return true;
+    }
+    if (ch === "$") {
+      const rest = rawCommand.slice(i);
+      if (rest.startsWith("$(")) return true;
+      if (!/^\$(?:\{(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT\}|(?:CLAUDE_|GROK_|CURSOR_)?PLUGIN_ROOT(?![A-Za-z0-9_]))/.test(rest)) {
+        return true;
+      }
+    }
+  }
+  if (inSingle || inDouble) return true;
+  const words = splitShellWords(rawCommand);
+  if (words.length === 0) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return true;
+  if (SHELL_KEYWORDS.has(words[0])) return true;
+  return false;
+}
+
+// Whether a POSIX shell reads a word, quotes removed, as splitShellWords gives it: outside quotes only the characters
+// Packdeck's emitter leaves unquoted, so no escape, variable or ~, and inside double quotes no variable and no
+// backslash before `, ", \ or a line end.
+function literalShellWord(word: string): boolean {
+  for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
+    if ((bare !== undefined && !PLAIN_WORD.test(bare)) || (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double))) return false;
+  }
+  return true;
+}
+
 function normalizeHookTarget(hookType: string, target: string): string {
   const collapsed = target.trim().replace(/\s+/g, " ");
   if (hookType !== "command" || !collapsed) return collapsed;
@@ -239,7 +345,40 @@ function normalizeHookTarget(hookType: string, target: string): string {
   return [normalizedFirst, ...tokens.slice(1)].join(" ");
 }
 
+// The words of a hook command as a POSIX shell gives them, spaces inside quotes and the bounds between words kept, with
+// the program path in the forward-slash spelling Packdeck's emitter writes on Windows, which reads either separator.
+// Null unless the whole command is literal: shell syntax such as a glob, a variable or an escape gives words that cannot
+// be read from here, so the hook is compared as written. A shell splits words only at spaces and tabs, so any other
+// space outside quotes, such as a no-break space, stays inside a written word, which the literal check then refuses.
+function windowsComparisonWords(target: string): string | null {
+  const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t"'])+/g);
+  if (!written || needsShellExecution(target, "win32") || !written.every(literalShellWord)) return null;
+  const [first, ...rest] = splitShellWords(target.trim());
+  const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
+  return JSON.stringify([(resolved ?? first).replaceAll("\\", "/"), ...rest]);
+}
+
+// A hook's identity as written. Installed hook ids are built from it and key saved tags and CLI references, so its
+// spelling of a program path never changes.
 export function canonicalHookIdentity(
+  event: string,
+  matcher: string,
+  hookType: string,
+  target: string,
+  realPath: string | null = null,
+  scriptBytes?: Buffer | null,
+  scriptArgs = "",
+): CanonicalIdentity {
+  return hookIdentity(false, event, matcher, hookType, target, realPath, scriptBytes, scriptArgs);
+}
+
+// The identity deduplication compares hooks by, which reads a Windows program path in one spelling of its separators.
+export function comparableHookIdentity(...args: Parameters<typeof canonicalHookIdentity>): CanonicalIdentity {
+  return hookIdentity(true, ...args);
+}
+
+function hookIdentity(
+  comparable: boolean,
   event: string,
   matcher: string,
   hookType: string,
@@ -252,6 +391,7 @@ export function canonicalHookIdentity(
   const normMatcher = matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
   const normTarget = normalizeHookTarget(normType, target);
+  const words = comparable && process.platform === "win32" && normType === "command" ? windowsComparisonWords(target) : null;
   const hash = createHash("sha256");
   hashText(hash, "packdeck-hook-v1");
   hashText(hash, normEvent);
@@ -261,6 +401,9 @@ export function canonicalHookIdentity(
     hashText(hash, "script-bytes");
     hashField(hash, scriptBytes);
     hashText(hash, scriptArgs.trim().replace(/\s+/g, " "));
+  } else if (words) {
+    hashText(hash, "words");
+    hashText(hash, words);
   } else {
     hashText(hash, "target");
     hashText(hash, normTarget);
@@ -607,8 +750,17 @@ function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeW
   warnings.push(warning);
 }
 
+function lstatIf(target: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
 function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]): string {
-  const lstat = fs.lstatSync(grokConfigPath, { throwIfNoEntry: false });
+  const lstat = lstatIf(grokConfigPath);
   if (!lstat) return "";
   try {
     const stat = fs.statSync(grokConfigPath);
@@ -987,7 +1139,7 @@ function isInterpreterName(token: string): boolean {
 }
 
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId): Record<string, unknown> | null {
-  const lstat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  const lstat = lstatIf(filePath);
   if (!lstat) return null;
   if (lstat.isSymbolicLink()) {
     try {
@@ -1034,7 +1186,7 @@ function extractHooksFromObject(
           .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
       : rawTarget;
     const script = hookType === "command" ? resolveLocalScriptBytes(expandedTarget, baseDir) : null;
-    const identity = canonicalHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const identity = comparableHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "");
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
@@ -1091,7 +1243,7 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
 ): void {
-  const dirLstat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  const dirLstat = lstatIf(dir);
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
     try {
@@ -1155,7 +1307,7 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId): void {
-  const rootLstat = fs.lstatSync(rootPath, { throwIfNoEntry: false });
+  const rootLstat = lstatIf(rootPath);
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
     try {
@@ -1275,7 +1427,7 @@ function extractTomlHooks(
       : (parsed.url ?? "");
     if (!rawTarget) continue;
     const script = parsed.type === "command" ? resolveLocalScriptBytes(rawTarget, baseDir) : null;
-    const identity = canonicalHookIdentity(parsed.event, parsed.matcher, parsed.type, rawTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const identity = comparableHookIdentity(parsed.event, parsed.matcher, parsed.type, rawTarget, null, script?.bytes ?? null, script?.args ?? "");
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -1615,7 +1767,7 @@ export function buildProfileItems(
             scriptBytes = hook.support.get(matched) ?? null;
             scriptArgs = hook.launch.slice(2).join(" ");
           }
-          const identity = canonicalHookIdentity(hook.event ?? "", entry?.matcher ?? "", hookType, target, null, scriptBytes, scriptArgs);
+          const identity = comparableHookIdentity(hook.event ?? "", entry?.matcher ?? "", hookType, target, null, scriptBytes, scriptArgs);
           const name = `${normalizeHookEvent(hook.event ?? "")}:${(entry?.matcher ?? "").trim() || "*"}:${target.trim()}`;
           items.push({
             id: `profile:${slug}:hook:${hook.id}`,
@@ -1791,7 +1943,7 @@ export function evaluateGrokFallbacks(
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
-  if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
+  if (!isFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
   const text = readGrokConfigText(grokConfig, warnings);
   const safeArray = (table: string, key: string): Set<string> => {
@@ -1987,7 +2139,7 @@ export function verifyGrokInspect(
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
         const script = hookType === "command" ? resolveLocalScriptBytes(hook.target, baseDir) : null;
-        const identity = canonicalHookIdentity(hook.event ?? "", hook.matcher ?? "", hookType, hook.target, null, script?.bytes ?? null, script?.args ?? "");
+        const identity = comparableHookIdentity(hook.event ?? "", hook.matcher ?? "", hookType, hook.target, null, script?.bytes ?? null, script?.args ?? "");
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),
@@ -2234,7 +2386,7 @@ export function runDedupeCheck(
         if (!profile.on) continue;
         const slug = pluginSlug(profile.name);
         if (copyHarness === "grok") {
-          if (!fs.existsSync(homes.grok) || grokDisabledSet.has(slug)) continue;
+          if (!isFolder(homes.grok) || grokDisabledSet.has(slug)) continue;
           const grokDir = path.join(grokPluginsResolved, slug);
           if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
             publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
@@ -2294,7 +2446,7 @@ export function runDedupeCheck(
   }
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
-  if (grokMode === "disable-compat" && fs.existsSync(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
+  if (grokMode === "disable-compat" && isFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
     const grokConfig = path.join(homes.grok, "config.toml");
     let configText = "";
     try {

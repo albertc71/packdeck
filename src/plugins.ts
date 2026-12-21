@@ -8,6 +8,7 @@ import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
@@ -320,7 +321,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): string[];
+  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
@@ -434,7 +435,16 @@ function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
-function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, slots: SlotCheck, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
+function inspectChangeSet(
+  set: ChangeSet,
+  loaded: Plugin[],
+  library: Library,
+  restores: Map<Operation, string[]>,
+  slots: SlotCheck,
+  readers = new Map<Operation, Homes>(),
+  settingsHomes = new Map<Operation, Homes>(),
+  checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
+): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
   const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
@@ -442,7 +452,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const resolved = new Map<Manifest, ReturnType<typeof resolveManifest>>();
   let current: ReturnType<typeof agentRegistry> | undefined;
   const registry = () => current ??= agentRegistry(library.homes, [...world.plugins.values()], false, resolved);
-  const destinations: { n: number; agents: string[]; files: string[] }[] = [];
+  const destinations: { n: number; agents: string[]; files: string[]; grokCopies: string[] }[] = [];
   const steps: Step[] = [];
   const refusals: Checked["refusals"] = [];
   const dependents: Checked["dependents"] = [];
@@ -455,14 +465,19 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
-  const settings = (n: number, previousProfiles?: Profile[]) => {
+  const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
     touchesSettings = true;
     try {
       const { homes, specs } = registry();
-      const agents = specs.filter((spec) => spec.settings && !homes.inactiveAgents.includes(spec.id)).map((spec) => spec.id);
-      const files = library.checkProfileSettings(homes, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
-      destinations.push({ n, agents, files });
-      for (const agent of agents) recipients.add(agent);
+      const present = withPresentAgents(homes);
+      const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
+      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      destinations.push({ n, agents, files: files.map(({ path: file }) => file), grokCopies });
+      settingsHomes.set(op, present);
+      for (const { path: file, agentSettings } of files) {
+        if (checkedTargets && (!checkedTargets.files.has(file) || agentSettings)) checkedTargets.files.set(file, agentSettings);
+      }
+      for (const dest of grokCopies) checkedTargets?.grokCopies.add(dest);
     }
     catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
   };
@@ -484,14 +499,14 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         const trouble = profileTrouble({ ...profile, members: [...profile.members, member] }, world.packs);
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
-        if (profile.on) settings(n);
+        if (profile.on) settings(n, op);
         return step(`Add ${what} to ${op.profile}`);
       }
       const at = profile.members.findIndex((member) => isSkillMember(member) && member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
       const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
-      if (profile.on) settings(n, previous);
+      if (profile.on) settings(n, op, previous);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
@@ -685,7 +700,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           const trouble = op.enabled ? profileTrouble(profile, world.packs) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
-          settings(n);
+          settings(n, op);
         }
         return step(`Switch ${id} ${op.enabled ? "on" : "off"}`);
       }
@@ -754,14 +769,14 @@ export function promptCopyTrouble(id: string, text: string): string | null {
 // What the engine does for a set. Every method runs inside the write lock the caller holds.
 export interface Host {
   // Every file and folder these operations can change, besides the plugin list itself.
-  targets(operations: Operation[], touchesSettings: boolean, recipients: Set<string>): Target[];
+  targets(operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[];
   profiles(): Profile[];
   useAgents(homes: Homes): void;
   createProfile(name: string): void;
   removeProfile(name: string): void;
-  addMember(profile: string, member: { packId: string; skillName?: string; relativePath?: string }): ApplyReport | null;
-  removeMember(profile: string, packId: string, skillName?: string): ApplyReport | null;
-  switchProfile(name: string, on: boolean): ApplyReport;
+  addMember(profile: string, member: { packId: string; skillName?: string; relativePath?: string }, checkedHomes?: Homes): ApplyReport | null;
+  removeMember(profile: string, packId: string, skillName?: string, checkedHomes?: Homes): ApplyReport | null;
+  switchProfile(name: string, on: boolean, checkedHomes?: Homes): ApplyReport;
   restoreQuarantined(packId: string, reviewed: string[], only?: string[]): void;
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
@@ -831,8 +846,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const historyText = readText(path.join(home, HISTORY_FILE));
   const restores = new Map<Operation, string[]>();
   const readers = new Map<Operation, Homes>();
-  const recipients = new Set<string>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, recipients);
+  const settingsHomes = new Map<Operation, Homes>();
+  const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -842,7 +858,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const reports: ApplyReport[] = [];
   const keep = (report: ApplyReport | null) => { if (report) reports.push(report); };
   const pluginsPath = path.join(home, PLUGINS_FILE);
-  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, recipients)];
+  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, checkedTargets)];
   const refresh = new Set<string>();
   const switches = loadSwitches(home);
   const track = (file: string, flags: Omit<Target, "path"> = {}) => {
@@ -907,9 +923,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         // A later profile switch in this set must see the same readers as it did in Check.
         if (agent.roots) host.useAgents(readers.get(op)!);
       } else if (op.op === "add-member") {
-        keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }));
+        keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }, settingsHomes.get(op)));
       } else if (op.op === "remove-member") {
-        keep(host.removeMember(profileNameOf(op.profile)!, packIdOf(op.pack)!, op.skill));
+        keep(host.removeMember(profileNameOf(op.profile)!, packIdOf(op.pack)!, op.skill, settingsHomes.get(op)));
       } else if (op.op === "add" && op.id.startsWith("profile:")) {
         host.createProfile(profileNameOf(op.id)!);
       } else if (op.op === "add") {
@@ -923,7 +939,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       } else if (op.op === "switch" && op.id.startsWith("profile:")) {
         const name = profileNameOf(op.id)!;
         // A profile already in the state asked for needs no write.
-        if (host.profiles().find((profile) => profile.name === name)!.on !== op.enabled) keep(host.switchProfile(name, op.enabled));
+        if (host.profiles().find((profile) => profile.name === name)!.on !== op.enabled) keep(host.switchProfile(name, op.enabled, settingsHomes.get(op)));
       } else if (op.op === "switch") {
         byId.get(op.id)!.enabled = op.enabled;
       } else if (op.op === "set") {
