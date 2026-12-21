@@ -15,6 +15,12 @@ function writeFile(filePath: string, content: string) {
   fs.writeFileSync(filePath, content, "utf8");
 }
 
+function prependPath(dir: string): NodeJS.ProcessEnv {
+  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  const current = process.env[key];
+  return { ...process.env, [key]: current ? `${dir}${path.delimiter}${current}` : dir };
+}
+
 function seedFullEnv(dir: string) {
   const claude = path.join(dir, ".claude");
   const codex = path.join(dir, ".codex");
@@ -122,7 +128,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
       env.homes.agents!,
     ],
     registerWithCli: false,
-    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+    crewEnv: prependPath(env.binDir),
   });
 
   // Verify all 9 installed MCP sources + 2 library MCP servers
@@ -283,7 +289,7 @@ test("batch toggle report surfaces per-item errors in the desktop UI notice", as
     homes: env.homes,
     allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
     registerWithCli: false,
-    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+    crewEnv: prependPath(env.binDir),
   });
   const handlers = createPanelRequests(engine);
   mount(async (name, input) => {
@@ -319,7 +325,7 @@ test("commands view labels unverified installed backups Unverified and inspector
     homes: env.homes,
     allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
     registerWithCli: false,
-    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+    crewEnv: prependPath(env.binDir),
   });
   engine.createProfile("PubCheck");
   engine.addToProfile("PubCheck", "installed:claude", undefined, undefined, {
@@ -340,7 +346,7 @@ test("commands view labels unverified installed backups Unverified and inspector
   const commandsDir = path.join(env.claude, "commands");
   const realCommands = path.join(dir, "real-commands");
   fs.renameSync(commandsDir, realCommands);
-  fs.symlinkSync(realCommands, commandsDir);
+  fs.symlinkSync(realCommands, commandsDir, "junction");
 
   const handlers = createPanelRequests(engine);
   mount(async (name, input) => {
