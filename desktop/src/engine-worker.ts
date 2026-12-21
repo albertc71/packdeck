@@ -1,9 +1,18 @@
 import { packagedWorker } from "../../src/code-contracts.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { createPanelRequests } from "../../src/panel-requests.ts";
+import { createLiveWatcher, homesForWatchEnv, type FsChangeEvent, type LiveWatcherOptions } from "./file-watcher.ts";
 import { canSkipPath, type EngineRequest } from "./requests.ts";
 
 type Handlers = Record<string, (input: unknown) => unknown>;
+
+const WATCH_RECONCILE_REQUESTS = new Set([
+  "packdeck.snapshot",
+  "packdeck.add",
+  "packdeck.scan",
+  "packdeck.customRoot.add",
+  "packdeck.customRoot.remove",
+]);
 
 // Its first argument is the folder of the worker that runs approved code.
 // The engine runs git and agent commands synchronously, so it lives in this
@@ -12,7 +21,15 @@ type Handlers = Record<string, (input: unknown) => unknown>;
 // rather than stopping this process, so the panel shows the reason.
 // Whether a program AI work started may still run goes to the main process as it changes, since this process cannot
 // answer once it has stopped: { programs }, beside the answers, which carry an id.
-export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: () => Handlers) {
+export function createWorker(
+  env: NodeJS.ProcessEnv,
+  pathReady: boolean,
+  build: () => Handlers,
+  options: {
+    onFsChange?: (event: FsChangeEvent) => void;
+    watcherOptions?: Partial<LiveWatcherOptions>;
+  } = {},
+) {
   function open() {
     try {
       return { handlers: build() };
@@ -22,7 +39,34 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
   }
 
   let engine = open();
+  let watcher: ReturnType<typeof createLiveWatcher> | null = null;
+  const startWatcher = () => {
+    if (!options.onFsChange) return;
+    if (watcher && !watcher.isDisposed()) {
+      watcher.refresh();
+      return;
+    }
+    watcher = createLiveWatcher({
+      homes: () => homesForWatchEnv(env),
+      onChange: (event) => options.onFsChange?.(event),
+      onWarning: (warning) => options.onFsChange?.({ paths: [], at: Date.now(), limited: true, warning }),
+      ...options.watcherOptions,
+    });
+    watcher.start();
+  };
+  const stopWatcher = () => {
+    if (!watcher) return;
+    const current = watcher;
+    watcher = null;
+    current.dispose();
+  };
+
   function handle(message: EngineRequest) {
+    if ("watch" in message) {
+      if (message.watch) startWatcher();
+      else stopWatcher();
+      return;
+    }
     if ("path" in message) {
       if (pathReady) return;
       if (message.path === undefined) delete env.PATH;
@@ -30,6 +74,7 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
       // Command runners copy the environment. Rebuild synchronously before the next message on this port.
       engine = open();
       pathReady = true;
+      watcher?.refresh();
       return;
     }
     const { name, input } = message;
@@ -38,6 +83,11 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
     if (!Object.hasOwn(engine.handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
     return engine.handlers[name](input);
   }
+  handle.afterRequest = (name: string) => {
+    if (WATCH_RECONCILE_REQUESTS.has(name)) watcher?.refresh();
+  };
+  handle.dispose = stopWatcher;
+  handle.watcherCount = () => watcher?.activeCount() ?? 0;
   // Plugin recovery notes and lock-release warnings travel beside the answer, never in its data.
   handle.notes = async (name: string): Promise<string[]> =>
     name === "packdeck.recoveryNotes" || "error" in engine ? [] : ((await engine.handlers["packdeck.recoveryNotes"]?.(undefined)) as string[] | undefined) ?? [];
@@ -46,15 +96,24 @@ export function createWorker(env: NodeJS.ProcessEnv, pathReady: boolean, build: 
 
 const port = process.parentPort;
 if (port) {
-  const handle = createWorker(process.env, process.argv.includes("--path-ready"), () =>
-    createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
+  const handle = createWorker(
+    process.env,
+    process.argv.includes("--path-ready"),
+    () =>
+      createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
+    {
+      onFsChange: (event) => port.postMessage({ fsChanged: event }),
+    },
   );
+  process.once("exit", () => handle.dispose());
+  process.once("disconnect", () => handle.dispose());
   // A Send or sign-in answers later, so requests are awaited; others keep arriving meanwhile, such as a cancel.
   port.on("message", async ({ data }: { data: EngineRequest }) => {
-    if ("path" in data) return handle(data);
+    if ("path" in data || "watch" in data) return handle(data);
     const { id, name } = data;
     try {
       const value = await handle(data);
+      handle.afterRequest(name);
       const notes = await handle.notes(name);
       port.postMessage({ id, ok: true, value, ...(notes.length > 0 ? { notes } : {}) });
     } catch (error) {

@@ -24,14 +24,25 @@ function alive(pid: number): boolean {
   }
 }
 
-// Returns whether the retired lock's folder was left behind, for the next write to remove.
-function recoverDeadWriter(home: string, lock: string): boolean {
+// How long a writer waits for another live process to release .write-lock before refusing as busy.
+export const LOCK_WAIT_MS = 2_000;
+const LOCK_POLL_MS = 25;
+const lockSleep = new Int32Array(new SharedArrayBuffer(4));
+const BUSY = Symbol("busy");
+const SELF_BUSY = Symbol("self-busy");
+
+function sleepSync(ms: number): void {
+  if (ms > 0) Atomics.wait(lockSleep, 0, 0, ms);
+}
+
+// Returns whether the retired lock's folder was left behind, or a contention sentinel when another live writer holds it.
+function recoverDeadWriter(home: string, lock: string): boolean | typeof BUSY | typeof SELF_BUSY {
   const claim = path.join(lock, "recovery");
   let fd: number;
   try {
     fd = fs.openSync(claim, "wx");
   } catch {
-    return busy();
+    return BUSY;
   }
   let moved = false;
   let closed = false;
@@ -43,12 +54,27 @@ function recoverDeadWriter(home: string, lock: string): boolean {
     try { fs.closeSync(fd); } catch { /* the move or the claim's removal below reports what it stops */ }
   };
   try {
-    const owner = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as { pid: number };
-    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return busy();
-    if ((owner.pid !== process.pid || held > 0) && alive(owner.pid)) return busy();
+    let raw: string;
+    try {
+      raw = fs.readFileSync(path.join(lock, "owner.json"), "utf8");
+    } catch (error) {
+      // A holder that releases .write-lock after the claim opens vanishes before owner.json is read;
+      // treat ENOENT as BUSY so polling retries (and a truly broken lock still refuses as busy at the deadline).
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return BUSY;
+      throw error;
+    }
+    const owner = JSON.parse(raw) as { pid: number };
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return BUSY;
+    if (owner.pid === process.pid && held > 0) return SELF_BUSY;
+    if (owner.pid !== process.pid && alive(owner.pid)) return BUSY;
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     close();
-    fs.renameSync(lock, retired);
+    try {
+      fs.renameSync(lock, retired);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return BUSY;
+      throw error;
+    }
     moved = true;
     // The lock is retired once moved; a retired folder left behind is removed by the next write.
     try {
@@ -135,23 +161,59 @@ function prepareWrite(home: string, candidate: string, onRecoveryTrouble?: (erro
   }
 }
 
+function isDestinationRaceError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOTEMPTY" || code === "EEXIST" || code === "EPERM" || code === "EBUSY";
+}
+
 function takeLibraryLock(home: string) {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
   // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
   let troubled = false;
+  const deadline = Date.now() + LOCK_WAIT_MS;
   try {
     fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
-    try {
-      fs.renameSync(candidate, lock);
-    } catch (error) {
-      if (!fs.existsSync(lock)) throw error;
-      troubled = recoverDeadWriter(home, lock);
+    let checkedRecovery = false;
+    let retriedVanished = false;
+    const shouldRetryVanished = (error: unknown): boolean => {
+      if (retriedVanished || !isDestinationRaceError(error)) return false;
+      retriedVanished = true;
+      return true;
+    };
+    for (;;) {
       try {
         fs.renameSync(candidate, lock);
-      } catch (next) {
-        if (fs.existsSync(lock)) return busy();
-        throw next;
+        break;
+      } catch (error) {
+        if (!fs.existsSync(lock)) {
+          // A holder can release .write-lock between renameSync failing with ENOTEMPTY and existsSync running.
+          if (shouldRetryVanished(error)) continue;
+          throw error;
+        }
+        retriedVanished = false;
+        const remaining = deadline - Date.now();
+        // Open a recovery claim only on first contention and once more at the deadline;
+        // polling with renameSync avoids holding an open file inside a live lock on Windows.
+        if (!checkedRecovery || remaining <= 0) {
+          checkedRecovery = true;
+          const recovered = recoverDeadWriter(home, lock);
+          if (recovered === SELF_BUSY) return busy();
+          if (recovered !== BUSY) {
+            troubled = recovered;
+            try {
+              fs.renameSync(candidate, lock);
+              break;
+            } catch (next) {
+              if (!fs.existsSync(lock)) {
+                if (shouldRetryVanished(next)) continue;
+                throw next;
+              }
+            }
+          }
+          if (remaining <= 0) return busy();
+        }
+        sleepSync(Math.min(LOCK_POLL_MS, Math.max(0, deadline - Date.now())));
       }
     }
     held += 1;
