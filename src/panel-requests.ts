@@ -293,6 +293,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
       const packs = engine.list().packs;
       const { mcpServers, partSummaries, stashError } = engine.mcpSnapshot();
+      let bindings: ReturnType<typeof engine.bindings> = [];
+      let bindingsError = "";
+      try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
       return {
         packs,
         installed,
@@ -306,6 +309,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
         pluginsOff,
+        bindings,
+        ...(bindingsError ? { bindingsError } : {}),
         ...engine.status(),
         grokSkillsOff: engine.grokSkillsOff(),
       };
@@ -547,6 +552,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),
     "packdeck.profile.allOff": () => engine.allProfilesOff(),
+    "packdeck.profile.use": ({ name, exclusive }: { name: string; exclusive?: boolean }) =>
+      engine.useProfile(name, { exclusive: exclusive !== false }),
+    "packdeck.bindings.list": () => engine.bindings(),
+    "packdeck.bindings.set": ({ profile, directory }: { profile: string; directory: string }) =>
+      engine.bindFolder(directory, profile),
+    "packdeck.bindings.remove": ({ directory }: { directory: string }) =>
+      engine.unbindFolder(directory),
+    "packdeck.bindings.resolve": ({ directory }: { directory: string }) =>
+      engine.resolveBinding(directory),
     "packdeck.pack.switch": ({ pack, enabled }: { pack: string; enabled: boolean }) => engine.packSwitch(pack, enabled),
     "packdeck.pack.allOff": () => engine.allPacksOff(),
     "packdeck.skill.switch": ({ name, enabled, pack }: { name: string; enabled: boolean; pack: string }) => engine.skillSwitch(name, enabled, pack),
