@@ -12,7 +12,7 @@ import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
-import type { HookDialect, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
+import type { HookDialect, HookExpectation, HookGuardrailInput, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
 import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, TerminalTestTarget } from "./terminal-launch.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
@@ -508,6 +508,38 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "test") {
       const parsed = parseHookTestArgs(rest.slice(1));
+      if (parsed.saveCase) {
+        const result = engine.saveHookGuardrail(parsed.id, parsed.saveCase);
+        if (asJson) emit(result);
+        else console.log(`Saved ${visible(result.name)} (expect ${result.expect}, case ${result.id}). Nothing ran.`);
+        return;
+      }
+      if (parsed.removeCase !== undefined) {
+        const result = engine.removeHookGuardrail(parsed.id, parsed.removeCase);
+        if (asJson) emit(result);
+        else console.log("Removed the saved guardrail.");
+        return;
+      }
+      if (parsed.listCases) {
+        const cases = engine.hookGuardrails(parsed.id);
+        if (asJson) emit(cases);
+        else if (!cases.length) console.log("No saved guardrails for this hook.");
+        else for (const fixture of cases) console.log(`${fixture.id}  ${visible(fixture.name)}  (expect ${fixture.expect})`);
+        return;
+      }
+      if (parsed.verify && !parsed.run) {
+        const review = engine.previewHookGuardrails(parsed.id);
+        if (asJson) emit(review);
+        else {
+          console.log("Saved guardrail preview (nothing was run)");
+          for (const { fixture, preview } of review.cases) {
+            console.log(`\n${visible(fixture.name)} (expect ${fixture.expect})`);
+            printHookPreview(preview);
+          }
+          console.log(`\nGuardrail preview hash: ${review.previewHash}`);
+        }
+        return;
+      }
       if (!parsed.run) {
         const preview = engine.previewHookTest(parsed.id, parsed.options);
         if (asJson) {
@@ -526,6 +558,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       process.once("SIGINT", onSig);
       process.once("SIGTERM", onSig);
       try {
+        if (parsed.verify) {
+          const results = await engine.verifyHookGuardrails(parsed.id, previewHash, controller.signal);
+          if (asJson) emit(results);
+          else for (const result of results) console.log(`${result.passed ? "PASS" : "FAIL"}  ${visible(result.name)}: expected ${result.expect}, observed ${result.actual}`);
+          if (results.some((result) => !result.passed)) process.exitCode = 1;
+          return;
+        }
         const result = await engine.runHookTest(parsed.id, {
           ...parsed.options,
           confirmed: true,
@@ -1200,10 +1239,18 @@ function flags(argv: string[], name: string): string[] {
   return values;
 }
 
-function parseHookTestArgs(argv: string[]): { id: string; run: boolean; previewHash?: string; options: HookTestOptions } {
+function parseHookTestArgs(argv: string[]): {
+  id: string; run: boolean; verify: boolean; listCases: boolean; saveCase?: HookGuardrailInput;
+  removeCase?: string; previewHash?: string; options: HookTestOptions;
+} {
   const positionals: string[] = [];
   let run = false;
   let previewOnly = false;
+  let verify = false;
+  let listCases = false;
+  let caseName: string | undefined;
+  let removeCase: string | undefined;
+  let expect: HookExpectation | undefined;
   let allowHttp = false;
   let dialect: HookDialect | undefined;
   let event: string | undefined;
@@ -1228,6 +1275,18 @@ function parseHookTestArgs(argv: string[]): { id: string; run: boolean; previewH
       run = true;
     } else if (arg === "--preview" || arg === "--dry-run") {
       previewOnly = true;
+    } else if (arg === "--verify") {
+      verify = true;
+    } else if (arg === "--list-cases") {
+      listCases = true;
+    } else if (arg === "--save-case") {
+      caseName = needVal(i++, arg);
+    } else if (arg === "--remove-case") {
+      removeCase = needVal(i++, arg);
+    } else if (arg === "--expect") {
+      const value = needVal(i++, arg);
+      if (value !== "allow" && value !== "deny") throw new PackdeckError("--expect needs allow or deny");
+      expect = value;
     } else if (arg === "--allow-http") {
       allowHttp = true;
     } else if (arg === "--dialect") {
@@ -1277,6 +1336,22 @@ function parseHookTestArgs(argv: string[]): { id: string; run: boolean; previewH
   if (run && previewOnly) {
     throw new PackdeckError("hooks test cannot combine --run with --preview or --dry-run");
   }
+  if (positionals.length > 1) throw new PackdeckError("hooks test takes exactly one hook ID");
+  const saving = caseName !== undefined;
+  const removing = removeCase !== undefined;
+  const listing = listCases || removing;
+  if (Number(verify) + Number(listCases) + Number(saving) + Number(removing) > 1) {
+    throw new PackdeckError("Choose only one of --verify, --list-cases, --save-case and --remove-case");
+  }
+  if (saving !== (expect !== undefined)) throw new PackdeckError("--save-case and --expect allow|deny go together");
+  if ((listing || saving) && (run || previewOnly || previewHash !== undefined)) throw new PackdeckError("Listing, saving and removing guardrails cannot run or preview a hook");
+  if ((listing || saving || verify) && (cwd !== undefined || timeoutSec !== undefined || allowHttp || envOptIn.length || Object.keys(extraEnv).length)) {
+    throw new PackdeckError("Saved guardrails use a scratch folder, the hook's timeout, and no environment overrides or HTTP opt-in");
+  }
+  if ((listing || verify) && [dialect, event, preset, stdinJson, stdinFile].some((value) => value !== undefined)) {
+    throw new PackdeckError("Listing, removing and verifying guardrails do not take test input options");
+  }
+  if (verify && !run && previewHash !== undefined) throw new PackdeckError("Pass --preview-hash with --verify --run");
   if (stdinJson !== undefined && stdinFile !== undefined) {
     throw new PackdeckError("hooks test cannot combine --stdin with --stdin-file");
   }
@@ -1303,7 +1378,8 @@ function parseHookTestArgs(argv: string[]): { id: string; run: boolean; previewH
     ...(timeoutSec !== undefined ? { timeoutSec } : {}),
     ...(allowHttp ? { allowHttp: true } : {}),
   };
-  return { id, run, ...(previewHash !== undefined ? { previewHash } : {}), options };
+  const saveCase = caseName !== undefined && expect !== undefined ? { name: caseName, expect, dialect, event: event ?? preset, stdinJson } : undefined;
+  return { id, run, verify, listCases, saveCase, removeCase, previewHash, options };
 }
 
 function printHookPreview(preview: HookTestPreview): void {

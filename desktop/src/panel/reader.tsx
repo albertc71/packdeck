@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import { HookInspector } from "./hook-inspector"
+import { CapabilityReach } from "./reach-card"
 import { McpInspector } from "./mcp-inspector"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
@@ -347,7 +348,21 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
               ) : raw ? (
                 <div className={document_}><pre className="raw font-mono text-xs whitespace-pre-wrap">{state.text}</pre></div>
               ) : (
-                <div className={rendered}>{markdown(state.text)}</div>
+                <>
+                  {state.skillDetails ? (
+                    <>
+                      {state.skillDetails.context === "fork" || state.skillDetails.agent ? (
+                        <section aria-label="Skill agent binding" className="rounded-md border bg-surface p-3 text-xs [overflow-wrap:anywhere]">
+                          <Cap>Skill agent binding</Cap>
+                          {state.skillDetails.context === "fork" ? <p>Claude Code runs this skill in a separate agent context.</p> : null}
+                          {state.skillDetails.agent ? <p>Declared agent: <code className="font-mono">{state.skillDetails.agent}</code></p> : null}
+                        </section>
+                      ) : null}
+                      <CapabilityReach reach={state.skillDetails.reach} scope="This check reads the skill instructions, not the rest of the pack." />
+                    </>
+                  ) : null}
+                  <div className={rendered}>{markdown(state.text)}</div>
+                </>
               )}
             </div>
           ) : null}

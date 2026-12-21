@@ -60,6 +60,8 @@ import {
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
+import { CapabilityReach } from "./reach-card"
+import { HookGuardrails } from "./hook-guardrails"
 
 const HOOK_TABS: Array<[InspectorTab, string]> = [
   ["overview", "Overview"],
@@ -214,6 +216,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
       <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
         {tab === "overview" ? (
           <div data-testid="hook-overview" className="flex flex-col gap-4">
+            {state.hookRead?.reach ? <CapabilityReach reach={state.hookRead.reach} scope="This check reads the hook declaration and any script shown in Source." /> : null}
+
             {hook.sourceKind === "library" || hook.approvalHash || hook.approvalStatus ? (
               <section data-testid="hook-approval-panel" className="flex flex-col gap-2">
                 <Cap>Hash-bound approval</Cap>
@@ -866,6 +870,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           spellCheck={false}
         />
       </section>
+
+      {hook.kind === "command" ? (
+        <HookGuardrails hookId={hook.id} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
+          canSave={Boolean(preview?.runnable && preview.scriptPath && preview.scriptSha256 && !preview.useShell && displayedStdin && !previewLoading && !previewError)}
+          unsupported={Boolean(preview && (!preview.runnable || !preview.scriptPath || !preview.scriptSha256 || preview.useShell))}
+          testRunning={running} />
+      ) : null}
 
       <section className="flex flex-col gap-2">
         <Cap>Working folder</Cap>
