@@ -55,7 +55,7 @@ function PackdeckBrand({
         variant={active ? "success" : "secondary"}
         className="ml-auto group-data-[collapsible=icon]:hidden"
       >
-        {active ? `${active} on` : "All off"}
+        {active ? (active === 1 ? "1 profile on" : `${active} profiles on`) : "No profiles on"}
       </Badge>
     </div>
   )

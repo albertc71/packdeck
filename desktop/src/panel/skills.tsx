@@ -30,6 +30,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Toggle } from "@/components/ui/toggle"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
 import { AgentsView } from "./agents-view"
 import { CommandsView } from "./commands-view"
@@ -57,7 +58,7 @@ import {
   type HarnessSkillState,
 } from "./model"
 import { useDescription, usePanel, viewOn, type HubTab, type Panel } from "./panel-state"
-import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
+import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, SwitchActions, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
 import { movesSharedFolder, selectionWidth, useVirtualRows } from "./virtual"
@@ -93,17 +94,7 @@ const QuickProfileBar = React.memo(function QuickProfileBar() {
             )
           })}
           {anyProfileOn ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              data-focus-key="quick-profiles-all-off"
-              disabled={busy}
-              onClick={actions.allProfilesOff}
-              className="ml-auto h-6 px-2 text-[11px] text-muted-foreground"
-            >
-              Turn off all profiles
-            </Button>
+            <span className="ml-auto"><SwitchActions label="Profile actions" action="Turn off all profiles" disabled={busy} onAction={actions.allProfilesOff} /></span>
           ) : null}
         </>
       ) : (
@@ -143,7 +134,7 @@ export function Skills() {
   const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, string]> = [
     ["skills", "Skills", LibraryIcon, totalSkills, ""],
     ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : ""],
-    ["agents", "Agents", BotIcon, subagents.length, ""],
+    ["agents", "Subagents", BotIcon, subagents.length, ""],
     ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : ""],
     ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : ""],
     ["native-plugins", "Third-party plugins", PuzzleIcon, null, ""],
@@ -152,13 +143,13 @@ export function Skills() {
 
   const isReadOnlyTab = hubTab === "native-plugins" || hubTab === "instructions"
   const searchPlaceholder = hubTab === "hooks"
-    ? "Search hooks, events, commands, harnesses or tags"
+    ? "Search hooks, events, commands, coding agents or tags"
     : hubTab === "agents"
-      ? "Search agents, models, tools, harnesses or tags"
+      ? "Search subagents, models, tools, coding agents or tags"
       : hubTab === "mcp"
-        ? "Search MCP servers, hosts, transports, harnesses or tags"
+        ? "Search MCP servers, hosts, transports, coding agents or tags"
         : hubTab === "commands"
-          ? "Search slash commands, prompts, collisions, harnesses or tags"
+          ? "Search slash commands, prompts, collisions, coding agents or tags"
           : hubTab === "native-plugins"
             ? "Search third-party plugins, agents, skills, MCP servers or profiles"
             : hubTab === "instructions"
@@ -207,11 +198,11 @@ export function Skills() {
               <LibraryIcon />
             </EmptyMedia>
             <EmptyTitle className="text-[15px] font-semibold">No skills found</EmptyTitle>
-            <EmptyDescription>{viewOn(state.data, "studio") ? "Scan your agent skill folders, add a custom folder in Settings, or add a pack from GitHub or a local folder." : "Scan your agent skill folders, or switch AI Studio on in Plugins to add a pack."}</EmptyDescription>
+            <EmptyDescription>Scan your agent skill folders, add a custom folder in Settings, or add a pack from GitHub or a local folder.</EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex-row flex-wrap justify-center">
             <Button variant="brand" disabled={busy} onClick={actions.refresh}>Re-scan</Button>
-            {viewOn(state.data, "studio") ? <Button variant="outline" onClick={actions.startAdd}>Add pack</Button> : null}
+            <Button variant="outline" onClick={actions.startAdd}>Add pack</Button>
           </EmptyContent>
         </Empty>
       ) : (
@@ -260,16 +251,7 @@ export function Skills() {
               />
             </InputGroup>
             {hubTab === "skills" ? (
-              <Button
-                variant="outline"
-                size="sm"
-                data-focus-key={all ? "skills-all-off" : "library-all-off"}
-                disabled={busy || !anyPackOn}
-                onClick={actions.allPacksOff}
-                className="ml-auto h-8 text-xs"
-              >
-                Turn off all skills
-              </Button>
+              <SwitchActions label="Skill actions" action="Turn off all skills" disabled={busy || !anyPackOn} onAction={actions.allPacksOff} />
             ) : null}
           </div>
           {hubTab === "hooks" ? (
@@ -650,11 +632,12 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
   const busy = React.useContext(SkillBusy)
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
-      <span className={`text-xs font-medium ${item.isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
+      <span className={`text-xs font-medium ${item.isOn && (item.installed || item.activeInProfile) ? "text-success-foreground" : "text-muted-foreground"}`}>
         {skillSwitchText(item)}
       </span>
       <PanelSwitch
         checked={item.isOn}
+        allowedOnly={!item.installed && item.isOn && !item.activeInProfile}
         focusKey={`skill-switch:${item.key}`}
         label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}`}
         disabled={busy || !item.canToggle}
@@ -832,14 +815,14 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
           ? "border-warning-border bg-warning-soft text-warning-foreground hover:bg-warning-soft/80"
           : on ? "border-success-border bg-success-soft text-success-foreground hover:bg-success-soft/80"
           : "border-border text-muted-foreground"
-        return (
+        const chip = (
           <Button
             key={state.harness}
             type="button"
             variant="outline"
             size="xs"
-            title={state.detail ?? `Toggle ${item.name} for ${name}`}
-            aria-label={`Toggle ${item.name} for ${name}: currently ${text}${shared ? `. ${state.detail}` : ""}`}
+            title={shared ? `${SHARED_FOLDER_WARNING} ${state.detail ?? ""}`.trim() : state.detail ?? `Toggle ${item.name} for ${name}`}
+            aria-label={`Toggle ${item.name} for ${name}: currently ${text}${shared ? `. ${SHARED_FOLDER_WARNING} ${state.detail ?? ""}` : ""}`}
             aria-pressed={on}
             disabled={busy}
             data-focus-key={`skill-agent:${state.harness}:${item.key}`}
@@ -852,6 +835,12 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
             <span className="truncate">{state.status === "on" ? name : text}</span>
           </Button>
         )
+        return shared ? (
+          <Tooltip key={state.harness}>
+            <TooltipTrigger render={chip} />
+            <TooltipContent>{`${SHARED_FOLDER_WARNING}${state.detail ? ` ${state.detail}` : ""}`}</TooltipContent>
+          </Tooltip>
+        ) : chip
       })}
       {item.crew ? (
         <Badge variant="secondary" data-testid="crew-badge" title={item.crew.detail} className="max-w-full gap-1 whitespace-normal px-1 text-[11px] font-normal text-muted-foreground">
@@ -863,11 +852,6 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
       {item.installed && readerless(item) ? (
         <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-muted-foreground">
           <InfoIcon className="size-3 shrink-0" />{NO_READER_NOTE}
-        </span>
-      ) : null}
-      {item.states.some(movesSharedFolder) ? (
-        <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-warning-foreground">
-          <TriangleAlertIcon className="size-3 shrink-0" />{SHARED_FOLDER_WARNING}
         </span>
       ) : null}
       {item.crew?.warning ? (

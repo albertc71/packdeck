@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ActivityIcon, CpuIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, PuzzleIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, CpuIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquareIcon, PlusIcon, RefreshCwIcon, SearchIcon, ShuffleIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -41,7 +41,6 @@ export function PanelSidebar() {
     // AI Studio counts the drafts still open, whichever route staged them.
     ["studio", "AI Studio", SparklesIcon, state.drafts.filter((d) => OPEN_DRAFT.has(d.status)).length],
     ...(state.data?.liveReply === "tab" ? [["live", "Live", ActivityIcon, running.length || ""] as [View, string, React.ComponentType, number | ""]] : []),
-    ["plugins", "Plugins", PuzzleIcon, ""],
     ["settings", "Settings", SlidersHorizontalIcon, ""],
   ].filter(([id]) => viewOn(state.data, id as string)) as Array<[View, string, React.ComponentType, number | ""]>
   return (
@@ -65,6 +64,8 @@ export function PanelSidebar() {
         <SidebarGroup>
           <nav id="nav" aria-label="Packdeck sections">
             <SidebarMenu className="gap-1">
+              {!viewOn(state.data, "settings") ? <SidebarMenuItem><SidebarMenuButton aria-label="Restore settings" tooltip="Restore settings" onClick={() => set({ view: "settings", confirmRestore: true })}><SlidersHorizontalIcon /><span className="group-data-[collapsible=icon]:hidden">Restore settings</span></SidebarMenuButton></SidebarMenuItem> : null}
+              {!viewOn(state.data, "settings") && !viewOn(state.data, "command-palette") ? <SidebarMenuItem><SidebarMenuButton aria-label="Open Plugins" tooltip="Open Plugins" onClick={() => actions.go("plugins")}><SlidersHorizontalIcon /><span className="group-data-[collapsible=icon]:hidden">Open Plugins</span></SidebarMenuButton></SidebarMenuItem> : null}
               {sections.map(([id, name, Icon, n]) => (
                 <SidebarMenuItem key={id}>
                   <SidebarMenuButton
@@ -91,16 +92,16 @@ export function PanelSidebar() {
       </SidebarContent>
       <SidebarFooter className="max-h-[42vh] gap-1.5 overflow-y-auto border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)) || state.reload.some((r) => r.agent === agent.display))).map((agent) => {
+        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)) || state.reload.some((r) => r.agent === agent.display))).sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
           const { id, display: name } = agent
           const hint = state.reload.find((r) => r.agent === name)
           const cap = harnessCapabilities(agent)
-          const modeShort = cap.mode === "quarantine" ? "Quarantine" : "Native"
+          const method = cap.mode === "quarantine" ? "Packdeck moves skill folders to turn them off." : cap.mode === "mixed" ? "Packdeck uses settings for some skills and moves folders for others." : "Packdeck uses this agent's settings to switch skills."
           return (
             <div
               key={id}
               data-sidebar-agent={id}
-              title={hint ? `${name} · ${hint.step}` : name}
+              title={`${name}: ${cap.detected ? "detected" : "not detected"}. ${method}${hint ? ` ${hint.step}` : ""}`}
               className="flex flex-col gap-0.5 px-2 py-0.5 text-xs group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0"
             >
               <div className="flex w-full items-center gap-1.5 group-data-[collapsible=icon]:justify-center">
@@ -111,13 +112,7 @@ export function PanelSidebar() {
                 />
                 <HarnessIcon harness={id} className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">{name}</span>
-                <Badge
-                  variant={cap.mode === "quarantine" ? "warning" : "success"}
-                  title={cap.modeLabel}
-                  className="h-4 shrink-0 px-1 py-0 text-[9.5px] font-normal group-data-[collapsible=icon]:hidden"
-                >
-                  {modeShort}
-                </Badge>
+                {!cap.detected ? <span className="text-[10px] text-muted-foreground group-data-[collapsible=icon]:hidden">Not found</span> : null}
               </div>
               {cap.sharesAgents || hint ? (
                 <div className="flex flex-wrap items-center gap-1 pl-3 group-data-[collapsible=icon]:hidden">
@@ -190,7 +185,7 @@ export function TopBar() {
             <MessageSquareIcon /><span className="max-[1120px]:hidden">Ask Packdeck</span>
           </Button>
         ) : null}
-        {view !== "studio" && viewOn(state.data, "studio") ? (
+        {view !== "studio" ? (
           <>
             <span className="mx-0.5 h-5 border-l max-[700px]:hidden" />
             <Button id="open-add" aria-label="Add link or folder" title="Review a link or local folder" variant={view === "skills" ? "brand" : "outline"} onClick={actions.startAdd}>

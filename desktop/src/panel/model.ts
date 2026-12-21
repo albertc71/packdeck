@@ -11,7 +11,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-export { inProfile, isSkillMember, isWholePackMember } from "./hub-shared"
+import { inProfile, isSkillMember, isWholePackMember, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
+export { inProfile, isSkillMember, isWholePackMember, packSwitchState, readerless, restorable, skillSwitchText }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -69,11 +70,6 @@ export type InstalledSkill = {
   linkedBy?: string[]
 }
 export type CustomSkillRoot = { id: string; path: string }
-
-// A folder no agent Packdeck found reads has nothing to switch off; one Packdeck moved can still be put back, which needs
-// no agent. Every view of an installed skill asks these, so they all offer the same action.
-export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
-export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
 export type Skill = { studioKey?: string; name: string; packId: string; directory?: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
 export type Pack = {
@@ -253,40 +249,6 @@ export function installedPackInfo(pack: Pick<Pack, "sourceHarness" | "agent" | "
   }
 }
 
-export function packSwitchState(
-  p: Pack,
-  installed: InstalledSkill[],
-  enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
-): { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string } {
-  if (p.id.startsWith("installed:")) {
-    const items = installed.filter((item) => item.packId === p.id)
-    if (items.length > 0) {
-      const toggleable = items.filter((item) => !item.system && (item.states.some((s) => s.canToggle) || restorable(item)))
-      const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
-      const systemCount = items.filter((item) => item.system).length
-      const total = toggleable.length
-      return {
-        total,
-        onCount,
-        systemCount,
-        checked: onCount > 0,
-        statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
-      }
-    }
-  }
-  if (p.libraryOnly) return { total: 0, onCount: 0, systemCount: 0, checked: false, statusText: "" }
-  const toggleable = p.skills.filter((s) => !s.system)
-  const onCount = toggleable.filter((s) => enabled(p.id, s.name, undefined, s.relativePath)).length
-  const total = toggleable.length
-  return {
-    total,
-    onCount,
-    systemCount: p.skills.length - total,
-    checked: onCount > 0,
-    statusText: total === 0 ? "" : onCount === 0 ? "Off" : `${onCount}/${total} on`,
-  }
-}
-
 const copyCounts = new WeakMap<Pack, Map<string, number>>()
 // A library skill's switch is saved by skill name in its pack, so it turns every copy of that name in the pack on or
 // off together. An installed folder switches on its own, and a library-only pack has no switch.
@@ -368,6 +330,7 @@ export type CatalogSkill = {
   isSymlink: boolean
   canToggle: boolean
   isOn: boolean
+  activeInProfile?: boolean
   hasExternalOff: boolean
   tags: string[]
   // How many copies the main switch turns on or off: see switchedCopies.
@@ -380,15 +343,6 @@ export type CatalogSkill = {
   crew?: CrewBadge
   pack: Pack
   skill: Skill
-}
-
-// Row sizing and rendering must agree on the exact labels that take up space.
-export function skillSwitchText(item: CatalogSkill) {
-  if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
-  if (!item.canToggle) return "Locked"
-  const toggleable = item.states.filter((s) => s.canToggle)
-  const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
-  return on > 0 && on < toggleable.length ? `${on}/${toggleable.length} on` : item.isOn ? "On" : "Off"
 }
 
 export function sharedSwitchText(pack: string, copies: number, reach: Reached[]) {
@@ -435,6 +389,7 @@ export function buildCatalogSkills(
   tagsMap: Record<string, string[]>,
   labels: Record<string, string> = HARNESS_LABELS,
   crew: Snapshot["crew"] = undefined,
+  profiles: Profile[] = [],
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
@@ -533,6 +488,10 @@ export function buildCatalogSkills(
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
+        activeInProfile: isOn && profiles.some((profile) => profile.on && profile.members.some((member) =>
+          (!member.kind || member.kind === "skill") && member.packId === pack.id &&
+          (!member.skillName || member.skillName === skill.name) &&
+          (!member.relativePath || member.relativePath === skill.relativePath))),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),
