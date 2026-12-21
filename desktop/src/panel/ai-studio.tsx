@@ -28,6 +28,8 @@ import { SendControls } from "./send-controls"
 import { draftSending, SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
+import type { ReachCard } from "../../../src/checks"
+import { CapabilityReach } from "./reach-card"
 
 export const AGENT_CHOICES = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => [agent.id, agent.display] as const)
 const KIND_LABEL: Record<DraftSummary["kind"], string> = { build: "Build", import: "Review", mix: "Mix" }
@@ -59,6 +61,7 @@ type Thread = { id: string; kind: DraftSummary["kind"]; title: string; closed?: 
 type Finding = { rule: string; severity: "blocker" | "warning"; file: string | null; line: number | null; message: string; blocking?: boolean; source?: "ai" }
 type Checks = {
   findings: Finding[]; aiFindings: Finding[]; blockers: number; warnings: number; blocked: boolean
+  reach?: ReachCard
   compatibility?: { agents: Array<{ agent: string; label: string; works: "yes" | "partial" | "no" }> }
   aiCompatibility: Array<{ agent: string; works: "yes" | "partial" | "no"; notes: string }>
 }
@@ -519,6 +522,8 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
       ) : kind === "build" ? (
         <div className="text-xs"><Badge variant="brand">{draft.improvedFrom && !draft.improvedFrom.contentReply ? "Local copy" : <><SparklesIcon />Built with AI</>}</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
       ) : null}
+
+      {checks.reach ? <CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /> : null}
 
       <section aria-label="Findings" className="flex flex-col gap-1.5">
         <Cap>Findings by file and line</Cap>
