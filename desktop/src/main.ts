@@ -102,6 +102,9 @@ const requests = createRequests({
   fork: (env, pathReady) => utilityProcess.fork(path.join(import.meta.dirname, "engine-worker.mjs"), pathReady ? [runner, "--path-ready"] : [runner], { serviceName: "Packdeck engine", env }) as EngineProcess,
   quit: () => app.quit(),
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
+  onFsChange: (event) => {
+    if (window && !window.isDestroyed()) window.webContents.send("packdeck:fs-changed", event);
+  },
 });
 
 function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
@@ -149,6 +152,7 @@ function createWindow(): void {
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("did-finish-load", () => {
     window?.webContents.setZoomFactor(currentZoom);
+    requests.setWatching(true);
   });
   window.webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || input.alt || !(input.control || input.meta)) return;
@@ -172,6 +176,7 @@ function createWindow(): void {
     rendererReadyForTray = false;
   });
   window.on("closed", () => {
+    requests.setWatching(false);
     local.close();
     rendererReadyForTray = false;
     window = null;
@@ -321,6 +326,7 @@ else {
     if (requests.beginQuit()) event.preventDefault();
   });
   app.on("will-quit", () => {
+    requests.setWatching(false);
     tray?.destroy();
     tray = null;
     lookup?.kill("SIGKILL");

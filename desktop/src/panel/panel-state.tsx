@@ -44,7 +44,7 @@ export const shownView = (state: { view: View; confirmRestore: boolean; data: { 
       : "plugins"
 export type HubTab = "skills" | "hooks" | "agents" | "mcp" | "commands" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
-export type SkillsLayout = "grid" | "list"
+export type SkillsLayout = "grid" | "list" | "matrix"
 export type Filter = "all" | "github" | "installed" | "overrides"
 export type InstalledStatusFilter = "all" | "on" | "off" | "external-off" | "quarantined"
 export type SkillsSourceFilter = "all" | "installed" | "github" | "local"
@@ -352,10 +352,17 @@ function usePanelState() {
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const currentReader = React.useRef<State["reader"]>(state.reader)
   currentReader.current = state.reader
+  const hasSnapshot = React.useRef(false)
+  hasSnapshot.current = state.data !== null
   const writeEpoch = React.useRef(0)
+  const watchPending = React.useRef(false)
+  const watchInFlight = React.useRef(false)
+  const watchTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const warnedWatch = React.useRef<string | null>(null)
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
     busy.current = true
+    watchPending.current = false
     writeEpoch.current++
     refreshSeq.current++
     const active = document.activeElement
@@ -475,6 +482,10 @@ function usePanelState() {
           notice: joinNotices(done.notice, s.notice),
         }
       })
+      if (watchPending.current) {
+        watchPending.current = false
+        scheduleWatchRefreshRef.current()
+      }
     }
   }, [set, state.data])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
@@ -535,6 +546,101 @@ function usePanelState() {
     const target = node.isConnected ? node : [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
+  const scheduleWatchRefreshRef = React.useRef<() => void>(() => undefined)
+  const runWatchRefresh = React.useCallback(async () => {
+    if (!hasSnapshot.current || busy.current || watchInFlight.current) {
+      if (hasSnapshot.current && (busy.current || watchInFlight.current)) watchPending.current = true
+      return
+    }
+    watchInFlight.current = true
+    watchPending.current = false
+    const rSeq = ++refreshSeq.current
+    const epoch = writeEpoch.current
+    try {
+      const data = await request("packdeck.snapshot") as Snapshot
+      if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+      const drafts = await request("packdeck.draft.list") as DraftSummary[]
+      if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+      setState((s) => {
+        const shouldResetHarness = (chosen: string) => {
+          if (chosen === "all") return false
+          const removed = s.data?.agents?.some(({ id }) => id === chosen) && !data.agents?.some(({ id }) => id === chosen)
+          return Boolean(removed || data.pluginsOff?.includes(`agent:${chosen}`))
+        }
+        const open = currentReader.current
+        const mcpPatch = (() => {
+          if (open?.kind !== "mcp") return {}
+          const freshMcp = (data.mcpServers ?? []).find((m) => m.id === open.mcpId)
+          if (!freshMcp) return { mcpRead: null, text: "" }
+          const mcpRead = mcpPreviewFromRecord(freshMcp)
+          return { mcpRead, text: mcpRead.content, file: freshMcp.relativePath || freshMcp.sourceFile, readerError: "" }
+        })()
+        return {
+          ...s,
+          data,
+          ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}),
+          drafts,
+          ...mcpPatch,
+          ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
+          ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
+          ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
+          ...(shouldResetHarness(s.mcpHarness) ? { mcpHarness: "all" } : {}),
+          ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
+        }
+      })
+    } catch {
+      // Quiet background refreshes never clobber foreground notices/errors; manual Refresh still surfaces errors.
+    } finally {
+      watchInFlight.current = false
+      if (watchPending.current && !busy.current) {
+        watchPending.current = false
+        scheduleWatchRefreshRef.current()
+      }
+    }
+  }, [])
+  const scheduleWatchRefresh = React.useCallback(() => {
+    if (watchTimer.current !== null) clearTimeout(watchTimer.current)
+    watchTimer.current = setTimeout(() => {
+      watchTimer.current = null
+      void runWatchRefresh()
+    }, 150)
+  }, [runWatchRefresh])
+  scheduleWatchRefreshRef.current = scheduleWatchRefresh
+
+  React.useEffect(() => {
+    const bridge = window.packdeckWatch
+    if (!bridge) return
+    const unsubscribe = bridge.onChange((event) => {
+      if (event.warning && warnedWatch.current !== event.warning) {
+        warnedWatch.current = event.warning
+        setState((s) => ({ ...s, notice: joinNotices(s.notice, event.warning) }))
+      }
+      if (!event.paths.length) return
+      if (event.paths.some((file) => !/[/\\]\.packdeck[/\\][^/\\]+\.(?:json|toml)$/i.test(file))) {
+        descriptions.current.clear()
+        reader.current.generation++
+        setGeneration(reader.current.generation)
+      }
+      if (busy.current) {
+        watchPending.current = true
+        return
+      }
+      scheduleWatchRefresh()
+    })
+    const cleanup = () => {
+      unsubscribe()
+      if (watchTimer.current !== null) {
+        clearTimeout(watchTimer.current)
+        watchTimer.current = null
+      }
+    }
+    window.addEventListener("beforeunload", cleanup, { once: true })
+    return () => {
+      window.removeEventListener("beforeunload", cleanup)
+      cleanup()
+    }
+  }, [keep, scheduleWatchRefresh])
+
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
 
   // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask
