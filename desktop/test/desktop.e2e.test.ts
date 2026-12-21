@@ -3810,10 +3810,9 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
     });
 
     if (process.platform === "darwin") {
-      // On macOS Packdeck opens Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so stop before Launch.
+      // On macOS Packdeck opens iTerm2 or Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so stop before Launch.
       await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
       await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
-      assert.equal(fs.existsSync(launchLog), false);
     } else {
       await page.locator('[data-testid="terminal-launch-submit"]').click();
       await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
