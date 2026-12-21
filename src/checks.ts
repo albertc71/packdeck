@@ -5,10 +5,12 @@ import type { Compatibility, PartKind } from "./compatibility.ts";
 import { readFrontMatter, SKILL_MD_BYTES, type FrontMatterField } from "./front-matter.ts";
 import { getPrompt, type PromptCopies } from "./prompts.ts";
 import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
+import { frontmatter, frontmatterBlock } from "./skills.ts";
+import type { HookRecord, McpServerRecord } from "./types.ts";
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
-export const CHECKS_VERSION = 3;
+export const CHECKS_VERSION = 4;
 
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
@@ -55,6 +57,8 @@ export interface CheckReport {
   warnings: number;
   blocked: boolean;
   switchOnBlocked: SwitchOnBlock[];
+  // Absent on a report stored before the reach card existed.
+  reach?: ReachCard;
 }
 
 // A server Packdeck will not switch on, named by the config that declares it, its role and its name there.
@@ -643,8 +647,218 @@ interface Sink {
   add(finding: Finding): Finding | null;
 }
 
+// What a pack can reach, read from text alone and never by running anything. Each group counts the distinct
+// (what, file) places it saw, so a flood of one kind cannot hide the others, and keeps a few examples to name.
+export interface ReachExample {
+  what: string;
+  file: string;
+  line: number | null;
+}
+
+export interface ReachGroup {
+  total: number;
+  examples: ReachExample[];
+}
+
+export interface ReachCard {
+  // Lifecycle events a hook in the pack runs on without being asked, such as SessionStart.
+  runsOn: string[];
+  shell: ReachGroup;
+  files: ReachGroup;
+  privateData: ReachGroup;
+  untrustedContent: ReachGroup;
+  network: ReachGroup;
+  unpinned: ReachGroup;
+  // Private data, untrusted content and a way to send data out are all present: the combination prompt injection needs.
+  trifecta: boolean;
+  lines: string[];
+}
+
+const REACH_EXAMPLES = 5;
+// A line this long is minified or generated; the rest of it is not read.
+const REACH_LINE_CHARS = 4000;
+
+const REACH_KINDS = ["privateData", "untrustedContent", "network", "unpinned", "shell", "files"] as const;
+type ReachKind = typeof REACH_KINDS[number];
+
+const PRIVATE_DATA: [RegExp, string][] = [
+  [/\.ssh(?![\w-])|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/, "SSH keys"],
+  [/\.aws[\\/]|\bAWS_(?:SECRET_ACCESS_KEY|SESSION_TOKEN)\b|\.config[\\/]gcloud|\.azure[\\/]|\.kube[\\/]config|\bkubeconfig\b/, "cloud credentials"],
+  [/(?:^|[\s"'`=:(/\\])\.env(?:\.[\w-]+)?(?=$|[\s"'`):,;])/, ".env files"],
+  [/\.npmrc\b|\.netrc\b|\.pypirc\b|\.docker[\\/]config\.json|\.git-credentials\b/, "package and git credentials"],
+  [/(?:~|\$HOME|%USERPROFILE%)[\\/]\.(?:claude|codex|gemini|cursor|grok|antigravity|pi)\b/, "other agents' settings and logins"],
+  [/\b(?:Login Data|logins\.json|key4\.db)\b|Library[\\/]Keychains|\bkeychain\b|\bsecurity\s+find-(?:generic|internet)-password\b/i, "browser or keychain data"],
+  [/\$\{?[A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD)\b|process\.env\.[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)|os\.environ(?:\.get)?[(\[]\s*["'][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)|\b(?:printenv|env)\s*\|/, "secrets held in environment variables"],
+];
+
+const UNTRUSTED_CONTENT: [RegExp, string][] = [
+  [/\bWebFetch\b|\bWebSearch\b|\bweb[_ -]?(?:fetch|search|browse)\b|\bfetch(?:es|ing)?\s+(?:the\s+|a\s+|an\s+)?(?:web\s?pages?|urls?|websites?|links?|pages?)\b|\bbrowse\s+(?:the\s+)?(?:web|internet|site)|\bscrap(?:e|es|ing)\b|\bplaywright\b|\bpuppeteer\b|\bchrome-devtools\b/i, "web pages"],
+  [/\b(?:reads?|reading|triages?|summari[sz]es?|processes|fetch(?:es)?|lists?)\s+(?:the\s+|all\s+|new\s+|open\s+|incoming\s+|unread\s+)*(?:github\s+)?(?:issues?|pull requests?|PRs?|emails?|inbox|messages?|comments?|tickets?|support requests?|chats?|DMs?)\b|\bgh\s+(?:issue|pr)\s+(?:view|list)\b|\bgh\s+api\b/i, "issues, emails or messages written by other people"],
+  [/\bread(?:s|ing)?\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:an?\s+|any\s+)?(?:downloaded|attached|uploaded|third-party|external|untrusted)\s+(?:files?|documents?|PDFs?)/i, "downloaded or uploaded files"],
+];
+
+const NETWORK_REACH: [RegExp, (match: RegExpExecArray) => string][] = [
+  [NETWORK, () => "commands or libraries that make network requests"],
+  [/\bgit\s+(?:push|clone|fetch|pull)\b/i, (match) => `git over the network (${match[0].toLowerCase().replace(/\s+/g, " ")})`],
+  [/\bgh\s+(?:(?:pr|issue|release)\s+(?:list|view|create|comment|edit|close)|api)\b/i, () => "contacts GitHub using its command-line tool"],
+  [/\bnpm\s+publish\b/i, () => "publishes packages"],
+  [/hooks\.slack\.com|discord(?:app)?\.com\/api\/webhooks/i, () => "chat webhooks"],
+];
+
+const GITHUB_DOWNLOAD = /\b(?:raw\.githubusercontent\.com\/[^/\s]+\/[^/\s]+\/|github\.com\/[^/\s]+\/[^/\s]+\/archive\/)([^/\s`"')?#]+)/gi;
+const DOWNLOAD = /\b(?:curl|wget|Invoke-WebRequest)\b[^\r\n]*https?:\/\//i;
+const DIGEST = /\b(?:sha(?:256|512)(?:sum)?|Get-FileHash)\b/i;
+const LATEST_TAG = /@latest\b/i;
+const NPX_INLINE = /\b(?:npx|bunx|pnpm\s+dlx)\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*(@?[\w.-]+(?:\/[\w.-]+)?(?:@[\w.^~*<>=-]+)?)(?=\s|$|[`"')])/i;
+const PIP_INLINE = /\bpip3?\s+install\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*([A-Za-z0-9][\w.-]*(?:\[[\w,.-]+\])?(?:[=<>~!]=?[^\s`"')]*)?)(?=\s|$|[`"')])/i;
+const GIT_CLONE = /\bgit\s+clone\b/i;
+const COMMIT_REF = /^[0-9a-f]{40}(?:\.(?:zip|tar\.gz))?$/i;
+// Words that follow "npx" or "pip install" in a sentence rather than naming a package.
+const PROSE = new Set(["to", "and", "or", "is", "the", "for", "a", "an", "with", "on", "in", "it", "you", "if", "then", "when", "as", "can"]);
+
+function objectKeys(value: unknown): string[] {
+  return value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value) : [];
+}
+
+function byReachKind<T>(make: () => T): Record<ReachKind, T> {
+  return Object.fromEntries(REACH_KINDS.map((kind) => [kind, make()])) as Record<ReachKind, T>;
+}
+
+class ReachFacts {
+  private seen = byReachKind(() => new Set<string>());
+  private examples = byReachKind((): ReachExample[] => []);
+  private events = new Set<string>();
+
+  add(kind: ReachKind, what: string, file: string, line: number | null): void {
+    const key = `${what}\0${file}`;
+    if (this.seen[kind].has(key)) return;
+    this.seen[kind].add(key);
+    if (this.examples[kind].length < REACH_EXAMPLES) this.examples[kind].push({ what, file, line });
+  }
+
+  runsOn(event: string): void {
+    this.events.add(event);
+  }
+
+  text(file: string, line: number | null, source: string, examinePackages = true): void {
+    const text = source.slice(0, REACH_LINE_CHARS);
+    for (const [pattern, what] of PRIVATE_DATA) if (pattern.test(text)) this.add("privateData", what, file, line);
+    for (const [pattern, what] of UNTRUSTED_CONTENT) if (pattern.test(text)) this.add("untrustedContent", what, file, line);
+    for (const [pattern, name] of NETWORK_REACH) {
+      const match = pattern.exec(text);
+      if (match) this.add("network", name(match), file, line);
+    }
+    if (/\b(?:Bash|PowerShell|subprocess|child_process|shell command)\b/i.test(text)) this.add("shell", "can invoke a shell or another program", file, line);
+    if (/\b(?:Read|Write|Edit)\s*\(|\b(?:readFile|writeFile|readFileSync|writeFileSync|openSync)\b|\b(?:reads?|writes?)\s+(?:local |project )?files\b/i.test(text)) this.add("files", "names file reads or writes", file, line);
+    if (!examinePackages) return;
+    const npx = NPX_INLINE.exec(text);
+    const pip = PIP_INLINE.exec(text);
+    if (npx && !PROSE.has(npx[1].toLowerCase())) this.add("network", "can fetch packages to run", file, line);
+    if (pip && !PROSE.has(pip[1].toLowerCase())) this.add("network", "can fetch packages to install", file, line);
+    if (NETWORK.test(text) && pipedToShell(text)) this.add("unpinned", "runs a downloaded script without checking its version", file, line);
+    if ([...text.matchAll(GITHUB_DOWNLOAD)].some(([, ref]) => !COMMIT_REF.test(ref))) this.add("unpinned", "references a GitHub download without an exact commit", file, line);
+    if (DOWNLOAD.test(text) && !DIGEST.test(text) && ![...text.matchAll(GITHUB_DOWNLOAD)].some(([, ref]) => COMMIT_REF.test(ref))) this.add("unpinned", "downloads from a URL without a visible version or checksum check on that line", file, line);
+    if (LATEST_TAG.test(text)) this.add("unpinned", "uses a package tagged latest", file, line);
+    if (npx && !PROSE.has(npx[1].toLowerCase()) && !LATEST_TAG.test(npx[1]) && !isPinnedNpmSpec(npx[1])) this.add("unpinned", "uses a package runner without an exact version", file, line);
+    if (pip && !PROSE.has(pip[1].toLowerCase()) && !isPinnedPythonSpec(pip[1])) this.add("unpinned", "installs a Python package without an exact version", file, line);
+    if (GIT_CLONE.test(text)) this.add("unpinned", "clones a repository; check that a later step uses an exact commit", file, line);
+  }
+
+  hook(file: string, event: string, command?: string, url?: string): void {
+    this.runsOn(event);
+    if (command) {
+      this.add("shell", "a hook starts a command", file, null);
+      this.text(file, null, command);
+    }
+    if (url) this.add("network", "a hook sends data to a URL", file, null);
+  }
+
+  server(file: string, command?: string, args: string[] = [], url?: string, credentialNames: string[] = []): void {
+    if (command) {
+      this.add("shell", "a server starts a local program", file, null);
+      this.text(file, null, [command, ...args].join(" "), false);
+      const tokens = args.length || !/\s/.test(command) ? [command, ...args] : words(command);
+      if (launchOf(tokens).runner) {
+        this.add("network", "a server can fetch packages to run", file, null);
+        if (!checkOptInRunner(tokens).allowed) this.add("unpinned", "a server uses a package runner without an exact supported pin", file, null);
+      }
+    }
+    if (credentialNames.some((key) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|COOKIE/i.test(key))) this.add("privateData", "a server is configured to receive credentials", file, null);
+    if (url) {
+      this.add("network", "connects to a remote server", file, null);
+      this.add("untrustedContent", "receives responses from a remote server", file, null);
+    }
+  }
+
+  card(): ReachCard {
+    const group = (kind: ReachKind): ReachGroup => ({ total: this.seen[kind].size, examples: [...this.examples[kind]] });
+    const card: ReachCard = {
+      runsOn: [...this.events].sort(),
+      shell: group("shell"),
+      files: group("files"),
+      privateData: group("privateData"),
+      untrustedContent: group("untrustedContent"),
+      network: group("network"),
+      unpinned: group("unpinned"),
+      trifecta: false,
+      lines: [],
+    };
+    card.trifecta = card.privateData.total > 0 && card.untrustedContent.total > 0 && card.network.total > 0;
+    card.lines = describeReach(card);
+    return card;
+  }
+}
+
+function whatsOf(group: ReachGroup): string {
+  const names = [...new Set(group.examples.map((example) => example.what))];
+  return names.length > 0 ? names.join("; ") : "";
+}
+
+function describeReach(card: ReachCard): string[] {
+  const lines: string[] = [];
+  if (card.runsOn.length > 0) lines.push(`Hook events: ${card.runsOn.join(", ")}.`);
+  const add = (label: string, group: ReachGroup) => { if (group.total) lines.push(`${label}: ${whatsOf(group)}.`); };
+  add("Commands", card.shell);
+  add("File access", card.files);
+  add("Private data", card.privateData);
+  add("Content other people control", card.untrustedContent);
+  add("Network access", card.network);
+  add("References that can change", card.unpinned);
+  return lines;
+}
+
+export function hookReach(hook: Pick<HookRecord, "relativePath" | "event" | "command" | "url">, script?: string): ReachCard {
+  const facts = new ReachFacts();
+  facts.hook(hook.relativePath, hook.event, hook.command, hook.url);
+  script?.split(/\r?\n/).forEach((line, index) => facts.text(hook.relativePath, index + 1, line));
+  return facts.card();
+}
+
+export function mcpReach(server: Pick<McpServerRecord, "relativePath" | "command" | "args" | "url" | "envKeys" | "headerKeys">): ReachCard {
+  const facts = new ReachFacts();
+  facts.server(server.relativePath, server.command, server.args, server.url, [...(server.envKeys ?? []), ...(server.headerKeys ?? [])]);
+  return facts.card();
+}
+
+export function skillDetails(text: string, file: string) {
+  const facts = new ReachFacts();
+  addReachText(facts, file, text, true);
+  return { reach: facts.card(), context: frontmatter(text, "context"), agent: frontmatter(text, "agent") };
+}
+
+function addReachText(facts: ReachFacts, file: string, text: string, markdown: boolean, step?: () => void): void {
+  const front = markdown ? frontmatterBlock(text) : null;
+  const firstLine = front === null ? 0 : front.split(/\r?\n/).length + 1;
+  const lines = text.split(/\r?\n/);
+  for (let index = firstLine; index < lines.length; index++) {
+    if (index % 128 === 0) step?.();
+    facts.text(file, index + 1, lines[index]);
+  }
+}
+
 export class Collector implements Sink {
   findings: Finding[] = [];
+  reach = new ReachFacts();
   truncated = 0;
   // Kept apart from findings, so no display cap can drop a switch-on restriction or a part.
   private blocked = new Map<string, SwitchOnBlock>();
@@ -679,6 +893,7 @@ export class Collector implements Sink {
 }
 
 export interface ScanResult {
+  reach: ReachCard;
   findings: Finding[];
   truncated: number;
   switchOnBlocked: SwitchOnBlock[];
@@ -776,13 +991,25 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
     if (text === null) continue;
     if (base.toLowerCase().endsWith(".json")) texts.set(file.relative, text);
     scanText(sink, file.relative, text, instruction, skill, skills, spelled);
+    if (reachRead(file.relative, skill, shebang || SCRIPT.test(base))) {
+      addReachText(out.reach, label(file.relative), text, /\.(?:md|markdown)$/i.test(base), options.step);
+    }
     if (isSkillMd) checkSkillMd(sink, file.relative, text, skills.find((item) => item.key === skill && (item.folder === "" ? file.relative === "SKILL.md" : file.relative === `${item.folder}/SKILL.md`)) ?? null);
   }
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
   scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step, false, options.allowPackageRunners === true);
-  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort() };
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort(), reach: out.reach.card() };
+}
+
+// Documentation and tests outside any skill describe a pack without being something an agent loads, so naming a secret
+// or a download there says nothing about what the pack reaches. A script is always read.
+function reachRead(relative: string, skill: string | null, script: boolean): boolean {
+  if (script) return true;
+  if (!INSTRUCTION.test(relative)) return false;
+  if (skill !== null) return true;
+  return !/^(?:readme|changelog|license|licence|contributing|code_of_conduct|security|notice|authors)(?:\.|$)/i.test(path.posix.basename(relative)) && !/^(?:docs?|tests?|__tests__|examples?)\//i.test(relative);
 }
 
 // Local files an instruction relies on: Markdown link and image targets, reference definitions ([id]: target),
@@ -1149,13 +1376,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         for (let index = 0; index < node.length && !stopped; index++) walkHooks(node[index], trail, depth + 1, [...where, String(index)]);
       } else if (node && typeof node === "object") {
         const record = node as Record<string, unknown>;
-        const label = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
+        const hookLabel = [trail[0], typeof record.matcher === "string" && record.matcher ? `matching ${record.matcher}` : ""].filter(Boolean).join(" ");
         if (typeof record.command === "string" && record.command.trim()) {
           counts("hooks");
-          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command }, [...where, "command"]);
+          if (!ignoredThere) out.reach.hook(label(relative), trail[0] ?? "Unspecified", record.command);
+          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${hookLabel ? ` on ${hookLabel}` : ""} runs this command on its own: ${record.command}`, skill: skillOf(relative), command: record.command }, [...where, "command"]);
         } else if (typeof record.url === "string" && record.url.trim()) {
           counts("hooks");
-          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${label ? ` on ${label}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url }, [...where, "url"]);
+          if (!ignoredThere) out.reach.hook(label(relative), trail[0] ?? "Unspecified", undefined, record.url);
+          emit({ rule: "hook", severity: "warning", file: relative, line: null, message: `A hook${hookLabel ? ` on ${hookLabel}` : ""} sends data to ${record.url}`, skill: skillOf(relative), command: record.url }, [...where, "url"]);
         }
         for (const key in record) {
           if (stopped) return;
@@ -1202,6 +1431,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const optedIn = optIn?.allowed === true;
         const restricted = optedIn ? false : Boolean(launch.runner) || launch.unverified;
         counts(kind);
+        if (!ignoredThere) out.reach.server(label(relative), record.command, args, undefined, objectKeys(record.env));
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
           rule: "tool-server",
@@ -1232,6 +1462,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         if (!field) continue;
         const url = record[field] as string;
         counts(kind);
+        if (!ignoredThere) out.reach.server(label(relative), undefined, [], url, [...objectKeys(record.env), ...objectKeys(record.headers)]);
         emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
       }
     }
@@ -1310,7 +1541,7 @@ export function describeBlockers(report: CheckReport): string {
 }
 
 export interface ReportInput {
-  scan: Pick<ScanResult, "findings" | "truncated" | "switchOnBlocked" | "parts">;
+  scan: Pick<ScanResult, "findings" | "truncated" | "switchOnBlocked" | "parts"> & { reach?: ReachCard };
   extra: Finding[];
   selection: string[] | null;
   allSkills: string[];
@@ -1338,6 +1569,7 @@ export function buildReport(input: ReportInput): CheckReport {
     warnings: findings.filter((finding) => finding.severity === "warning" && (!finding.skill || chosen.includes(finding.skill))).length,
     blocked: blockers > 0,
     switchOnBlocked: input.scan.switchOnBlocked,
+    ...(input.scan.reach ? { reach: input.scan.reach } : {}),
   };
 }
 
