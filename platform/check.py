@@ -100,6 +100,9 @@ def main():
             raise ValueError('Unexpected OS identifier')
         print('CHECK OS ' + image + ' ' + arch)
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
+        if guest and hasattr(guest, 'cleanup'):
+            # Register after TemporaryDirectory so LIFO runs host cleanup while work still exists.
+            stack.callback(guest.cleanup, work)
         (work / 'home').mkdir(mode=0o700)
         repo = work / 'repo'
         fingerprint = hashlib.sha256()
