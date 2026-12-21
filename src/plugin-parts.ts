@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
@@ -602,6 +603,29 @@ function judgeLaunch(tokens: string[], context: RootContext, serverEnv?: unknown
   return { refused: null, named, entryPoints: [], program: program.installed, ...(optedInRunner && packageRunner ? { packageRunner } : {}) };
 }
 
+// The real programs each opt-in package runner's name may lead to: the runner itself, or the multi-call program that
+// acts as the runner when started by the runner's name.
+const RUNNER_PROGRAMS = new Map([["npx", ["npx"]], ["uvx", ["uvx", "uv"]], ["bunx", ["bunx", "bun"]], ["pnpm dlx", ["pnpm"]], ["pipx run", ["pipx"]]]);
+
+// path is the word settings start the server by; file is the real program file behind it.
+export function reviewInstalledServerLaunch(words: string[], env: Record<string, string>, allowPackageRunners: boolean): { path: string; file: string } {
+  const reader = new PackReader(process.cwd());
+  const context: RootContext = { packId: "", root: reader.filesRoot, rootName: ".", alias: "", reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners, unlisted: [] };
+  const checked = judgeLaunch(words, context, env);
+  if (checked.refused || !checked.program) throw new Error(checked.refused ?? "the server does not name an installed program");
+  const file = fs.realpathSync.native(checked.program);
+  if (checked.packageRunner) {
+    // bun acts as bunx only when started by that name, so settings keep the runner's name; a link from that name to a
+    // shell, env or interpreter is not the runner, whatever it is called.
+    if (!RUNNER_PROGRAMS.get(checked.packageRunner)?.includes(programName(file))) throw new Error(`it starts ${words[0]}, which is ${file}, not the package runner ${checked.packageRunner}`);
+    return { path: checked.program, file };
+  }
+  // Judge the real name too: an alias must not turn a blocked interpreter or wrapper into an installed server.
+  const resolved = judgeLaunch([file, ...words.slice(1)], context, env);
+  if (resolved.refused) throw new Error(resolved.refused);
+  return { path: file, file };
+}
+
 // The files a part brings with it: each file it names under the plugin root, and when that file sits in a folder below
 // the root, the whole folder, since a script may load what sits beside it. Each such unit - a folder, or a file at the
 // root - is read, counted against the root's limit and digested once, however many parts name it, and parts naming
@@ -771,15 +795,49 @@ const TRANSPORTS = new Set(["stdio", "http", "sse"]);
 // headers, and Packdeck would not write it, so the server would not run as it was shown.
 const SERVER_FIELDS = new Set(["type", "command", "args", "env", "cwd", ...URL_FIELDS, "headers", "http_headers"]);
 
+function portableServer(source: Record<string, unknown>): { entry: Record<string, unknown>; refusal?: string } {
+  const entry = { ...source };
+  const refusal = (reason: string) => ({ entry, refusal: reason });
+  if (beyondLimits(source)) return { entry: source };
+  if (entry.type === "stdio") {
+    if (typeof entry.command !== "string" || !entry.command.trim() || /[\p{Cc}\p{Cf}${}]/u.test(entry.command) ||
+      (!entry.command.startsWith("./") && /[\\/]/.test(entry.command))) return refusal("the Agent Plugins command must be a bare program or a path starting with ./ inside the plugin");
+    if (entry.cwd !== undefined || Object.hasOwn(entry, "extensions") ||
+      (Array.isArray(entry.args) && entry.args.some((arg) => typeof arg === "string" && arg.replaceAll("${PLUGIN_ROOT}", "").includes("${"))) ||
+      (entry.env && typeof entry.env === "object" && Object.entries(entry.env).some(([key, value]) =>
+        /^PLUGIN_(?:ROOT|DATA)$/i.test(key) || (typeof value === "string" && value.includes("${"))))) {
+      return refusal("this Agent Plugins entry needs a working directory, reserved plugin environment, substitution or extension that Packdeck cannot project");
+    }
+    if (entry.command.startsWith("./")) entry.command = `${ROOT_WORD}/${entry.command.slice(2)}`;
+    if (Array.isArray(entry.args)) entry.args = entry.args.map((arg) => typeof arg === "string" ? arg.replaceAll("${PLUGIN_ROOT}", ROOT_WORD) : arg);
+    return { entry };
+  }
+  if (entry.type !== "streamable-http" && entry.type !== "sse") return refusal("the Agent Plugins MCP transport is not recognised");
+  if (entry.type === "streamable-http") entry.type = "http";
+  try {
+    const url = new URL(typeof entry.url === "string" ? entry.url : "");
+    const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || /^127\./.test(url.hostname);
+    if (!(url.protocol === "https:" || (url.protocol === "http:" && loopback)) || url.username || url.password || url.hash || /[$\{\}]/.test(String(entry.url))) throw new Error();
+  } catch { return refusal("the Agent Plugins MCP address must be HTTPS or loopback HTTP without credentials, placeholders or a fragment"); }
+  const names = new Set<string>();
+  if (entry.headers && typeof entry.headers === "object" && Object.entries(entry.headers).some(([key, value]) => {
+    const name = key.toLowerCase();
+    if (names.has(name) || /auth|cookie|secret|token|api[-_]?key/.test(name) || typeof value !== "string" || /[$\{\}\r\n]/.test(value)) return true;
+    names.add(name);
+    return false;
+  })) return refusal("Agent Plugins headers must not embed credentials, placeholders or repeated header names");
+  return { entry };
+}
+
 // occurrence is set when one file lists several tool servers of this name: an agent knows a tool server by its name and
 // runs only one of them, so each is shown as it is declared and refused, with an id of its own for its record.
-function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>, occurrence?: number): ExecPart {
+function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>, occurrence?: number, standard?: { bytes: string[]; refusal?: string }): ExecPart {
   context.reader.checkpoint();
   const key = name;
   const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
   const nested = beyondLimits(server, () => context.reader.checkpoint());
-  const declared = { name, server: nested ? NESTED : server };
-  const conflict = occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
+  const declared = { name, server: nested ? NESTED : server, ...(standard ? { standard: standard.bytes } : {}) };
+  const conflict = standard?.refusal ? refusedAs(standard.refusal) : occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
   // Every word of its program and arguments that is text, up to as many arguments as Packdeck reads, names the files it
   // runs, also when another argument or field keeps it from being shown or switched on.
   const words = [server.command, ...(Array.isArray(server.args) ? server.args.slice(0, WIDEST) : [])]
@@ -1061,7 +1119,9 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
       hooks.push(...hookParts(context, relative, config.record.hooks ?? config.record));
     }
   }
-  const declaredServers = record.mcpServers;
+  const portable = readConfig("plugin.json");
+  const portableSchema = portable && agentPluginMcpSchema(portable.record);
+  const declaredServers = portableSchema && manifestFile === "plugin.json" ? undefined : record.mcpServers;
   const serversIn = (config: string, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     for (const [name, server] of Object.entries(value as Record<string, unknown>)) {
@@ -1075,12 +1135,31 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const relative = underRoot(item);
     if (relative) serverFiles.add(relative);
   }
-  serverFiles.add(".mcp.json");
+  if (!portableSchema || manifestFile !== "plugin.json") serverFiles.add(".mcp.json");
+  if (portableSchema) serverFiles.delete(AGENT_PLUGIN_MCP_FILE);
   for (const relative of serverFiles) {
     const config = readConfig(relative);
     if (config) {
       configs.add(relative);
       serversIn(relative, config.record.mcpServers ?? config.record.servers ?? config.record);
+    }
+  }
+  if (portable && portableSchema) {
+    const config = readConfig(AGENT_PLUGIN_MCP_FILE);
+    if (config) {
+      configs.add(AGENT_PLUGIN_MCP_FILE);
+      const map = config.record.mcpServers;
+      if (map && typeof map === "object" && !Array.isArray(map)) {
+        const compatible = config.record.$schema === portableSchema && Object.keys(config.record).every((key) => key === "$schema" || key === "mcpServers");
+        for (const [name, server] of Object.entries(map)) {
+          if (!server || typeof server !== "object" || Array.isArray(server)) continue;
+          const { entry, refusal } = portableServer(server);
+          servers.push(serverPart(context, AGENT_PLUGIN_MCP_FILE, name, entry, undefined, {
+            bytes: [digestOf(portable.bytes), digestOf(config.bytes)],
+            refusal: !compatible ? "the Agent Plugins MCP schema does not match its manifest or the file has unsupported fields" : refusal,
+          }));
+        }
+      }
     }
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();

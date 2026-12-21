@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
@@ -365,7 +366,8 @@ export function describeTree(home: string, id: string, source: string, publicSou
     const parent = path.dirname(manifest);
     const pluginRoot = path.basename(parent).startsWith(".") ? path.dirname(parent) : parent;
     for (const name of ["commands", "agents", "hooks", "mcpServers", "lspServers"]) if (parsed[name]) ignored.add(name);
-    for (const [relative, label] of [["commands", "commands"], ["agents", "agents"], ["hooks", "hooks"], [".mcp.json", "mcpServers"], [".lsp.json", "lspServers"]]) {
+    for (const [relative, label] of [["commands", "commands"], ["agents", "agents"], ["hooks", "hooks"], [".mcp.json", "mcpServers"], [".lsp.json", "lspServers"],
+      ...(agentPluginMcpSchema(parsed) ? [[AGENT_PLUGIN_MCP_FILE, "mcpServers"]] : [])]) {
       if (fs.existsSync(path.join(files, pluginRoot, relative))) ignored.add(label);
     }
   }
