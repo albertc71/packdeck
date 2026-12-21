@@ -494,12 +494,12 @@ export const isPluginSlug = (name: string): boolean => /^pd-[a-z0-9]+(?:-[a-z0-9
 // Node's lstatSync(..., { throwIfNoEntry: false }) only suppresses ENOENT; when a confirmed plain file sits where
 // an ancestor folder belongs, POSIX lstat throws ENOTDIR. Treat only that plain-file blocker as no entry so
 // ENOTDIR reached through a symbolic link still surfaces.
-export function lstatOrAbsent(target: string): fs.Stats | undefined {
+export function lstatOrAbsent(target: string, within?: string): fs.Stats | undefined {
   try {
     return fs.lstatSync(target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || (code === "ENOTDIR" && blockedByPlainFile(path.dirname(target)))) return undefined;
+    if (code === "ENOENT" || (code === "ENOTDIR" && blockedByPlainFile(path.dirname(target), within))) return undefined;
     throw error;
   }
 }
@@ -514,14 +514,19 @@ export function isDirectory(dir: string): boolean {
   }
 }
 
-// True only when dir itself, or an ancestor from the filesystem root down to it, is a plain regular file with no
-// symbolic link on or above it. Links and unreadable prefixes return false so link refusals and audit notices hold.
-export function blockedByPlainFile(dir: string): boolean {
+// True only when dir itself, or an ancestor down to it, is a plain regular file with no symbolic link on or above it.
+// When within is an existing directory containing dir (such as a home prefix below an OS directory alias like macOS
+// /var -> /private/var), the walk starts below within so the accepted home prefix does not hide a plain blocker while
+// links along the agent route and above saved canonical homes still return false.
+export function blockedByPlainFile(dir: string, within?: string): boolean {
   if (!dir) return false;
   const full = path.resolve(dir);
-  const root = path.parse(full).root;
-  const rest = full.slice(root.length).split(path.sep).filter(Boolean);
-  let current = root;
+  let current = path.parse(full).root;
+  if (within) {
+    const base = path.resolve(within);
+    if (full !== base && insideSource(full, base) && isDirectory(base)) current = base;
+  }
+  const rest = full.slice(current.length).split(path.sep).filter(Boolean);
   for (const step of rest) {
     current = path.join(current, step);
     let stat: fs.Stats;

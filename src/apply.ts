@@ -664,7 +664,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
-  for (const profile of blockedByPlainFile(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
+  for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome) ? [] : (profiles ?? loadProfiles(home))) {
     const slug = pluginSlug(profile.name);
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
@@ -964,11 +964,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   });
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
-    if (blockedByPlainFile(path.dirname(dest))) {
-      const { [dest]: _gone, ...rest } = state.grokPlugins ?? {};
-      state.grokPlugins = rest;
-      continue;
-    }
+    // Keep the custody record while a plain file temporarily blocks the path so a later Restore can still clean it up once the folder returns.
+    if (blockedByPlainFile(path.dirname(dest))) continue;
     const existed = pathExists(dest);
     const taken = removeGrokPlugin(options, state, dest);
     if (taken.notice) notices.push(taken.notice);
@@ -1094,7 +1091,7 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
       }
     }
   };
-  if (blockedByPlainFile(options.homes.grok)) {
+  if (blockedByPlainFile(options.homes.grok, options.homes.userHome)) {
     for (const file of files) identity(file);
     return;
   }
@@ -2592,7 +2589,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
     const kept = new Map<string, string>();
-    if (!blockedByPlainFile(now)) {
+    if (!blockedByPlainFile(now, homes.userHome)) {
       const place = placeKey(now);
       kept.set(place, place);
     }
