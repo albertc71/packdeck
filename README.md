@@ -322,6 +322,7 @@ packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
 packdeck blind-spots [--workspace <dir>] [--context-window <tokens>] [--json]
+packdeck doctor [--check] [--threshold <0 to 1>]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
@@ -386,6 +387,15 @@ The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/set
 `packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run --preview-hash <sha256>` (matching the exact hash from preview) executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
 
 `packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
+
+`packdeck doctor` audits the agents on this computer in one read-only pass and changes nothing, not even by creating the Packdeck folder. It reports:
+
+- **Plaintext credentials** anywhere in an MCP server's settings, such as `env`, `headers`, OAuth settings, a password or key in an address, or a key after `--api-key` in the arguments. Each is named by its field only: no value, and no part of one, is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
+- **Broken links** in skill, agent, command and hook folders: a link to something that is gone, or a link loop.
+- **Drift**: an MCP server defined differently in several agents (command, arguments, address, variable or header names), and a skill whose copies in different folders have different `SKILL.md` text.
+- **Overlapping skill descriptions**: pairs whose descriptions share most of their rarer words, which can make an agent pick the wrong skill. This is a note, not a warning; `--threshold` (default 0.6) sets how close a pair must be.
+
+A settings file it cannot read or parse is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 
