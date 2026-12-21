@@ -4,7 +4,7 @@ import path from "node:path";
 import { readFrontMatter, frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
 import { readRawInstalledMcpEntries, type RawMcpEntry } from "./mcp.ts";
 import { installedCommandRoots, resolveHarnessHomes } from "./paths.ts";
-import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+import type { HarnessId, Homes, McpDriftRecord, McpServerRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
 
 export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "unreadable" | "limit";
 export type DoctorSeverity = "error" | "warning" | "info";
@@ -294,6 +294,90 @@ function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
     });
   }
   return findings;
+}
+
+// Reuses the already-redacted snapshot records so building the matrix never reads MCP files twice or touches raw secrets.
+export function computeMcpRecordDrift(records: readonly McpServerRecord[]): McpDriftRecord[] {
+  const byName = new Map<string, Map<HarnessId, Normal>>();
+  for (const rec of records) {
+    if (rec.sourceKind !== "installed") continue;
+    const normalized: Normal = {
+      ...(rec.command !== undefined ? { command: rec.command } : {}),
+      args: rec.args ?? [],
+      ...(rec.url !== undefined ? { url: stripAddress(rec.url) } : {}),
+      envKeys: [...new Set(rec.envKeys ?? [])].sort(),
+      headerKeys: [...new Set((rec.headerKeys ?? []).map((name) => name.toLowerCase()))].sort(),
+    };
+    const perHarness = byName.get(rec.name) ?? new Map<HarnessId, Normal>();
+    for (const harness of rec.harnesses) {
+      if (!perHarness.has(harness)) perHarness.set(harness, normalized);
+    }
+    byName.set(rec.name, perHarness);
+  }
+  const out: McpDriftRecord[] = [];
+  for (const [name, perHarness] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
+    if (perHarness.size < 2) continue;
+    const fields = differingFields([...perHarness.values()]);
+    if (fields.length === 0) continue;
+    out.push({
+      server: shownName(name),
+      harnesses: [...perHarness.keys()].sort(),
+      fields,
+    });
+  }
+  return out;
+}
+
+// Hashes SKILL.md only when two or more installed copies share a name across distinct roots, keeping unique-skill snapshots read-free.
+export function computeInstalledSkillDrift(
+  installed: readonly { name: string; rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean; quarantined?: boolean }[],
+): SkillDriftRecord[] {
+  const byName = new Map<string, Array<{ rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean }>>();
+  for (const item of installed) {
+    if (item.quarantined) continue;
+    const list = byName.get(item.name) ?? [];
+    list.push(item);
+    byName.set(item.name, list);
+  }
+  const out: SkillDriftRecord[] = [];
+  for (const [skill, copies] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
+    const distinctRoots = [...new Set(copies.map((copy) => copy.rootId))].sort();
+    if (distinctRoots.length < 2) continue;
+    const hashes = new Set<string>();
+    const harnesses = new Set<HarnessId>();
+    const roots = new Set<string>();
+    for (const copy of copies) {
+      if (copy.isSymlink) continue;
+      const skillFile = path.join(copy.directory, "SKILL.md");
+      try {
+        const stat = fs.lstatSync(skillFile);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES) continue;
+        hashes.add(createHash("sha256").update(fs.readFileSync(skillFile)).digest("hex"));
+        roots.add(copy.rootId);
+        for (const harness of copy.harnesses) harnesses.add(harness);
+      } catch {
+        // Unreadable or removed files are skipped silently here; packdeck doctor reports them explicitly.
+      }
+    }
+    if (hashes.size > 1 && roots.size > 1) {
+      out.push({
+        skill,
+        harnesses: [...harnesses].sort(),
+        roots: [...roots].sort(),
+      });
+    }
+  }
+  return out;
+}
+
+export function computeSnapshotDrift(
+  installed: readonly { name: string; rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean; quarantined?: boolean }[],
+  mcpServers: readonly McpServerRecord[],
+): SnapshotDrift {
+  return {
+    mcp: computeMcpRecordDrift(mcpServers),
+    skills: computeInstalledSkillDrift(installed),
+  };
 }
 
 interface FoundSkill {

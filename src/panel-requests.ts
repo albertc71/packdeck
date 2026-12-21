@@ -9,6 +9,7 @@ import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from ".
 import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
+import { computeSnapshotDrift } from "./doctor.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
@@ -306,6 +307,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands: engine.commands(),
         dedupe: engine.dedupe(),
+        drift: computeSnapshotDrift(installed, mcpServers),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
         pluginsOff,

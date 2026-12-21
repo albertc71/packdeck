@@ -481,6 +481,23 @@ export interface Homes {
   skillRoots: SkillRoot[];
 }
 
+export interface McpDriftRecord {
+  server: string;
+  harnesses: HarnessId[];
+  fields: string[];
+}
+
+export interface SkillDriftRecord {
+  skill: string;
+  harnesses: HarnessId[];
+  roots: string[];
+}
+
+export interface SnapshotDrift {
+  mcp: McpDriftRecord[];
+  skills: SkillDriftRecord[];
+}
+
 export interface Clash {
   name: string;
   profiles: string[];

@@ -19,6 +19,7 @@ import {
   ShuffleIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  Table2Icon,
   WebhookIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
@@ -257,6 +258,15 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       badge: "View",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "commands") },
+    },
+    {
+      id: "action:view-coverage-matrix",
+      kind: "action",
+      title: "Coverage Matrix",
+      subtitle: "Compare skills, hooks, subagents, MCP servers and commands across coding agents",
+      badge: "View",
+      icon: <Table2Icon className="size-4 text-muted-foreground" />,
+      run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "all", skillsLayout: "matrix", selectedKeys: [], confirmPack: "", reader: null }) },
     },
     {
       id: "action:dedupe",
