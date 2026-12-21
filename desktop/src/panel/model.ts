@@ -543,3 +543,28 @@ export function fuzzyScoreLowercase(q: string, t: string): number {
   }
   return qi === q.length ? score : 0
 }
+
+function sameHookDeclaration(a: HookRecord, b: HookRecord): boolean {
+  return a.rootId === b.rootId
+    && a.sourceFile === b.sourceFile
+    && a.groupName === b.groupName
+    && a.partId === b.partId
+    && (a.rawEvent ?? a.event) === (b.rawEvent ?? b.event)
+    && a.matcher === b.matcher
+    && a.groupIndex === b.groupIndex
+    && a.hookIndex === b.hookIndex
+    && a.grokHookName === b.grokHookName
+    && a.kind === b.kind
+    && a.command === b.command
+    && JSON.stringify(a.argv ?? null) === JSON.stringify(b.argv ?? null)
+}
+
+// Inline hook IDs include a short hash of script bytes, so an external edit rotates hook.id;
+// fall back to a unique declaration match (mirroring guardrailHookKey) instead of showing Hook not found.
+export function findOpenHook(hooks: readonly HookRecord[], hookId: string, previous?: HookRecord | null): HookRecord | null {
+  const exact = hooks.find((item) => item.id === hookId)
+  if (exact) return exact
+  if (!previous) return null
+  const matches = hooks.filter((item) => sameHookDeclaration(item, previous))
+  return matches.length === 1 ? matches[0] : null
+}
