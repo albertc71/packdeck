@@ -783,26 +783,34 @@ export interface ParsedTomlMcpServer {
   readOnlyReason?: string;
 }
 
-function parseTomlTableEntries(body: string): Record<string, unknown> {
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+// Guard intermediate lookups with Object.hasOwn and write with defineProperty so __proto__ stays an own key.
+function setOwnPath(target: Record<string, unknown>, keys: readonly string[], value: unknown): void {
+  let cursor = target;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const seg = keys[i];
+    const next = Object.hasOwn(cursor, seg) ? cursor[seg] : undefined;
+    if (!next || typeof next !== "object" || Array.isArray(next)) {
+      const child: Record<string, unknown> = {};
+      setOwnProperty(cursor, seg, child);
+      cursor = child;
+    } else {
+      cursor = next as Record<string, unknown>;
+    }
+  }
+  setOwnProperty(cursor, keys[keys.length - 1], value);
+}
+
+export function parseTomlTableEntries(body: string): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const statement of tomlStatements(body)) {
     if ("header" in statement || !statement.keys || statement.keys.length === 0) continue;
-    const val = parseTomlValueAt(body, statement.valueStart);
+    const val = parseTomlValueAt(body, statement.valueStart, true);
     if (val === undefined) continue;
-    if (statement.keys.length === 1) {
-      out[statement.keys[0]] = val;
-    } else {
-      let cursor = out;
-      for (let i = 0; i < statement.keys.length - 1; i++) {
-        const seg = statement.keys[i];
-        const next = cursor[seg];
-        if (!next || typeof next !== "object" || Array.isArray(next)) {
-          cursor[seg] = {};
-        }
-        cursor = cursor[seg] as Record<string, unknown>;
-      }
-      cursor[statement.keys[statement.keys.length - 1]] = val;
-    }
+    setOwnPath(out, statement.keys, val);
   }
   return out;
 }
@@ -834,7 +842,32 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   };
 
   const addKeys = (target: string[], obj: Record<string, unknown>) => {
-    for (const k of Object.keys(obj)) if (!target.includes(k)) target.push(k);
+    const seen = new Set(target);
+    for (const k of Object.keys(obj)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        target.push(k);
+      }
+    }
+  };
+
+  const recordServerFields = (rec: ParsedTomlMcpServer, obj: Record<string, unknown>) => {
+    if (typeof obj.command === "string") rec.command = obj.command;
+    if (Array.isArray(obj.args) && obj.args.every((v) => typeof v === "string")) rec.args = obj.args as string[];
+    if (typeof obj.url === "string") rec.url = obj.url;
+    if (typeof obj.enabled === "boolean") {
+      rec.enabled = obj.enabled;
+      rec.hasEnabledKey = true;
+    }
+    if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) {
+      addKeys(rec.envKeys, obj.env as Record<string, unknown>);
+    }
+    if (obj.http_headers && typeof obj.http_headers === "object" && !Array.isArray(obj.http_headers)) {
+      addKeys(rec.headerKeys, obj.http_headers as Record<string, unknown>);
+    }
+    if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) {
+      addKeys(rec.headerKeys, obj.headers as Record<string, unknown>);
+    }
   };
 
   for (const block of tableBlocks(text)) {
@@ -855,23 +888,9 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
       rec.tableHeader = block.header;
       rec.blockStart = block.start;
       rec.blockEnd = block.end;
-      Object.assign(rec.rawValues, entries);
-      if (typeof entries.command === "string") rec.command = entries.command;
-      if (Array.isArray(entries.args) && entries.args.every((v) => typeof v === "string")) rec.args = entries.args as string[];
-      if (typeof entries.url === "string") rec.url = entries.url;
-      if (typeof entries.enabled === "boolean") {
-        rec.enabled = entries.enabled;
-        rec.hasEnabledKey = true;
-      }
-      if (entries.env && typeof entries.env === "object" && !Array.isArray(entries.env)) {
-        addKeys(rec.envKeys, entries.env as Record<string, unknown>);
-      }
-      if (entries.http_headers && typeof entries.http_headers === "object" && !Array.isArray(entries.http_headers)) {
-        addKeys(rec.headerKeys, entries.http_headers as Record<string, unknown>);
-      }
-      if (entries.headers && typeof entries.headers === "object" && !Array.isArray(entries.headers)) {
-        addKeys(rec.headerKeys, entries.headers as Record<string, unknown>);
-      }
+      // Spread preserves own __proto__ keys instead of invoking Object.prototype's setter via Object.assign.
+      rec.rawValues = { ...rec.rawValues, ...entries };
+      recordServerFields(rec, entries);
     } else if (parts.length === 3 && sub === "env") {
       const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, block.start, block.end);
       addKeys(rec.envKeys, entries);
@@ -884,6 +903,7 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   }
 
   // Also detect dotted / inline definitions such as `mcp_servers.foo = { command = ... }` (marked read-only).
+  const dottedServers = new Set<ParsedTomlMcpServer>();
   let current: string[] = [];
   for (const statement of tomlStatements(text)) {
     if ("header" in statement) {
@@ -897,21 +917,21 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
       const name = full[1];
       if (current.length < 2) {
         dottedConflicts.add(name);
-        const val = parseTomlValueAt(text, statement.valueStart);
+        const val = parseTomlValueAt(text, statement.valueStart, true);
         const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, statement.valueStart, statement.valueStart);
         if (val && typeof val === "object" && !Array.isArray(val) && full.length === 2) {
           const obj = val as Record<string, unknown>;
-          Object.assign(rec.rawValues, obj);
-          if (typeof obj.command === "string") rec.command = obj.command;
-          if (Array.isArray(obj.args) && obj.args.every((v) => typeof v === "string")) rec.args = obj.args as string[];
-          if (typeof obj.url === "string") rec.url = obj.url;
-          if (typeof obj.enabled === "boolean") { rec.enabled = obj.enabled; rec.hasEnabledKey = true; }
-          if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) addKeys(rec.envKeys, obj.env as Record<string, unknown>);
-          if (obj.http_headers && typeof obj.http_headers === "object" && !Array.isArray(obj.http_headers)) addKeys(rec.headerKeys, obj.http_headers as Record<string, unknown>);
-          if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) addKeys(rec.headerKeys, obj.headers as Record<string, unknown>);
+          rec.rawValues = { ...rec.rawValues, ...obj };
+          recordServerFields(rec, obj);
+        } else if (full.length > 2 && val !== undefined) {
+          setOwnPath(rec.rawValues, full.slice(2), val);
+          dottedServers.add(rec);
         }
       }
     }
+  }
+  for (const rec of dottedServers) {
+    recordServerFields(rec, rec.rawValues);
   }
 
   for (const [name, rec] of servers) {
@@ -1417,7 +1437,7 @@ function splitTomlTopLevel(inner: string): string[] {
   return parts;
 }
 
-function parseTomlScalar(raw: string): unknown {
+function parseTomlScalar(raw: string, allowDottedInline = false): unknown {
   const trimmed = stripTomlCommentsMultiline(raw).trim();
   if (!trimmed) return undefined;
   if (trimmed === "true") return true;
@@ -1427,12 +1447,33 @@ function parseTomlScalar(raw: string): unknown {
     try { return unquote(trimmed); } catch { return undefined; }
   }
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    return Object.fromEntries(parseTomlInlineTable(trimmed));
+    return allowDottedInline ? parseTomlInlineTableObject(trimmed) : Object.fromEntries(parseTomlInlineTable(trimmed));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return splitTomlTopLevel(trimmed.slice(1, -1)).map((item) => parseTomlScalar(item)).filter((item) => item !== undefined);
+    return splitTomlTopLevel(trimmed.slice(1, -1))
+      .map((item) => parseTomlScalar(item, allowDottedInline))
+      .filter((item) => item !== undefined);
   }
   return undefined;
+}
+
+const inlineEntryLine = new RegExp(
+  String.raw`^\s*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*([\s\S]*)$`,
+);
+
+function parseTomlInlineTableObject(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  const out: Record<string, unknown> = {};
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return out;
+  for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
+    const match = inlineEntryLine.exec(part);
+    if (!match) continue;
+    const keys = Array.from(match[1].matchAll(headerKey), ([token]) => keyName(token));
+    if (keys.length === 0 || keys.some((key) => key === null)) continue;
+    const v = parseTomlScalar(match[2], true);
+    if (v !== undefined) setOwnPath(out, keys as string[], v);
+  }
+  return out;
 }
 
 function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
@@ -1450,7 +1491,7 @@ function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
   return entries;
 }
 
-function parseTomlValueAt(text: string, start: number): unknown {
+function parseTomlValueAt(text: string, start: number, allowDottedInline = false): unknown {
   let i = start;
   while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
   const rest = text.slice(i);
@@ -1467,15 +1508,15 @@ function parseTomlValueAt(text: string, start: number): unknown {
   }
   if (rest.startsWith("[")) {
     const balanced = sliceTomlBalanced(text, i, "[", "]");
-    return balanced ? parseTomlScalar(balanced) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
   }
   if (rest.startsWith("{")) {
     const balanced = sliceTomlBalanced(text, i, "{", "}");
-    return balanced ? parseTomlScalar(balanced) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
   }
   const lineEnd = text.indexOf("\n", i);
   const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
-  return parseTomlScalar(line);
+  return parseTomlScalar(line, allowDottedInline);
 }
 
 function readBlockFields(body: string): Record<string, unknown> {

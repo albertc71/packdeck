@@ -66,7 +66,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 - **Batch switching.** Tick several skills, hooks, or agents and Enable, Disable, tag, or add them to a profile together from the batch toolbar. Batch Enable never auto-approves library hooks or toggles policy-enforced hooks, and a skill whose folder another agent also reads shows a warning on its card before a switch moves that folder.
 
-- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt). Skill and Agent cards and their Inspector drawers also offer a lightweight **Test in terminal** button to pick any detected harness CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) and workspace directory, preview and edit the generated CLI command and pre-filled test prompt, and launch your native OS terminal without embedding a PTY or touching credentials (with one-click **Copy command** fallback when a CLI is absent).
+- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, a read-only Check trigger preview (Claude Code `PreToolUse`, `PostToolUse`, and `PostToolUseFailure` event and exact literal, list, and wildcard comparisons, leaving unsupported dialects, regex, and other conditions unevaluated without running the hook), hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt). Skill and Agent cards and their Inspector drawers also offer a lightweight **Test in terminal** button to pick any detected harness CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) and workspace directory, preview and edit the generated CLI command and pre-filled test prompt, and launch your native OS terminal without embedding a PTY or touching credentials (with one-click **Copy command** fallback when a CLI is absent).
 
   <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 
@@ -385,6 +385,18 @@ The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/set
 
 `packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run --preview-hash <sha256>` (matching the exact hash from preview) executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
 
+In the desktop Hook Inspector, **Test Run → Saved guardrails** saves the current example input as **Expect allow** or **Expect deny**. Preview the saved cases, then verify them explicitly. On the command line:
+
+```sh
+packdeck hooks test <hook-id> --save-case 'Allow status' --expect allow --stdin-file status.json
+packdeck hooks test <hook-id> --list-cases
+packdeck hooks test <hook-id> --verify
+packdeck hooks test <hook-id> --verify --run --preview-hash <guardrail-preview-hash>
+packdeck hooks test <hook-id> --remove-case <case-id>
+```
+
+Saved guardrails use local command hooks with a hashable file, a fresh scratch folder per case, and no environment overrides or HTTP opt-in. They stay in the local Packdeck home; use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script. Changed hook bytes or fixtures require a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
+
 `packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
@@ -442,7 +454,7 @@ In short:
 An import or a mix is first a draft. Inspect a draft before saving; drafts expire after 24 hours. A build is a draft too, but follows the steps in [Build with AI](#build-with-ai).
 
 1. **Stage it** with `stage import`, `stage folder` or `stage mix`. Staged mixes list the whole packs and single skills available from the chosen profiles.
-2. **Inspect it** with `packdeck inspect <draft-id>`.
+2. **Inspect it** with `packdeck inspect <draft-id>`. In the desktop review, **Capability reach** explains clues about hook events, commands, files, private data, content controlled by others, network access, and references that can change. Packdeck warns when private data, outside content, and network access appear together. This static scan does not run code, predict every behavior, or approve any part. The skill, hook and MCP inspectors show clues for the part you opened. The Skill Inspector also shows a declared `context: fork` and `agent` binding.
 3. **Ask your AI.** `request` produces a provider-neutral prompt for copying into your own AI app. Review the request before sharing it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
 4. **Save the response** as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.
 5. **Validate the response** before confirming. Validation rejects unknown choices, conflicts and changed previews.

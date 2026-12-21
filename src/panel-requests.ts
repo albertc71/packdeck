@@ -7,11 +7,18 @@ import { PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
-import type { HookDialect } from "./hook-runner.ts";
+import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
+import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
+
+function withSkillDetails<T extends { text?: string }>(result: T, file?: string) {
+  return file && /(?:^|\/)SKILL\.md$/.test(file) && result.text !== undefined
+    ? { ...result, skillDetails: skillDetails(result.text, file) }
+    : result;
+}
 
 // Counts the AI work that can run a program of its own, as startsProgram says, from before its program can start
 // until the work has finished stopping. changed hears each time whether any runs, or a stop that could not be
@@ -291,7 +298,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         installed,
         hooks: engine.hooks(),
         subagents: engine.agents(),
-        mcpServers,
+        mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands: engine.commands(),
@@ -365,7 +372,21 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleHook(id, enabled, harness, approvalHash),
     "packdeck.hooks.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
       engine.toggleHooksMany(items),
-    "packdeck.hooks.read": ({ id }: { id: string }) => engine.readHook(id),
+    "packdeck.hooks.read": ({ id }: { id: string }) => {
+      const read = engine.readHook(id);
+      const code = read.hook.storage === "standalone-file" || read.hook.storage === "extension"
+        ? { file: read.hook.relativePath, text: read.content }
+        : read.scriptPath !== undefined && read.scriptContent !== undefined ? { file: read.scriptPath, text: read.scriptContent } : undefined;
+      return { ...read, reach: hookReach(read.hook, code) };
+    },
+    "packdeck.hook.guardrails": ({ id }: { id: string }) => engine.hookGuardrails(id),
+    "packdeck.hook.guardrail.save": ({ id, input }: { id: string; input: HookGuardrailInput }) => engine.saveHookGuardrail(id, input),
+    "packdeck.hook.guardrail.remove": ({ id, caseId }: { id: string; caseId: string }) => engine.removeHookGuardrail(id, caseId),
+    "packdeck.hook.guardrail.preview": ({ id }: { id: string }) => engine.previewHookGuardrails(id),
+    "packdeck.hook.guardrail.verify": ({ id, previewHash, runId }: { id: string; previewHash: string; runId: string }) => {
+      if (typeof runId !== "string" || !runId || hookRuns.has(runId)) throw new PackdeckError("Guardrail verification needs a unique run ID.");
+      return tracked("packdeck.hook.guardrail.verify", { id }, (signal) => engine.verifyHookGuardrails(id, previewHash, signal), runId, hookRuns);
+    },
     "packdeck.hook.preview": ({
       id,
       dialect,
@@ -485,7 +506,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.instructions.list": () => engine.instructions(),
     "packdeck.mcp.list": ({ harness, sourceKind, transport }: { harness?: HarnessId; sourceKind?: "installed" | "library"; transport?: "stdio" | "http" | "sse" | "unknown" } = {}) =>
       engine.mcpServers({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(transport ? { transport } : {}) }),
-    "packdeck.mcp.read": ({ id }: { id: string }) => engine.readMcpServer(id),
+    "packdeck.mcp.read": ({ id }: { id: string }) => {
+      const read = engine.readMcpServer(id);
+      return { ...read, mcp: { ...read.mcp, reach: mcpReach(read.mcp) } };
+    },
     "packdeck.mcp.toggle": ({ id, enabled, harness, approvalHash }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }) =>
       engine.toggleMcpServer(id, enabled, harness, approvalHash),
     "packdeck.mcp.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
@@ -540,7 +564,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(Array.isArray(pendingReloads) ? { pendingReloads: pendingReloads.filter((item): item is string => typeof item === "string") } : {}),
       }),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
-      engine.read(pack, skill, file, relativePath, studioKey),
+      withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
     "packdeck.restore": () => ({ restored: true, effects: engine.restore(true) }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
@@ -622,7 +646,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.draft.list": () => engine.threads.list(),
     "packdeck.draft.inspect": ({ id }: { id: string }) => engine.inspectDraft(id),
-    "packdeck.draft.read": ({ id, file }: { id: string; file?: string }) => engine.readDraft(id, file),
+    "packdeck.draft.read": ({ id, file }: { id: string; file?: string }) => withSkillDetails(engine.readDraft(id, file), file),
     "packdeck.draft.request": ({ id, text, fix, revise, review }: { id: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
       engine.threads.ensure(id);
       const request = engine.draftRequest(id, text, { fix, revise, review });

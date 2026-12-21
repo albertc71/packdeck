@@ -17,6 +17,7 @@ import { MANIFESTS, packParts, type ExecPart, type Inventory } from "./plugin-pa
 import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks } from "./toml-edit.ts";
+import { atomicWrite } from "./transaction.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
 
 export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
@@ -182,6 +183,40 @@ export interface HookTestPreview {
   httpRequest: HookHttpRequestPreview | null;
   warnings: string[];
   previewHash: string;
+}
+
+export type HookExpectation = "allow" | "deny";
+
+export interface HookGuardrailInput {
+  name: string;
+  expect: HookExpectation;
+  dialect?: HookDialect;
+  event?: string;
+  stdinJson?: string;
+}
+
+export interface HookGuardrail {
+  id: string;
+  hookId: string;
+  hookKey: string;
+  name: string;
+  expect: HookExpectation;
+  dialect: HookDialect;
+  event: string;
+  stdinJson: string;
+}
+
+export interface HookGuardrailReview {
+  cases: Array<{ fixture: HookGuardrail; preview: HookTestPreview }>;
+  previewHash: string;
+}
+
+export interface HookGuardrailResult {
+  id: string;
+  name: string;
+  expect: HookExpectation;
+  actual: HookVerdictKind;
+  passed: boolean;
 }
 
 export interface HookTestResult {
@@ -1870,6 +1905,176 @@ export function previewHookTest(
   options: HookTestOptions = {},
 ): HookTestPreview {
   return resolvePreviewInternal(homes, home, id, options).preview;
+}
+
+const MAX_GUARDRAILS_PER_HOOK = 16;
+const MAX_GUARDRAIL_STORE_BYTES = 4 * 1024 * 1024;
+const STORE_NAME = "hook-guardrails.json";
+
+function validFixtureJson(text: string): boolean {
+  if (Buffer.byteLength(text, "utf8") > MAX_STDIN_BYTES) return false;
+  try { return isRecord(JSON.parse(text)); } catch { return false; }
+}
+
+function validCaseName(name: unknown): name is string {
+  return typeof name === "string" && name.trim().length > 0 && name.length <= 80 && !/[\x00-\x1f\x7f]/.test(name);
+}
+
+function validExpectation(expect: unknown): expect is HookExpectation {
+  return expect === "allow" || expect === "deny";
+}
+
+function readGuardrails(home: string): HookGuardrail[] {
+  const file = path.join(home, STORE_NAME);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile() || stat.size > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails are not a readable local file within the size limit.");
+  let store: unknown;
+  try {
+    store = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    throw new PackdeckError("Could not read saved guardrails; Packdeck left the file unchanged.");
+  }
+  if (!isRecord(store) || store.version !== 1 || !Array.isArray(store.cases)) {
+    throw new PackdeckError("Saved guardrails have an unsupported format; Packdeck left the file unchanged.");
+  }
+  const cases: HookGuardrail[] = [];
+  const ids = new Set<string>();
+  const byHook = new Map<string, number>();
+  for (const item of store.cases) {
+    if (!isRecord(item) || typeof item.id !== "string" || !/^[0-9a-f-]{36}$/.test(item.id) || ids.has(item.id) ||
+        typeof item.hookId !== "string" || !item.hookId || typeof item.hookKey !== "string" || !/^[0-9a-f]{64}$/.test(item.hookKey) ||
+        !validCaseName(item.name) || !validExpectation(item.expect) ||
+        !isHookDialect(item.dialect) || typeof item.event !== "string" || !item.event ||
+        typeof item.stdinJson !== "string" || !validFixtureJson(item.stdinJson)) {
+      throw new PackdeckError("A saved guardrail is invalid; Packdeck left the file unchanged.");
+    }
+    const { id, hookId, hookKey, name, expect, dialect, event, stdinJson } = item;
+    cases.push({ id, hookId, hookKey, name, expect, dialect, event, stdinJson });
+    ids.add(id);
+    const total = (byHook.get(hookKey) ?? 0) + 1;
+    if (total > MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError("A hook has too many saved guardrails.");
+    byHook.set(hookKey, total);
+  }
+  return cases;
+}
+
+function writeGuardrails(home: string, cases: HookGuardrail[]): void {
+  const contents = JSON.stringify({ version: 1, cases }, null, 2) + "\n";
+  if (Buffer.byteLength(contents, "utf8") > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails exceed the local storage size limit; remove an old case first.");
+  atomicWrite(path.join(home, STORE_NAME), contents, undefined, undefined, 0o600);
+}
+
+function guardrailHookKey(hook: HookRecord): string {
+  // A runner ID can change with the script bytes. Keep the case tied to the same declaration, not the old bytes or a different command at that position.
+  // Antigravity numbers hooks within each named group, so the group name tells two groups' hooks apart.
+  return sha256Text(JSON.stringify([
+    hook.rootId, hook.sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, hook.matcher,
+    hook.groupIndex, hook.hookIndex, hook.grokHookName, hook.kind, hook.command, hook.argv,
+  ]));
+}
+
+// An inline hook's ID ends in a short hash of its declaration and script bytes, plus a count when two are alike (see
+// makeStableInlineId in hooks.ts), so each script edit gives it a new ID. What comes before names its root, file and event.
+const INLINE_ID_HASH = /:[0-9a-f]{8}(?::\d+)?$/;
+
+function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookGuardrail[]): { id: string; key: string } {
+  const hooks = scanHooks(homes, home);
+  const exact = hooks.find((hook) => hook.id === id);
+  if (exact) return { id, key: guardrailHookKey(exact) };
+  // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
+  // only shares the file and event with every hook declared there, so it stands for a hook only when that hook is the
+  // one declaration on that event; otherwise it could be a sibling's ID and pick up the wrong hook's cases.
+  const stem = (hookId: string) => hookId.replace(INLINE_ID_HASH, "");
+  const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
+  const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => stem(hook.id) === stem(id)).length === 1;
+  const prior = new Set((savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
+    .map((fixture) => fixture.hookKey));
+  const matches = hooks.filter((hook) => prior.has(guardrailHookKey(hook)));
+  if (matches.length !== 1) throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
+  return { id: matches[0].id, key: guardrailHookKey(matches[0]) };
+}
+
+export function hookGuardrails(homes: Homes, home: string, hookId: string): HookGuardrail[] {
+  const fixtures = readGuardrails(home);
+  const { key } = guardrailTarget(homes, home, hookId, fixtures);
+  return fixtures.filter((fixture) => fixture.hookKey === key);
+}
+
+function requireLocalGuardrail(preview: HookTestPreview): void {
+  if (!preview.runnable) throw new PackdeckError(preview.refusedReason ?? "This hook is not runnable.");
+  if (preview.kind !== "command" || preview.useShell || !preview.scriptPath || !preview.scriptSha256) {
+    throw new PackdeckError("Saved guardrails need a local command hook with a file Packdeck can hash. They cannot use remote or inline shell hooks.");
+  }
+}
+
+export function saveHookGuardrail(homes: Homes, home: string, hookId: string, input: HookGuardrailInput, baseEnv?: NodeJS.ProcessEnv): HookGuardrail {
+  if (!input || !validCaseName(input.name) || !validExpectation(input.expect)) throw new PackdeckError("A guardrail needs a short name and an allow or deny expectation.");
+  if (input.stdinJson !== undefined && (typeof input.stdinJson !== "string" || !validFixtureJson(input.stdinJson))) {
+    throw new PackdeckError("Guardrail input must be one JSON object within the hook input size limit.");
+  }
+  if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.");
+  const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
+  const fixtures = readGuardrails(home);
+  const target = guardrailTarget(homes, home, hookId, fixtures);
+  const preview = previewHookTest(homes, home, target.id, options);
+  requireLocalGuardrail(preview);
+  const hookKey = guardrailHookKey(preview.hook);
+  const siblings = fixtures.filter((fixture) => fixture.hookKey === hookKey);
+  if (siblings.length >= MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`);
+  const name = input.name.trim();
+  if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.");
+  const fixture = { id: randomUUID(), hookId: preview.hook.id, hookKey, name, expect: input.expect, dialect: preview.dialect, event: preview.event, stdinJson: preview.stdinJson };
+  writeGuardrails(home, [...fixtures, fixture]);
+  return fixture;
+}
+
+export function removeHookGuardrail(homes: Homes, home: string, hookId: string, caseId: string): void {
+  const fixtures = readGuardrails(home);
+  const { key } = guardrailTarget(homes, home, hookId, fixtures);
+  const remaining = fixtures.filter((fixture) => fixture.hookKey !== key || fixture.id !== caseId);
+  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.");
+  writeGuardrails(home, remaining);
+}
+
+export function previewHookGuardrails(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): HookGuardrailReview {
+  const all = readGuardrails(home);
+  const target = guardrailTarget(homes, home, hookId, all);
+  const fixtures = all.filter((fixture) => fixture.hookKey === target.key);
+  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.");
+  const cases = fixtures.map((fixture) => {
+    const { dialect, event, stdinJson } = fixture;
+    const preview = previewHookTest(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
+    requireLocalGuardrail(preview);
+    if (guardrailHookKey(preview.hook) !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.");
+    return { fixture, preview };
+  });
+  return { cases, previewHash: sha256Text(JSON.stringify(["hook-guardrails-v1", cases.map(({ fixture, preview }) => [fixture, preview.previewHash])])) };
+}
+
+export function guardrailPasses(expect: HookExpectation, actual: HookVerdictKind): boolean {
+  return expect === actual;
+}
+
+export async function verifyHookGuardrails(homes: Homes, home: string, hookId: string, previewHash: string, signal?: AbortSignal, baseEnv?: NodeJS.ProcessEnv): Promise<HookGuardrailResult[]> {
+  if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.");
+  const review = previewHookGuardrails(homes, home, hookId, baseEnv);
+  const changed = "Saved guardrails or hook bytes changed since preview; preview again before verifying.";
+  if (previewHash !== review.previewHash) throw new PackdeckError(changed);
+  const saved = JSON.stringify(review.cases.map(({ fixture }) => fixture));
+  const results: HookGuardrailResult[] = [];
+  for (const { fixture, preview } of review.cases) {
+    if (signal?.aborted) throw new PackdeckError("Guardrail verification cancelled.");
+    if (JSON.stringify(readGuardrails(home).filter((item) => item.hookKey === fixture.hookKey)) !== saved) throw new PackdeckError(changed);
+    const { id, name, expect, dialect, event, stdinJson } = fixture;
+    const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal });
+    if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");
+    if (!result.scratchCleanedUp) throw new PackdeckError(`Guardrail verification stopped: Packdeck could not remove scratch folder ${result.cwd}.`);
+    if (result.stdoutTruncated) throw new PackdeckError(`Guardrail verification stopped: output was truncated for ${name}.`);
+    const actual = result.verdict.kind;
+    results.push({ id, name, expect, actual, passed: guardrailPasses(expect, actual) });
+  }
+  return results;
 }
 
 // Trim any trailing incomplete multi-byte UTF-8 sequence and guarantee the resulting string's UTF-8 byte
