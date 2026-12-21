@@ -198,8 +198,8 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "launch enabled", () => doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')?.disabled === false ? true : null);
 
   // 5. Launch terminal -> spawns detached stand-in terminal and closes dialog.
-  // On macOS Packdeck always opens Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so close the dialog
-  // without pressing Launch to keep tests off the host Terminal and real agy.
+  // On macOS Packdeck opens iTerm2 or Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so close the dialog
+  // without pressing Launch to keep tests off the host terminal and real agy.
   if (macos) {
     const cancel = [...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
     cancel.click();

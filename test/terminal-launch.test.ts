@@ -503,8 +503,8 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   );
 
   // Edited command with fresh previewHash launches stand-in terminal detached.
-  // On macOS Packdeck always invokes osascript and Terminal.app (ignoring PACKDECK_TERMINAL), so stop before
-  // launching to avoid opening the host Terminal.app with the user's login shell and real agy.
+  // On macOS Packdeck invokes osascript for iTerm2 or Terminal.app (ignoring PACKDECK_TERMINAL), so stop before
+  // launching to avoid opening the host terminal with the user's login shell and real agy.
   const editedPreview = handlers["packdeck.terminal.preview"]({
     target: { kind: "skill", packId: "installed:claude", name: "ub-mode", relativePath: "ub-mode" },
     harness: "agy",
@@ -579,7 +579,7 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   );
 
   // 6. --launch with exact --preview-hash launches detached stand-in terminal (skipped on macOS so tests never
-  // open the real Terminal.app through osascript under the user's login shell).
+  // open iTerm2 or Terminal.app through osascript under the user's login shell).
   if (!macos) {
     const launched = JSON.parse(
       runCli([
