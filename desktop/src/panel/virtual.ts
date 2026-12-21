@@ -105,7 +105,7 @@ function rowLayout(
   const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + compactTestWidth), 0))
   const agentWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.4 - 16))
   const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.6 - selectionWidth - switchWidth - 16))
-  let height = 1, warning = 0
+  let height = 1
   for (const item of catalog) {
     const badges = item.states.map((state) => agentBox(item, state, labels, text))
     if (item.crew) {
@@ -118,10 +118,6 @@ function rowLayout(
     let agents = wrappedHeight(agentWidth, badges, 4)
     if (item.crew?.warning) agents += 4 + warningHeight(agentWidth, text, item.crew.warning)
     if (item.installed && readerless(item)) agents += 4 + warningHeight(agentWidth, text, NO_READER_NOTE)
-    if (item.states.some(movesSharedFolder)) {
-      warning ||= warningHeight(agentWidth, text)
-      agents += 4 + warning
-    }
     const info = sourceBoxes(item, infoWidth, text, skillDuplicates?.get(item.key))
     const title = text(item.name, 14, 600)
     const tags = item.tags.map<Box>((tag) => [14 + text(tag, 11, 500), 20])

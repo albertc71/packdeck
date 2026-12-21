@@ -220,6 +220,47 @@ export function saveSwitches(home: string, switches: SkillSwitch[]): void {
   atomicWrite(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
 }
 
+export type SwitchReceiptKind = "profile" | "pack" | "skill" | "hook" | "subagent" | "mcp" | "command" | "restore";
+
+export interface SwitchReceipt {
+  id: string;
+  at: string;
+  kind: SwitchReceiptKind;
+  action: string;
+  summary: string[];
+  recovery: string;
+}
+
+export const SWITCH_RECEIPTS_FILE = "switch-receipts.json";
+export const SWITCH_RECEIPTS_KEEP = 20;
+
+export function loadSwitchReceipts(home: string): { keep: number; receipts: SwitchReceipt[] } {
+  const file = path.join(home, SWITCH_RECEIPTS_FILE);
+  const raw = readText(file);
+  if (raw === null) return { keep: SWITCH_RECEIPTS_KEEP, receipts: [] };
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch {
+    throw new PackdeckError(`${SWITCH_RECEIPTS_FILE} is not valid JSON; fix or remove it in the Packdeck folder`);
+  }
+  const obj = parsed as { version?: unknown; keep?: unknown; receipts?: unknown } | null;
+  if (!obj || obj.version !== 1 || !Array.isArray(obj.receipts) || !Number.isSafeInteger(obj.keep) || (obj.keep as number) < 1) {
+    throw new PackdeckError(`${SWITCH_RECEIPTS_FILE} is not a receipts log this version reads`);
+  }
+  return { keep: obj.keep as number, receipts: obj.receipts as SwitchReceipt[] };
+}
+
+export function appendSwitchReceipt(home: string, entry: Omit<SwitchReceipt, "id" | "at">): SwitchReceipt {
+  const current = loadSwitchReceipts(home);
+  const receipt: SwitchReceipt = {
+    id: `rcpt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    at: new Date().toISOString(),
+    ...entry,
+  };
+  const next = [receipt, ...current.receipts].slice(0, current.keep);
+  atomicWrite(path.join(home, SWITCH_RECEIPTS_FILE), JSON.stringify({ version: 1, keep: current.keep, receipts: next }, null, 2) + "\n");
+  return receipt;
+}
+
 export function normalizeTags(tags: readonly string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();

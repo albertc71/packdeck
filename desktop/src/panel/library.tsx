@@ -16,7 +16,7 @@ import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ContentsSummary } from "./contents-summary"
 
 export function Library() {
-  const { state, set, packs, installed, packFor, enabled, actions } = usePanel()
+  const { state, set, packs, installed, profiles, packFor, enabled, actions } = usePanel()
   // With no agent found there is no agent to be off for, so a library skill counts by its saved switch, which its main
   // switch shows. With every agent switched off in Plugins no switch is saved, and an installed folder saves none.
   const hasOverride = React.useCallback((pack: string, skill: Skill) => enabled.agents.length
@@ -65,7 +65,7 @@ export function Library() {
           <Rows label="Packs" shows={`library\n${shown.map((x) => `${x.pack.id}:${x.skills.length}`).join(" ")}`}>
             {shown.map(({ pack: q }) => {
               const info = installedPackInfo(q)
-              const sw = packSwitchState(q, installed, enabled)
+              const sw = packSwitchState(q, installed, enabled, profiles)
               const title = packTitle(q)
               return (
                 <Row
@@ -78,7 +78,7 @@ export function Library() {
                   onSelect={() => set({ pack: q.id, confirmPack: "" })}
                 >
                   {sw.total > 0 ? (
-                    <PanelSwitch checked={sw.checked} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
+                    <PanelSwitch checked={sw.checked} allowedOnly={!q.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
                   ) : null}
                 </Row>
               )
@@ -92,7 +92,7 @@ export function Library() {
         )}
       </ListPane>
       <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-3 overflow-auto px-4 py-3 max-[680px]:px-2 *:shrink-0">
-        {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchState(selected.pack, installed, enabled)} /> : null}
+        {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchState(selected.pack, installed, enabled, profiles)} /> : null}
       </div>
     </>
   )
@@ -101,7 +101,7 @@ export function Library() {
 function PackDetail({ pack: p, skills, switchInfo }: {
   pack: Pack
   skills: Skill[]
-  switchInfo: { total: number; onCount: number; systemCount: number; checked: boolean; statusText: string }
+  switchInfo: { total: number; onCount: number; activeCount: number; systemCount: number; checked: boolean; statusText: string }
 }) {
   const { state, set, run, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
@@ -112,8 +112,9 @@ function PackDetail({ pack: p, skills, switchInfo }: {
     return () => wantMany([])
   }, [p.id, p.libraryOnly, skills, generation, wantMany])
   const memberNames = new Set(target ? memberSkills(target).map((s) => s.name) : [])
-  const lock = profiles.find((profile) => profile.members.some((m) => m.packId === p.id))
+  const holders = profiles.filter((profile) => profile.members.some((m) => m.packId === p.id))
   const switched = state.data?.switches.some((s) => s.packId === p.id && !p.disabledOnSave?.includes(s.name))
+  const activePack = switchInfo.activeCount > 0
   let add: React.ReactNode
   if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
@@ -157,12 +158,19 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {!p.id.startsWith("installed:") && !p.manifestHome && !p.builtWithAi && p.source !== "built into Packdeck" && p.refresh?.kind !== "parser" ? (
+            state.data?.packUpdates === "on" ? (
+              <Button variant="outline" size="sm" disabled={busy} title="Fetch an update from this pack's source" onClick={() => void run(() => request("packdeck.update", { id: p.id }), `Updating ${title}`)}>Update pack</Button>
+            ) : (
+              <Button variant="outline" size="sm" disabled={busy} title="Pack updates are off by default; open Settings to allow manual pack updates" onClick={() => actions.go("settings")}>Enable pack updates</Button>
+            )
+          ) : null}
           <PackBadge pack={p} />
           {switchInfo.total > 0 ? (
-            <Badge variant={switchInfo.checked ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
+            <Badge variant={switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
           ) : null}
           {switchInfo.total > 0 ? (
-            <PanelSwitch checked={switchInfo.checked} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
+            <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
           ) : null}
         </div>
       </div>
@@ -196,6 +204,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
                 const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
                 const isOn = enabled(p.id, s.name, undefined, s.relativePath)
+                const activeSkill = isOn && profiles.some((profile) => profile.on && inProfile(profile, p.id, s.name))
                 const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
                   ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
@@ -207,7 +216,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                       <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
                       {noReader ? <Badge variant="secondary" className="ml-1.5" title={NO_READER_NOTE}>No agent</Badge> : null}
-                      {!isOn ? <Badge variant="secondary" className="ml-1.5">off</Badge> : offFor.length ? (
+                      {!isOn ? <Badge variant="secondary" className="ml-1.5">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success" className="ml-1.5">Active in profile</Badge> : library ? <Badge variant="secondary" className="ml-1.5">In library</Badge> : null}
+                      {isOn && offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
                       ) : null}
                       {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: another skill named ${s.name} is in a folder ${agentList(kept)} reads, and ${agentList(kept)} switches by name.`}>{`${agentList(kept)} kept on`}</Badge> : null}
@@ -227,7 +237,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       <div className="flex items-center justify-end gap-1.5">
                         <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
-                        <PanelSwitch checked={isOn} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
                       </div>
                     </TableCell>
                   </TableRow>
@@ -238,15 +248,19 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </Card>
       ) : null}
       {state.confirmPack === p.id ? (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="min-w-0 flex-1 text-destructive-foreground [overflow-wrap:anywhere]">{`Remove ${title} from the library? Its source files stay.`}</span>
-          <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed }, `Removing ${title}`)}>Confirm remove</Button>
-          <Button variant="outline" size="sm" onClick={() => set({ confirmPack: "" })}>Cancel</Button>
+        <div className="flex flex-col items-start gap-2 text-xs">
+          <p>{`Remove ${title} from the library? Its source files stay.`}</p>
+          {holders.length ? <div className="flex flex-wrap items-center gap-2"><span>First remove this pack from each profile:</span>{holders.map((profile) => <Button key={profile.name} variant="outline" size="xs" onClick={() => set({ view: "profiles", selected: profile.name, target: profile.name, create: false, confirmPack: "" })}>{`Open ${profile.name}`}</Button>)}</div> : null}
+          {switched ? <div className="flex flex-wrap items-center gap-2"><span>Restore settings before removing this pack.</span><Button variant="outline" size="xs" onClick={() => set({ view: "settings", confirmRestore: true })}>Review Restore</Button></div> : null}
+          <div className="flex flex-wrap gap-2">
+            <Button variant="destructive" size="sm" disabled={busy || Boolean(holders.length || switched)} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed }, `Removing ${title}`)}>Confirm remove</Button>
+            <Button variant="outline" size="sm" onClick={() => set({ confirmPack: "" })}>Cancel</Button>
+          </div>
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{lock ? `In ${lock.name}. Remove it from the profile first.` : switched ? "Has a skill switch. Restore settings first." : p.source}</span>
-          <Button variant="destructive" size="sm" data-focus-key={`pack-remove:${p.id}`} disabled={busy || Boolean(lock || switched)} onClick={() => set({ confirmPack: p.id })}>Remove pack</Button>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{p.source}</span>
+          <Button variant="destructive" size="sm" data-focus-key={`pack-remove:${p.id}`} disabled={busy} onClick={() => set({ confirmPack: p.id })}>Remove pack</Button>
         </div>
       )}
     </>

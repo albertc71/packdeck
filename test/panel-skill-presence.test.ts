@@ -76,7 +76,7 @@ async function movedForGoneAgent(t: import("node:test").TestContext) {
   };
   const offCard = async () => {
     nav("installed");
-    chooseFilter(doc, "Filter by status", "off");
+    await chooseFilter(doc, "Filter by status", "off");
     const list = results();
     await waitForDom(doc, "the moved folder under Off", () => list.querySelector('[data-skill-key="installed:agents:review-pr"]'));
     return list.querySelector<HTMLElement>('[data-skill-key="installed:agents:review-pr"]')!;
@@ -212,7 +212,7 @@ test("with no agent found, a library skill switched off for every agent is liste
   await waitForDom(doc, "tdd's switch", () => switchOf("tdd"));
   switchOf("tdd")!.click();
   await until("tdd is switched off", () => switchOf("tdd")?.getAttribute("aria-checked") === "false");
-  chooseFilter(doc, "Filter packs", "overrides");
+  await chooseFilter(doc, "Filter packs", "overrides");
   await waitForDom(doc, "the Overrides list", () => !switchOf("grill-with-docs"));
   assert.deepEqual([...doc.querySelectorAll(".list .row-main b")].map((node) => node.textContent), ["matt"]);
   assert.deepEqual([...doc.querySelectorAll("tr")].map((node) => node.querySelector("button")?.textContent), ["tdd"]);
@@ -228,7 +228,7 @@ test("with every agent switched off in Plugins and no switch saved, Overrides li
   nav("library");
   const packs = () => [...doc.querySelectorAll(".list .row-main b")].map((node) => node.textContent);
   await waitForDom(doc, "the library packs", () => packs().includes("matt"));
-  chooseFilter(doc, "Filter packs", "overrides");
+  await chooseFilter(doc, "Filter packs", "overrides");
   await waitForDom(doc, "the Overrides list", () => !packs().includes("matt"));
   assert.deepEqual(packs(), []);
 });

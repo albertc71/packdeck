@@ -111,12 +111,17 @@ export function Studio() {
   )
 }
 
-function Composer() {
+export function AddPackReview() {
+  const { state } = usePanel()
+  return state.addThread ? <ThreadView key={state.addThread} id={state.addThread} addOnly /> : <Composer addOnly />
+}
+
+function Composer({ addOnly = false }: { addOnly?: boolean }) {
   const { state, set, run, profiles } = usePanel()
   const mixOn = viewOn(state.data, "mix-with-ai")
   // Ask Packdeck is a thread here only when Settings chose AI Studio for it; otherwise it docks beside every view.
   const planOn = state.data?.askPanel === "studio" && viewOn(state.data, "ask-packdeck")
-  const busy = state.busy, mode = (state.compose === "mix" && !mixOn) || (state.compose === "plan" && !planOn) ? "build-skill" : state.compose
+  const busy = state.busy, mode = addOnly ? "review" : (state.compose === "mix" && !mixOn) || (state.compose === "plan" && !planOn) ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
   const choices = AGENT_CHOICES.filter(([id]) => !state.data?.pluginsOff?.includes(`agent:${id}`))
   const [excluded, setExcluded] = React.useState<string[]>([])
@@ -138,7 +143,7 @@ function Composer() {
     const started = await request("packdeck.draft.import", { source: link, ...(entry ? { entry } : {}), ...code })
     if (started?.kind === "catalog") { setCatalog(started); return }
     setCatalog(null)
-    set({ thread: started.id })
+    set(addOnly ? { addThread: started.id } : { thread: started.id })
   }, "Staging link for review")
   const submit = () => {
     if (mode === "build-skill" || mode === "build-plugin") {
@@ -154,7 +159,7 @@ function Composer() {
       if (!link) { set({ error: "Paste a link or a folder path." }); return }
       if (reading && LOCAL_PATH.test(link)) { set({ error: "A parser reads links only. Choose Packdeck to review a folder." }); return }
       if (unavailable) { set({ error: `${reading} is not available. Choose how to read the link.` }); return }
-      if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set({ thread: draft.id }) }, "Staging folder for review")
+      if (LOCAL_PATH.test(link)) void run(async () => { const draft = await request("packdeck.draft.folder", { path: link }); set(addOnly ? { addThread: draft.id } : { thread: draft.id }) }, "Staging folder for review")
       else if (reading) void run(async () => { setChosen(null); setChosen({ link, choice: await request("packdeck.source.choose", { source: link, parser: reading }) }) }, "Checking link parser")
       else stageLink(link)
     } else {
@@ -186,13 +191,16 @@ function Composer() {
   }
   return (
     <form aria-label="New thread" className="flex max-w-[760px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit() }}>
-      {modes}
+      {!addOnly ? modes : null}
       {mode === "review" ? (
-        <label className="flex flex-col gap-1.5 text-xs font-medium">
-          Link or folder
-          <Input id="input-source" autoFocus placeholder="GitHub link, archive link or local folder" value={source} disabled={busy} onChange={(e) => setSource(e.target.value)} />
+        <div className="flex flex-col gap-1.5 text-xs font-medium">
+          <label htmlFor="input-source">Link or folder</label>
+          <div className="flex gap-2">
+            <Input id="input-source" autoFocus placeholder="GitHub link, archive link or local folder" value={source} disabled={busy} onChange={(e) => setSource(e.target.value)} />
+            {window.packdeckPickDirectory ? <Button type="button" variant="outline" disabled={busy} onClick={() => void window.packdeckPickDirectory?.().then((path) => { if (path) setSource(path) }).catch((error) => set({ error: String(error) }))}>Browse folder</Button> : null}
+          </div>
           <span className="font-normal text-muted-foreground">Packdeck downloads linked files or reads a local folder. Review the checks and choose what to save to your library.</span>
-        </label>
+        </div>
       ) : null}
       {mode === "review" && (parsers.length || reading) ? (
         <label className="flex flex-col gap-1.5 text-xs font-medium">
@@ -259,7 +267,7 @@ function Composer() {
   )
 }
 
-function ThreadView({ id }: { id: string }) {
+function ThreadView({ id, addOnly = false }: { id: string; addOnly?: boolean }) {
   const { state, set, run, actions, forgetDescriptions } = usePanel()
   const busy = state.busy
   const summary = state.drafts.find((d) => d.id === id)
@@ -331,7 +339,7 @@ function ThreadView({ id }: { id: string }) {
         {open && summary.status !== "staging" && summary.status !== "cancelling" ? (
           <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(() => request("packdeck.draft.cancel", { id }), "Cancelling draft")}><XIcon data-icon="inline-start" />Cancel draft</Button>
         ) : null}
-        <Button variant="outline" size="sm" aria-label="Delete thread" disabled={busy} onClick={() => void run(async () => { await request("packdeck.thread.delete", { id }); set({ thread: "" }) }, "Deleting thread")}>
+        <Button variant="outline" size="sm" aria-label="Delete thread" disabled={busy} onClick={() => void run(async () => { await request("packdeck.thread.delete", { id }); set(addOnly ? { addThread: "" } : { thread: "" }) }, "Deleting thread")}>
           <Trash2Icon data-icon="inline-start" />Delete
         </Button>
       </div>
@@ -367,7 +375,7 @@ function ThreadView({ id }: { id: string }) {
           onAsk={ask} onSave={save} />
       ) : null}
 
-      {summary.status === "saved" ? <SavedCard saved={saved} text={thread?.closed?.text ?? "Saved"} /> : null}
+      {summary.status === "saved" ? <SavedCard saved={saved} text={thread?.closed?.text ?? "Saved"} addOnly={addOnly} /> : null}
 
       {messages.length ? (
         <section aria-label="Thread history" className="flex flex-col gap-1.5">
@@ -615,9 +623,10 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
   )
 }
 
-function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | null; text: string }) {
+function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string } | null; text: string; addOnly: boolean }) {
   const { state, set, run, profiles } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
+  const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
   return (
     <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
@@ -630,8 +639,23 @@ function SavedCard({ saved, text }: { saved: { id?: string; name?: string } | nu
           <Button type="submit" size="sm" disabled={state.busy || !profile || added}>{added ? `In ${profile}` : "Add to profile"}</Button>
         </form>
       ) : null}
+      {saved?.id && !profiles.length ? (
+        <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
+          e.preventDefault()
+          const name = newProfile.trim()
+          if (!name) { set({ error: "Enter a profile name." }); return }
+          void run(async () => {
+            await request("packdeck.profile.create", { name })
+            await request("packdeck.profile.add", { name, pack: saved.id })
+            set({ view: "profiles", selected: name, target: name, create: false, ...(addOnly ? { addOpen: false, addThread: "" } : { thread: "" }), reader: null })
+          }, `Creating profile ${name}`)
+        }}>
+          <Input aria-label="New profile name" placeholder="Profile name" className="h-8 max-w-48 text-xs" value={newProfile} disabled={state.busy} onChange={(e) => setNewProfile(e.target.value)} />
+          <Button type="submit" variant="brand" size="sm" disabled={state.busy || !newProfile.trim()}>Create profile with this pack</Button>
+        </form>
+      ) : null}
       {saved?.id ? (
-        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: saved.id!, thread: "", reader: null })}>Show in Skills</Button></div>
+        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: saved.id!, ...(addOnly ? { addOpen: false, addThread: "" } : { thread: "" }), reader: null })}>Show in Skills</Button></div>
       ) : null}
     </Card>
   )

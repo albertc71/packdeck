@@ -21,6 +21,8 @@ type AgentPreview = { record: Plugin; roots?: string[]; logo?: string; writeLogo
 type Checked = { ok: boolean; prepared?: { title?: string; operations: Operation[] }; steps: Array<{ text: string; agent?: AgentPreview }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
 type HistorySet = { id: string; at: string; title?: string; summary: string[]; note?: string; touchesSettings: boolean }
 type History = { keep: number; sets: HistorySet[] }
+type SwitchReceipt = { id: string; at: string; kind: string; action: string; summary: string[]; recovery: string }
+type SwitchReceipts = { keep: number; receipts: SwitchReceipt[] }
 
 const KINDS: Array<[string, string]> = [
   ["core", "Locked core"],
@@ -57,8 +59,10 @@ export function Plugins() {
   const { state, set, run } = usePanel()
   const [plugins, setPlugins] = React.useState<Plugin[] | null>(null)
   const [history, setHistory] = React.useState<History | null>(null)
+  const [receipts, setReceipts] = React.useState<SwitchReceipts | null>(null)
   const [loadError, setLoadError] = React.useState("")
   const [historyError, setHistoryError] = React.useState("")
+  const [receiptsError, setReceiptsError] = React.useState("")
   const [ops, setOps] = React.useState<Operation[]>([])
   const [title, setTitle] = React.useState("")
   const [answer, setAnswer] = React.useState<{ asked: string; result: Checked } | null>(null)
@@ -81,6 +85,10 @@ export function Plugins() {
     request("packdeck.plugins.history").then(
       (past) => { if (live) { setHistory(past); setHistoryError("") } },
       (error) => { if (live) setHistoryError(message(error)) },
+    )
+    request("packdeck.switch.receipts").then(
+      (log) => { if (live) { setReceipts(log); setReceiptsError("") } },
+      (error) => { if (live) setReceiptsError(message(error)) },
     )
     return () => { live = false }
   }, [state.busy, state.data])
@@ -289,7 +297,8 @@ export function Plugins() {
           )}
         </section>
         <section aria-label="History" data-testid="plugin-history" className="flex flex-col gap-2">
-          <Cap>History · keeps the last {history?.keep ?? 20}</Cap>
+          <Cap>Change set history · keeps the last {history?.keep ?? 20}</Cap>
+          <Note>Applies from the Change card or confirmed profile switches appear here with Undo of the latest set.</Note>
           {historyError ? <Note>{historyError}</Note> : null}
           {history && history.sets.length === 0 ? <Note>No set applied yet.</Note> : null}
           {(history?.sets ?? []).map((item, i) => (
@@ -305,6 +314,24 @@ export function Plugins() {
               {item.note ? <span className="text-xs text-muted-foreground">{item.note}</span> : null}
             </div>
           ))}
+        </section>
+        <section aria-label="Direct switch receipts" data-testid="switch-receipts" className="flex flex-col gap-2">
+          <Cap>Direct switch receipts · keeps the last {receipts?.keep ?? 20}</Cap>
+          <Note>One-click switches on skills, packs, profiles, hooks, MCP servers and commands are recorded here. Switch an item back to reverse it, or use Restore agent settings (which also clears approvals).</Note>
+          {receiptsError ? <Note>{receiptsError}</Note> : null}
+          {receipts && receipts.receipts.length === 0 ? <Note>No direct switches recorded yet.</Note> : null}
+          {(receipts?.receipts ?? []).map((item) => (
+            <div key={item.id} data-receipt={item.id} className="flex flex-col gap-1.5 rounded-lg border bg-card p-3">
+              <div className="flex items-center gap-2">
+                <b className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{item.action}</b>
+                <Badge variant="secondary" className="shrink-0 text-[10px]">{item.kind}</Badge>
+              </div>
+              <span className="text-xs text-muted-foreground">{when(item.at)}</span>
+              <ul className="list-disc pl-4 text-xs">{item.summary.map((line, n) => <li key={n} className="[overflow-wrap:anywhere]">{line}</li>)}</ul>
+              <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.recovery}</span>
+            </div>
+          ))}
+          <Button variant="outline" size="sm" className="self-start" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Review Restore settings</Button>
         </section>
       </aside>
     </div>
