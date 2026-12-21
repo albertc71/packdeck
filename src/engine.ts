@@ -17,7 +17,7 @@ import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForI
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, harnessReports } from "./harnesses.ts";
+import { HARNESSES, absentAgents, harnessReports, isFolder } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
@@ -568,15 +568,92 @@ export function openEngine(options: EngineOptions) {
       // A path that is not a plain file is never written by an editor: one a switch needs is refused by Check, and one it
       // does not need is left alone rather than blocking an ordinary profile change.
       const written = (file: string) => {
-        const info = fs.lstatSync(file, { throwIfNoEntry: false });
-        return info === undefined || info.isFile();
+        try {
+          const info = fs.lstatSync(file, { throwIfNoEntry: false });
+          return info === undefined || info.isFile();
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+          throw error;
+        }
       };
-      if (recipients.has("grok") && written(grokConfigFile(options))) agentFile(grokConfigFile(options));
+      if (recipients.has("grok") && isFolder(options.homes.grok) && written(grokConfigFile(options))) agentFile(grokConfigFile(options));
       if (recipients.has("pi") && options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
       const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
-      if (recipients.has("grok")) for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
+      if (recipients.has("grok") && isFolder(options.homes.grok)) for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
     }
     return [...targets.values()];
+  };
+  const addProfileMember = (
+    name: string,
+    packId: string,
+    skillName?: string,
+    relativePath?: string,
+    member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
+    checkedHomes?: Homes,
+  ): { profile: Profile; report: ApplyReport | null } => {
+    const profiles = loadProfiles(options.home);
+    const profile = profiles.find((item) => item.name === name);
+    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    const resolved = resolveProfileMemberInput(options, {
+      packId,
+      skillName,
+      relativePath,
+      ...(member?.kind ? { kind: member.kind } : {}),
+      ...(member?.memberId ? { memberId: member.memberId } : {}),
+      ...(member?.memberName ? { memberName: member.memberName } : {}),
+    });
+    if (!hasProfileMember(profile, resolved)) {
+      appendProfileMember(profile, resolved);
+    }
+    assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
+    const report = profile.on ? apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) }) : null;
+    saveProfiles(options.home, profiles);
+    return { profile, report };
+  };
+  const removeProfileMember = (
+    name: string,
+    packId: string,
+    skillName?: string,
+    member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
+    checkedHomes?: Homes,
+  ): { profile: Profile; report: ApplyReport | null } => {
+    const profiles = loadProfiles(options.home);
+    const profile = profiles.find((item) => item.name === name);
+    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    const matchMember = (item: ProfileMember) => {
+      if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
+        if (item.kind !== member.kind) return false;
+        if (packId && item.packId !== packId) return false;
+        if (member.memberId) return item.memberId === member.memberId;
+        if (member.memberName) return item.memberName?.toLowerCase() === member.memberName.toLowerCase();
+        return true;
+      }
+      return (item.kind === undefined || item.kind === "skill") && item.packId === packId && item.skillName === skillName;
+    };
+    let index = -1;
+    if ((member?.kind === "command" || member?.kind === "mcp") && !member.memberId && member.memberName) {
+      const exactIdx = profile.members.findIndex((item) =>
+        item.kind === member.kind && (!packId || item.packId === packId) && item.memberId === member.memberName,
+      );
+      if (exactIdx >= 0) {
+        index = exactIdx;
+      } else {
+        const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
+        if (matches.length > 1) {
+          const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
+          throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
+        }
+        index = matches[0] ?? -1;
+      }
+    } else {
+      index = profile.members.findIndex(matchMember);
+    }
+    if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+    const previousProfiles = structuredClone(profiles);
+    profile.members.splice(index, 1);
+    const report = apply(options.home, options, { profiles, previousProfiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    saveProfiles(options.home, profiles);
+    return { profile, report };
   };
   const pluginHost = (): Host => ({
     targets: pluginTargets,
@@ -590,10 +667,10 @@ export function openEngine(options: EngineOptions) {
       if (profile.on) throw new PackdeckError(`profile ${name} is on`);
       saveProfiles(options.home, profiles.filter((item) => item !== profile));
     },
-    addMember: (name, member) => engine.addToProfile(name, member.packId, member.skillName, member.relativePath).report,
+    addMember: (name, member, checkedHomes) => addProfileMember(name, member.packId, member.skillName, member.relativePath, undefined, checkedHomes).report,
     // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
     // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
-    removeMember: (name, packId, skillName) => {
+    removeMember: (name, packId, skillName, checkedHomes) => {
       const profiles = loadProfiles(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (profile && !profile.on) {
@@ -603,9 +680,9 @@ export function openEngine(options: EngineOptions) {
         saveProfiles(options.home, profiles);
         return null;
       }
-      return engine.removeFromProfile(name, packId, skillName).report;
+      return removeProfileMember(name, packId, skillName, undefined, checkedHomes).report;
     },
-    switchProfile: (name, on) => setProfile(options, name, on),
+    switchProfile: (name, on, checkedHomes) => setProfile(options, name, on, checkedHomes),
     restoreQuarantined: (packId, reviewed, only) => {
       const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId && (!only || only.includes(entry.id)));
       if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots).stamp !== reviewed[i])) {
@@ -1472,24 +1549,7 @@ export function openEngine(options: EngineOptions) {
       relativePath?: string,
       member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
     ): { profile: Profile; report: ApplyReport | null } {
-      const profiles = loadProfiles(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      const resolved = resolveProfileMemberInput(options, {
-        packId,
-        skillName,
-        relativePath,
-        ...(member?.kind ? { kind: member.kind } : {}),
-        ...(member?.memberId ? { memberId: member.memberId } : {}),
-        ...(member?.memberName ? { memberName: member.memberName } : {}),
-      });
-      if (!hasProfileMember(profile, resolved)) {
-        appendProfileMember(profile, resolved);
-      }
-      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
-      const report = profile.on ? apply(options.home, options, { profiles }) : null;
-      saveProfiles(options.home, profiles);
-      return { profile, report };
+      return addProfileMember(name, packId, skillName, relativePath, member);
     },
     addManyToProfile(
       name: string,
@@ -1515,43 +1575,7 @@ export function openEngine(options: EngineOptions) {
       skillName?: string,
       member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
     ): { profile: Profile; report: ApplyReport | null } {
-      const profiles = loadProfiles(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      const matchMember = (item: ProfileMember) => {
-        if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
-          if (item.kind !== member.kind) return false;
-          if (packId && item.packId !== packId) return false;
-          if (member.memberId) return item.memberId === member.memberId;
-          if (member.memberName) return item.memberName?.toLowerCase() === member.memberName.toLowerCase();
-          return true;
-        }
-        return (item.kind === undefined || item.kind === "skill") && item.packId === packId && item.skillName === skillName;
-      };
-      let index = -1;
-      if ((member?.kind === "command" || member?.kind === "mcp") && !member.memberId && member.memberName) {
-        const exactIdx = profile.members.findIndex((item) =>
-          item.kind === member.kind && (!packId || item.packId === packId) && item.memberId === member.memberName,
-        );
-        if (exactIdx >= 0) {
-          index = exactIdx;
-        } else {
-          const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
-          if (matches.length > 1) {
-            const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
-            throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
-          }
-          index = matches[0] ?? -1;
-        }
-      } else {
-        index = profile.members.findIndex(matchMember);
-      }
-      if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-      const previousProfiles = structuredClone(profiles);
-      profile.members.splice(index, 1);
-      const report = apply(options.home, options, { profiles, previousProfiles });
-      saveProfiles(options.home, profiles);
-      return { profile, report };
+      return removeProfileMember(name, packId, skillName, member);
     },
     // Returns notices for agent copies that still hold one of its hooks or tool servers.
     removePack(packId: string): string[] {
@@ -3333,12 +3357,12 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   };
 }
 
-function setProfile(options: EngineOptions, name: string, on: boolean): ApplyReport {
+function setProfile(options: EngineOptions, name: string, on: boolean, checkedHomes?: Homes): ApplyReport {
   const profiles = loadProfiles(options.home);
   const profile = profiles.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
   profile.on = on;
-  const report = apply(options.home, options, { profiles });
+  const report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
   saveProfiles(options.home, profiles);
   return report;
 }
