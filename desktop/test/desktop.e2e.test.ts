@@ -4466,6 +4466,9 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   assert.equal(fs.existsSync(stagedMarker), false);
   await shot(page, "after-import-reach");
 
+  const addDialog = page.getByRole("dialog");
+  await addDialog.locator('[data-slot="dialog-close"]').click();
+  await addDialog.waitFor({ state: "detached" });
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   const openTest = page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first();
