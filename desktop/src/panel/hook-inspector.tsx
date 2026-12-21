@@ -34,6 +34,12 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import {
+  CLAUDE_TOOL_EVENTS,
+  evaluateClaudeHookTrigger,
+  type ClaudeToolEvent,
+  type TriggerStatus,
+} from "../../../src/hook-trigger-preview"
+import {
   buildHookTestRequest,
   canAddHookToProfile,
   canApproveHook,
@@ -374,6 +380,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
               </div>
             </section>
 
+            <HookCheckTriggerSection hook={hook} />
+
             <section className="flex flex-col gap-2">
               <Cap>Per-harness status</Cap>
               <div className="flex flex-col gap-1.5">
@@ -542,6 +550,163 @@ export function HookInspector({ hookId }: { hookId: string }) {
         ) : null}
       </div>
     </>
+  )
+}
+
+function triggerStatusStyle(status: TriggerStatus): {
+  variant: "success" | "destructive" | "warning" | "secondary"
+  label: string
+} {
+  switch (status) {
+    case "match": return { variant: "success", label: "Match" }
+    case "no-match": return { variant: "destructive", label: "Does not match" }
+    case "not-evaluated": return { variant: "warning", label: "Not evaluated" }
+    case "incomplete": return { variant: "secondary", label: "Enter a tool name" }
+  }
+}
+
+function stepStatusStyle(status: TriggerStatus): {
+  variant: "success" | "destructive" | "warning" | "secondary"
+  label: string
+} {
+  switch (status) {
+    case "match": return { variant: "success", label: "Match" }
+    case "no-match": return { variant: "destructive", label: "Mismatch" }
+    case "not-evaluated": return { variant: "warning", label: "Not evaluated" }
+    case "incomplete": return { variant: "secondary", label: "Waiting" }
+  }
+}
+
+const SAMPLE_EVENT_LABELS: Record<ClaudeToolEvent, string> = {
+  PreToolUse: "PreToolUse · before tool",
+  PostToolUse: "PostToolUse · after success",
+  PostToolUseFailure: "PostToolUseFailure · after failure",
+}
+
+function initialSampleEvent(hook: HookRecord): ClaudeToolEvent {
+  const recorded = hook.rawEvent ?? hook.event
+  return (CLAUDE_TOOL_EVENTS as readonly string[]).includes(recorded) ? (recorded as ClaudeToolEvent) : "PreToolUse"
+}
+
+function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
+  const [sampleEvent, setSampleEvent] = React.useState<ClaudeToolEvent>(() => initialSampleEvent(hook))
+  const [sampleTool, setSampleTool] = React.useState("")
+  const result = React.useMemo(
+    () => evaluateClaudeHookTrigger(hook, sampleEvent, sampleTool),
+    [hook, sampleEvent, sampleTool],
+  )
+  const overall = triggerStatusStyle(result.status)
+  const eventStyle = stepStatusStyle(result.eventCheck.status)
+  const matcherStyle = stepStatusStyle(result.matcherCheck.status)
+
+  return (
+    <section data-testid="hook-check-trigger" className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Cap>Check trigger</Cap>
+        <Badge variant="secondary" className="text-[10.5px]">Preview only · no script runs</Badge>
+      </div>
+      <div className="flex flex-col gap-3 rounded-lg border bg-card p-3 text-xs">
+        <div className="grid grid-cols-2 gap-2 max-[520px]:grid-cols-1">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="hook-trigger-event" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+              Sample event
+            </label>
+            <NativeSelect
+              id="hook-trigger-event"
+              size="sm"
+              aria-label="Sample event"
+              className="w-full"
+              value={sampleEvent}
+              onChange={(e) => setSampleEvent(e.target.value as ClaudeToolEvent)}
+            >
+              {CLAUDE_TOOL_EVENTS.map((ev) => (
+                <NativeSelectOption key={ev} value={ev}>{SAMPLE_EVENT_LABELS[ev]}</NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="hook-trigger-tool" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+              Tool name
+            </label>
+            <Input
+              id="hook-trigger-tool"
+              aria-label="Sample tool name"
+              placeholder="e.g. Write"
+              className="h-7 font-mono text-xs"
+              spellCheck={false}
+              value={sampleTool}
+              onChange={(e) => setSampleTool(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div
+          data-testid="hook-trigger-result"
+          aria-live="polite"
+          className={`flex flex-col gap-2 rounded-md border p-2.5 ${
+            result.status === "match"
+              ? "border-success-border bg-success-soft/50"
+              : result.status === "no-match"
+                ? "border-destructive/30 bg-destructive/10"
+                : result.status === "not-evaluated"
+                  ? "border-warning-border bg-warning-soft/50"
+                  : "border-border bg-surface"
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge data-testid="hook-trigger-status" variant={overall.variant} className="text-[10.5px]">
+              {overall.label}
+            </Badge>
+            <span className="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">{result.summary}</span>
+          </div>
+
+          <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2">
+            <div data-testid="hook-trigger-dialect" className="flex flex-wrap items-start gap-2">
+              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Dialect</span>
+              <Badge variant={result.dialect.supported ? "secondary" : "warning"} className="text-[10px]">
+                {result.dialect.supported ? result.dialect.label : "Not evaluated"}
+              </Badge>
+              <span className="min-w-0 flex-1 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{result.dialect.detail}</span>
+            </div>
+
+            <div data-testid="hook-trigger-event-check" className="flex flex-wrap items-start gap-2">
+              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Event</span>
+              <Badge variant={eventStyle.variant} className="text-[10px]">{eventStyle.label}</Badge>
+              <span className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">{result.eventCheck.detail}</span>
+            </div>
+
+            <div data-testid="hook-trigger-matcher-check" className="flex flex-wrap items-start gap-2">
+              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Matcher</span>
+              <Badge variant={matcherStyle.variant} className="text-[10px]">{`${matcherStyle.label} · ${result.matcherKind}`}</Badge>
+              <div className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">
+                <span>{result.matcherCheck.detail}</span>
+                <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{`Recorded: ${result.matcherDisplay}`}</div>
+              </div>
+            </div>
+
+            {result.conditionsCheck ? (
+              <div data-testid="hook-trigger-conditions-check" className="flex flex-wrap items-start gap-2">
+                <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Conditions</span>
+                <Badge variant="warning" className="text-[10px]">Not evaluated</Badge>
+                <span className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">{result.conditionsCheck.detail}</span>
+              </div>
+            ) : null}
+          </div>
+
+          {result.notes.length > 0 ? (
+            <ul className="m-0 list-disc space-y-0.5 border-t border-border/60 pt-2 pl-4 text-[11px] text-muted-foreground">
+              {result.notes.map((note, idx) => (
+                <li key={idx} className="[overflow-wrap:anywhere]">{note}</li>
+              ))}
+            </ul>
+          ) : null}
+
+          <p data-testid="hook-trigger-disclaimer" className="m-0 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+            {result.disclaimer}
+          </p>
+        </div>
+      </div>
+    </section>
   )
 }
 

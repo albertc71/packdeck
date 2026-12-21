@@ -3398,10 +3398,25 @@ if (payload.includes("rm -rf")) {
 `,
     "utf8",
   );
+  const triggerMarker = path.join(root, "trigger-preview-ran.marker");
+  const triggerScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "format-on-save.mjs");
+  fs.writeFileSync(
+    triggerScript,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(triggerMarker)}, "ran\\n", "utf8");\nprocess.stdout.write(JSON.stringify({ continue: true }) + "\\n");\n`,
+    "utf8",
+  );
   const claudeSettingsPath = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
   const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
   claudeSettings.hooks = {
-    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] }],
+    PreToolUse: [
+      { matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] },
+      { matcher: "*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 10 }] },
+      { matcher: "Bash", hooks: [{ type: "command", if: "Bash(rm *)", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 10 }] },
+    ],
+    PostToolUse: [
+      { matcher: "Edit|Write", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 15 }] },
+      { matcher: "mcp__memory__.*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 15 }] },
+    ],
   };
   fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
   fs.writeFileSync(
@@ -3497,7 +3512,56 @@ if (payload.includes("rm -rf")) {
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
   await page.locator('[data-focus-key="close-inspector"]').click();
 
-  await page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
+  // Snapshot after Approve/Deny (which registers Packdeck's marketplace) so we prove Check trigger itself writes nothing.
+  const claudeSettingsBeforePreview = fs.readFileSync(claudeSettingsPath, "utf8");
+  const approvalsBeforePreview = fs.readFileSync(approvalsPath, "utf8");
+
+  // Check trigger preview: PostToolUse Edit|Write against success Write, failure Write, Read, wildcard, regex, if condition, and Antigravity dialect
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "Edit|Write" }).first().click();
+  await page.locator('[data-testid="hook-check-trigger"]').waitFor();
+  await page.locator("#hook-trigger-event").selectOption("PostToolUse");
+  await page.locator("#hook-trigger-tool").fill("Write");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Match");
+  assert.match(await page.locator('[data-testid="hook-trigger-disclaimer"]').innerText(), /does not prove/i);
+  await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  assert.match(await page.locator('[data-testid="hook-trigger-event-check"]').innerText(), /PostToolUseFailure/);
+  await page.locator("#hook-trigger-event").selectOption("PostToolUse");
+  await page.locator("#hook-trigger-tool").fill("Read");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  assert.match(await page.locator('[data-testid="hook-trigger-matcher-check"]').innerText(), /Read/);
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:*:" }).first().click();
+  await page.locator("#hook-trigger-tool").fill("WebFetch");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "mcp__memory__.*" }).first().click();
+  await page.locator("#hook-trigger-tool").fill("mcp__memory__get");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "format-on-save.mjs" }).filter({ hasText: "PreToolUse:Bash:" }).first().click();
+  await page.locator('[data-testid="hook-trigger-conditions-check"]').waitFor();
+  await page.locator("#hook-trigger-tool").fill("Bash");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  assert.match(await page.locator('[data-testid="hook-trigger-conditions-check"]').innerText(), /Bash\(rm \*\)/);
+  await page.locator("#hook-trigger-tool").fill("Read");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:run_command:" }).first().click();
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  assert.equal(fs.existsSync(triggerMarker), false, "Check trigger never executes the hook script");
+  assert.equal(fs.readFileSync(claudeSettingsPath, "utf8"), claudeSettingsBeforePreview, "Check trigger never edits settings.json");
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBeforePreview, "Check trigger never edits approvals.json");
+
+  await page.locator(".hook-card", { hasText: "guard.mjs" }).locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
   await page.locator('[data-testid="hook-preview-hash"]').waitFor();
   const envText = await page.locator('[data-testid="hook-env-list"]').innerText();
   assert.match(envText, /TEST_SECRET_API_KEY/);
