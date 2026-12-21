@@ -4189,10 +4189,16 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await applyBtn.click();
   await page.getByRole("dialog").getByRole("alert").filter({ hasText: /turn off active profile/i }).waitFor({ timeout: 10_000 });
   assert.equal(await page.getByRole("dialog").isVisible(), true);
+  await idle(page);
 
   fs.writeFileSync(profilesFile, originalProfilesText);
   await applyBtn.click();
-  await page.waitForFunction(() => document.body.innerText.includes("Synced Review"), { timeout: 10_000 });
+  // Waiting for the dialog to close before idle avoids matching preview text while apply is still writing profiles.json.
+  await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 30_000 });
+  await idle(page);
+  const profileRows = await rows(page);
+  assert.ok(profileRows.includes("Synced Review"), "Synced Review appears in the Profiles list");
+  assert.ok(profileRows.includes("Synced Writing"), "Synced Writing appears in the Profiles list");
 
   const savedProfiles = JSON.parse(fs.readFileSync(path.join(packdeckHome, "profiles.json"), "utf8"));
   const imported = savedProfiles.find((p: { name: string }) => p.name === "Synced Review");
@@ -4236,7 +4242,9 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await packChoices.scrollIntoViewIfNeeded();
   await shot(page, "after-import-preview-again");
   await applyBtn.click();
-  await page.waitForFunction(() => document.querySelector("#messages")?.textContent?.includes("Synced Later reads acme/missing-pack first"), { timeout: 10_000 });
+  await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 30_000 });
+  await idle(page);
+  assert.ok((await rows(page)).includes("Synced Later"), "Synced Later appears in the Profiles list");
   const notice = await page.locator("#messages").innerText();
   assert.match(notice, /Synced Writing already uses acme\/starter first for slash command review/);
   assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: Synced Later cannot be turned on until acme\/missing-pack is on this computer/);
