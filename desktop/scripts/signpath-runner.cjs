@@ -36,7 +36,8 @@ async function main(command, role) {
       const config = JSON.parse(await fs.readFile(path.resolve(__dirname, '..', 'release-sign-win.json'), 'utf8'));
       const version = require('app-builder-lib/package.json').version;
       if (version !== '26.18.0') throw new Error('Revalidate signing order for this electron-builder version');
-      await builder.build({ targets: builder.Platform.WINDOWS.createTarget('nsis', builder.Arch.x64), publish: 'never', config });
+      // An unspecified target list uses package.json's Windows targets, sharing one signed app directory.
+      await builder.build({ targets: builder.Platform.WINDOWS.createTarget(null, builder.Arch.x64), publish: 'never', config });
       for (const phase of roles) if (!await optional(path.join(root, phase, 'response.json'))) throw new Error(`Missing ${phase} verification`);
       await fs.writeFile(path.join(root, 'result.json'), JSON.stringify({ success: true }), { flag: 'wx' });
     } catch (error) {

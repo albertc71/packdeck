@@ -36,7 +36,7 @@ def listen(taken):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
-    parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'guards', 'cli'])
+    parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'portable', 'guards', 'cli'])
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--upgrade-from', type=Path,
                         help='previous Windows NSIS installer for a broad guest round to upgrade from')
@@ -54,8 +54,10 @@ def main():
         parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
-    if options.windows_guest and options.mode not in ('guards', 'cli', 'smoke', 'full', 'installed', 'broad'):
-        parser.error('The Windows guest runs guards, cli, smoke, full, installed and broad')
+    if options.windows_guest and options.mode == 'unpacked':
+        parser.error('unpacked is not supported by the Windows guest')
+    if options.mode == 'portable' and not options.windows_guest:
+        parser.error('portable requires a Windows guest')
     if bool(options.upgrade_from) != bool(options.upgrade_from_sha256):
         parser.error('--upgrade-from and --upgrade-from-sha256 must be given together')
     if options.upgrade_from and not (options.windows_guest and options.mode == 'broad'):
