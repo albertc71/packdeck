@@ -38,6 +38,35 @@ function runCli(root: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) 
 
 const mkRoot = (prefix: string) => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 
+// Windows maps ERROR_DIRECTORY and ERROR_PATH_NOT_FOUND to ENOENT rather than POSIX ENOTDIR. On POSIX these checks
+// exercise the OS error directly; on Windows this injects ENOTDIR only at the exact target read.
+function withEnotdirOnWindows(
+  t: import("node:test").TestContext,
+  targets: string[],
+  includeRealpath = false,
+): () => void {
+  if (process.platform !== "win32") return () => {};
+  const expected = new Set(targets.map((target) => path.resolve(target).toLowerCase()));
+  const matches = (p: fs.PathLike) => expected.has(path.resolve(String(p)).toLowerCase());
+  const enotdir = (p: fs.PathLike) => Object.assign(new Error(`ENOTDIR: not a directory, lstat '${p}'`), { code: "ENOTDIR", syscall: "lstat" });
+  const origLstat = fs.lstatSync;
+  const lstatMock = t.mock.method(fs, "lstatSync", (p: fs.PathLike, opts?: unknown) => {
+    if (matches(p)) throw enotdir(p);
+    return origLstat(p, opts as never);
+  });
+  if (!includeRealpath) return () => lstatMock.mock.restore();
+  const origRealpath = fs.realpathSync;
+  const realpathMock = t.mock.method(fs, "realpathSync", (p: fs.PathLike, opts?: unknown) => {
+    if (matches(p)) throw enotdir(p);
+    return origRealpath(p, opts as never);
+  });
+  fs.realpathSync.native = origRealpath.native;
+  return () => {
+    realpathMock.mock.restore();
+    lstatMock.mock.restore();
+  };
+}
+
 test("CLI skill and profile switches succeed with an empty file at ~/.kimi", (t) => {
   const root = mkRoot("packdeck-cli-agent-file-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -251,9 +280,19 @@ test("redirected saved homes with plain files keep audit warnings and a symlinke
     const pack = grokEngine.add(matt);
     grokEngine.createProfile("Daily");
     grokEngine.addToProfile("Daily", pack.id, "tdd");
-    assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
-    assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
-    assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+    if (process.platform === "win32") {
+      // On Windows lstat/realpath return ENOENT under a file symlink, so apply reaches Grok publish and reports refusal instead of silently skipping Grok.
+      const winReport = grokEngine.on("Daily");
+      assert.ok(winReport.effects.some((line) => line.includes("Packdeck did not publish pd-daily for Grok Build")), winReport.effects.join("\n"));
+    }
+    const restoreGrokLink = withEnotdirOnWindows(t, [path.join(grokHomes.grok, "config.toml")], true);
+    try {
+      assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
+      assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
+      assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+    } finally {
+      restoreGrokLink();
+    }
   }
 });
 
@@ -386,7 +425,12 @@ test("malformed published plugin or Grok plugins file stays strict rather than b
   const codexManifestDir = path.join(codexHomes.packdeck, "generated", "marketplace", "plugins", "pd-daily", ".codex-plugin");
   fs.rmSync(codexManifestDir, { recursive: true, force: true });
   fs.writeFileSync(codexManifestDir, "not a directory\n");
-  assert.throws(() => codexEngine.dedupe(), { code: "ENOTDIR" });
+  const restoreCodex = withEnotdirOnWindows(t, [path.join(codexManifestDir, "plugin.json")]);
+  try {
+    assert.throws(() => codexEngine.dedupe(), { code: "ENOTDIR" });
+  } finally {
+    restoreCodex();
+  }
 
   // File replacing ~/.grok/plugins inside a healthy Grok home directory must still fail with ENOTDIR in fallback checks.
   const grokSub = path.join(root, "grok-plugins-file");
@@ -401,7 +445,12 @@ test("malformed published plugin or Grok plugins file stays strict rather than b
   grokEngine.createProfile("Daily");
   grokEngine.addToProfile("Daily", grokPack.id, "tdd");
   fs.writeFileSync(path.join(grokHomes.grok, "plugins"), "not a directory\n");
-  assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+  const restoreGrok = withEnotdirOnWindows(t, [path.join(grokHomes.grok, "plugins", "pd-daily")]);
+  try {
+    assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+  } finally {
+    restoreGrok();
+  }
 });
 
 test("a recorded Grok copy under a plain-file home gives no false removal advice, survives restore for retry, and keeps warnings for linked or unreadable homes", (t) => {
@@ -453,7 +502,10 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   fs.writeFileSync(earlierPlain.homes.grok, "plain\n");
   assert.deepEqual(activeCopies(earlierPlain.homes.packdeck, earlierPlain.base, loadApprovals(earlierPlain.homes.packdeck)), []);
 
-  // Earlier recorded Grok home reached through a redirected parent junction holding a plain file: warning stays.
+  const savedHomeNotice = "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read";
+
+  // Earlier recorded Grok home reached through a redirected parent junction holding a plain file: saved-home warning
+  // stays natively on every OS, and recorded-copy ENOTDIR fallback warning stays when lstat reports ENOTDIR.
   const redirected = makePublished("redirected", path.join("saved-parent", "grok"));
   const savedParent = path.dirname(redirected.homes.grok);
   const elsewhere = path.join(redirected.sub, "elsewhere");
@@ -462,9 +514,19 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   fs.renameSync(savedParent, path.join(redirected.sub, "moved-parent"));
   fs.symlinkSync(elsewhere, savedParent, process.platform === "win32" ? "junction" : "dir");
   const redirectedItems = activeCopies(redirected.homes.packdeck, redirected.base, loadApprovals(redirected.homes.packdeck));
-  assert.ok(redirectedItems.some((item) => item.where === redirected.copy && item.id.includes("cannot verify")), JSON.stringify(redirectedItems));
+  assert.ok(redirectedItems.some((item) => item.where === redirected.homes.grok && item.id === savedHomeNotice), JSON.stringify(redirectedItems));
+  const restoreRedirected = withEnotdirOnWindows(t, [redirected.copy]);
+  try {
+    const items = process.platform === "win32"
+      ? activeCopies(redirected.homes.packdeck, redirected.base, loadApprovals(redirected.homes.packdeck))
+      : redirectedItems;
+    assert.ok(items.some((item) => item.where === redirected.copy && item.id.includes("cannot verify")), JSON.stringify(items));
+  } finally {
+    restoreRedirected();
+  }
 
-  // Earlier recorded Grok home replaced by a file symlink to a regular file: recorded-copy warning stays.
+  // Earlier recorded Grok home replaced by a file symlink to a regular file: saved-home warning stays natively and
+  // ENOTDIR fallback/stillActive warnings stay when lstat reports ENOTDIR.
   if (canLinkFiles(t, root)) {
     const linked = makePublished("linked", "old-grok");
     fs.rmSync(linked.homes.grok, { recursive: true, force: true });
@@ -472,9 +534,27 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
     fs.writeFileSync(target, "target\n");
     fs.symlinkSync(target, linked.homes.grok, "file");
     const linkedItems = activeCopies(linked.homes.packdeck, linked.base, loadApprovals(linked.homes.packdeck));
-    assert.ok(linkedItems.some((item) => item.where === linked.copy && item.id.includes("cannot verify")), JSON.stringify(linkedItems));
-    const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
-    assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+    assert.ok(linkedItems.some((item) => item.where === linked.homes.grok && item.id === savedHomeNotice), JSON.stringify(linkedItems));
+    const restoreLinked = withEnotdirOnWindows(t, [linked.copy]);
+    try {
+      const items = process.platform === "win32"
+        ? activeCopies(linked.homes.packdeck, linked.base, loadApprovals(linked.homes.packdeck))
+        : linkedItems;
+      assert.ok(items.some((item) => item.where === linked.copy && item.id.includes("cannot verify")), JSON.stringify(items));
+    } finally {
+      restoreLinked();
+    }
+    if (process.platform === "win32") {
+      const nativeCurrent = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
+      assert.ok(nativeCurrent.some((line) => line.includes(savedHomeNotice) && line.includes(linked.homes.grok)), nativeCurrent.join("\n"));
+    }
+    const restoreCurrentLinked = withEnotdirOnWindows(t, [path.join(linked.homes.grok, "config.toml")]);
+    try {
+      const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
+      assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+    } finally {
+      restoreCurrentLinked();
+    }
   }
 
   // Earlier recorded Grok home inside an unreadable parent: recorded-copy fallback keeps its warning (POSIX non-root).
