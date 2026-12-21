@@ -32,9 +32,21 @@ On Linux x86-64, `npm run dist` also needs a native GNU Rust toolchain and the l
 
 `npm run dist` builds an NSIS installer on Windows, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. A dmg builds only on macOS. The installers are not code signed and nothing is published: Windows signing is turned off, the macOS signing identity is set to none so no certificate is looked up, the macOS app keeps only the ad hoc signature written after its fuses are set, and the app does not update itself.
 
+The **Mac release build** workflow runs on a `v*` tag, or by hand from the Actions tab. It builds the Apple silicon disk image on GitHub's `macos-26` runner from that commit. A tag must be `v` followed by the version in `package.json`. The run keeps the disk image and its `SHA256SUMS` as the `mac-release` artifact for 14 days, and publishes nothing.
+
 Set `PACKDECK_DESKTOP_EXE` to a packaged app's executable to run the end-to-end test against it, and `PACKDECK_DESKTOP_SHOTS` to a folder to save its screenshots there. Every launch uses a scratch home, Packdeck library, accounts folder, agent settings, empty Git configuration and Electron profile. The tests put local Claude Code and `agy` stand-ins first on the app's search path, including when Settings or AI Studio opens. On Windows they use the .NET Framework compiler to build the stand-ins and move `LOCALAPPDATA` into the scratch folder. On macOS and Linux the stand-ins live in the scratch home's `.local/bin`, where `agy` lookup starts. They stay available even if the scratch login shell times out.
 
 On macOS and Linux the tests also check that a request already sent finishes before the app quits (SIGTERM works like the app menu's Quit). Only the short `PATH` test turns on agent registration, using the login shell's logging `git`, `claude` and `codex` commands. Against an unpacked packaged executable (not an AppImage) it also checks each fuse set in `package.json`. The reader test checks the text Copy puts on the clipboard only on Linux when `PACKDECK_TEST_DISPLAY` names an X display of the test's own, such as a scratch Xvfb, so it never uses the clipboard of the desktop you are working on; on Windows and macOS the variable is ignored. When the check runs, the test log says it passed on that display.
+
+## Install on a Mac
+
+1. Get `Packdeck-<version>-arm64.dmg` and `SHA256SUMS` from a release that has a Mac download, and in their folder run `shasum -a 256 --check --ignore-missing SHA256SUMS`.
+2. Open the disk image and drag **Packdeck** to **Applications**.
+3. While the app is unsigned, macOS blocks the first open. Try to open Packdeck and close the warning without moving the app to the Trash.
+4. Choose Apple menu > **System Settings** > **Privacy & Security**, go to **Security** and click **Open Anyway**. The button stays for about an hour after that try.
+5. If macOS warns you again, confirm that you want to open the app. Then enter your login password and click **OK**.
+
+Local code views stay off on macOS.
 
 ## Release media
 
