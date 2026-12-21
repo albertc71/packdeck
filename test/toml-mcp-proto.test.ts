@@ -277,6 +277,8 @@ test("redactMcpMap and engine MCP list, read and toggle preserve __proto__ as an
     `mcp_servers.dotted_srv.command = "echo"`,
     `mcp_servers.dotted_srv.env.__proto__.env_probe = "10"`,
     `mcp_servers.dotted_srv.http_headers.__proto__.hdr_probe = "11"`,
+    `mcp_servers.dual_hdr.headers.X-Plain = "p"`,
+    `mcp_servers.dual_hdr.headers.__proto__.h2 = "2"`,
     ``,
     `[mcp_servers.x]`,
     `command = "echo"`,
@@ -293,6 +295,7 @@ test("redactMcpMap and engine MCP list, read and toggle preserve __proto__ as an
     `[mcp_servers.editable]`,
     `command = "echo"`,
     `args = ["toggle"]`,
+    `headers = { X-Plain = "p", __proto__ = "inline-hdr" }`,
     ``,
     `[mcp_servers.editable.env]`,
     `__proto__ = "direct-secret"`,
@@ -302,70 +305,113 @@ test("redactMcpMap and engine MCP list, read and toggle preserve __proto__ as an
     `__proto__ = "direct-header"`,
     `X-Team = "core"`,
     ``,
+    `[mcp_servers.dual_hdr]`,
+    `url = "https://dual.example/mcp"`,
+    ``,
+    `[mcp_servers.dual_hdr.http_headers]`,
+    `__proto__.h1 = "1"`,
+    `X-Http = "h"`,
+    ``,
     `[mcp_servers.__proto__]`,
     `command = "node"`,
     ``,
     `[mcp_servers.__proto__.env]`,
     `__proto__.self_probe = "3"`,
+    `SELF_KEY = "self-secret"`,
+    ``,
+    `[mcp_servers.__proto__.http_headers]`,
+    `__proto__.self_hdr = "4"`,
+    `X-Self = "ok"`,
     ``,
   ].join("\n");
   fs.writeFileSync(codexToml, originalToml, "utf8");
+  fs.writeFileSync(
+    path.join(homes.userHome, ".claude.json"),
+    JSON.stringify({
+      mcpServers: {
+        json_dual: {
+          url: "https://json.example/mcp",
+          headers: { "X-Json-Hdr": "1" },
+          http_headers: { "X-Ignored-Http": "2" },
+        },
+      },
+    }),
+    "utf8",
+  );
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
 
-  const assertRedactedProto = (rec: { envKeys?: string[]; env?: Record<string, string>; headerKeys?: string[]; headers?: Record<string, string> }, label: string) => {
-    assert.deepEqual(rec.envKeys, ["API_KEY", "__proto__"], `${label}: envKeys`);
+  const assertRedactedProto = (
+    rec: { envKeys?: string[]; env?: Record<string, string>; headerKeys?: string[]; headers?: Record<string, string> },
+    expectedEnvKeys: string[],
+    expectedHeaderKeys: string[],
+    label: string,
+  ) => {
+    assert.deepEqual(rec.envKeys, expectedEnvKeys, `${label}: envKeys`);
     assert.ok(rec.env, `${label}: env map`);
-    assert.equal(Object.hasOwn(rec.env, "__proto__"), true, `${label}: own env.__proto__`);
-    assert.equal(rec.env["__proto__"], HIDDEN_VALUE, `${label}: masked env.__proto__`);
-    assert.equal(rec.env.API_KEY, HIDDEN_VALUE, `${label}: masked env.API_KEY`);
-    assert.deepEqual(rec.headerKeys, ["X-Team", "__proto__"], `${label}: headerKeys`);
+    for (const key of expectedEnvKeys) {
+      assert.equal(Object.hasOwn(rec.env, key), true, `${label}: own env.${key}`);
+      assert.equal(rec.env[key], HIDDEN_VALUE, `${label}: masked env.${key}`);
+    }
+    assert.deepEqual(rec.headerKeys, expectedHeaderKeys, `${label}: headerKeys`);
     assert.ok(rec.headers, `${label}: headers map`);
-    assert.equal(Object.hasOwn(rec.headers, "__proto__"), true, `${label}: own headers.__proto__`);
-    assert.equal(rec.headers["__proto__"], HIDDEN_VALUE, `${label}: masked headers.__proto__`);
-    assert.equal(rec.headers["X-Team"], HIDDEN_VALUE, `${label}: masked headers.X-Team`);
+    for (const key of expectedHeaderKeys) {
+      assert.equal(Object.hasOwn(rec.headers, key), true, `${label}: own headers.${key}`);
+      assert.equal(rec.headers[key], HIDDEN_VALUE, `${label}: masked headers.${key}`);
+    }
   };
 
   const listed = withUnchangedObjectPrototype("engine.mcpServers", () => engine.mcpServers({ harness: "codex" }));
   const listedX = listed.find((item) => item.id === "codex:mcp:x");
   assert.ok(listedX, "listed server x");
-  assertRedactedProto(listedX, "list x");
+  assertRedactedProto(listedX, ["API_KEY", "__proto__"], ["X-Team", "__proto__"], "list x");
   const listedEditable = listed.find((item) => item.id === "codex:mcp:editable");
   assert.ok(listedEditable, "listed server editable");
-  assertRedactedProto(listedEditable, "list editable");
+  assertRedactedProto(listedEditable, ["API_KEY", "__proto__"], ["X-Plain", "X-Team", "__proto__"], "list editable");
   const listedProto = listed.find((item) => item.id === "codex:mcp:__proto__");
   assert.ok(listedProto, "listed server __proto__");
-  assert.equal(Object.hasOwn(listedProto.env ?? {}, "__proto__"), true);
-  assert.equal(listedProto.env?.["__proto__"], HIDDEN_VALUE);
+  assertRedactedProto(listedProto, ["SELF_KEY", "__proto__"], ["X-Self", "__proto__"], "list __proto__");
+  const listedDual = listed.find((item) => item.id === "codex:mcp:dual_hdr");
+  assert.ok(listedDual, "listed dual_hdr");
+  assert.ok(listedDual.readOnlyReason, "dual_hdr stays read-only");
+  assert.deepEqual(listedDual.headerKeys, ["X-Http", "X-Plain", "__proto__"]);
+  for (const key of ["X-Http", "X-Plain", "__proto__"]) {
+    assert.equal(Object.hasOwn(listedDual.headers ?? {}, key), true, `list dual_hdr: own headers.${key}`);
+    assert.equal(listedDual.headers?.[key], HIDDEN_VALUE, `list dual_hdr: masked headers.${key}`);
+  }
   const listedDotted = listed.find((item) => item.id === "codex:mcp:dotted_srv");
   assert.ok(listedDotted, "listed dotted_srv");
   assert.ok(listedDotted.readOnlyReason, "dotted_srv stays read-only");
-  assert.deepEqual(listedDotted.envKeys, ["__proto__"]);
-  assert.equal(Object.hasOwn(listedDotted.env ?? {}, "__proto__"), true);
-  assert.equal(listedDotted.env?.["__proto__"], HIDDEN_VALUE);
-  assert.deepEqual(listedDotted.headerKeys, ["__proto__"]);
-  assert.equal(Object.hasOwn(listedDotted.headers ?? {}, "__proto__"), true);
-  assert.equal(listedDotted.headers?.["__proto__"], HIDDEN_VALUE);
+  assertRedactedProto(listedDotted, ["__proto__"], ["__proto__"], "list dotted_srv");
+
+  const jsonListed = engine.mcpServers({ harness: "claude" }).find((item) => item.id === "claude-json:mcp:json_dual");
+  assert.ok(jsonListed, "listed JSON dual-header server");
+  assert.deepEqual(jsonListed.headerKeys, ["X-Json-Hdr"], "JSON headers precedence stays unchanged");
 
   const readX = withUnchangedObjectPrototype("engine.readMcpServer(x)", () => engine.readMcpServer("codex:mcp:x"));
-  assertRedactedProto(readX.mcp, "read x");
+  assertRedactedProto(readX.mcp, ["API_KEY", "__proto__"], ["X-Team", "__proto__"], "read x");
+  const readProto = withUnchangedObjectPrototype("engine.readMcpServer(__proto__)", () => engine.readMcpServer("codex:mcp:__proto__"));
+  assertRedactedProto(readProto.mcp, ["SELF_KEY", "__proto__"], ["X-Self", "__proto__"], "read __proto__");
+  const readDual = withUnchangedObjectPrototype("engine.readMcpServer(dual_hdr)", () => engine.readMcpServer("codex:mcp:dual_hdr"));
+  assert.deepEqual(readDual.mcp.headerKeys, ["X-Http", "X-Plain", "__proto__"]);
+  for (const key of ["X-Http", "X-Plain", "__proto__"]) {
+    assert.equal(Object.hasOwn(readDual.mcp.headers ?? {}, key), true, `read dual_hdr: own headers.${key}`);
+    assert.equal(readDual.mcp.headers?.[key], HIDDEN_VALUE, `read dual_hdr: masked headers.${key}`);
+  }
   const readDotted = withUnchangedObjectPrototype("engine.readMcpServer(dotted_srv)", () => engine.readMcpServer("codex:mcp:dotted_srv"));
-  assert.equal(Object.hasOwn(readDotted.mcp.env ?? {}, "__proto__"), true);
-  assert.equal(readDotted.mcp.env?.["__proto__"], HIDDEN_VALUE);
-  assert.equal(Object.hasOwn(readDotted.mcp.headers ?? {}, "__proto__"), true);
-  assert.equal(readDotted.mcp.headers?.["__proto__"], HIDDEN_VALUE);
+  assertRedactedProto(readDotted.mcp, ["__proto__"], ["__proto__"], "read dotted_srv");
   const readEditable = withUnchangedObjectPrototype("engine.readMcpServer(editable)", () => engine.readMcpServer("codex:mcp:editable"));
-  assertRedactedProto(readEditable.mcp, "read editable");
+  assertRedactedProto(readEditable.mcp, ["API_KEY", "__proto__"], ["X-Plain", "X-Team", "__proto__"], "read editable");
 
   const offRes = withUnchangedObjectPrototype("engine.toggleMcpServer(off)", () => engine.toggleMcpServer("codex:mcp:editable", false));
   assert.equal(offRes.changed, true);
   assert.equal(offRes.mcp.enabled, false);
-  assertRedactedProto(offRes.mcp, "toggle off");
+  assertRedactedProto(offRes.mcp, ["API_KEY", "__proto__"], ["X-Plain", "X-Team", "__proto__"], "toggle off");
 
   const onRes = withUnchangedObjectPrototype("engine.toggleMcpServer(on)", () => engine.toggleMcpServer("codex:mcp:editable", true));
   assert.equal(onRes.changed, true);
   assert.equal(onRes.mcp.enabled, true);
-  assertRedactedProto(onRes.mcp, "toggle on");
+  assertRedactedProto(onRes.mcp, ["API_KEY", "__proto__"], ["X-Plain", "X-Team", "__proto__"], "toggle on");
   assert.equal(fs.readFileSync(codexToml, "utf8"), originalToml);
 });
 

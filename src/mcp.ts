@@ -603,7 +603,12 @@ function makeRedactedRecordFromEntry(
   const urlInfo = rawUrl ? redactMcpUrl(rawUrl) : { url: undefined, host: null };
   const transport = detectTransport(entry, rawUrl, command);
   const envInfo = redactMcpMap(meta.opencodeStyle ? entry.environment : entry.env);
-  const headersRaw = entry.headers ?? entry.http_headers;
+  // TOML servers can populate both headers and http_headers; keep the union so dotted headers never shadow http_headers.
+  const headersRaw = meta.storage === "toml-mcp-servers"
+    ? (isRecord(entry.http_headers) && isRecord(entry.headers)
+      ? { ...entry.http_headers, ...entry.headers }
+      : isRecord(entry.http_headers) ? entry.http_headers : entry.headers)
+    : (entry.headers ?? entry.http_headers);
   const headerInfo = redactMcpMap(headersRaw);
   const canToggle = !meta.readOnlyReason;
   const mode = meta.readOnlyReason
