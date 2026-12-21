@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
-import { homesFromEnv } from "./paths.ts";
-import { PackdeckError } from "./store.ts";
+import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
+import { PackdeckError, loadSettings } from "./store.ts";
+import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
 import { blindSpotsFromEnv, engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
@@ -47,6 +49,33 @@ async function main(): Promise<void> {
     const audit = blindSpotsFromEnv(parseBlindSpotsArgs(rest));
     if (asJson) emit(audit);
     else console.log(visible(formatBlindSpotsText(audit)));
+    return;
+  }
+  // Read-only, so it runs before the engine opens: opening the engine creates the Packdeck folder.
+  if (command === "doctor") {
+    let threshold: number | undefined;
+    for (let index = 0; index < rest.length; index += 1) {
+      const word = rest[index];
+      if (word === "--check") continue;
+      if (word !== "--threshold") throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`);
+      if (threshold !== undefined) throw new PackdeckError("--threshold is given more than once");
+      threshold = Number(rest[index + 1] ?? Number.NaN);
+      if (!(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError("--threshold needs a number above 0 and at most 1");
+      index += 1;
+    }
+    const base = homesFromEnv(process.env);
+    let homes = base;
+    const unreadable: string[] = [];
+    try {
+      homes = withCustomSkillRoots(base, loadSettings(base.packdeck).customSkillRoots ?? []);
+    } catch {
+      // The added skill folders are named in these settings, so they go unchecked and the report says so.
+      unreadable.push(path.join(base.packdeck, "settings.json"));
+    }
+    const report = runDoctor(homes, { ...(threshold === undefined ? {} : { threshold }), unreadable });
+    if (rest.includes("--check") && report.summary.error + report.summary.warning > 0) process.exitCode = 2;
+    if (asJson) emit(report);
+    else console.log(visible(formatDoctorText(report)));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
@@ -1058,7 +1087,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through

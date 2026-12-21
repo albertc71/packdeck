@@ -11,7 +11,7 @@ import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
-import { findAssignments, formatTomlKey, parseTomlMcpServers, tomlMcpServerDefinition } from "./toml-edit.ts";
+import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -27,6 +27,8 @@ import type {
 export const HIDDEN_VALUE = "(value hidden)";
 const STASH_FILE = "disabled-mcp.json";
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+// .claude.json keeps every project's history beside its servers, so a read-only audit allows far more.
+const RAW_MCP_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_STASH_FILE_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_ARG_FLAG_RE = /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|client[-_]?secret|password|passwd|passphrase|auth|authorization|credential|private[-_]?key|session[-_]?key|cookie)$/i;
@@ -1206,6 +1208,78 @@ export function scanMcpAndPartSummaries(
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
   assignDuplicateStatuses(records);
   return { mcpServers: records, partSummaries, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
+}
+
+export interface RawMcpEntry {
+  harnesses: HarnessId[];
+  file: string;
+  name: string;
+  // A project-scoped entry in .claude.json; it names the project folder.
+  project?: string;
+  entry: Record<string, unknown>;
+}
+
+// The installed servers exactly as their files hold them, for a reader that must judge the literal values and
+// never shows them. Reads only. Unlike the switching scan it reads a settings file through a link, as dotfile
+// managers keep them, since nothing is written back. A file that is missing is skipped; one that is present but
+// cannot be read or parsed is named in `unreadable`.
+export function readRawInstalledMcpEntries(homes: Homes): { entries: RawMcpEntry[]; unreadable: string[] } {
+  const entries: RawMcpEntry[] = [];
+  const unreadable: string[] = [];
+  // null when the file is missing; undefined when it is there, or cannot be looked at, but cannot be read as text.
+  const read = (file: string): string | null | undefined => {
+    try {
+      fs.lstatSync(file);
+    } catch (error) {
+      return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ? null : undefined;
+    }
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > RAW_MCP_FILE_BYTES) return undefined;
+      return fs.readFileSync(file, "utf8");
+    } catch {
+      return undefined;
+    }
+  };
+  for (const source of jsonMcpSources(homes)) {
+    const raw = read(source.filePath);
+    if (raw === null) continue;
+    const parsed = raw === undefined ? null : parseJsonOrJsonc(raw);
+    if (!parsed || !isRecord(parsed.value)) {
+      unreadable.push(source.filePath);
+      continue;
+    }
+    const collect = (container: unknown, project?: string): void => {
+      if (!isRecord(container)) return;
+      for (const [name, entry] of Object.entries(container)) {
+        if (isRecord(entry)) entries.push({ harnesses: source.harnesses, file: source.filePath, name, ...(project ? { project } : {}), entry });
+      }
+    };
+    collect(parsed.value[source.containerKey]);
+    if (source.idPrefix === "claude-json" && isRecord(parsed.value.projects)) {
+      for (const [project, settings] of Object.entries(parsed.value.projects)) {
+        if (isRecord(settings)) collect(settings.mcpServers, project);
+      }
+    }
+  }
+  const resolved = resolveHarnessHomes(homes);
+  for (const [harness, home] of [["codex", resolved.codex], ["grok", resolved.grok]] as const) {
+    const file = path.join(home, "config.toml");
+    const raw = read(file);
+    if (raw === null) continue;
+    let servers: ReturnType<typeof readTomlMcpServerTrees> = null;
+    try {
+      servers = raw === undefined ? null : readTomlMcpServerTrees(raw);
+    } catch {
+      // A header key with a bad escape throws while being read; the file is named as unread below.
+    }
+    if (!servers) {
+      unreadable.push(file);
+      continue;
+    }
+    for (const server of servers) entries.push({ harnesses: [harness], file, name: server.name, entry: server.values });
+  }
+  return { entries, unreadable };
 }
 
 export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext): McpServerRecord[] {

@@ -322,6 +322,7 @@ packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
 packdeck blind-spots [--workspace <dir>] [--context-window <tokens>] [--json]
+packdeck doctor [--check] [--threshold <0 to 1>]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
@@ -398,6 +399,15 @@ packdeck hooks test <hook-id> --remove-case <case-id>
 Saved guardrails use local command hooks with a hashable file, a fresh scratch folder per case, and no environment overrides or HTTP opt-in. They stay in the local Packdeck home; use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script. Changed hook bytes or fixtures require a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
 
 `packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
+
+`packdeck doctor` audits the agents on this computer in one read-only pass and changes nothing, not even by creating the Packdeck folder. It reports:
+
+- **Plaintext credentials** anywhere in an MCP server's settings, such as `env`, `headers`, OAuth settings, a password or key in an address, or a key in the arguments, such as after `--api-key` or in `--env=NAME=value`. Each is named by its field only: no value, and no part of one, is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
+- **Broken links** at any depth in skill, agent, command, prompt and hook folders, and a whole folder that is a broken link: a link to something that is gone, or a link loop.
+- **Drift**: an MCP server defined differently in several agents (command, arguments, address, variable or header names), and a skill whose copies in different folders have different `SKILL.md` text.
+- **Overlapping skill descriptions**: pairs whose descriptions share most of their rarer words, which can make an agent pick the wrong skill. This is a note, not a warning; `--threshold` (default 0.6) sets how close a pair must be.
+
+A settings file, skill or folder it cannot read or parse is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 

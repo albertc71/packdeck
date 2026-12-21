@@ -947,6 +947,68 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
   return [...servers.values()];
 }
 
+// Every MCP server under mcp_servers with all it holds: its keys, every sub-table at any depth, arrays of tables and
+// dotted keys, for a reader that must judge every value and edits nothing. null when a line is neither a header, a
+// comment nor a key, or when a value under mcp_servers does not parse, so the caller names the file as unread
+// instead of judging part of it.
+export function readTomlMcpServerTrees(text: string): Array<{ name: string; values: Record<string, unknown> }> | null {
+  // Keys come from the file, so a key such as __proto__ must stay an own key: tables have no prototype, and every read
+  // and write below touches own keys only, including in inline tables, which are plain objects.
+  const table = (): Record<string, unknown> => Object.create(null) as Record<string, unknown>;
+  const own = (from: Record<string, unknown>, key: string): unknown => (Object.hasOwn(from, key) ? from[key] : undefined);
+  const put = (into: Record<string, unknown>, key: string, value: unknown): void => {
+    Object.defineProperty(into, key, { value, writable: true, enumerable: true, configurable: true });
+  };
+  const root = table();
+  const isTable = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  // A sub-table under an array of tables belongs to that array's last item, as TOML reads it.
+  const descend = (from: Record<string, unknown>, keys: string[], newItem = false): Record<string, unknown> => {
+    let cursor = from;
+    keys.forEach((key, index) => {
+      if (newItem && index === keys.length - 1) {
+        const existing = own(cursor, key);
+        const list = Array.isArray(existing) ? existing : [];
+        const item = table();
+        list.push(item);
+        put(cursor, key, list);
+        cursor = item;
+        return;
+      }
+      let next = own(cursor, key);
+      if (Array.isArray(next) && isTable(next[next.length - 1])) next = next[next.length - 1];
+      if (!isTable(next)) {
+        next = table();
+        put(cursor, key, next);
+      }
+      cursor = next as Record<string, unknown>;
+    });
+    return cursor;
+  };
+  let header: string[] = [];
+  let target: Record<string, unknown> | null = null;
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const array = statement.header.startsWith("[[");
+      const inner = statement.header.slice(array ? 2 : 1, array ? -2 : -1);
+      header = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
+      target = header[0] === "mcp_servers" ? descend(root, header.slice(1), array) : null;
+      continue;
+    }
+    if (!statement.keys) return null;
+    const into = target ?? (header.length === 0 && statement.keys[0] === "mcp_servers" ? root : null);
+    if (!into) continue;
+    const keys = target ? statement.keys : statement.keys.slice(1);
+    const value = parseTomlValueAt(text, statement.valueStart);
+    if (value === undefined) return null;
+    if (keys.length === 0) {
+      if (isTable(value)) for (const [name, inner] of Object.entries(value)) put(root, name, inner);
+      continue;
+    }
+    put(descend(into, keys.slice(0, -1)), keys[keys.length - 1], value);
+  }
+  return Object.entries(root).filter((entry): entry is [string, Record<string, unknown>] => isTable(entry[1])).map(([name, values]) => ({ name, values }));
+}
+
 export interface TomlMcpServerDefinition {
   mainBlock: TableBlock;
   fullCanonical: string;
