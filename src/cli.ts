@@ -53,13 +53,16 @@ async function main(): Promise<void> {
   }
   // Read-only, so it runs before the engine opens: opening the engine creates the Packdeck folder.
   if (command === "doctor") {
-    const given = flag(rest, "--threshold");
-    for (const [index, word] of rest.entries()) {
-      if (word === "--check" || word === "--threshold" || (index > 0 && rest[index - 1] === "--threshold")) continue;
-      throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`);
+    let threshold: number | undefined;
+    for (let index = 0; index < rest.length; index += 1) {
+      const word = rest[index];
+      if (word === "--check") continue;
+      if (word !== "--threshold") throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`);
+      if (threshold !== undefined) throw new PackdeckError("--threshold is given more than once");
+      threshold = Number(rest[index + 1] ?? Number.NaN);
+      if (!(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError("--threshold needs a number above 0 and at most 1");
+      index += 1;
     }
-    const threshold = rest.includes("--threshold") ? Number(given) : undefined;
-    if (threshold !== undefined && !(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError("--threshold needs a number above 0 and at most 1");
     const base = homesFromEnv(process.env);
     let homes = base;
     const unreadable: string[] = [];
@@ -1044,7 +1047,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
