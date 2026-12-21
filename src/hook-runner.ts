@@ -1983,10 +1983,12 @@ function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookG
   const exact = hooks.find((hook) => hook.id === id);
   if (exact) return { id, key: guardrailHookKey(exact) };
   // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
-  // only shares the file and event, so it resolves when exactly one declaration there holds saved cases.
+  // only shares the file and event with every hook declared there, so it stands for a hook only when that hook is the
+  // one declaration on that event; otherwise it could be a sibling's ID and pick up the wrong hook's cases.
   const stem = (hookId: string) => hookId.replace(INLINE_ID_HASH, "");
   const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
-  const prior = new Set((savedUnder.length || !INLINE_ID_HASH.test(id) ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
+  const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => stem(hook.id) === stem(id)).length === 1;
+  const prior = new Set((savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
     .map((fixture) => fixture.hookKey));
   const matches = hooks.filter((hook) => prior.has(guardrailHookKey(hook)));
   if (matches.length !== 1) throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");

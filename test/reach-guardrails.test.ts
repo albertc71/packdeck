@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { scanTree } from "../src/checks.ts";
 import { openEngine } from "../src/engine.ts";
 import {
-  guardrailPasses, hookGuardrails, previewHookGuardrails, saveHookGuardrail, verifyHookGuardrails, type HookVerdictKind,
+  guardrailPasses, hookGuardrails, previewHookGuardrails, removeHookGuardrail, saveHookGuardrail, verifyHookGuardrails, type HookVerdictKind,
 } from "../src/hook-runner.ts";
 import { scanHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -201,8 +201,8 @@ test("PACK-418 review: the CLI guardrail preview names the one command that veri
   assert.deepEqual(executions(root), []);
 });
 
-test("PACK-418 review: saved guardrails follow their hook after a second script edit, unless two hooks there hold cases", (t) => {
-  const { root, homes, home, scripts: [script, other], hookId } = guardedHome(t, ["guard.mjs", "audit.mjs"]);
+test("PACK-418 review: saved guardrails follow the one hook on its event through a second script edit", (t) => {
+  const { root, homes, home, scripts: [script], hookId } = guardedHome(t);
   saveHookGuardrail(homes, home, hookId(), { name: "Block force push", expect: "deny", stdinJson: toolInput("git push --force") });
   write(script, guardSource(root) + "// first edit\n");
   const listed = hookId();
@@ -210,8 +210,22 @@ test("PACK-418 review: saved guardrails follow their hook after a second script 
   assert.notEqual(listed, hookId(), "an edited script gives an inline hook a new ID");
   assert.deepEqual(hookGuardrails(homes, home, listed).map(({ name }) => name), ["Block force push"]);
   assert.equal(previewHookGuardrails(homes, home, listed).cases[0].preview.hook.id, hookId());
-  saveHookGuardrail(homes, home, hookId(other), { name: "Allow status", expect: "allow", stdinJson: toolInput("git status") });
-  assert.throws(() => hookGuardrails(homes, home, listed), /Could not match this hook/);
+  assert.deepEqual(executions(root), []);
+});
+
+test("PACK-418 review: an edited sibling hook's old ID never reaches another hook's saved guardrails", (t) => {
+  const { root, homes, home, scripts: [guard, audit], hookId } = guardedHome(t, ["guard.mjs", "audit.mjs"]);
+  const savedId = hookId(guard);
+  const saved = saveHookGuardrail(homes, home, savedId, { name: "Block force push", expect: "deny", stdinJson: toolInput("git push --force") });
+  const auditListed = hookId(audit);
+  write(audit, guardSource(root) + "// edited\n");
+  const status = { name: "Allow status", expect: "allow" as const, stdinJson: toolInput("git status") };
+  assert.throws(() => hookGuardrails(homes, home, auditListed), /Could not match this hook/);
+  assert.throws(() => previewHookGuardrails(homes, home, auditListed), /Could not match this hook/);
+  assert.throws(() => saveHookGuardrail(homes, home, auditListed, status), /Could not match this hook/);
+  assert.throws(() => removeHookGuardrail(homes, home, auditListed, saved.id), /Could not match this hook/);
+  write(guard, guardSource(root) + "// edited\n");
+  assert.deepEqual(hookGuardrails(homes, home, savedId).map(({ name }) => name), ["Block force push"], "the ID the cases were saved under still finds them");
   assert.deepEqual(executions(root), []);
 });
 
