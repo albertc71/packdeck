@@ -7,6 +7,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
+import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, targetEntry, type Inventory } from "./plugin-parts.ts";
@@ -1308,7 +1309,7 @@ export function scanRootItems(
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const diskCompat = homes.inactiveAgents?.includes("grok") ? readGrokCompatStateFromText("") : readGrokCompatState(grokConfig, warnings);
+  const diskCompat = readGrokCompatState(grokConfig, warnings);
   const grokCompat = grokCompatOverride ?? diskCompat;
   if (grokCompat.dottedConflict) {
     warnings.push({
@@ -1800,7 +1801,7 @@ export function evaluateGrokFallbacks(
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
-  if (!fs.existsSync(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
+  if (!isFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
   const text = readGrokConfigText(grokConfig, warnings);
   const safeArray = (table: string, key: string): Set<string> => {
@@ -2243,7 +2244,7 @@ export function runDedupeCheck(
         if (!profile.on) continue;
         const slug = pluginSlug(profile.name);
         if (copyHarness === "grok") {
-          if (!fs.existsSync(homes.grok) || grokDisabledSet.has(slug)) continue;
+          if (!isFolder(homes.grok) || grokDisabledSet.has(slug)) continue;
           const grokDir = path.join(grokPluginsResolved, slug);
           if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
             publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
@@ -2303,7 +2304,7 @@ export function runDedupeCheck(
   }
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
-  if (grokMode === "disable-compat" && fs.existsSync(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
+  if (grokMode === "disable-compat" && isFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
     const grokConfig = path.join(homes.grok, "config.toml");
     let configText = "";
     try {

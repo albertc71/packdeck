@@ -435,7 +435,7 @@ function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
-function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, slots: SlotCheck, readers = new Map<Operation, Homes>(), recipients = new Set<string>()): Checked {
+function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, slots: SlotCheck, readers = new Map<Operation, Homes>(), recipients = new Set<string>(), settingsHomes = new Map<Operation, Homes>()): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
   const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
@@ -456,7 +456,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
-  const settings = (n: number, previousProfiles?: Profile[]) => {
+  const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
     touchesSettings = true;
     try {
       const { homes, specs } = registry();
@@ -464,6 +464,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
       const files = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
       destinations.push({ n, agents, files });
+      settingsHomes.set(op, present);
       for (const agent of agents) recipients.add(agent);
     }
     catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
@@ -486,14 +487,14 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
         const trouble = profileTrouble({ ...profile, members: [...profile.members, member] }, world.packs);
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
-        if (profile.on) settings(n);
+        if (profile.on) settings(n, op);
         return step(`Add ${what} to ${op.profile}`);
       }
       const at = profile.members.findIndex((member) => isSkillMember(member) && member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
       const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
-      if (profile.on) settings(n, previous);
+      if (profile.on) settings(n, op, previous);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
@@ -687,7 +688,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
           const trouble = op.enabled ? profileTrouble(profile, world.packs) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
-          settings(n);
+          settings(n, op);
         }
         return step(`Switch ${id} ${op.enabled ? "on" : "off"}`);
       }
@@ -761,9 +762,9 @@ export interface Host {
   useAgents(homes: Homes): void;
   createProfile(name: string): void;
   removeProfile(name: string): void;
-  addMember(profile: string, member: { packId: string; skillName?: string; relativePath?: string }): ApplyReport | null;
-  removeMember(profile: string, packId: string, skillName?: string): ApplyReport | null;
-  switchProfile(name: string, on: boolean): ApplyReport;
+  addMember(profile: string, member: { packId: string; skillName?: string; relativePath?: string }, checkedHomes?: Homes): ApplyReport | null;
+  removeMember(profile: string, packId: string, skillName?: string, checkedHomes?: Homes): ApplyReport | null;
+  switchProfile(name: string, on: boolean, checkedHomes?: Homes): ApplyReport;
   restoreQuarantined(packId: string, reviewed: string[], only?: string[]): void;
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
@@ -834,7 +835,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const restores = new Map<Operation, string[]>();
   const readers = new Map<Operation, Homes>();
   const recipients = new Set<string>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, recipients);
+  const settingsHomes = new Map<Operation, Homes>();
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, recipients, settingsHomes);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -909,9 +911,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         // A later profile switch in this set must see the same readers as it did in Check.
         if (agent.roots) host.useAgents(readers.get(op)!);
       } else if (op.op === "add-member") {
-        keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }));
+        keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }, settingsHomes.get(op)));
       } else if (op.op === "remove-member") {
-        keep(host.removeMember(profileNameOf(op.profile)!, packIdOf(op.pack)!, op.skill));
+        keep(host.removeMember(profileNameOf(op.profile)!, packIdOf(op.pack)!, op.skill, settingsHomes.get(op)));
       } else if (op.op === "add" && op.id.startsWith("profile:")) {
         host.createProfile(profileNameOf(op.id)!);
       } else if (op.op === "add") {
@@ -925,7 +927,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       } else if (op.op === "switch" && op.id.startsWith("profile:")) {
         const name = profileNameOf(op.id)!;
         // A profile already in the state asked for needs no write.
-        if (host.profiles().find((profile) => profile.name === name)!.on !== op.enabled) keep(host.switchProfile(name, op.enabled));
+        if (host.profiles().find((profile) => profile.name === name)!.on !== op.enabled) keep(host.switchProfile(name, op.enabled, settingsHomes.get(op)));
       } else if (op.op === "switch") {
         byId.get(op.id)!.enabled = op.enabled;
       } else if (op.op === "set") {

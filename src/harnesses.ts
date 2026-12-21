@@ -50,7 +50,14 @@ export interface HarnessReport {
 
 // A file where an agent's folder belongs does not make the agent found: switching for it could move a folder another
 // agent reads. statSync, not lstatSync: for a path under a file, lstatSync throws ENOTDIR even with throwIfNoEntry false.
-const isFolder = (dir: string) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+export const isFolder = (dir: string): boolean => {
+  try {
+    return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    throw error;
+  }
+};
 
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
 // setups for Copilot CLI, Kimi Code, OpenCode, and Cursor are also live-detected.
