@@ -283,9 +283,12 @@ test("servers added to a switched-on profile one at a time compete like any othe
   );
 });
 
+// The platform check exports PACKDECK_*_SKILLS for the whole suite, and the spawned audit would read those folders instead of this fixture's.
 function fixtureEnv(homes: Homes, tmp: string): NodeJS.ProcessEnv {
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^PACKDECK_.+_SKILLS$/.test(key)));
   return {
-    ...process.env,
+    ...inherited,
+    ...Object.fromEntries(homes.skillRoots.map((root) => [`PACKDECK_${root.id.toUpperCase().replace(/-/g, "_")}_SKILLS`, root.path])),
     HOME: tmp,
     USERPROFILE: tmp,
     XDG_CONFIG_HOME: path.join(tmp, "config"),
