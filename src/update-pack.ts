@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import { confirmImport, stageFolder, stageImport, validateImport } from "./impor
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
-import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, loadPack, loadPacks, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
+import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, commandLimit, checkPackSlot, ensureHome, loadPack, loadPacks, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
 import type { PackRecord } from "./types.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
@@ -45,6 +46,20 @@ function selected(pack: PackRecord, root: string) {
     if (!insideSource(directory, root)) throw new PackdeckError("A skill is outside the pack");
     return { name, folder: path.relative(root, directory).split(path.sep).join("/") };
   });
+}
+
+// A monorepo's HEAD moves whenever any folder in it does. The Git tree id of a folder moves only when something
+// inside that folder does, so it is what says whether a chosen skill changed. Null means Git cannot answer, and
+// the caller falls back to the commit.
+function subtrees(checkout: string, commit: string, folders: string[]): string[] | null {
+  try {
+    return folders.map((folder) => execFileSync("git", ["rev-parse", "--verify", `${commit}:${folder}`], {
+      ...commandLimit(), cwd: checkout, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+    }).trim()).map((id) => /^[0-9a-f]{40,64}$/.test(id) ? id : "");
+  } catch {
+    return null;
+  }
 }
 
 async function fetchCopy(scratch: string, old: ReturnType<typeof current>, network?: NetworkOptions) {
@@ -86,6 +101,21 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
   return JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(path.join(packDir(pinned, pack.id), "files")));
 }
 
+// Whether the chosen skills differ, or undefined where the pack records no way to tell. A direct Git add keeps its
+// checkout, so both sides can name each chosen folder's tree. A staged import keeps no Git data, but its copy holds
+// only what the import selected, so its content fingerprint says the same thing.
+function skillsChanged(old: ReturnType<typeof current>, scratch: string, next: PackRecord, fresh: string, digest: string): boolean | undefined {
+  const { pack, staged, local, target } = old;
+  if (!pack.refresh || local) return undefined;
+  if (staged) return pack.commit && next.commit ? fresh !== digest : undefined;
+  if (!pack.commit || !next.commit) return undefined;
+  const folders = selected(pack, path.join(target, "files")).map(({ folder }) => folder);
+  const before = subtrees(path.join(target, "files"), pack.commit, folders);
+  const after = subtrees(packFilesRoot(scratch, pack.id), next.commit, folders);
+  if (!before || !after || before.includes("") || after.includes("")) return undefined;
+  return before.some((id, index) => id !== after[index]);
+}
+
 export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions) {
   const old = locked(() => {
     const state = current(home, id, roots, check);
@@ -109,7 +139,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
     if (!pack.refresh && fresh !== digest && !await checkLegacyGit(old, scratch, network)) throw new PackdeckError(`Cannot verify the old files of ${id}; keep your edits and import it again`);
     const before = pack.commit ?? digest.slice(2);
     const after = next.commit ?? fresh.slice(2);
-    const changed = before !== after;
+    const changed = skillsChanged(old, scratch, next, fresh, digest) ?? before !== after;
     const result = { id, before, after, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${after.slice(0, 12)}.`] };
     const replacement = { ...next, skills: next.skills.map((skill) => ({ ...skill, directory: path.join(target, path.relative(from, skill.directory)) })) };
     savePack(scratch, replacement);
