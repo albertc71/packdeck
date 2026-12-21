@@ -3149,7 +3149,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.notEqual(sseTransport, httpTransport);
   assert.notEqual(sseTransport, stdioTransport);
 
-  const packEchoRow = page.locator('[data-mcp-id*="pack-echo"]');
+  const packEchoRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-echo" });
   await packEchoRow.waitFor();
   const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
   await openMcp(packEchoId);
@@ -3159,7 +3159,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   await page.locator('[data-focus-key="mcp-guidance-agent:codex"]').click();
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
 
-  const packRefusedRow = page.locator('[data-mcp-id*="pack-refused"]');
+  const packRefusedRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-refused" });
   await packRefusedRow.waitFor();
   const packRefusedId = (await packRefusedRow.getAttribute("data-mcp-id"))!;
   await openMcp(packRefusedId);
