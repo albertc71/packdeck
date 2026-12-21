@@ -1,0 +1,232 @@
+// Intent: PACK-417 formal checks — longest-prefix canonical matching (seeded property test),
+// zero repo writes and symlink canonicalization (bounded check), and profile lifecycle +
+// exclusive-switch approval safety (bounded check).
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import {
+  BINDINGS_FILE,
+  canonicalizeDirectory,
+  isWithinDirectory,
+  loadBindings,
+  resolveBindingFromList,
+  setBinding,
+  type FolderBinding,
+} from "../src/bindings.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
+
+// Deterministic xorshift32 PRNG with a fixed seed so every failure reproduces cleanly.
+function makeRng(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return (state >>> 0) / 0x100000000;
+  };
+}
+
+function oracleLongestPrefix(bindings: readonly FolderBinding[], query: string, platform: NodeJS.Platform): FolderBinding | null {
+  const clean = canonicalizeDirectory(query, { platform, requireExists: false });
+  let best: FolderBinding | null = null;
+  let bestLen = -1;
+  let bestNorm = "";
+  for (const b of bindings) {
+    const base = canonicalizeDirectory(b.directory, { platform, requireExists: false });
+    if (!isWithinDirectory(clean, base, platform)) continue;
+    const norm = platform === "linux" ? base : base.toLowerCase();
+    if (norm.length > bestLen || (norm.length === bestLen && norm < bestNorm)) {
+      best = b;
+      bestLen = norm.length;
+      bestNorm = norm;
+    }
+  }
+  return best;
+}
+
+test("property test (seed 20261221, 300 cases): longest-prefix resolution matches oracle and ignores binding order", () => {
+  const rng = makeRng(20261221);
+  const segments = ["app", "app2", "app-api", "api", "web", "packages", "core", "src", "docs"];
+  const paths: string[] = ["/"];
+  for (const a of ["work", "work2"]) {
+    paths.push(`/${a}`);
+    for (const b of segments.slice(0, 4)) {
+      paths.push(`/${a}/${b}`);
+      for (const c of segments.slice(4, 7)) {
+        paths.push(`/${a}/${b}/${c}`);
+      }
+    }
+  }
+
+  for (let i = 0; i < 300; i += 1) {
+    const count = 1 + Math.floor(rng() * 8);
+    const picked = new Set<string>();
+    const bindings: FolderBinding[] = [];
+    while (bindings.length < count) {
+      const base = paths[Math.floor(rng() * paths.length)];
+      if (picked.has(base)) continue;
+      picked.add(base);
+      const trailing = base !== "/" && rng() < 0.5 ? "/" : "";
+      bindings.push({
+        directory: `${base}${trailing}`,
+        profile: `Profile-${bindings.length}`,
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      });
+    }
+    const shuffled = [...bindings].sort(() => rng() - 0.5);
+    const queryBase = paths[Math.floor(rng() * paths.length)];
+    const query = queryBase !== "/" && rng() < 0.5 ? `${queryBase}/` : queryBase;
+    const expected = oracleLongestPrefix(bindings, query, "linux");
+    const actual = resolveBindingFromList(bindings, query, { platform: "linux" });
+    const actualShuffled = resolveBindingFromList(shuffled, query, { platform: "linux" });
+    assert.equal(actual?.profile ?? null, expected?.profile ?? null, `case ${i}: query=${query}`);
+    assert.equal(actualShuffled?.profile ?? null, expected?.profile ?? null, `case ${i} shuffled: query=${query}`);
+  }
+});
+
+test("bounded check: rebinding real path, trailing separator, and symlink alias keeps one canonical entry and writes zero repo files", (t) => {
+  const root = scratchFolder(t, "packdeck-bind-canon-");
+  const packdeck = path.join(root, ".packdeck");
+  const repo = path.join(root, "real-repo");
+  const link = path.join(root, "alias-repo");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, "app.ts"), "export {};\n");
+  fs.symlinkSync(repo, link);
+
+  const profiles = [
+    { name: "Daily", members: [], on: false },
+    { name: "Review", members: [], on: false },
+  ];
+  const forms = [repo, `${repo}/`, `${repo}${path.sep}.`, link, `${link}/`];
+  for (let i = 0; i < forms.length; i += 1) {
+    const profileName = profiles[i % 2].name;
+    setBinding(packdeck, forms[i], profileName, profiles);
+    const saved = loadBindings(packdeck).bindings;
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].directory, fs.realpathSync(repo));
+    assert.equal(saved[0].profile, profileName);
+    assert.deepEqual(fs.readdirSync(repo), ["app.ts"]);
+    assert.equal(fs.readFileSync(path.join(repo, "app.ts"), "utf8"), "export {};\n");
+  }
+});
+
+test("bounded check: profile rename/delete keep bindings consistent, active profiles refuse, and exclusive use leaves unapproved parts unapproved", (t) => {
+  for (const active of [false, true]) {
+    for (const op of ["rename", "delete"] as const) {
+      const root = scratchFolder(t, "packdeck-bind-life-");
+      const homes = {
+        packdeck: path.join(root, ".packdeck"),
+        claude: path.join(root, ".claude"),
+        codex: path.join(root, ".codex"),
+        gemini: path.join(root, ".gemini", "config"),
+        grok: path.join(root, ".grok"),
+        skillRoots: [],
+      };
+      for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(path.join(fixtures, "settings", "claude-settings.json"), path.join(homes.claude, "settings.json"));
+      const projectA = path.join(root, "proj-a");
+      const projectB = path.join(root, "proj-b");
+      fs.mkdirSync(projectA, { recursive: true });
+      fs.mkdirSync(projectB, { recursive: true });
+
+      const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
+      api["packdeck.add"]({ source: path.join(fixtures, "matt"), folders: [] });
+      api["packdeck.profile.create"]({ name: "Daily" });
+      api["packdeck.profile.create"]({ name: "Other" });
+      api["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
+      api["packdeck.bindings.set"]({ profile: "Daily", directory: projectA });
+      api["packdeck.bindings.set"]({ profile: "Other", directory: projectB });
+      if (active) api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+
+      const beforeProfiles = fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8");
+      const beforeBindings = fs.readFileSync(path.join(homes.packdeck, BINDINGS_FILE), "utf8");
+
+      if (active) {
+        assert.throws(() =>
+          op === "rename"
+            ? api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" })
+            : api["packdeck.profile.delete"]({ name: "Daily" }),
+        /turn off Daily/);
+        assert.equal(fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8"), beforeProfiles);
+        assert.equal(fs.readFileSync(path.join(homes.packdeck, BINDINGS_FILE), "utf8"), beforeBindings);
+      } else if (op === "rename") {
+        api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" });
+        const after = api["packdeck.bindings.list"]();
+        assert.deepEqual(after.map((b) => [path.basename(b.directory), b.profile]), [
+          ["proj-a", "Work"],
+          ["proj-b", "Other"],
+        ]);
+      } else {
+        api["packdeck.profile.delete"]({ name: "Daily" });
+        const after = api["packdeck.bindings.list"]();
+        assert.deepEqual(after.map((b) => [path.basename(b.directory), b.profile]), [["proj-b", "Other"]]);
+      }
+    }
+  }
+
+  // Corrupt bindings.json refuses rename/delete without altering profiles.json.
+  {
+    const root = scratchFolder(t, "packdeck-bind-corrupt-life-");
+    const homes = {
+      packdeck: path.join(root, ".packdeck"),
+      claude: path.join(root, ".claude"),
+      codex: path.join(root, ".codex"),
+      gemini: path.join(root, ".gemini", "config"),
+      grok: path.join(root, ".grok"),
+      skillRoots: [],
+    };
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
+    api["packdeck.profile.create"]({ name: "Daily" });
+    const beforeProfiles = fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8");
+    fs.writeFileSync(path.join(homes.packdeck, BINDINGS_FILE), "not-json");
+    assert.throws(() => api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" }), /not valid JSON/);
+    assert.throws(() => api["packdeck.profile.delete"]({ name: "Daily" }), /not valid JSON/);
+    assert.equal(fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8"), beforeProfiles);
+  }
+
+  // Exclusive use leaves unapproved hook/MCP parts unapproved and preserves exact-byte restore and bindings.json.
+  {
+    const root = scratchFolder(t, "packdeck-bind-approve-");
+    const homes = {
+      packdeck: path.join(root, ".packdeck"),
+      claude: path.join(root, ".claude"),
+      codex: path.join(root, ".codex"),
+      gemini: path.join(root, ".gemini", "config"),
+      grok: path.join(root, ".grok"),
+      skillRoots: [],
+    };
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const originalClaude = fs.readFileSync(path.join(fixtures, "settings", "claude-settings.json"), "utf8");
+    fs.writeFileSync(claudeSettings, originalClaude);
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+
+    const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
+    api["packdeck.add"]({ source: path.join(fixtures, "toolkit"), folders: [] });
+    api["packdeck.profile.create"]({ name: "WithMcp" });
+    api["packdeck.profile.add"]({ name: "WithMcp", pack: "toolkit" });
+    api["packdeck.bindings.set"]({ profile: "WithMcp", directory: repo });
+
+    const used = api["packdeck.profile.use"]({ name: "WithMcp", exclusive: true });
+    assert.equal(used.profile, "WithMcp");
+    assert.equal(used.activated, true);
+    // Approvals file is never created by useProfile.
+    assert.equal(fs.existsSync(path.join(homes.packdeck, "approvals.json")), false);
+    const parts = api["packdeck.parts"]({}) as Array<{ status?: string }>;
+    assert.ok(parts.some((part) => part.status === "needs-yes"));
+    assert.ok(api["packdeck.switch.receipts"]().receipts.some((r) => r.action === "Use profile WithMcp"));
+
+    const beforeRestoreBindings = fs.readFileSync(path.join(homes.packdeck, BINDINGS_FILE), "utf8");
+    api["packdeck.restore"]();
+    assert.equal(fs.readFileSync(claudeSettings, "utf8"), originalClaude);
+    assert.equal(fs.readFileSync(path.join(homes.packdeck, BINDINGS_FILE), "utf8"), beforeRestoreBindings);
+  }
+});

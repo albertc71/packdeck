@@ -4544,6 +4544,90 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await quit(t, app);
 });
 
+test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switches via quick switcher and palette", { timeout: 120_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const alphaRepo = path.join(root, "work", "alpha-api");
+  const betaRepo = path.join(root, "work", "beta-web");
+  fs.mkdirSync(alphaRepo, { recursive: true });
+  fs.mkdirSync(betaRepo, { recursive: true });
+  git(root, alphaRepo, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(alphaRepo, "README.md"), "# alpha-api\n");
+  git(root, alphaRepo, "add", "README.md");
+  git(root, alphaRepo, "commit", "-q", "-m", "init");
+  git(root, betaRepo, "init", "-q", "-b", "main");
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.evaluate(async ([mattPath, betaPath]) => {
+    const req = (window as any).packdeckRequest;
+    await req("packdeck.add", { source: mattPath, folders: [] });
+    await req("packdeck.profile.create", { name: "Daily" });
+    await req("packdeck.profile.add", { name: "Daily", pack: "matt", skill: "tdd" });
+    await req("packdeck.profile.create", { name: "Review" });
+    await req("packdeck.profile.add", { name: "Review", pack: "matt", skill: "grill-with-docs" });
+    await req("packdeck.bindings.set", { profile: "Review", directory: betaPath });
+  }, [path.join(root, "matt"), betaRepo]);
+  await click(page, "Refresh");
+  await page.locator(".list .row-main b", { hasText: "Daily" }).click();
+  const bindingsCard = page.getByTestId("profile-folder-bindings");
+  await bindingsCard.waitFor();
+  await page.getByLabel("Directory to bind to Daily").fill(alphaRepo);
+  await bindingsCard.getByRole("button", { name: "Bind folder", exact: true }).click();
+  await bindingsCard.getByText(alphaRepo, { exact: true }).waitFor();
+  await idle(page);
+
+  assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: alphaRepo, encoding: "utf8", env: { ...inherited, ...gitIsolation(root) } }).trim(), "");
+  assert.deepEqual(fs.readdirSync(alphaRepo).sort(), [".git", "README.md"]);
+  assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "bindings.json")));
+
+  // Switch exclusively to Daily and confirm both UI and engine state update cleanly.
+  await bindingsCard.getByRole("button", { name: "Switch to Daily only", exact: true }).click();
+  await confirmImpactIfOpen(page);
+  const activeAfterUse = await page.evaluate(async () => {
+    const snap = await (window as any).packdeckRequest("packdeck.snapshot");
+    return snap.profiles.filter((p: { on: boolean }) => p.on).map((p: { name: string }) => p.name);
+  });
+  assert.deepEqual(activeAfterUse, ["Daily"]);
+
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.setViewportSize({ width: 760, height: 640 });
+  await settled(page);
+  await shot(page, "profiles-bindings-after-light-760");
+
+  await page.setViewportSize({ width: 1040, height: 720 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await settled(page);
+  await shot(page, "profiles-bindings-after-dark-1040");
+
+  await page.emulateMedia({ colorScheme: "light" });
+  await settled(page);
+  await shot(page, "profiles-bindings-after-light-1040");
+
+  // Command Palette lists bound folders for quick exclusive switching.
+  await page.getByRole("button", { name: "Open command palette" }).click();
+  await page.getByLabel("Command palette search").fill("beta-web");
+  await page.waitForFunction(() => !document.querySelector('.command-palette [role="listbox"][aria-busy="true"]'));
+  const paletteOption = page.locator('.command-palette [role="listbox"] button', { hasText: "beta-web → Review" });
+  await paletteOption.waitFor();
+  await shot(page, "palette-bindings-after-light-1040");
+  await paletteOption.click();
+  await confirmImpactIfOpen(page);
+  const activeAfterPalette = await page.evaluate(async () => {
+    const snap = await (window as any).packdeckRequest("packdeck.snapshot");
+    return snap.profiles.filter((p: { on: boolean }) => p.on).map((p: { name: string }) => p.name);
+  });
+  assert.deepEqual(activeAfterPalette, ["Review"]);
+
+  // Unbind alpha-api from Daily and verify bindings.json updates without touching the repo.
+  await page.locator(".list .row-main b", { hasText: "Daily" }).click();
+  await bindingsCard.getByRole("button", { name: `Unbind ${alphaRepo}` }).click();
+  await idle(page);
+  const remaining = await page.evaluate(() => (window as any).packdeckRequest("packdeck.bindings.list"));
+  assert.deepEqual(remaining.map((b: { directory: string }) => path.basename(b.directory)), ["beta-web"]);
+  await quit(t, app);
+});
+
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });

@@ -119,7 +119,7 @@ export type State = {
   readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
-  profileImpact: { name: string; enabled: boolean } | null
+  profileImpact: { name: string; enabled: boolean; exclusive?: boolean } | null
   confirmRestore: boolean
   focusConnections: boolean
   fingerprints: unknown
@@ -615,6 +615,8 @@ function usePanelState() {
     ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
+  const bindings = React.useMemo(() => state.data?.bindings ?? [], [state.data])
+  const bindingsError = state.data?.bindingsError ?? ""
   const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
   // Rows take the labels as a property, so they keep one identity until an agent's name changes.
   const named = JSON.stringify(agents.map((agent) => [agent.id, agent.short]))
@@ -689,6 +691,17 @@ function usePanelState() {
       )
       if (!hasConfirmedProfileScope(name, profile) || risky) set({ profileImpact: { name, enabled: nextEnabled } })
       else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
+    },
+    useProfile: (name: string, exclusive = true) => {
+      const profile = profileFor(name)
+      const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
+      const hasRiskyPart = Boolean(partsError) || parts.some((part) => {
+        const inProfile = (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id)
+        return inProfile && (part.status === "needs-yes" || part.status === "changed" || part.status === "refused")
+      })
+      const risky = hasRiskyPart || state.data?.singleSkillSwitch === "on" || (!exclusive && clashes.some((clash) => clash.profiles.includes(name)))
+      if (risky) set({ profileImpact: { name, enabled: true, exclusive } })
+      else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
     },
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
@@ -1303,11 +1316,38 @@ function usePanelState() {
 
   // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
   const latestActions = React.useRef(actions)
-  React.useLayoutEffect(() => { latestActions.current = actions })
+  const latestAgents = React.useRef(state.data?.agents)
+  React.useLayoutEffect(() => {
+    latestActions.current = actions
+    latestAgents.current = state.data?.agents
+  })
+  React.useEffect(() => {
+    const bridge = window.packdeckTray
+    if (!bridge) return
+    const offSnapshot = bridge.onSnapshot((payload) => {
+      if (busy.current) return
+      const parsed = payload.effects ? report({ effects: payload.effects }, latestAgents.current) : null
+      set((s) => {
+        const nextData = payload.snapshot ?? s.data
+        const pending = new Map(s.reload.map((step) => [step.agent, step]))
+        for (const step of parsed?.reload ?? []) pending.set(step.agent, step)
+        return {
+          ...(nextData ? { data: nextData, ...(nextData.partSummaries ? { parts: nextData.partSummaries, partsError: "" } : {}) } : {}),
+          ...(payload.error ? { error: payload.error } : {}),
+          ...(parsed?.notice ? { notice: joinNotices(parsed.notice, s.notice) } : {}),
+          ...(parsed?.reload.length ? { reload: [...pending.values()] } : {}),
+        }
+      })
+    })
+    const offImpact = bridge.onOpenProfileImpact((impact) => {
+      set({ profileImpact: impact })
+    })
+    return () => { offSnapshot(); offImpact() }
+  }, [set])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
 

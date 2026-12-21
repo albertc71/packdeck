@@ -48,6 +48,19 @@ contextBridge.exposeInMainWorld("packdeckZoom", {
   },
 });
 
+contextBridge.exposeInMainWorld("packdeckTray", {
+  onSnapshot: (listener: (payload: { snapshot?: unknown; effects?: string[]; error?: string }) => void): (() => void) => {
+    const handler = (_event: unknown, payload: { snapshot?: unknown; effects?: string[]; error?: string }) => listener(payload);
+    ipcRenderer.on("packdeck:snapshot-updated", handler);
+    return () => ipcRenderer.removeListener("packdeck:snapshot-updated", handler);
+  },
+  onOpenProfileImpact: (listener: (impact: { name: string; enabled: boolean; exclusive?: boolean }) => void): (() => void) => {
+    const handler = (_event: unknown, impact: { name: string; enabled: boolean; exclusive?: boolean }) => listener(impact);
+    ipcRenderer.on("packdeck:open-profile-impact", handler);
+    return () => ipcRenderer.removeListener("packdeck:open-profile-impact", handler);
+  },
+});
+
 // This isolated world sees real input before page handlers. A call through
 // packdeckRequest, a programmatic click or a pasted value supplies no gesture.
 let typed = "";

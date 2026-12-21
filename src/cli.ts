@@ -3,7 +3,8 @@ import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
-import { PackdeckError, loadSettings } from "./store.ts";
+import { PackdeckError, loadProfiles, loadSettings } from "./store.ts";
+import { readBindingsReadOnly, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
@@ -51,6 +52,77 @@ async function main(): Promise<void> {
     if (asJson) emit(audit);
     else console.log(visible(formatBlindSpotsText(audit)));
     return;
+  }
+  if (command === "bind" && (rest.length === 0 || rest[0] === "list" || rest[0] === "resolve")) {
+    const home = homesFromEnv(process.env).packdeck;
+    const profiles = loadProfiles(home);
+    if (rest.length === 0 || rest[0] === "list") {
+      if (rest.length > 1) throw new PackdeckError("usage: packdeck bind [list]");
+      const list = readBindingsReadOnly(home, profiles);
+      if (asJson) emit(list);
+      else if (!list.length) console.log("No folder bindings saved.");
+      else {
+        for (const item of list) {
+          const flags = [
+            item.active ? "active" : null,
+            !item.exists ? "missing folder" : null,
+            !item.profileExists ? "profile removed" : null,
+          ].filter(Boolean).join(", ");
+          console.log(`${item.directory} -> ${item.profile}${flags ? ` [${flags}]` : ""}`);
+        }
+      }
+      return;
+    }
+    if (rest.length > 2) throw new PackdeckError("usage: packdeck bind resolve [dir]");
+    const targetDir = rest[1] ?? process.cwd();
+    const result = resolveBindingReadOnly(home, profiles, targetDir);
+    if (asJson) emit(result);
+    else if (!result.binding) console.log(`No folder binding matches ${result.directory}.`);
+    else {
+      const flags = [
+        result.binding.active ? "active" : null,
+        !result.binding.exists ? "missing folder" : null,
+        !result.binding.profileExists ? "profile removed" : null,
+      ].filter(Boolean).join(", ");
+      console.log(`${result.binding.directory} -> ${result.binding.profile}${flags ? ` [${flags}]` : ""}`);
+    }
+    return;
+  }
+  if (command === "use") {
+    const parsed = parseUseArgs(rest);
+    if (parsed.dryRun) {
+      const home = homesFromEnv(process.env).packdeck;
+      const profiles = loadProfiles(home);
+      const resolved = parsed.profile === undefined
+        ? resolveBindingReadOnly(home, profiles, parsed.dir ?? process.cwd())
+        : null;
+      if (resolved && !resolved.binding) {
+        throw new PackdeckError(`no folder binding matches ${resolved.directory}; bind one with packdeck bind <profile> or pass packdeck use <profile>`);
+      }
+      const profileName = parsed.profile ?? resolved!.binding!.profile;
+      const target = profiles.find((item) => item.name === profileName);
+      if (!target) throw new PackdeckError(`no profile ${profileName}`);
+      const exclusive = !parsed.stack;
+      const deactivated = exclusive ? profiles.filter((item) => item !== target && item.on).map((item) => item.name) : [];
+      const payload = {
+        dryRun: true,
+        profile: target.name,
+        binding: resolved?.binding ?? null,
+        exclusive,
+        activated: !target.on,
+        deactivated,
+        alreadyActive: target.on && deactivated.length === 0,
+      };
+      if (asJson) emit(payload);
+      else {
+        const parts = [`Would use profile ${target.name}${exclusive ? "" : " (stacked)"}`];
+        if (resolved?.binding) parts.push(`(bound from ${resolved.binding.directory})`);
+        if (deactivated.length) parts.push(`and turn off ${deactivated.join(", ")}`);
+        if (payload.alreadyActive) parts.push("(already active)");
+        console.log(parts.join(" ") + ". Nothing was changed.");
+      }
+      return;
+    }
   }
   // Read-only, so it runs before the engine opens: opening the engine creates the Packdeck folder.
   if (command === "doctor") {
@@ -462,6 +534,63 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const removed = engine.removeFromProfile(name, pack, flag(rest, "--skill"));
     emit(removed.profile);
     if (removed.report) printReport(removed.report);
+    return;
+  }
+  if (command === "bind") {
+    const sub = rest[0];
+    if (sub === "remove") {
+      if (rest.length > 2) throw new PackdeckError("usage: packdeck bind remove [dir]");
+      const targetDir = rest[1] ?? process.cwd();
+      const result = engine.unbindFolder(targetDir);
+      if (asJson) emit(result);
+      else console.log(`Removed binding for ${result.removed.directory} (was ${result.removed.profile}).`);
+      return;
+    }
+    if (sub === "add") {
+      if (rest.length < 2 || rest.length > 3) throw new PackdeckError("usage: packdeck bind add <profile> [dir]");
+      const profileName = rest[1];
+      const targetDir = rest[2] ?? process.cwd();
+      const result = engine.bindFolder(targetDir, profileName);
+      if (asJson) emit(result);
+      else console.log(result.previousProfile
+        ? `Rebound ${result.binding.directory} from ${result.previousProfile} to ${result.binding.profile}.`
+        : `Bound ${result.binding.directory} to ${result.binding.profile}.`);
+      return;
+    }
+    if (!sub || sub.startsWith("-") || rest.length > 2) {
+      throw new PackdeckError("usage: packdeck bind [list | add <profile> [dir] | resolve [dir] | remove [dir] | <profile> [dir]]");
+    }
+    const targetDir = rest[1] ?? process.cwd();
+    const result = engine.bindFolder(targetDir, sub);
+    if (asJson) emit(result);
+    else console.log(result.previousProfile
+      ? `Rebound ${result.binding.directory} from ${result.previousProfile} to ${result.binding.profile}.`
+      : `Bound ${result.binding.directory} to ${result.binding.profile}.`);
+    return;
+  }
+  if (command === "use") {
+    const parsed = parseUseArgs(rest);
+    const resolved = parsed.profile === undefined
+      ? engine.resolveBinding(parsed.dir ?? process.cwd())
+      : null;
+    if (resolved && !resolved.binding) {
+      throw new PackdeckError(`no folder binding matches ${resolved.directory}; bind one with packdeck bind <profile> or pass packdeck use <profile>`);
+    }
+    const profileName = parsed.profile ?? resolved!.binding!.profile;
+    const exclusive = !parsed.stack;
+    const result = engine.useProfile(profileName, { exclusive });
+    if (asJson) {
+      emit({ ...result, binding: resolved?.binding ?? null, exclusive });
+    } else {
+      const summary = [
+        `Active profile: ${result.profile}${exclusive ? "" : " (stacked)"}`,
+        ...(resolved?.binding ? [`from ${resolved.binding.directory}`] : []),
+        ...(result.deactivated.length ? [`turned off ${result.deactivated.join(", ")}`] : []),
+        ...(!result.activated && !result.deactivated.length ? ["(already active)"] : []),
+      ].join(" · ");
+      console.log(summary);
+      printReport(result.report);
+    }
     return;
   }
   if (command === "on" || command === "off") {
@@ -1111,7 +1240,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
@@ -1272,6 +1401,36 @@ function flag(argv: string[], name: string): string | undefined {
 }
 
 // A mistyped option must stop the audit rather than quietly report on other settings.
+function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: boolean; dryRun: boolean } {
+  let profile: string | undefined;
+  let dir: string | undefined;
+  let stack = false;
+  let dryRun = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg.startsWith("--dir=")) throw new PackdeckError("--dir takes its value as the next argument, after a space");
+    if (arg === "--dir") {
+      if (dir !== undefined) throw new PackdeckError("--dir is given more than once");
+      const value = argv[++index];
+      if (value === undefined || !value.trim() || value.startsWith("--")) throw new PackdeckError("--dir needs a folder");
+      dir = value;
+    } else if (arg === "--stack") {
+      stack = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg.startsWith("-")) {
+      throw new PackdeckError(`unknown option for use: ${arg}`);
+    } else {
+      if (profile !== undefined) throw new PackdeckError(`use takes at most one profile name (unexpected: ${arg})`);
+      profile = arg;
+    }
+  }
+  if (profile !== undefined && dir !== undefined) {
+    throw new PackdeckError("use cannot combine a profile name with --dir");
+  }
+  return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
+}
+
 function parseBlindSpotsArgs(argv: string[]): { workspaceDir?: string; contextWindowTokens?: number } {
   let workspaceDir: string | undefined;
   let contextWindowTokens: number | undefined;
