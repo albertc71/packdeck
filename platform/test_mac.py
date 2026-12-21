@@ -18,6 +18,10 @@ import check
 import mac
 import output
 
+EXPECTED_FREE_BYTES = 15 * (1024 ** 3)
+EXPECTED_AGENT_BINS = ('agy', 'claude', 'codex', 'grok')
+EXPECTED_SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+
 
 def make_fake_node(folder, version='v24.24.0', *, with_npm=True, agent_bins=()):
     """Create a stand-in node bin directory for adapter tests without touching the system."""
@@ -41,7 +45,7 @@ class PrerequisiteRule(unittest.TestCase):
     """Intent: docs/platform-checks.md direct unisolated macOS host opt-in prerequisites.
     Rule: a direct macOS platform check starts project code only on macOS arm64 with an explicit
     --unisolated-mac-host opt-in, a non-root user, an official Node 24 binary beside npm in a directory
-    with no real agent binaries, Git at /usr/bin/git, and at least 5 GiB of free disk.
+    with no real agent binaries, Git at /usr/bin/git, and at least 15 GiB of free disk.
     """
 
     def test_every_combination_of_host_prerequisites(self):
@@ -60,7 +64,7 @@ class PrerequisiteRule(unittest.TestCase):
                 plat = 'darwin' if darwin_arm64 else 'linux'
                 mach = 'arm64' if darwin_arm64 else 'x86_64'
                 uid = 501 if non_root else 0
-                free = mac.FREE_BYTES if enough_disk else mac.FREE_BYTES - 1
+                free = EXPECTED_FREE_BYTES if enough_disk else EXPECTED_FREE_BYTES - 1
                 allowed = darwin_arm64 and non_root and good_node and no_agents and enough_disk
                 with patch.object(mac.sys, 'platform', plat), \
                      patch.object(mac.platform, 'machine', return_value=mach), \
@@ -81,7 +85,7 @@ class PrerequisiteRule(unittest.TestCase):
     def test_refuses_every_real_agent_binary_beside_node_and_missing_npm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in mac.AGENT_BINS:
+            for name in EXPECTED_AGENT_BINS:
                 node = make_fake_node(root / f'with-{name}', agent_bins=(name,))
                 with self.subTest(agent=name), self.assertRaises(mac.Unsupported):
                     mac.verify_node(node)
@@ -96,10 +100,11 @@ class PrerequisiteRule(unittest.TestCase):
 
 class BoundaryAndCleanupRule(unittest.TestCase):
     """Intent: docs/platform-checks.md direct unisolated macOS host opt-in prerequisites.
-    Rule: every direct macOS round runs with a scrubbed environment pointing HOME and TMPDIR inside
-    its scratch folder and PATH restricted to the Node 24 bin directory and system directories,
-    reports CHECK complete only after confirming zero trial processes remain, and cleans up its
-    scratch folder and read-only candidate files on normal exit, failure, or interrupt.
+    Rule: no trial process outlives a round, whatever its outcome; every direct macOS round runs with a
+    scrubbed environment pointing HOME and TMPDIR inside its scratch folder and PATH restricted to the
+    Node 24 bin directory and system directories, reports CHECK complete only after confirming zero
+    trial processes remain, stops lingering trial processes on failure or interrupt while the scratch
+    folder still exists, and removes the scratch folder and read-only candidate files whatever happens.
     """
 
     def setUp(self):
@@ -125,7 +130,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
         env = mac.build_env(work, node_dir, 'tester', '2')
         self.assertEqual(env['HOME'], str(work / 'home'))
         self.assertEqual(env['TMPDIR'], str(work / 'tmp'))
-        self.assertEqual(env['PATH'], f'{node_dir}:{mac.SYSTEM_PATH}')
+        self.assertEqual(env['PATH'], f'{node_dir}:{EXPECTED_SYSTEM_PATH}')
         self.assertEqual(env['PACKDECK_UNISOLATED_MAC_HOST'], '1')
         self.assertEqual(env['PACKDECK_TEST_CONCURRENCY'], '2')
         self.assertNotIn('/opt/homebrew/bin', env['PATH'])
@@ -162,7 +167,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
             node = make_fake_node(case_dir)
             node.write_text(
                 f'#!{sys.executable}\n'
-                'import json, os, signal, stat, sys\n'
+                'import json, os, signal, sys\n'
                 'from pathlib import Path\n'
                 'if sys.argv[1:] == ["-v"]:\n'
                 '    print("v24.24.0")\n'
@@ -187,6 +192,21 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                     '--unisolated-mac-host', '--node', str(node),
                     *(('--manifest', str(manifest)) if with_candidate else ())]
             out, err = StringIO(), StringIO()
+            alive = {99999} if leaked else set()
+            killed = []
+            real_kill = os.kill
+
+            def fake_left(work):
+                self.assertTrue(Path(work).exists(), 'process reap ran after scratch folder was deleted')
+                return set(alive)
+
+            def fake_kill(pid, sig):
+                if pid == 99999:
+                    killed.append((pid, sig))
+                    alive.discard(pid)
+                    return
+                real_kill(pid, sig)
+
             with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'secret', 'PACKDECK_HOME': '/should/drop'}, clear=False), \
                  patch.object(check.sys, 'platform', 'darwin'), \
                  patch.object(check.platform, 'machine', return_value='arm64'), \
@@ -194,7 +214,8 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                  patch.object(mac.platform, 'machine', return_value='arm64'), \
                  patch.object(mac, 'macos_version', return_value='26.6.2'), \
                  patch.object(mac, 'DRAIN_SECONDS', 0), \
-                 patch.object(mac, 'left_processes', return_value={99999} if leaked else set()), \
+                 patch.object(mac, 'left_processes', side_effect=fake_left), \
+                 patch.object(mac.os, 'kill', side_effect=fake_kill), \
                  patch.object(check.sys, 'argv', argv), \
                  redirect_stdout(out), redirect_stderr(err):
                 if outcome == 'interrupt':
@@ -215,10 +236,14 @@ class BoundaryAndCleanupRule(unittest.TestCase):
             self.assertNotIn('PACKDECK_HOME', seen['env'])
             self.assertEqual(seen['env']['HOME'], str(work_path / 'home'))
             self.assertEqual(seen['env']['TMPDIR'], str(work_path / 'tmp'))
-            self.assertEqual(seen['env']['PATH'], f'{node.parent}:{mac.SYSTEM_PATH}')
+            self.assertEqual(seen['env']['PATH'], f'{node.parent}:{EXPECTED_SYSTEM_PATH}')
             self.assertEqual(seen['env']['PACKDECK_UNISOLATED_MAC_HOST'], '1')
             if with_candidate:
                 self.assertTrue(seen['cand_ro'], 'candidate file must be read-only during installed run')
+            if leaked:
+                self.assertEqual(killed, [(99999, signal.SIGKILL)], f'lingering PID not killed on {(outcome, with_candidate)}')
+            else:
+                self.assertEqual(killed, [])
             lines = out.getvalue().splitlines()
             if outcome == 'normal' and not leaked:
                 self.assertIn('CHECK OS macos-26.6.2 arm64', lines)
@@ -229,6 +254,14 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                 self.assertNotIn('CHECK workers-drained', lines)
             cases += 1
         self.assertEqual(cases, 12)
+
+    def test_reap_processes_raises_when_pid_survives_sigkill(self):
+        killed = []
+        with patch.object(mac, 'left_processes', return_value={88888}), \
+             patch.object(mac.os, 'kill', side_effect=lambda pid, sig: killed.append((pid, sig))):
+            with self.assertRaises(mac.WorkerRemained):
+                mac.reap_processes(self.folder, timeout=0)
+        self.assertEqual(killed, [(88888, signal.SIGKILL)])
 
 
 class ControllerAndOutput(unittest.TestCase):
