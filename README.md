@@ -113,6 +113,7 @@ The `packdeck` command and the desktop app share the same engine.
 | GitHub Copilot CLI | Yes | Skills only |
 | Kimi Code CLI | Yes | Skills only |
 | OpenCode | Yes | Skills only |
+| Gemini CLI | No; its MCP servers only | No |
 | Shared `~/.agents/skills` | Yes | No |
 | Cursor | Yes | No |
 | Custom skill folders added in Settings | Yes | No |
@@ -176,7 +177,8 @@ Packdeck keeps Windows line endings when it edits Claude Code and Codex settings
 - releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
 - puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
-- takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)).
+- takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts));
+- removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`: when nothing else changed, it puts back the settings file's earlier bytes or removes the file it created; when you changed something else, it removes only its own entry; and it keeps and names an entry you changed by hand.
 
 Restore also takes away each Grok plugin folder Packdeck published, while it still matches what Packdeck left there, and puts `config.toml` back.
 
@@ -307,6 +309,7 @@ packdeck agents read <agent-id>
 packdeck mcp [list] [--harness <id>] [--source installed|library] [--transport stdio|http|sse|unknown]
 packdeck mcp read <mcp-id>
 packdeck mcp on|off <installed-mcp-id> [--harness <id>]   # installed switches only; use `packdeck parts allow|deny <id>` for library servers
+packdeck mcp translate <spec.json> [--apply [--hash <preview-sha256>]]
 packdeck commands [list] [--harness <id>] [--source installed|library]
 packdeck commands read <command-id>
 packdeck commands on|off <command-id>
@@ -397,6 +400,26 @@ packdeck hooks test <hook-id> --remove-case <case-id>
 ```
 
 Saved guardrails use local command hooks with a hashable file, a fresh scratch folder per case, and no environment overrides or HTTP opt-in. They stay in the local Packdeck home; use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script. Changed hook bytes or fixtures require a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
+
+### Translate one MCP server for several agents
+
+Save one JSON spec, for example `linear.json`:
+
+```json
+{"name":"linear","transport":"http","url":"https://mcp.linear.app/mcp"}
+```
+
+1. Run `packdeck mcp translate linear.json`. Read each destination and its added entry, the tools Packdeck would leave alone, and the preview's SHA-256. Add `--json` for machine-readable output.
+2. Run `packdeck mcp translate linear.json --apply` in a terminal. Add `--hash <preview-sha256>` to insist on the earlier preview. Read what will be written and type `yes`. Packdeck refuses to apply from a pipe or if the reviewed bytes changed.
+3. Start new agent sessions to load the entries. Use `packdeck mcp list` to inspect them, or `packdeck restore` to remove Packdeck's entries. Restore puts back the original settings bytes when unchanged, preserves other edits, and names any translated entry it cannot match to its journal.
+
+Translation targets detected Claude Code (`.claude.json`), Codex and Grok Build (`config.toml`), Antigravity (`mcp_config.json`), OpenCode (`opencode.jsonc` or `opencode.json`), and Gemini CLI (`.gemini/settings.json`, distinct from Antigravity). It does not write a missing tool's settings or replace a same-name entry. It never launches a server or signs in to an agent.
+
+Use `transport: "stdio"` with `command` (an installed native executable), optional `args` and optional `envVars` (an array of variable names). Packdeck refuses shell wrappers and script files; import script-based MCP servers as a pack instead. Native package runners still need the package-runner setting and a pinned invocation. Settings keep a runner's own name, such as `bunx`, and Packdeck writes it only when that name leads to the runner's own program. For Streamable HTTP, use `transport: "http"`, `url`, and optionally `bearerTokenEnvVar` (the name of a variable for a static bearer token). Use HTTPS except for unauthenticated loopback. Do not put keys in a URL, command, argument, or JSON field. Packdeck never reads the named variables' values. If a target has no supported way to reference them, the preview skips it rather than copying values or dropping authentication.
+
+To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, use `packdeck add <folder>` and `packdeck parts`, or import it into the desktop library. Packdeck recognises the 1.0 and 1.1 root `plugin.json`, `mcp.json` and `skills/` layout. It lists servers from `mcp.json` separately for approval and requires a new yes when the declaration file changes, even if the parsed entry is the same. Entries that require unsupported root substitutions, working directories, or unsafe launches stay refused. Packdeck does not install native plugins or implement the standard's hook or plugin data runtime.
+
+### Test an agent from the terminal
 
 `packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
 
@@ -771,18 +794,19 @@ A local code plugin can also [pick the backend and model](docs/ai-routes.md#code
 
 ## Homes
 
-Packdeck follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GROK_HOME` when set, and otherwise uses the agents' default folders. For those three agents, Packdeck finds skills in the selected home's `skills` folder unless you set a skills override.
+Packdeck follows `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GROK_HOME` when set, and otherwise uses the agents' default folders. For those three agents, Packdeck finds skills in the selected home's `skills` folder unless you set a skills override. It also follows `GEMINI_CLI_HOME`, the folder that holds Gemini CLI's `.gemini` folder.
 
 These variables point Packdeck at other folders:
 
 | Kind | Variables |
 | --- | --- |
-| Homes | `PACKDECK_HOME`, `PACKDECK_CLAUDE_HOME`, `PACKDECK_CODEX_HOME`, `PACKDECK_GEMINI_HOME`, `PACKDECK_GROK_HOME`, `PACKDECK_PI_HOME` |
+| Homes | `PACKDECK_HOME`, `PACKDECK_CLAUDE_HOME`, `PACKDECK_CODEX_HOME`, `PACKDECK_GEMINI_HOME`, `PACKDECK_GEMINI_CLI_HOME`, `PACKDECK_GROK_HOME`, `PACKDECK_PI_HOME` |
 | Skills folders | `PACKDECK_CLAUDE_SKILLS`, `PACKDECK_AGENTS_SKILLS`, `PACKDECK_GROK_SKILLS`, `PACKDECK_CODEX_SKILLS`, `PACKDECK_GEMINI_SKILLS`, `PACKDECK_CURSOR_SKILLS`, `PACKDECK_CURSOR_SYSTEM_SKILLS`, `PACKDECK_PI_SKILLS`, `PACKDECK_COPILOT_SKILLS`, `PACKDECK_KIMI_SKILLS`, `PACKDECK_KIMI_CODE_SKILLS`, `PACKDECK_OPENCODE_SKILLS` |
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
 - Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
 - `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy` for plugin changes; existing copies may remain active.
+- `PACKDECK_GEMINI_CLI_HOME` names Gemini CLI's `.gemini` folder itself, whose `settings.json` receives translated MCP servers; without it, Packdeck uses `.gemini` in `GEMINI_CLI_HOME` or your home folder.
 - `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
 - Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
 - Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
