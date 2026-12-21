@@ -4,7 +4,7 @@ import { codeViews } from "./code-views.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { PackdeckError, loadProfiles, loadSettings } from "./store.ts";
-import { readBindingsReadOnly, resolveBindingReadOnly } from "./bindings.ts";
+import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     const profiles = loadProfiles(home);
     if (rest.length === 0 || rest[0] === "list") {
       if (rest.length > 1) throw new PackdeckError("usage: packdeck bind [list]");
-      const list = readBindingsReadOnly(home, profiles);
+      const list = listBindingViews(home, profiles);
       if (asJson) emit(list);
       else if (!list.length) console.log("No folder bindings saved.");
       else {
@@ -1400,7 +1400,6 @@ function flag(argv: string[], name: string): string | undefined {
   return index >= 0 ? argv[index + 1] : undefined;
 }
 
-// A mistyped option must stop the audit rather than quietly report on other settings.
 function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: boolean; dryRun: boolean } {
   let profile: string | undefined;
   let dir: string | undefined;
@@ -1431,6 +1430,7 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
 }
 
+// A mistyped option must stop the audit rather than quietly report on other settings.
 function parseBlindSpotsArgs(argv: string[]): { workspaceDir?: string; contextWindowTokens?: number } {
   let workspaceDir: string | undefined;
   let contextWindowTokens: number | undefined;

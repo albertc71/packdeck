@@ -8,8 +8,6 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   BINDINGS_FILE,
-  canonicalizeDirectory,
-  isWithinDirectory,
   loadBindings,
   resolveBindingFromList,
   setBinding,
@@ -32,19 +30,24 @@ function makeRng(seed: number) {
   };
 }
 
-function oracleLongestPrefix(bindings: readonly FolderBinding[], query: string, platform: NodeJS.Platform): FolderBinding | null {
-  const clean = canonicalizeDirectory(query, { platform, requireExists: false });
+function oracleLongestPrefix(bindings: readonly FolderBinding[], query: string): FolderBinding | null {
+  const strip = (value: string) => {
+    let end = value.length;
+    while (end > 1 && value[end - 1] === "/") end -= 1;
+    return value.slice(0, end);
+  };
+  const q = strip(query);
   let best: FolderBinding | null = null;
   let bestLen = -1;
-  let bestNorm = "";
+  let bestBase = "";
   for (const b of bindings) {
-    const base = canonicalizeDirectory(b.directory, { platform, requireExists: false });
-    if (!isWithinDirectory(clean, base, platform)) continue;
-    const norm = platform === "linux" ? base : base.toLowerCase();
-    if (norm.length > bestLen || (norm.length === bestLen && norm < bestNorm)) {
+    const base = strip(b.directory);
+    const matches = base === "/" || q === base || q.startsWith(`${base}/`);
+    if (!matches) continue;
+    if (base.length > bestLen || (base.length === bestLen && base < bestBase)) {
       best = b;
-      bestLen = norm.length;
-      bestNorm = norm;
+      bestLen = base.length;
+      bestBase = base;
     }
   }
   return best;
@@ -82,7 +85,7 @@ test("property test (seed 20261221, 300 cases): longest-prefix resolution matche
     const shuffled = [...bindings].sort(() => rng() - 0.5);
     const queryBase = paths[Math.floor(rng() * paths.length)];
     const query = queryBase !== "/" && rng() < 0.5 ? `${queryBase}/` : queryBase;
-    const expected = oracleLongestPrefix(bindings, query, "linux");
+    const expected = oracleLongestPrefix(bindings, query);
     const actual = resolveBindingFromList(bindings, query, { platform: "linux" });
     const actualShuffled = resolveBindingFromList(shuffled, query, { platform: "linux" });
     assert.equal(actual?.profile ?? null, expected?.profile ?? null, `case ${i}: query=${query}`);
@@ -189,6 +192,30 @@ test("bounded check: profile rename/delete keep bindings consistent, active prof
     assert.throws(() => api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" }), /not valid JSON/);
     assert.throws(() => api["packdeck.profile.delete"]({ name: "Daily" }), /not valid JSON/);
     assert.equal(fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8"), beforeProfiles);
+  }
+
+  // A symlinked Packdeck home folder still permits profile rename and delete while refusing a symlinked bindings.json.
+  {
+    const root = scratchFolder(t, "packdeck-bind-linked-home-");
+    const realPackdeck = path.join(root, "real-packdeck");
+    const linkedPackdeck = path.join(root, "linked-packdeck");
+    fs.mkdirSync(realPackdeck, { recursive: true });
+    fs.symlinkSync(realPackdeck, linkedPackdeck);
+    const homes = {
+      packdeck: linkedPackdeck,
+      claude: path.join(root, ".claude"),
+      codex: path.join(root, ".codex"),
+      gemini: path.join(root, ".gemini", "config"),
+      grok: path.join(root, ".grok"),
+      skillRoots: [],
+    };
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    const api = createPanelRequests(openEngine({ home: linkedPackdeck, homes, allowRoots: [root], registerWithCli: false }));
+    api["packdeck.profile.create"]({ name: "Daily" });
+    api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" });
+    assert.deepEqual(api["packdeck.snapshot"]().profiles.map((p) => p.name), ["Work"]);
+    api["packdeck.profile.delete"]({ name: "Work" });
+    assert.deepEqual(api["packdeck.snapshot"]().profiles, []);
   }
 
   // Exclusive use leaves unapproved hook/MCP parts unapproved and preserves exact-byte restore and bindings.json.

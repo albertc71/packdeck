@@ -6,7 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { BINDINGS_FILE } from "../src/bindings.ts";
-import { confirmProfileImpact, setup, tick, waitForResults } from "./panel-setup.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import type { TrayCommand } from "../desktop/src/tray.ts";
+import { confirmProfileImpact, fixtures, markProfileConfirmed, panelWindow, setup, tick, waitForResults } from "./panel-setup.ts";
 
 test("Profiles manages folder bindings without writing to bound repos, handles reassignment and delete warning, and exposes quick switching", async (t) => {
   const { dir, doc, dom, button, type, until, requests } = await setup(t);
@@ -79,7 +82,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   );
   assert.deepEqual(requests["packdeck.bindings.list"]().map((b) => path.basename(b.directory)), ["alpha-api"]);
 
-  // Command palette shows the bound folder and switches to Review only.
+  // Command palette shows the bound folder; under the single preview rule its first switch opens ProfileImpact.
   button("Open command palette").click();
   await until("palette opens", () => doc.querySelector('[aria-label="Command palette search"]'));
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "alpha-api");
@@ -88,11 +91,13 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   assert.ok(option, "palette lists bound folder quick-switch item");
   option.click();
   await tick();
-  await until("Review switched on via quick switcher", () =>
-    doc.querySelector("#app[aria-busy=false]") && requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "Review")?.on === true,
+  await until("first palette switch opens preview dialog", () =>
+    /Switch to Review only\?|Turn on Review\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
+  await confirmProfileImpact(doc, until);
+  assert.equal(requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "Review")?.on, true);
 
-  // Exclusive preview dialog works when triggered with exclusive=true (as tray sends for risky profiles).
+  // First Switch to Solo only opens the exclusive ProfileImpact dialog and switches atomically.
   requests["packdeck.profile.create"]({ name: "Solo" });
   requests["packdeck.profile.add"]({ name: "Solo", pack: "matt", skill: "tdd" });
   button("Refresh").click();
@@ -101,12 +106,29 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   soloRow.click();
   await until("Solo detail opens", () => doc.querySelector(".detail h2")?.textContent === "Solo");
   button("Switch to Solo only").click();
-  await until("Solo switched on and Review turned off", () => {
+  await until("exclusive preview opens for Solo", () =>
+    /Switch to Solo only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Turns off Review and turns on Solo/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+  );
+  await confirmProfileImpact(doc, until);
+  {
+    const snap = requests["packdeck.snapshot"]();
+    assert.equal(snap.profiles.find((p: { name: string }) => p.name === "Solo")?.on, true);
+    assert.equal(snap.profiles.find((p: { name: string }) => p.name === "Review")?.on, false);
+  }
+
+  // Once both low-risk profiles are confirmed, repeating Switch to Review only runs directly with no dialog.
+  const reviewRowSwitch = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Review")!;
+  reviewRowSwitch.click();
+  await until("Review detail opens", () => doc.querySelector(".detail h2")?.textContent === "Review");
+  button("Switch to Review only").click();
+  await until("Review switches back directly", () => {
     const snap = requests["packdeck.snapshot"]();
     return doc.querySelector("#app[aria-busy=false]") &&
-      snap.profiles.find((p: { name: string }) => p.name === "Solo")?.on === true &&
-      snap.profiles.find((p: { name: string }) => p.name === "Review")?.on === false;
+      snap.profiles.find((p: { name: string }) => p.name === "Review")?.on === true &&
+      snap.profiles.find((p: { name: string }) => p.name === "Solo")?.on === false;
   });
+  assert.ok(!doc.querySelector('[role="dialog"]'));
 
   // Unbind button removes alpha-api.
   const reviewRow2 = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Review")!;
@@ -152,4 +174,86 @@ test("exclusive ProfileImpact dialog previews multi-profile switches and switche
   await confirmProfileImpact(doc, until);
   const profiles = requests["packdeck.snapshot"]().profiles as Array<{ name: string; on: boolean }>;
   assert.deepEqual(profiles.filter((p) => p.on).map((p) => p.name), ["Second"]);
+});
+
+test("tray bridge drains queued commands after load, previews risky exclusive targets, and confirms Turn off all", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = {
+    packdeck: path.join(dir, "packdeck"),
+    claude: path.join(dir, "claude"),
+    codex: path.join(dir, "codex"),
+    gemini: path.join(dir, "gemini"),
+    grok: path.join(dir, "grok"),
+    skillRoots: [],
+  };
+  for (const [home, file, fixture] of [
+    [homes.claude, "settings.json", "claude-settings.json"],
+    [homes.codex, "config.toml", "codex-config.toml"],
+    [homes.gemini, "config.json", "gemini-config.json"],
+    [homes.gemini, "skills.json", "gemini-skills.json"],
+    [homes.grok, "config.toml", "grok-config.toml"],
+  ]) {
+    fs.mkdirSync(home, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(home, file));
+  }
+  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir, fixtures], registerWithCli: false }));
+  requests["packdeck.add"]({ source: path.join(fixtures, "matt"), folders: [] });
+  requests["packdeck.add"]({ source: path.join(fixtures, "toolkit"), folders: [] });
+  requests["packdeck.profile.create"]({ name: "Safe" });
+  requests["packdeck.profile.add"]({ name: "Safe", pack: "matt", skill: "tdd" });
+  requests["packdeck.profile.create"]({ name: "WithExec" });
+  requests["packdeck.profile.add"]({ name: "WithExec", pack: "toolkit" });
+  requests["packdeck.profile.switch"]({ name: "WithExec", enabled: true });
+  markProfileConfirmed(dom, requests, "Safe");
+  markProfileConfirmed(dom, requests, "WithExec");
+
+  let send: ((command: TrayCommand) => void) | undefined;
+  let taken = 0;
+  const queuedAtLaunch: TrayCommand[] = [{ kind: "use", name: "Safe", exclusive: true }];
+  dom.window.packdeckTray = {
+    onCommand: (listener) => {
+      send = listener;
+      return () => { send = undefined; };
+    },
+    takePending: async () => {
+      taken += 1;
+      return queuedAtLaunch.splice(0);
+    },
+  };
+
+  mount(async (name, input) => requests[name](input));
+  const doc = dom.window.document;
+  const until = async (what: string, ready: () => unknown) => {
+    for (const end = Date.now() + 10_000; !ready();) {
+      assert.ok(Date.now() < end, what);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  };
+
+  // Queued exclusive switch waits until the initial snapshot finishes, then still previews because active WithExec holds an executable part.
+  await until("queued tray switch opens ProfileImpact after load", () =>
+    taken === 1 &&
+    doc.querySelector("#app[aria-busy=false]") &&
+    /Switch to Safe only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Turns off WithExec and turns on Safe/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+  );
+  await confirmProfileImpact(doc, until);
+  assert.deepEqual(
+    (requests["packdeck.snapshot"]().profiles as Array<{ name: string; on: boolean }>).filter((p) => p.on).map((p) => p.name),
+    ["Safe"],
+  );
+
+  // ConfirmOff from the tray asks first; Cancel leaves Safe turned on.
+  send?.({ kind: "confirmOff" });
+  await until("ConfirmOff dialog opens", () => /Turn off all profiles\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""));
+  [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!.click();
+  await until("ConfirmOff closes", () => !doc.querySelector('[role="dialog"]'));
+  assert.equal(requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "Safe")?.on, true);
+
+  // Switching to confirmed WithExec via the tray previews because the target itself holds an executable part.
+  send?.({ kind: "toggle", name: "WithExec", enabled: true });
+  await until("WithExec toggle opens ProfileImpact", () =>
+    /Turn on WithExec\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /executable part/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+  );
 });

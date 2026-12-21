@@ -75,6 +75,14 @@ function realpathNearest(target: string, platform: NodeJS.Platform): string {
   }
 }
 
+function resolveRawPath(rawDir: string, options: PathOptions): string {
+  const platform = options.platform ?? process.platform;
+  const api = pathApi(platform);
+  const expanded = expandHome(rawDir.trim(), options.userHome ?? os.homedir());
+  const resolved = api.resolve(expanded);
+  return stripTrailingSeparators(resolved, api.sep, api.parse(resolved).root);
+}
+
 export function canonicalizeDirectory(
   rawDir: string,
   options: PathOptions & { requireExists?: boolean } = {},
@@ -85,8 +93,7 @@ export function canonicalizeDirectory(
   if (/[\0\r\n]/.test(trimmed)) throw new PackdeckError("directory path cannot contain null or newline characters");
   const platform = options.platform ?? process.platform;
   const api = pathApi(platform);
-  const expanded = expandHome(trimmed, options.userHome ?? os.homedir());
-  const resolved = stripTrailingSeparators(api.resolve(expanded), api.sep, api.parse(api.resolve(expanded)).root);
+  const resolved = resolveRawPath(trimmed, options);
   if (options.requireExists) {
     if (platform === process.platform) {
       let stat: fs.Stats;
@@ -143,10 +150,6 @@ export function bindingsFilePath(home: string): string {
 
 function assertBindingsFileSafe(home: string): string {
   const file = bindingsFilePath(home);
-  const homeStat = fs.lstatSync(home, { throwIfNoEntry: false });
-  if (homeStat && homeStat.isSymbolicLink()) {
-    throw new PackdeckError("the Packdeck home folder must not be a link");
-  }
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (stat.isSymbolicLink() || !stat.isFile())) {
     throw new PackdeckError(`${BINDINGS_FILE} must be a plain file, not a link or folder`);
@@ -228,12 +231,7 @@ export function resolveBindingFromList(
 ): FolderBinding | null {
   const platform = options.platform ?? process.platform;
   const target = canonicalizeDirectory(rawDir, { ...options, requireExists: false });
-  const api = pathApi(platform);
-  const rawResolved = stripTrailingSeparators(
-    api.resolve(expandHome(rawDir.trim(), options.userHome ?? os.homedir())),
-    api.sep,
-    api.parse(api.resolve(expandHome(rawDir.trim(), options.userHome ?? os.homedir()))).root,
-  );
+  const rawResolved = resolveRawPath(rawDir, options);
   let best: FolderBinding | null = null;
   let bestLen = -1;
   let bestKey = "";
@@ -294,13 +292,7 @@ export function removeBinding(
   const platform = options.platform ?? process.platform;
   const canonical = canonicalizeDirectory(rawDir, { ...options, requireExists: false });
   const canonicalKey = directoryKey(canonical, platform);
-  const api = pathApi(platform);
-  const rawResolved = stripTrailingSeparators(
-    api.resolve(expandHome(rawDir.trim(), options.userHome ?? os.homedir())),
-    api.sep,
-    api.parse(api.resolve(expandHome(rawDir.trim(), options.userHome ?? os.homedir()))).root,
-  );
-  const rawKey = directoryKey(rawResolved, platform);
+  const rawKey = directoryKey(resolveRawPath(rawDir, options), platform);
   const current = loadBindings(home);
   const index = current.bindings.findIndex((entry) => {
     const entryCanonicalKey = directoryKey(canonicalizeDirectory(entry.directory, { ...options, requireExists: false }), platform);
@@ -360,13 +352,6 @@ export function prepareBindingProfileDelete(
   const current = loadBindings(home);
   const bindings = current.bindings.filter((entry) => entry.profile !== profileName);
   return { changed: bindings.length !== current.bindings.length, next: { version: 1, bindings } };
-}
-
-export function readBindingsReadOnly(
-  home: string,
-  profiles: readonly Profile[],
-): BindingView[] {
-  return listBindingViews(home, profiles);
 }
 
 export function resolveBindingReadOnly(

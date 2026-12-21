@@ -173,13 +173,14 @@ declare global {
       onChange: (listener: (factor: number) => void) => () => void
     }
     packdeckTray?: {
-      onSnapshot: (listener: (payload: { snapshot?: Snapshot; effects?: string[]; error?: string }) => void) => () => void
-      onOpenProfileImpact: (listener: (impact: { name: string; enabled: boolean; exclusive?: boolean }) => void) => () => void
+      onCommand: (listener: (command: TrayCommand) => void) => () => void
+      takePending: () => Promise<TrayCommand[]>
     }
   }
 }
 
-export type { CliShimStatus }
+import type { TrayCommand } from "../tray"
+export type { CliShimStatus, TrayCommand }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.

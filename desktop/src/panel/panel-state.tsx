@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -663,6 +663,17 @@ function usePanelState() {
   }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
 
+  const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) => {
+    const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
+    const hasExecParts = Boolean(
+      profile?.members.some((member) => member.kind === "hook" || member.kind === "mcp") ||
+      parts.some((part) => part.packId && wholePacks.has(part.packId)),
+    )
+    const hasClash = !exclusive && clashes.some((clash) => clash.profiles.includes(name))
+    const risky = Boolean(hasClash || hasExecParts || state.data?.singleSkillSwitch === "on" || partsError)
+    return !hasConfirmedProfileScope(name, profile) || risky
+  }
+
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
       const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
@@ -679,28 +690,14 @@ function usePanelState() {
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
     toggleProfile: (name: string, nextEnabled: boolean) => {
       const profile = profileFor(name)
-      const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
-      const hasExecParts = Boolean(
-        profile?.members.some((member) => member.kind === "hook" || member.kind === "mcp") ||
-        parts.some((part) => part.packId && wholePacks.has(part.packId)),
-      )
-      const risky = Boolean(
-        clashes.some((clash) => clash.profiles.includes(name)) ||
-        hasExecParts ||
-        state.data?.singleSkillSwitch === "on",
-      )
-      if (!hasConfirmedProfileScope(name, profile) || risky) set({ profileImpact: { name, enabled: nextEnabled } })
+      if (needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled } })
       else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
     },
     useProfile: (name: string, exclusive = true) => {
       const profile = profileFor(name)
-      const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
-      const hasRiskyPart = Boolean(partsError) || parts.some((part) => {
-        const inProfile = (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id)
-        return inProfile && (part.status === "needs-yes" || part.status === "changed" || part.status === "refused")
-      })
-      const risky = hasRiskyPart || state.data?.singleSkillSwitch === "on" || (!exclusive && clashes.some((clash) => clash.profiles.includes(name)))
-      if (risky) set({ profileImpact: { name, enabled: true, exclusive } })
+      const affectedNeedsPreview = needsProfilePreview(name, profile, exclusive) ||
+        (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true)))
+      if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive } })
       else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
     },
     addMember: (pack: string, skill?: string, relativePath?: string) => {
@@ -1316,34 +1313,47 @@ function usePanelState() {
 
   // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
   const latestActions = React.useRef(actions)
-  const latestAgents = React.useRef(state.data?.agents)
-  React.useLayoutEffect(() => {
-    latestActions.current = actions
-    latestAgents.current = state.data?.agents
-  })
+  React.useLayoutEffect(() => { latestActions.current = actions })
+  const hasData = React.useRef(false)
+  hasData.current = state.data !== null
+  const trayModalOpen = React.useRef(false)
+  trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff)
+  const deferredTrayCommands = React.useRef<TrayCommand[]>([])
+  const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
+    if (command.kind === "confirmOff") {
+      set({ confirmOff: "profiles" })
+    } else if (command.kind === "toggle") {
+      latestActions.current.toggleProfile(command.name, command.enabled)
+    } else {
+      latestActions.current.useProfile(command.name, command.exclusive)
+    }
+  }, [set])
   React.useEffect(() => {
     const bridge = window.packdeckTray
     if (!bridge) return
-    const offSnapshot = bridge.onSnapshot((payload) => {
-      if (busy.current) return
-      const parsed = payload.effects ? report({ effects: payload.effects }, latestAgents.current) : null
-      set((s) => {
-        const nextData = payload.snapshot ?? s.data
-        const pending = new Map(s.reload.map((step) => [step.agent, step]))
-        for (const step of parsed?.reload ?? []) pending.set(step.agent, step)
-        return {
-          ...(nextData ? { data: nextData, ...(nextData.partSummaries ? { parts: nextData.partSummaries, partsError: "" } : {}) } : {}),
-          ...(payload.error ? { error: payload.error } : {}),
-          ...(parsed?.notice ? { notice: joinNotices(parsed.notice, s.notice) } : {}),
-          ...(parsed?.reload.length ? { reload: [...pending.values()] } : {}),
-        }
-      })
-    })
-    const offImpact = bridge.onOpenProfileImpact((impact) => {
-      set({ profileImpact: impact })
-    })
-    return () => { offSnapshot(); offImpact() }
-  }, [set])
+    let active = true
+    const handle = (command: TrayCommand) => {
+      if (!active) return
+      if (busy.current || !hasData.current || trayModalOpen.current) {
+        deferredTrayCommands.current.push(command)
+        return
+      }
+      dispatchTrayCommand(command)
+    }
+    const offCommand = bridge.onCommand(handle)
+    void bridge.takePending().then((queued) => {
+      for (const command of queued) handle(command)
+    }).catch(() => undefined)
+    return () => {
+      active = false
+      offCommand()
+    }
+  }, [dispatchTrayCommand])
+  React.useEffect(() => {
+    if (state.busy || !state.data || state.profileImpact || state.confirmOff || deferredTrayCommands.current.length === 0) return
+    const next = deferredTrayCommands.current.shift()!
+    dispatchTrayCommand(next)
+  }, [state.busy, state.data, state.profileImpact, state.confirmOff, dispatchTrayCommand])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
