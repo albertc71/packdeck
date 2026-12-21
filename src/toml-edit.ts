@@ -783,44 +783,34 @@ export interface ParsedTomlMcpServer {
   readOnlyReason?: string;
 }
 
-function nullProtoRecord(): Record<string, unknown> {
-  return Object.create(null) as Record<string, unknown>;
-}
-
 function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
-function assignOwnEntries(target: Record<string, unknown>, source: Record<string, unknown>): void {
-  for (const key of Object.keys(source)) {
-    setOwnProperty(target, key, source[key]);
+// Guard intermediate lookups with Object.hasOwn and write with defineProperty so __proto__ stays an own key.
+function setOwnPath(target: Record<string, unknown>, keys: readonly string[], value: unknown): void {
+  let cursor = target;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const seg = keys[i];
+    const next = Object.hasOwn(cursor, seg) ? cursor[seg] : undefined;
+    if (!next || typeof next !== "object" || Array.isArray(next)) {
+      const child: Record<string, unknown> = {};
+      setOwnProperty(cursor, seg, child);
+      cursor = child;
+    } else {
+      cursor = next as Record<string, unknown>;
+    }
   }
+  setOwnProperty(cursor, keys[keys.length - 1], value);
 }
 
-function ownProperty(target: Record<string, unknown>, key: string): unknown {
-  return Object.hasOwn(target, key) ? target[key] : undefined;
-}
-
-// Null-prototype tables and defineProperty keep keys named __proto__ as own keys instead of touching Object.prototype.
 export function parseTomlTableEntries(body: string): Record<string, unknown> {
-  const out = nullProtoRecord();
+  const out: Record<string, unknown> = {};
   for (const statement of tomlStatements(body)) {
     if ("header" in statement || !statement.keys || statement.keys.length === 0) continue;
     const val = parseTomlValueAt(body, statement.valueStart);
     if (val === undefined) continue;
-    let cursor = out;
-    for (let i = 0; i < statement.keys.length - 1; i++) {
-      const seg = statement.keys[i];
-      const next = ownProperty(cursor, seg);
-      if (!next || typeof next !== "object" || Array.isArray(next)) {
-        const child = nullProtoRecord();
-        setOwnProperty(cursor, seg, child);
-        cursor = child;
-      } else {
-        cursor = next as Record<string, unknown>;
-      }
-    }
-    setOwnProperty(cursor, statement.keys[statement.keys.length - 1], val);
+    setOwnPath(out, statement.keys, val);
   }
   return out;
 }
@@ -841,7 +831,7 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
         hasEnabledKey: false,
         envKeys: [],
         headerKeys: [],
-        rawValues: nullProtoRecord(),
+        rawValues: {},
         blockStart: start,
         blockEnd: end,
         canEditEnabled: true,
@@ -855,41 +845,23 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
     for (const k of Object.keys(obj)) if (!target.includes(k)) target.push(k);
   };
 
-  const applyServerFields = (rec: ParsedTomlMcpServer, obj: Record<string, unknown>) => {
-    assignOwnEntries(rec.rawValues, obj);
-    const command = ownProperty(obj, "command");
-    if (typeof command === "string") rec.command = command;
-    const args = ownProperty(obj, "args");
-    if (Array.isArray(args) && args.every((v) => typeof v === "string")) rec.args = args as string[];
-    const url = ownProperty(obj, "url");
-    if (typeof url === "string") rec.url = url;
-    const enabled = ownProperty(obj, "enabled");
-    if (typeof enabled === "boolean") {
-      rec.enabled = enabled;
+  const recordServerFields = (rec: ParsedTomlMcpServer, obj: Record<string, unknown>) => {
+    if (typeof obj.command === "string") rec.command = obj.command;
+    if (Array.isArray(obj.args) && obj.args.every((v) => typeof v === "string")) rec.args = obj.args as string[];
+    if (typeof obj.url === "string") rec.url = obj.url;
+    if (typeof obj.enabled === "boolean") {
+      rec.enabled = obj.enabled;
       rec.hasEnabledKey = true;
     }
-    const env = ownProperty(obj, "env");
-    if (env && typeof env === "object" && !Array.isArray(env)) {
-      addKeys(rec.envKeys, env as Record<string, unknown>);
+    if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) {
+      addKeys(rec.envKeys, obj.env as Record<string, unknown>);
     }
-    const httpHeaders = ownProperty(obj, "http_headers");
-    if (httpHeaders && typeof httpHeaders === "object" && !Array.isArray(httpHeaders)) {
-      addKeys(rec.headerKeys, httpHeaders as Record<string, unknown>);
+    if (obj.http_headers && typeof obj.http_headers === "object" && !Array.isArray(obj.http_headers)) {
+      addKeys(rec.headerKeys, obj.http_headers as Record<string, unknown>);
     }
-    const headers = ownProperty(obj, "headers");
-    if (headers && typeof headers === "object" && !Array.isArray(headers)) {
-      addKeys(rec.headerKeys, headers as Record<string, unknown>);
+    if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) {
+      addKeys(rec.headerKeys, obj.headers as Record<string, unknown>);
     }
-  };
-
-  const mergeSubTable = (rec: ParsedTomlMcpServer, key: "env" | "http_headers", entries: Record<string, unknown>) => {
-    const merged = nullProtoRecord();
-    const existing = ownProperty(rec.rawValues, key);
-    if (existing && typeof existing === "object" && !Array.isArray(existing)) {
-      assignOwnEntries(merged, existing as Record<string, unknown>);
-    }
-    assignOwnEntries(merged, entries);
-    setOwnProperty(rec.rawValues, key, merged);
   };
 
   for (const block of tableBlocks(text)) {
@@ -910,15 +882,17 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
       rec.tableHeader = block.header;
       rec.blockStart = block.start;
       rec.blockEnd = block.end;
-      applyServerFields(rec, entries);
+      // Spread preserves own __proto__ keys instead of invoking Object.prototype's setter via Object.assign.
+      rec.rawValues = { ...rec.rawValues, ...entries };
+      recordServerFields(rec, entries);
     } else if (parts.length === 3 && sub === "env") {
       const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, block.start, block.end);
       addKeys(rec.envKeys, entries);
-      mergeSubTable(rec, "env", entries);
+      rec.rawValues.env = { ...(typeof rec.rawValues.env === "object" && rec.rawValues.env && !Array.isArray(rec.rawValues.env) ? (rec.rawValues.env as Record<string, unknown>) : {}), ...entries };
     } else if (parts.length === 3 && (sub === "http_headers" || sub === "headers")) {
       const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, block.start, block.end);
       addKeys(rec.headerKeys, entries);
-      mergeSubTable(rec, "http_headers", entries);
+      rec.rawValues.http_headers = { ...(typeof rec.rawValues.http_headers === "object" && rec.rawValues.http_headers && !Array.isArray(rec.rawValues.http_headers) ? (rec.rawValues.http_headers as Record<string, unknown>) : {}), ...entries };
     }
   }
 
@@ -939,7 +913,12 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
         const val = parseTomlValueAt(text, statement.valueStart);
         const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, statement.valueStart, statement.valueStart);
         if (val && typeof val === "object" && !Array.isArray(val) && full.length === 2) {
-          applyServerFields(rec, val as Record<string, unknown>);
+          const obj = val as Record<string, unknown>;
+          rec.rawValues = { ...rec.rawValues, ...obj };
+          recordServerFields(rec, obj);
+        } else if (full.length > 2 && val !== undefined) {
+          setOwnPath(rec.rawValues, full.slice(2), val);
+          recordServerFields(rec, rec.rawValues);
         }
       }
     }
@@ -1458,11 +1437,7 @@ function parseTomlScalar(raw: string): unknown {
     try { return unquote(trimmed); } catch { return undefined; }
   }
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    const table = nullProtoRecord();
-    for (const [k, v] of parseTomlInlineTable(trimmed)) {
-      setOwnProperty(table, k, v);
-    }
-    return table;
+    return parseTomlInlineTableObject(trimmed);
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     return splitTomlTopLevel(trimmed.slice(1, -1)).map((item) => parseTomlScalar(item)).filter((item) => item !== undefined);
@@ -1470,19 +1445,27 @@ function parseTomlScalar(raw: string): unknown {
   return undefined;
 }
 
-function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
+const inlineEntryLine = new RegExp(
+  String.raw`^\s*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*([\s\S]*)$`,
+);
+
+function parseTomlInlineTableObject(raw: string): Record<string, unknown> {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
-  const entries: Array<[string, unknown]> = [];
+  const out: Record<string, unknown> = {};
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return out;
   for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
-    const match = /^\s*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*([\s\S]*)$/.exec(part);
+    const match = inlineEntryLine.exec(part);
     if (!match) continue;
-    const k = keyName(match[1]);
-    if (k === null) continue;
+    const keys = Array.from(match[1].matchAll(headerKey), ([token]) => keyName(token));
+    if (keys.length === 0 || keys.some((key) => key === null)) continue;
     const v = parseTomlScalar(match[2]);
-    if (v !== undefined) entries.push([k, v]);
+    if (v !== undefined) setOwnPath(out, keys as string[], v);
   }
-  return entries;
+  return out;
+}
+
+function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
+  return Object.entries(parseTomlInlineTableObject(raw));
 }
 
 function parseTomlValueAt(text: string, start: number): unknown {
