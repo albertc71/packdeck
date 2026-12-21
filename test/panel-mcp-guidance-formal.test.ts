@@ -1,5 +1,7 @@
 // Bounded formal check for MCP connection guidance invariants in the MCP Inspector.
-// Source: approved MCP connection guidance troubleshooting plan.
+// Source: every scanned installed source prefix and library approval state keeps config scope honest, marks only
+// enabled/unstashed or approved-active entries configured, does not infer agent loading for read-only off entries,
+// restricts /mcp and CLI list notes to Claude Code and Codex, emits all four help topics, and leaks no secret fields.
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -29,8 +31,11 @@ const INSTALLED_PREFIXES = [
   { prefix: "cursor", relativePath: "mcp.json", expectedKind: "user", established: true },
   { prefix: "gemini", relativePath: "mcp_config.json", expectedKind: "user", established: true },
   { prefix: "opencode", relativePath: "opencode.json", expectedKind: "user", established: true },
+  { prefix: "opencode-jsonc", relativePath: "opencode.jsonc", expectedKind: "user", established: true },
   { prefix: "copilot", relativePath: "mcp-config.json", expectedKind: "user", established: true },
+  { prefix: "copilot-mcp", relativePath: "mcp.json", expectedKind: "user", established: true },
   { prefix: "pi", relativePath: "mcp.json", expectedKind: "user", established: true },
+  { prefix: "pi-settings", relativePath: "settings.json", expectedKind: "user", established: true },
   { prefix: "other-source", relativePath: "custom.json", expectedKind: "unknown", established: false },
 ] as const;
 
@@ -66,12 +71,12 @@ function makeRecord(overrides: Partial<McpServerRecord>): McpServerRecord {
 }
 
 // Rule (bounded check):
-// For every scanned installed source prefix (10) x enabled/stashed/readOnly (8) x agent (10) x transport (4)
+// For every scanned installed source prefix (13) x enabled/stashed/readOnly (8) x agent (10) x transport (4)
 // and every library approvalStatus (5) x refused (2) x effectiveActive (2) x declaredIn (2) x agent (10) x transport (4),
-// guidance keeps connectionStatus strictly "not-checked" ("Connection not checked"), restricts /mcp and CLI list notes
-// strictly to Claude Code and Codex, derives scope without claiming unestablished sources are documented user/project
-// scopes, never marks off/stashed/unapproved/changed/refused/still-active/inactive entries as configured or ready,
-// always emits all 4 help topics, and never exposes secret values from record fields.
+// guidance restricts /mcp and CLI list notes strictly to Claude Code and Codex, derives scope without claiming
+// unestablished sources are documented user/project scopes, never marks off/stashed/unapproved/changed/refused/
+// still-active/inactive entries as configured or ready, never claims read-only off entries will not be loaded by
+// the agent, always emits all 4 help topics, and never exposes secret values from record fields.
 test("bounded check: MCP connection guidance invariants hold across all installed and library state combinations", () => {
   const bools = [false, true] as const;
   const approvalStatuses = ["needs-yes", "allowed", "changed", "refused", "still-active"] as const;
@@ -99,19 +104,17 @@ test("bounded check: MCP connection guidance invariants hold across all installe
               const guidance = buildMcpConnectionGuidance(rec, agent, [rec]);
               const serialized = JSON.stringify(guidance);
 
-              assert.equal(guidance.connectionStatus, "not-checked");
-              assert.equal(guidance.connectionLabel, "Connection not checked");
               assert.equal(guidance.scope.kind, src.expectedKind);
               assert.equal(guidance.scope.established, src.established);
               assert.equal(guidance.configState.configured, !stashed && enabled);
               assert.doesNotMatch(guidance.configState.label, /\b(ready|connected)\b/i);
+              assert.doesNotMatch(guidance.configState.detail, /will not (?:treat|load)/i);
               assert.equal(guidance.sameNameSources.length, 0);
               assert.deepEqual(guidance.helpTopics.map((t) => t.id), ["absent", "auth-required", "other-failure", "connected"]);
               assert.equal(serialized.includes(SECRET_SENTINEL), false);
 
               const expectedSupported = agent === "claude" || agent === "codex";
               assert.equal(guidance.supported, expectedSupported);
-              assert.equal(guidance.commandToCheck, expectedSupported ? "/mcp" : null);
               assert.equal(guidance.cliListNote !== null, expectedSupported);
               if (!expectedSupported) {
                 assert.doesNotMatch(serialized, /\/mcp|claude mcp|codex mcp/i);
@@ -147,24 +150,19 @@ test("bounded check: MCP connection guidance invariants hold across all installe
               const guidance = buildMcpConnectionGuidance(rec, agent, [rec]);
               const serialized = JSON.stringify(guidance);
 
-              assert.equal(guidance.connectionStatus, "not-checked");
-              assert.equal(guidance.connectionLabel, "Connection not checked");
               assert.equal(guidance.scope.kind, "library");
               assert.equal(guidance.scope.established, true);
               const expectedConfigured = !hasRefused && approvalStatus === "allowed" && effectiveActive;
               assert.equal(guidance.configState.configured, expectedConfigured);
               assert.doesNotMatch(guidance.configState.label, /\b(ready|connected)\b/i);
-              if (!expectedConfigured) {
-                assert.doesNotMatch(guidance.configState.detail, /\bis ready\b/i);
-              }
+              assert.doesNotMatch(guidance.configState.detail, /\b(?:is|are) ready\b/i);
               assert.deepEqual(guidance.helpTopics.map((t) => t.id), ["absent", "auth-required", "other-failure", "connected"]);
               assert.equal(serialized.includes(SECRET_SENTINEL), false);
               if (agent === "claude" || agent === "codex") {
                 assert.equal(guidance.supported, true);
-                assert.equal(guidance.commandToCheck, "/mcp");
+                assert.equal(guidance.cliListNote !== null, true);
               } else {
                 assert.equal(guidance.supported, false);
-                assert.equal(guidance.commandToCheck, null);
                 assert.equal(guidance.cliListNote, null);
                 assert.doesNotMatch(serialized, /\/mcp|claude mcp|codex mcp/i);
               }
@@ -175,7 +173,7 @@ test("bounded check: MCP connection guidance invariants hold across all installe
     }
   }
 
-  assert.equal(installedCases, 3200);
+  assert.equal(installedCases, 4160);
   assert.equal(libraryCases, 1600);
 });
 
@@ -202,6 +200,5 @@ test("distinct transport guidance for every agent and deterministic same-name so
       ["claude-settings:mcp:shared", "Scope not established (settings.json)"],
     ],
   );
-  assert.equal(forward.sameNameListAvailable, true);
-  assert.equal(buildMcpConnectionGuidance(claudeJson, "claude").sameNameListAvailable, false);
+  assert.deepEqual(buildMcpConnectionGuidance(claudeJson, "claude").sameNameSources, []);
 });

@@ -2937,6 +2937,274 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   await form.getByRole("button", { name: "Stage for review" }).waitFor();
 });
 
+// Source: MCP Inspector Check in agent keeps config state separate from Connection not checked, restricts /mcp steps
+// to Claude Code and Codex, shows same-name sources and distinct transport guidance, fits 760x560 without container
+// overflow, and writes no files or launches no agent stand-ins while inspecting.
+journey("MCP Inspector Check in agent keeps config state separate from Connection not checked", { timeout: 180_000 + 8 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const grokSystem = path.join(root, "grok-system");
+  fs.mkdirSync(grokSystem, { recursive: true });
+  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
+  for (const name of ["CURSOR", "PI", "COPILOT", "OPENCODE", "AGENTS", "KIMI", "KIMI_CODE"]) {
+    const dir = path.join(root, name.toLowerCase());
+    fs.mkdirSync(dir, { recursive: true });
+    env[`PACKDECK_${name}_HOME`] = dir;
+  }
+  const secretSentinel = "PACKDECK_MCP_GUIDANCE_SECRET_9911";
+  const bin = programFolder(root);
+  const standInLogs = ["claude", "codex", "grok", "agy"].map((name) => path.join(root, `${name}.log`));
+  const logScript = path.join(root, "log-and-exit.mjs");
+  const claudeWrapper = path.join(root, "claude-log-wrapper.mjs");
+  fs.writeFileSync(logScript, `import fs from "node:fs";\nconst [logFile, label, ...rest] = process.argv.slice(2);\nfs.appendFileSync(logFile, label + " " + rest.join(" ") + "\\n");\nprocess.exit(1);\n`);
+  const claudeStandIn = path.resolve(desktop, "..", "test", "claude-stand-in.ts");
+  fs.writeFileSync(claudeWrapper, `import { spawnSync } from "node:child_process";\nimport fs from "node:fs";\nconst [logFile, ...rest] = process.argv.slice(2);\nfs.appendFileSync(logFile, "claude " + rest.join(" ") + "\\n");\nconst res = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", ${JSON.stringify(claudeStandIn)}, ...rest], { stdio: "inherit", env: process.env });\nprocess.exit(res.status ?? 1);\n`);
+  if (windows) {
+    const builtExe = path.join(root, "stand-in-program.exe");
+    fs.writeFileSync(path.join(bin, "claude.exe.target"), [process.execPath, claudeWrapper, path.join(root, "claude.log")].join("\n"));
+    for (const name of ["codex", "grok"]) {
+      fs.copyFileSync(builtExe, path.join(bin, `${name}.exe`));
+      fs.writeFileSync(path.join(bin, `${name}.exe.target`), [process.execPath, logScript, path.join(root, `${name}.log`), name].join("\n"));
+    }
+  } else {
+    fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nset -a\n. ${shellQuote(path.join(bin, "claude.env"))}\nset +a\nexec ${shellQuote(process.execPath)} ${shellQuote(claudeWrapper)} ${shellQuote(path.join(root, "claude.log"))} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(logScript)} ${shellQuote(path.join(root, "codex.log"))} codex "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "grok"), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(logScript)} ${shellQuote(path.join(root, "grok.log"))} grok "$@"\n`, { mode: 0o755 });
+  }
+  const claudeJson = path.join(root, ".claude.json");
+  const claudeSettings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const codexToml = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const grokToml = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+
+  fs.writeFileSync(claudeJson, JSON.stringify({
+    mcpServers: {
+      "docs-http": { type: "http", url: "https://docs.example.test/mcp", headers: { Authorization: `Bearer ${secretSentinel}` } },
+      "shared-tool": { type: "http", url: "https://shared-claude.example.test/mcp" },
+      "local-stdio": { type: "stdio", command: "node", args: ["server.mjs"], env: { API_TOKEN: secretSentinel } },
+      "legacy-sse": { type: "sse", url: "https://events.example.test/sse" },
+      "ext-off": { type: "http", url: "https://off.example.test/mcp", disabled: true },
+    },
+  }, null, 2) + "\n");
+  fs.writeFileSync(claudeSettings, JSON.stringify({
+    mcpServers: {
+      "shared-tool": { type: "stdio", command: "node", args: ["settings-server.mjs"] },
+    },
+  }, null, 2) + "\n");
+  fs.writeFileSync(codexToml, [
+    "[mcp_servers.shared-tool]",
+    'url = "https://shared-codex.example.test/mcp"',
+    "",
+    "[mcp_servers.codex-stdio]",
+    'command = "uv"',
+    'args = ["run", "mcp-server"]',
+  ].join("\n") + "\n");
+  fs.writeFileSync(grokToml, [
+    "[mcp_servers.grok-helper]",
+    'command = "echo"',
+    'args = ["ok"]',
+  ].join("\n") + "\n");
+
+  const packDir = path.join(root, "mcp-guidance-pack");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "skills", "guide"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mcp-guidance-pack" }));
+  fs.writeFileSync(path.join(packDir, "skills", "guide", "SKILL.md"), "---\nname: guide\ndescription: Pack guide.\n---\n# guide\n");
+  fs.writeFileSync(path.join(packDir, "scripts", "echo.mjs"), "export const ok = true;\n");
+  fs.writeFileSync(path.join(packDir, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      "pack-echo": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/echo.mjs"] },
+      "pack-refused": { command: "npx", args: ["-y", "remote-srv"] },
+    },
+  }, null, 2) + "\n");
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await addPack(page, packDir);
+  await page.setViewportSize({ width: 760, height: 560 });
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+
+  // Stash local-stdio via the real UI switch so disabled-mcp.json contains a Packdeck-stashed entry.
+  const stashToggle = page.getByRole("switch", { name: "Switch MCP server local-stdio" });
+  await stashToggle.waitFor();
+  await stashToggle.click();
+  await idle(page);
+
+  const hashFile = (filePath: string) =>
+    fs.existsSync(filePath) ? createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") : null;
+  const watchedFiles = [
+    claudeJson,
+    claudeSettings,
+    codexToml,
+    grokToml,
+    path.join(env.PACKDECK_HOME!, "disabled-mcp.json"),
+    path.join(env.PACKDECK_HOME!, "approvals.json"),
+  ];
+  const beforeHashes = watchedFiles.map((filePath) => [filePath, hashFile(filePath)] as const);
+  assert.notEqual(beforeHashes[4][1], null, "disabled-mcp.json exists after stashing local-stdio");
+  assert.equal(beforeHashes[5][1], null, "approvals.json does not exist before any approval");
+
+  const openMcp = async (id: string) => {
+    const closeBtn = page.getByRole("button", { name: "Close inspector" });
+    if (await closeBtn.count()) {
+      await closeBtn.click();
+      await closeBtn.waitFor({ state: "detached" });
+    }
+    await page.locator(`[data-mcp-id="${id}"]`).click();
+    await page.getByTestId("mcp-check-in-agent").waitFor();
+  };
+
+  const readLog = (filePath: string) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null);
+  const beforeStandInLogs = standInLogs.map((filePath) => [filePath, readLog(filePath)] as const);
+
+  const assertNoHorizontalOverflow = async (label: string) => {
+    const metrics = await page.evaluate(() => {
+      const drawer = document.querySelector(".inspector-drawer");
+      const scroll = document.querySelector(".inspector-drawer .doc-scroll");
+      const section = document.querySelector('[data-testid="mcp-check-in-agent"]');
+      const scrollRect = scroll?.getBoundingClientRect();
+      const sectionRect = section?.getBoundingClientRect();
+      return {
+        docOk: document.documentElement.scrollWidth <= window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        windowInnerWidth: window.innerWidth,
+        drawerOk: drawer ? drawer.scrollWidth <= drawer.clientWidth : false,
+        drawerScrollWidth: drawer?.scrollWidth ?? -1,
+        drawerClientWidth: drawer?.clientWidth ?? -1,
+        scrollOk: scroll ? scroll.scrollWidth <= scroll.clientWidth : false,
+        scrollScrollWidth: scroll?.scrollWidth ?? -1,
+        scrollClientWidth: scroll?.clientWidth ?? -1,
+        sectionOk: section ? section.scrollWidth <= section.clientWidth : false,
+        sectionScrollWidth: section?.scrollWidth ?? -1,
+        sectionClientWidth: section?.clientWidth ?? -1,
+        sectionFitsInScroll: Boolean(scrollRect && sectionRect && sectionRect.right <= scrollRect.right + 1),
+      };
+    });
+    assert.equal(metrics.docOk, true, `${label}: document scrolls sideways (${metrics.docScrollWidth} > ${metrics.windowInnerWidth})`);
+    assert.equal(metrics.drawerOk, true, `${label}: drawer scrolls sideways (${metrics.drawerScrollWidth} > ${metrics.drawerClientWidth})`);
+    assert.equal(metrics.scrollOk, true, `${label}: inspector scroll container scrolls sideways (${metrics.scrollScrollWidth} > ${metrics.scrollClientWidth})`);
+    assert.equal(metrics.sectionOk, true, `${label}: Check in agent section scrolls sideways (${metrics.sectionScrollWidth} > ${metrics.sectionClientWidth})`);
+    assert.equal(metrics.sectionFitsInScroll, true, `${label}: Check in agent extends past inspector scroll container`);
+  };
+
+  // 1. Installed HTTP server (light & dark at 760x560, matching Before shots).
+  await openMcp("claude-json:mcp:docs-http");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Enabled on disk/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /same project/);
+  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /\/mcp/);
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /claude mcp list/);
+  assert.match(await page.getByTestId("mcp-check-in-agent").innerText(), /Unspecified editors, remote clients, and cloud sessions/);
+  const httpTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(httpTransport, /HTTP/);
+  assert.equal((await page.getByTestId("mcp-overview").innerText()).includes(secretSentinel), false);
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await settled(page);
+    await assertNoHorizontalOverflow(`${theme} 760x560 docs-http`);
+    await shot(page, `after-mcp-inspector-${theme}-760x560`);
+  }
+
+  // 2. Help topics (keyboard Enter toggle on Connected) and no persistence on reopen.
+  await page.emulateMedia({ colorScheme: "light" });
+  await settled(page);
+  for (const topicId of ["absent", "auth-required", "other-failure"]) {
+    await page.getByTestId(`mcp-help-topic:${topicId}`).locator("summary").click();
+  }
+  const connectedSummary = page.getByTestId("mcp-help-topic:connected").locator("summary");
+  await connectedSummary.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.getByTestId("mcp-help-topic:connected").evaluate((el) => (el as HTMLDetailsElement).open), true);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  await page.getByTestId("mcp-help-topic:connected").scrollIntoViewIfNeeded();
+  await assertNoHorizontalOverflow("light 760x560 help topics open");
+  await shot(page, "after-mcp-help-connected-light-760x560");
+  await page.locator('[data-focus-key="mcp-tab:config"]').click();
+  await page.getByTestId("mcp-config").waitFor();
+  assert.equal((await page.getByTestId("mcp-config").innerText()).includes(secretSentinel), false);
+  await page.locator('[data-focus-key="mcp-tab:tags"]').click();
+  await page.getByTestId("mcp-tags").waitFor();
+  await page.locator('[data-focus-key="mcp-tab:overview"]').click();
+  await page.getByTestId("mcp-check-in-agent").waitFor();
+  await openMcp("claude-json:mcp:docs-http");
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  // 3. Off, stashed, unapproved library, and refused library entries.
+  await openMcp("claude-json:mcp:ext-off");
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Off on disk/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  await openMcp("claude-json:mcp:local-stdio");
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Stashed by Packdeck/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  const stdioTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(stdioTransport, /stdio/);
+  assert.notEqual(stdioTransport, httpTransport);
+
+  await openMcp("claude-json:mcp:legacy-sse");
+  const sseTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(sseTransport, /SSE/);
+  assert.notEqual(sseTransport, httpTransport);
+  assert.notEqual(sseTransport, stdioTransport);
+
+  const packEchoRow = page.locator('[data-mcp-id*="pack-echo"]');
+  await packEchoRow.waitFor();
+  const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
+  await openMcp(packEchoId);
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Needs approval/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  await page.locator('[data-focus-key="mcp-guidance-agent:codex"]').click();
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
+
+  const packRefusedRow = page.locator('[data-mcp-id*="pack-refused"]');
+  await packRefusedRow.waitFor();
+  const packRefusedId = (await packRefusedRow.getAttribute("data-mcp-id"))!;
+  await openMcp(packRefusedId);
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Refused/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
+  await openMcp("claude-json:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
+
+  await openMcp("claude-settings:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Scope not established \(settings\.json\)/);
+
+  await openMcp("codex:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  await settled(page);
+  await assertNoHorizontalOverflow("light 760x560 codex same-name");
+  await shot(page, "after-mcp-same-name-codex-light-760x560");
+
+  // 5. Unsupported client (Grok Build) gets explicit limit with no /mcp instructions.
+  await openMcp("grok:mcp:grok-helper");
+  assert.ok(await page.getByTestId("mcp-unsupported-limit").count());
+  assert.equal(await page.getByTestId("mcp-cli-list-note").count(), 0);
+  assert.doesNotMatch(await page.getByTestId("mcp-check-in-agent").innerText(), /\/mcp|claude mcp|codex mcp/i);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await settled(page);
+  await assertNoHorizontalOverflow("dark 760x560 unsupported grok");
+  await shot(page, "after-mcp-unsupported-grok-dark-760x560");
+
+  // Confirm zero side effects on files or stand-in binaries while inspecting.
+  for (const [filePath, expectedHash] of beforeHashes) {
+    assert.equal(hashFile(filePath), expectedHash, `${path.basename(filePath)} was unchanged while inspecting`);
+  }
+  for (const [filePath, expectedLog] of beforeStandInLogs) {
+    assert.equal(readLog(filePath), expectedLog, `${path.basename(filePath)} gained no launches while inspecting`);
+  }
+  await quit(t, app);
+});
+
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });
@@ -4013,220 +4281,4 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     // The scratch folder's cleanup cannot remove a folder it cannot list.
     fs.chmodSync(locked, 0o755);
   }
-});
-
-// Source: approved MCP connection guidance troubleshooting plan.
-journey("MCP Inspector Check in agent keeps config state separate from Connection not checked", { timeout: 180_000 + 8 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
-  const root = scratchRoot(t);
-  const env = scratch(root);
-  const grokSystem = path.join(root, "grok-system");
-  fs.mkdirSync(grokSystem, { recursive: true });
-  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
-  for (const name of ["CURSOR", "PI", "COPILOT", "OPENCODE", "AGENTS", "KIMI", "KIMI_CODE"]) {
-    const dir = path.join(root, name.toLowerCase());
-    fs.mkdirSync(dir, { recursive: true });
-    env[`PACKDECK_${name}_HOME`] = dir;
-  }
-  const secretSentinel = "PACKDECK_MCP_GUIDANCE_SECRET_9911";
-  const bin = programFolder(root);
-  const standInLogs = ["claude", "codex", "grok", "agy"].map((name) => path.join(root, `${name}.log`));
-  if (!windows) {
-    fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\necho "codex $*" >> ${shellQuote(path.join(root, "codex.log"))}\nexit 1\n`, { mode: 0o755 });
-    fs.writeFileSync(path.join(bin, "grok"), `#!/bin/sh\necho "grok $*" >> ${shellQuote(path.join(root, "grok.log"))}\nexit 1\n`, { mode: 0o755 });
-  }
-  const claudeJson = path.join(root, ".claude.json");
-  const claudeSettings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
-  const codexToml = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
-  const grokToml = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
-
-  fs.writeFileSync(claudeJson, JSON.stringify({
-    mcpServers: {
-      "docs-http": { type: "http", url: "https://docs.example.test/mcp", headers: { Authorization: `Bearer ${secretSentinel}` } },
-      "shared-tool": { type: "http", url: "https://shared-claude.example.test/mcp" },
-      "local-stdio": { type: "stdio", command: "node", args: ["server.mjs"], env: { API_TOKEN: secretSentinel } },
-      "legacy-sse": { type: "sse", url: "https://events.example.test/sse" },
-      "ext-off": { type: "http", url: "https://off.example.test/mcp", disabled: true },
-    },
-  }, null, 2) + "\n");
-  fs.writeFileSync(claudeSettings, JSON.stringify({
-    mcpServers: {
-      "shared-tool": { type: "stdio", command: "node", args: ["settings-server.mjs"] },
-    },
-  }, null, 2) + "\n");
-  fs.writeFileSync(codexToml, [
-    "[mcp_servers.shared-tool]",
-    'url = "https://shared-codex.example.test/mcp"',
-    "",
-    "[mcp_servers.codex-stdio]",
-    'command = "uv"',
-    'args = ["run", "mcp-server"]',
-  ].join("\n") + "\n");
-  fs.writeFileSync(grokToml, [
-    "[mcp_servers.grok-helper]",
-    'command = "echo"',
-    'args = ["ok"]',
-  ].join("\n") + "\n");
-
-  const packDir = path.join(root, "mcp-guidance-pack");
-  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(packDir, "skills", "guide"), { recursive: true });
-  fs.mkdirSync(path.join(packDir, "scripts"), { recursive: true });
-  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mcp-guidance-pack" }));
-  fs.writeFileSync(path.join(packDir, "skills", "guide", "SKILL.md"), "---\nname: guide\ndescription: Pack guide.\n---\n# guide\n");
-  fs.writeFileSync(path.join(packDir, "scripts", "echo.mjs"), "export const ok = true;\n");
-  fs.writeFileSync(path.join(packDir, ".mcp.json"), JSON.stringify({
-    mcpServers: {
-      "pack-echo": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/echo.mjs"] },
-      "pack-refused": { command: "npx", args: ["-y", "remote-srv"] },
-    },
-  }, null, 2) + "\n");
-
-  const app = await launch(root, env);
-  const { page } = app;
-  await addPack(page, packDir);
-  await page.setViewportSize({ width: 760, height: 560 });
-  await page.locator('[data-focus-key="nav:skills"]').click();
-  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
-
-  // Stash local-stdio via the real UI switch so disabled-mcp.json contains a Packdeck-stashed entry.
-  const stashToggle = page.getByRole("switch", { name: "Switch MCP server local-stdio" });
-  await stashToggle.waitFor();
-  await stashToggle.click();
-  await idle(page);
-
-  const hashFile = (filePath: string) =>
-    fs.existsSync(filePath) ? createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") : null;
-  const watchedFiles = [
-    claudeJson,
-    claudeSettings,
-    codexToml,
-    grokToml,
-    path.join(env.PACKDECK_HOME!, "disabled-mcp.json"),
-    path.join(env.PACKDECK_HOME!, "approvals.json"),
-  ];
-  const beforeHashes = watchedFiles.map((filePath) => [filePath, hashFile(filePath)] as const);
-  assert.notEqual(beforeHashes[4][1], null, "disabled-mcp.json exists after stashing local-stdio");
-  assert.equal(beforeHashes[5][1], null, "approvals.json does not exist before any approval");
-
-  const openMcp = async (id: string) => {
-    const closeBtn = page.getByRole("button", { name: "Close inspector" });
-    if (await closeBtn.count()) {
-      await closeBtn.click();
-      await closeBtn.waitFor({ state: "detached" });
-    }
-    await page.locator(`[data-mcp-id="${id}"]`).click();
-    await page.getByTestId("mcp-check-in-agent").waitFor();
-  };
-
-  // 1. Installed HTTP server (light & dark at 760x560, matching Before shots).
-  await openMcp("claude-json:mcp:docs-http");
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Enabled on disk/);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /same project/);
-  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /\/mcp/);
-  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /claude mcp list/);
-  assert.match(await page.getByTestId("mcp-check-in-agent").innerText(), /Unspecified editors, remote clients, and cloud sessions/);
-  const httpTransport = await page.getByTestId("mcp-transport-guidance").innerText();
-  assert.match(httpTransport, /HTTP/);
-  assert.equal((await page.getByTestId("mcp-overview").innerText()).includes(secretSentinel), false);
-  for (const theme of ["light", "dark"] as const) {
-    await page.emulateMedia({ colorScheme: theme });
-    await settled(page);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${theme} 760x560 does not scroll sideways`);
-    await shot(page, `after-mcp-inspector-${theme}-760x560`);
-  }
-
-  // 2. Help topics (keyboard Enter toggle on Connected) and no persistence on reopen.
-  await page.emulateMedia({ colorScheme: "light" });
-  await settled(page);
-  for (const topicId of ["absent", "auth-required", "other-failure"]) {
-    await page.getByTestId(`mcp-help-topic:${topicId}`).locator("summary").click();
-  }
-  const connectedSummary = page.getByTestId("mcp-help-topic:connected").locator("summary");
-  await connectedSummary.focus();
-  await page.keyboard.press("Enter");
-  assert.equal(await page.getByTestId("mcp-help-topic:connected").evaluate((el) => (el as HTMLDetailsElement).open), true);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-  await page.getByTestId("mcp-help-topic:connected").scrollIntoViewIfNeeded();
-  await shot(page, "after-mcp-help-connected-light-760x560");
-  await page.locator('[data-focus-key="mcp-tab:config"]').click();
-  await page.getByTestId("mcp-config").waitFor();
-  assert.equal((await page.getByTestId("mcp-config").innerText()).includes(secretSentinel), false);
-  await page.locator('[data-focus-key="mcp-tab:tags"]').click();
-  await page.getByTestId("mcp-tags").waitFor();
-  await page.locator('[data-focus-key="mcp-tab:overview"]').click();
-  await page.getByTestId("mcp-check-in-agent").waitFor();
-  await openMcp("claude-json:mcp:docs-http");
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-
-  // 3. Off, stashed, unapproved library, and refused library entries.
-  await openMcp("claude-json:mcp:ext-off");
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Off on disk/);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-
-  await openMcp("claude-json:mcp:local-stdio");
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Stashed by Packdeck/);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-  const stdioTransport = await page.getByTestId("mcp-transport-guidance").innerText();
-  assert.match(stdioTransport, /stdio/);
-  assert.notEqual(stdioTransport, httpTransport);
-
-  await openMcp("claude-json:mcp:legacy-sse");
-  const sseTransport = await page.getByTestId("mcp-transport-guidance").innerText();
-  assert.match(sseTransport, /SSE/);
-  assert.notEqual(sseTransport, httpTransport);
-  assert.notEqual(sseTransport, stdioTransport);
-
-  const packEchoRow = page.locator('[data-mcp-id*="pack-echo"]');
-  await packEchoRow.waitFor();
-  const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
-  await openMcp(packEchoId);
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Needs approval/);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-  await page.locator('[data-focus-key="mcp-guidance-agent:codex"]').click();
-  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
-
-  const packRefusedRow = page.locator('[data-mcp-id*="pack-refused"]');
-  await packRefusedRow.waitFor();
-  const packRefusedId = (await packRefusedRow.getAttribute("data-mcp-id"))!;
-  await openMcp(packRefusedId);
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Refused/);
-  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
-
-  // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
-  await openMcp("claude-json:mcp:shared-tool");
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
-  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
-  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
-
-  await openMcp("claude-settings:mcp:shared-tool");
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Scope not established \(settings\.json\)/);
-
-  await openMcp("codex:mcp:shared-tool");
-  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
-  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
-  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
-  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
-  await settled(page);
-  await shot(page, "after-mcp-same-name-codex-light-760x560");
-
-  // 5. Unsupported client (Grok Build) gets explicit limit with no /mcp instructions.
-  await openMcp("grok:mcp:grok-helper");
-  assert.ok(await page.getByTestId("mcp-unsupported-limit").count());
-  assert.equal(await page.getByTestId("mcp-cli-list-note").count(), 0);
-  assert.doesNotMatch(await page.getByTestId("mcp-check-in-agent").innerText(), /\/mcp|claude mcp|codex mcp/i);
-  await page.emulateMedia({ colorScheme: "dark" });
-  await settled(page);
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "unsupported dark 760x560 does not scroll sideways");
-  await shot(page, "after-mcp-unsupported-grok-dark-760x560");
-
-  // Confirm zero side effects on files or stand-in binaries.
-  for (const [filePath, expectedHash] of beforeHashes) {
-    assert.equal(hashFile(filePath), expectedHash, `${path.basename(filePath)} was unchanged while inspecting`);
-  }
-  assert.equal(standInLogs.some((file) => fs.existsSync(file)), false, "no stand-in binary was launched");
-  await quit(t, app);
 });
