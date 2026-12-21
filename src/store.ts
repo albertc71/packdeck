@@ -707,6 +707,38 @@ function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource
   return existing.branch === branch;
 }
 
+export function gitSkillTrees(directory: string, pack: PackRecord): NonNullable<NonNullable<PackRecord["refresh"]>["gitTrees"]> | undefined {
+  if (!pack.commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(pack.commit)) return undefined;
+  if (pack.skills.length === 0) return undefined;
+  // On case-insensitive volumes, --skills can differ in letter case from Git's tree entries.
+  const root = fs.realpathSync.native(directory);
+  const folders = [...new Set(pack.skills.map((skill) => {
+    const resolved = fs.realpathSync.native(skill.directory);
+    if (!insideSource(resolved, root)) throw new PackdeckError(`Cannot verify the Git tree for ${skill.name}`);
+    return path.relative(root, resolved).split(path.sep).join("/");
+  }))];
+  if (folders.some((folder) => /[\r\n]/.test(folder))) {
+    throw new PackdeckError("Cannot verify the Git trees for this pack");
+  }
+  const output = execFileSync("git", ["cat-file", "--batch-check=%(objecttype) %(objectname)"], {
+    ...commandLimit(),
+    cwd: root,
+    env: gitEnv(),
+    encoding: "utf8",
+    input: folders.map((folder) => (folder === "" ? `${pack.commit}^{tree}` : `${pack.commit}:${folder}`)).join("\n") + "\n",
+    stdio: ["pipe", "pipe", "pipe"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const lines = output.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length !== folders.length) throw new PackdeckError("Cannot verify the Git trees for this pack");
+  return folders.map((folder, index) => {
+    const match = /^tree ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(lines[index]);
+    if (!match) throw new PackdeckError(`Cannot verify the Git tree for ${folder || "the root skill"}`);
+    return { folder, sha: match[1] };
+  });
+}
+
 function reopen(home: string, existing: PackRecord, skillFolders: string[], subpath: string | null): PackRecord {
   const folders = foldersFor(skillFolders, subpath);
   if (folders.length === 0) return existing;
@@ -714,7 +746,10 @@ function reopen(home: string, existing: PackRecord, skillFolders: string[], subp
   const fallback = existing.id.split("/")[0] ?? existing.id;
   const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
   keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
-  if (existing.refresh) pack.refresh = { ...existing.refresh, folders: skillFolders };
+  if (existing.refresh) pack.refresh = {
+    ...existing.refresh, folders: skillFolders,
+    ...(existing.refresh.kind === "add" ? { gitTrees: gitSkillTrees(directory, pack) } : {}),
+  };
   if (existing.libraryOnly !== undefined) pack.libraryOnly = existing.libraryOnly;
   savePack(home, pack);
   return pack;
@@ -774,7 +809,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   try {
     const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     if (parsed.local) pack.source = fs.realpathSync(parsed.local);
-    pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders };
+    pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders, gitTrees: gitSkillTrees(directory, pack) };
     assertProfilesCompatibleWithPack(home, pack);
     savePack(home, pack);
     return pack;
