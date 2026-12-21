@@ -1609,7 +1609,7 @@ function resolvePreviewInternal(
     } else {
       const baseDir = pluginRoot ?? path.dirname(hook.sourceFile);
       if (hasExplicitArgv || !needsShellExecution(rawCommand!)) {
-        const rawTokens = hasExplicitArgv ? hook.argv! : splitShellWords(rawCommand!);
+        const rawTokens = hasExplicitArgv ? hook.argv! : splitShellWords(rawCommand!, { posixBlanks: process.platform !== "win32" });
         const expandedTokens = rawTokens.map((tok) => {
           const res = expandPluginRootTokens(tok, pluginRoot, userHome);
           addExpansions(res.expansions);
