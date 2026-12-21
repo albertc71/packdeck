@@ -3088,7 +3088,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
     assert.equal(metrics.sectionFitsInScroll, true, `${label}: Check in agent extends past inspector scroll container`);
   };
 
-  // 1. Installed HTTP server (light & dark at 760x560, matching Before shots).
+  // 1. Installed HTTP server (light & dark at 760x560).
   await openMcp("claude-json:mcp:docs-http");
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-config-state").innerText(), /Enabled on disk/);
