@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-import { assertLaunch, launchFolder, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
+import { assertLaunch, launchFolder, macos, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -197,12 +197,21 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   assert.equal(getPickerCalls(), 1);
   await waitForDom(doc, "launch enabled", () => doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')?.disabled === false ? true : null);
 
-  // 5. Launch terminal -> spawns detached stand-in terminal and closes dialog
-  doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
-  await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
+  // 5. Launch terminal -> spawns detached stand-in terminal and closes dialog.
+  // On macOS Packdeck opens iTerm2 or Terminal.app via osascript (ignoring PACKDECK_TERMINAL), so close the dialog
+  // without pressing Launch to keep tests off the host terminal and real agy.
+  if (macos) {
+    const cancel = [...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
+    cancel.click();
+    await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
+    assert.equal(terminalLaunches.length, 0);
+  } else {
+    doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
+    await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
-  assert.equal(terminalLaunches.length, 1, "one submit asked for more than one launch");
-  await assertLaunch(launchLog, (await terminalLaunches[0]).pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
+    assert.equal(terminalLaunches.length, 1, "one submit asked for more than one launch");
+    await assertLaunch(launchLog, (await terminalLaunches[0]).pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
+  }
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
@@ -248,7 +257,7 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "agent terminal closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "agent inspector closed", () => !doc.querySelector(".inspector-drawer") ? true : null);
-  assert.equal(terminalLaunches.length, 1, "a later dialog launched the terminal");
+  assert.equal(terminalLaunches.length, macos ? 0 : 1, "a later dialog launched the terminal");
 });
 
 test("Unsaved staged draft opened in Skill Inspector hides Test in terminal button", async (t) => {
@@ -281,7 +290,8 @@ test("Zero detected CLIs and zero detected terminals still allow preview, edit, 
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"]')!.click();
   await waitForDom(doc, "absent alert", () => doc.querySelector('[data-testid="terminal-cli-absent-alert"]'));
-  assert.ok(doc.querySelector('[data-testid="terminal-none-alert"]'));
+  // macOS always detects /System/Applications/Utilities/Terminal.app on disk regardless of PATH.
+  if (!macos) assert.ok(doc.querySelector('[data-testid="terminal-none-alert"]'));
   assert.equal(doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.disabled, true);
 
   const cmdInput = doc.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]')!;

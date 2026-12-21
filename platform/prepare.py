@@ -181,6 +181,8 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, t
             tools += [('appimage-12.0.1', 'appimage-12.0.1.7z'), ('fpm@2.1.4', 'fpm-1.17.0-ruby-3.4.3-linux-amd64.7z')]
         if target == 'win32-x64':
             tools += [(name, name + '.7z') for name in ('nsis-3.0.4.1', 'nsis-resources-3.4.1', 'winCodeSign-2.6.0')]
+        if target == 'darwin-arm64':
+            tools.append(('dmg-builder@1.2.5', 'dmgbuild-bundle-arm64-75c8a6c.tar.gz'))
         for tag, name in tools:
             fetch(f'https://github.com/electron-userland/electron-builder-binaries/releases/download/{tag}/{name}', cache / 'builder' / tag / name)
     (cache / 'ready').touch()

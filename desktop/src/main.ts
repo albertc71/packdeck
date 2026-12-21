@@ -258,10 +258,11 @@ else {
       if (action === "in" || action === "out" || action === "reset") return applyZoom(action);
       return currentZoom;
     });
+    const userHome = (): string => (process.platform === "win32" ? app.getPath("home") : os.homedir());
     const shimOptions = async (): Promise<CliShimOptions> => {
       const resolvedEnv = await workerEnv;
       return {
-        home: app.getPath("home"),
+        home: userHome(),
         env: process.env,
         pathEnv: resolvedEnv.PATH,
         recordPath: path.join(app.getPath("userData"), "cli-shim.json"),
@@ -289,10 +290,11 @@ else {
     ipcMain.handle("packdeck:pick-directory", async (event, defaultPath?: unknown) => {
       if (!isFromPanel(event) || !window) return null;
       const raw = typeof defaultPath === "string" ? defaultPath.trim() : "";
+      const home = userHome();
       const candidate = raw === "~"
-        ? app.getPath("home")
+        ? home
         : /^~[\\/]/.test(raw)
-          ? path.join(app.getPath("home"), raw.slice(2))
+          ? path.join(home, raw.slice(2))
           : raw;
       const resolved = candidate && !candidate.includes("\0") && fs.existsSync(candidate) ? candidate : undefined;
       const picked = await dialog.showOpenDialog(window, {

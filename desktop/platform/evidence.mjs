@@ -9,8 +9,8 @@ export function verify(file, expected) {
   return actual;
 }
 
-export function complete(result, packaged) {
-  const required = ['contained', 'linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit'];
+export function complete(result, packaged, unisolatedHost = false) {
+  const required = [unisolatedHost ? 'unisolatedHost' : 'contained', 'linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit'];
   if (packaged) required.push('matched', 'fuses');
   for (const field of required) assert.equal(result[field], true, field);
 }
