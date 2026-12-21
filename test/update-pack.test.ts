@@ -123,3 +123,37 @@ test("a folder added through a link keeps its source and library id", async (t) 
   await engine.update(pack.id);
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
+
+// PACK-394: a pack taken from part of a monorepo must not report an update when only other folders changed.
+test("a Git pack updates only when a chosen skill's folder changed, not when the repository's HEAD moved", async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-subtree-"));
+  const repo = plainRepository(root);
+  const transport = localGitTransport(repo);
+  const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
+  const record = path.join(packDir(homes.packdeck, pack.id), "pack.json");
+  const first = runGit(repo, ["rev-parse", "HEAD"]);
+  engine.setPackUpdates(true);
+
+  fs.appendFileSync(path.join(repo, "skills/grill-with-docs/SKILL.md"), "\nAsk one question at a time.\n");
+  runGit(repo, ["commit", "-qam", "Change a skill this pack did not choose"]);
+  const unrelated = await engine.update(pack.id);
+  assert.equal(unrelated.changed, false);
+  assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, first);
+
+  fs.appendFileSync(path.join(repo, "skills/tdd/SKILL.md"), "\nRun the failing test first.\n");
+  runGit(repo, ["commit", "-qam", "Change the chosen skill"]);
+  const latest = runGit(repo, ["rev-parse", "HEAD"]);
+  const related = await engine.update(pack.id);
+  assert.equal(related.changed, true);
+  assert.equal(related.after, latest);
+  assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, latest);
+  assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(path.join(repo, "skills/tdd/SKILL.md"), "utf8"));
+});
