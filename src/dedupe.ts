@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
-import { isDirectory, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";

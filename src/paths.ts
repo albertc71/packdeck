@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
+import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harness-registry.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -491,16 +491,15 @@ export function pluginSlug(profileName: string): string {
 // Whether a plugin name is one pluginSlug gives a profile's generated plugin.
 export const isPluginSlug = (name: string): boolean => /^pd-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
 
-// Node's lstatSync(..., { throwIfNoEntry: false }) only suppresses ENOENT; when a plain file sits where an ancestor
-// folder belongs, POSIX lstat throws ENOTDIR. Treat both as no entry at target.
-export function lstatOrAbsent(target: string): fs.Stats | undefined;
-export function lstatOrAbsent(target: string, options: { bigint: true }): fs.BigIntStats | undefined;
-export function lstatOrAbsent(target: string, options?: { bigint?: boolean }): fs.Stats | fs.BigIntStats | undefined {
+// Node's lstatSync(..., { throwIfNoEntry: false }) only suppresses ENOENT; when a confirmed plain file sits where
+// an ancestor folder belongs, POSIX lstat throws ENOTDIR. Treat only that plain-file blocker as no entry so
+// ENOTDIR reached through a symbolic link still surfaces.
+export function lstatOrAbsent(target: string): fs.Stats | undefined {
   try {
-    return options?.bigint ? fs.lstatSync(target, { bigint: true }) : fs.lstatSync(target);
+    return fs.lstatSync(target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    if (code === "ENOENT" || (code === "ENOTDIR" && blockedByPlainFile(path.dirname(target)))) return undefined;
     throw error;
   }
 }
@@ -515,17 +514,27 @@ export function isDirectory(dir: string): boolean {
   }
 }
 
-// True when dir itself, or an ancestor on the way to it, is a plain file rather than a folder.
-// Links return false so broken or redirected symlink checks still refuse them.
+// True only when dir itself, or an ancestor from the filesystem root down to it, is a plain regular file with no
+// symbolic link on or above it. Links and unreadable prefixes return false so link refusals and audit notices hold.
 export function blockedByPlainFile(dir: string): boolean {
-  for (let current = path.resolve(dir); ; current = path.dirname(current)) {
+  if (!dir) return false;
+  const full = path.resolve(dir);
+  const root = path.parse(full).root;
+  const rest = full.slice(root.length).split(path.sep).filter(Boolean);
+  let current = root;
+  for (const step of rest) {
+    current = path.join(current, step);
+    let stat: fs.Stats;
     try {
-      return fs.lstatSync(current).isFile();
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if ((code !== "ENOENT" && code !== "ENOTDIR") || path.dirname(current) === current) return false;
+      stat = fs.lstatSync(current);
+    } catch {
+      return false;
     }
+    if (stat.isSymbolicLink()) return false;
+    if (stat.isFile()) return true;
+    if (!stat.isDirectory()) return false;
   }
+  return false;
 }
 
 export function insideRoot(target: string, roots: string[]): boolean {

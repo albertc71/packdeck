@@ -9,7 +9,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isDirectory, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { absentAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
+import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
@@ -21,12 +21,8 @@ import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJou
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
 
-// Agents whose settings home, or an ancestor of it, is a plain file cannot hold settings or plugins;
-// skip them so switches still act for the other agents and leave the blocking file untouched.
 function withoutBlockedHomes(homes: Homes): Homes {
-  const blocked = HARNESSES
-    .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!))
-    .map((spec) => spec.id);
+  const blocked = [...blockedSettingsAgents(homes)];
   if (!blocked.length) return homes;
   return { ...homes, inactiveAgents: [...new Set([...(homes.inactiveAgents ?? []), ...blocked])] };
 }
@@ -968,6 +964,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   });
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
+    if (blockedByPlainFile(path.dirname(dest))) {
+      const { [dest]: _gone, ...rest } = state.grokPlugins ?? {};
+      state.grokPlugins = rest;
+      continue;
+    }
     const existed = pathExists(dest);
     const taken = removeGrokPlugin(options, state, dest);
     if (taken.notice) notices.push(taken.notice);
@@ -1079,14 +1080,12 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
         const resolved = path.join(fs.realpathSync(current), ...rest);
         return process.platform === "win32" ? resolved.toLowerCase() : resolved;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         let existing: fs.Stats | undefined;
         try {
           existing = fs.lstatSync(current);
         } catch (linkError) {
-          const linkCode = (linkError as NodeJS.ErrnoException).code;
-          if (linkCode !== "ENOENT" && linkCode !== "ENOTDIR") throw linkError;
+          if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError;
         }
         if (existing?.isSymbolicLink()) throw new PackdeckError("Grok settings are protected; an agent settings link cannot be resolved");
         if (existing || path.dirname(current) === current) throw error;
@@ -1095,14 +1094,17 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
       }
     }
   };
+  if (blockedByPlainFile(options.homes.grok)) {
+    for (const file of files) identity(file);
+    return;
+  }
   const grokFile = path.join(options.homes.grok, "config.toml");
   const grok = identity(grokFile);
   const stat = (file: string) => {
     try {
       return fs.statSync(file, { bigint: true });
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
   };
@@ -2595,13 +2597,14 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       kept.set(place, place);
     }
     for (const item of before) {
-      if (kept.has(item) || blockedByPlainFile(item)) continue;
+      if (kept.has(item)) continue;
       // A saved home now reached through a link that was not on its way then is another place: what is there is named,
       // not read as that home's copies.
       if (resolvedPlace(item) !== item) {
         found.push({ id: "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read", where: item, unverified: true });
         continue;
       }
+      if (blockedByPlainFile(item)) continue;
       kept.set(item, item);
     }
     return [...kept.values()];
@@ -2680,7 +2683,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome]));
       // With no Grok home to anchor the route, a link higher up could lead anywhere, so the copy is named, not audited.
       if (within === undefined) {
-        if (pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
+        if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
         continue;
       }
       if (there(recorded, within)) folders.push({ folder: recorded, moved: false, grok: true });

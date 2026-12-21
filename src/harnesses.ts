@@ -1,18 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
+import { blockedByPlainFile } from "./paths.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
-export { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
+export { HARNESSES, configReadersOfRoot, readersOfRoot, type HarnessSpec } from "./harness-registry.ts";
 
-// Harnesses that load skills from a root, in registry order.
-export function readersOfRoot(rootId: string): HarnessId[] {
-  return HARNESSES.filter((spec) => spec.reads.includes(rootId)).map((spec) => spec.id);
-}
-
-// Harnesses that can switch a skill of a root off through their own settings.
-export function configReadersOfRoot(rootId: string): HarnessId[] {
-  return HARNESSES.filter((spec) => spec.configRoots.includes(rootId)).map((spec) => spec.id);
+// Settings-backed agents whose settings home (or an ancestor of it) is a confirmed plain file cannot hold settings
+// or plugins; share this check across inventory, named switches, and apply.
+export function blockedSettingsAgents(homes: Homes, specs = HARNESSES): Set<HarnessId> {
+  return new Set(
+    specs
+      .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!))
+      .map((spec) => spec.id),
+  );
 }
 
 // Roots more than one harness reads: a copy placed there loads once in each of them, so a second copy of the same
@@ -85,6 +86,7 @@ function ownHomeDirs(spec: HarnessSpec, homes: Homes): string[] {
 // What Packdeck sees of each harness on this computer, from the folders it already resolves; it runs nothing.
 export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[] {
   const shared = new Set(sharedRoots(specs));
+  const blocked = blockedSettingsAgents(homes, specs);
   const rootsById = new Map(homes.skillRoots.map((root) => [root.id, root]));
   return specs.filter((spec) => spec.id !== "custom").map((spec) => {
     const roots = spec.reads.flatMap((id) => {
@@ -101,7 +103,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
       // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
-      folderFound: spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))),
+      folderFound: !blocked.has(spec.id) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest)))),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };
