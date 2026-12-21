@@ -650,13 +650,10 @@ test("Hook Inspector Check trigger previews Claude Code events and matchers with
   assert.match(doc.querySelector('[data-testid="hook-trigger-conditions-check"]')!.textContent!, /Bash\(rm \*\)/);
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  const nonStringBtn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) =>
-    b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:*:"),
-  )!;
-  assert.ok(nonStringBtn, "expected non-string matcher hook");
   const nonStringCandidates = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].filter((b) =>
     b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:*:"),
   );
+  assert.ok(nonStringCandidates.length >= 2, "expected wildcard and non-string matcher hooks");
   nonStringCandidates[nonStringCandidates.length - 1]!.click();
   await waitForDom(doc, "non-string matcher hook inspector open", () => doc.querySelector('[data-testid="hook-trigger-conditions-check"]'));
   type(toolInput(), "Write");
