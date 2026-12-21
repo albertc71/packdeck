@@ -58,6 +58,7 @@ test("Grok settings protection refuses hard-linked agent settings on apply and r
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-hardlink-"));
   const homes = defaultHomes(root);
   try {
+    fs.mkdirSync(homes.codex, { recursive: true });
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
     engine.createProfile("Daily mix");
     engine.on("Daily mix");
@@ -80,6 +81,9 @@ test("Grok settings protection rejects an unresolved settings-directory link", (
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-dangling-"));
   const homes = defaultHomes(root);
   try {
+    const codexSkills = path.join(root, "codex-skills");
+    fs.mkdirSync(codexSkills, { recursive: true });
+    homes.skillRoots.find((item) => item.id === "codex")!.path = codexSkills;
     fs.symlinkSync(homes.grok, homes.codex, process.platform === "win32" ? "junction" : "dir");
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
     engine.createProfile("Daily mix");
