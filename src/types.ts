@@ -167,6 +167,7 @@ export interface HookRecord {
   files?: string[];
   quarantined?: boolean;
   stashed?: boolean;
+  unsupportedConditions?: string[];
   sha256: string;
   duplicateStatus: DuplicateStatus;
 }
@@ -202,6 +203,7 @@ export interface StashedHookEntry {
     timeout?: number;
     failClosed?: boolean;
     env?: Record<string, string>;
+    unsupportedConditions?: string[];
   };
 }
 
