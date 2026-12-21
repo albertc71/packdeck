@@ -5,7 +5,7 @@ import { homesFromEnv } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
-import { engineFromEnv } from "./engine.ts";
+import { blindSpotsFromEnv, engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
@@ -18,6 +18,7 @@ import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal } from "./plugin-parts.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
+import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
@@ -40,6 +41,12 @@ async function main(): Promise<void> {
     } finally {
       for (const line of views.notices()) console.error(visible(line));
     }
+    return;
+  }
+  if (command === "blind-spots") {
+    const audit = blindSpotsFromEnv(parseBlindSpotsArgs(rest));
+    if (asJson) emit(audit);
+    else console.log(visible(formatBlindSpotsText(audit)));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
@@ -1011,7 +1018,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through
@@ -1155,6 +1162,34 @@ function readLine(): string | null {
 function flag(argv: string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   return index >= 0 ? argv[index + 1] : undefined;
+}
+
+// A mistyped option must stop the audit rather than quietly report on other settings.
+function parseBlindSpotsArgs(argv: string[]): { workspaceDir?: string; contextWindowTokens?: number } {
+  let workspaceDir: string | undefined;
+  let contextWindowTokens: number | undefined;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const attached = /^(--workspace|--context-window)=/.exec(arg)?.[1];
+    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    if (arg === "--workspace" || arg === "--context-window") {
+      if ((arg === "--workspace" ? workspaceDir : contextWindowTokens) !== undefined) throw new PackdeckError(`${arg} is given more than once`);
+      const value = argv[++index];
+      if (arg === "--workspace") {
+        if (value === undefined || !value.trim() || value.startsWith("--")) throw new PackdeckError("--workspace needs a folder");
+        workspaceDir = value;
+      } else {
+        const tokens = Number(value);
+        if (value === undefined || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(tokens)) throw new PackdeckError("--context-window needs a positive whole number of tokens");
+        contextWindowTokens = tokens;
+      }
+    } else if (arg.startsWith("-")) {
+      throw new PackdeckError(`unknown option for blind-spots: ${arg}`);
+    } else {
+      throw new PackdeckError(`blind-spots takes no ${JSON.stringify(arg)}; pass a folder with --workspace`);
+    }
+  }
+  return { ...(workspaceDir !== undefined ? { workspaceDir } : {}), ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}) };
 }
 
 function requestOptions(given: Map<string, string | undefined>): { text?: string; fix: boolean; review?: "security" | "compatibility" } {
