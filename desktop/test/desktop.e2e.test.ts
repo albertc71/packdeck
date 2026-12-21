@@ -319,6 +319,13 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
   await idle(page);
 }
 
+async function openAdvancedSettings(page: Page): Promise<void> {
+  const details = page.locator(".settings details").first();
+  await details.waitFor();
+  const isOpen = await details.evaluate((el) => (el as HTMLDetailsElement).open);
+  if (!isOpen) await details.locator("> summary").click();
+}
+
 async function tab(page: Page, name: string): Promise<void> {
   if (name === "Library" || name === "Installed") {
     await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Skills/ }).click();
@@ -326,7 +333,31 @@ async function tab(page: Page, name: string): Promise<void> {
     await page.getByRole("button", { name: sub, exact: true }).click();
     return;
   }
+  if (name === "Plugins") {
+    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Settings/ }).click();
+    await openAdvancedSettings(page);
+    await page.getByRole("button", { name: "Open Plugins and History" }).click();
+    return;
+  }
   await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) }).click();
+}
+
+async function confirmImpactIfOpen(page: Page): Promise<void> {
+  const confirm = page.getByRole("dialog").getByRole("button", { name: "Confirm switch", exact: true });
+  if (await confirm.count()) {
+    await page.waitForFunction(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Confirm switch");
+      return Boolean(btn && !btn.disabled);
+    });
+    await confirm.click();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+  }
+  await idle(page);
+}
+
+async function openFilters(page: Page): Promise<void> {
+  const trigger = page.locator("[data-filters-trigger]").first();
+  if (await trigger.count()) await trigger.click();
 }
 
 // A link import first asks the network whether the host answers, so this offline test adds a GitHub link (rewritten
@@ -345,19 +376,27 @@ async function addGitHubPack(page: Page, root: string, link: string): Promise<vo
 
 // A local folder goes through Add link or folder as a person would: stage, check the choices, save, back to the Library.
 async function addPack(page: Page, source: string): Promise<void> {
-  // Add link or folder sits in the top bar of every view but AI Studio itself, where a failed staging leaves the panel.
+  // Add link or folder sits in the top bar of every view but AI Studio itself, opening the separate Add pack dialog.
   await tab(page, "Library");
   await page.click("#open-add");
-  await page.locator("#input-source").fill(source);
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#input-source").waitFor();
+  await dialog.locator("#input-source").fill(source);
   await click(page, "Stage for review");
-  const save = page.getByRole("button", { name: "Save to library", exact: true });
-  await page.waitForFunction(() => document.querySelector("#messages .error") || [...document.querySelectorAll("button")].some((node) => node.textContent?.trim() === "Save to library"));
-  if (await page.locator("#messages .error").count()) return;
-  const check = page.getByRole("button", { name: "Check choices", exact: true });
+  const save = dialog.getByRole("button", { name: "Save to library", exact: true });
+  await page.waitForFunction(() => document.querySelector("#messages .error") || [...document.querySelectorAll('[role="dialog"] button')].some((node) => node.textContent?.trim() === "Save to library"));
+  if (await page.locator("#messages .error").count()) {
+    await dialog.locator('[data-slot="dialog-close"]').click();
+    await dialog.waitFor({ state: "detached" });
+    return;
+  }
+  const check = dialog.getByRole("button", { name: "Check choices", exact: true });
   if (await check.count()) await click(page, "Check choices");
   await save.click();
-  await page.locator("[aria-label=Saved]").waitFor();
+  await dialog.locator("[aria-label=Saved]").waitFor();
   await idle(page);
+  await dialog.locator('[data-slot="dialog-close"]').click();
+  await dialog.waitFor({ state: "detached" });
   await tab(page, "Library");
 }
 
@@ -504,30 +543,33 @@ journey("desktop window drives every panel action through the shared engine", { 
   // Each profile is its own Claude Code plugin; its switch sets only its own entry.
   assert.deepEqual(plugins(claude), {}, "the fixture starts with no Packdeck plugins");
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   await profileSwitch(page, "Review").click();
-  await idle(page);
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "2 on");
+  await confirmImpactIfOpen(page);
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "2 profiles on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.deepEqual([await on(page, "Switch Daily"), await on(page, "Switch Review")], [false, true]);
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 on");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 profile on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
 
   // A set that switches a profile that is on, and its Undo, leave Claude Code's settings file byte for byte.
   const settingsBefore = fs.readFileSync(claude);
   await tab(page, "Plugins");
+  await page.locator('[data-testid="plugin-history"] [data-set]').first().waitFor();
+  await page.locator('[data-testid="switch-receipts"] [data-receipt]').first().waitFor();
+  const historyBefore = await page.locator('[data-testid="plugin-history"] [data-set]').count();
   await click(page, "Paste a change set");
   await page.getByLabel("Change set").fill(JSON.stringify({ operations: [{ op: "switch", id: "profile:Review", enabled: false }] }));
   await click(page, "Review set");
   await page.waitForFunction(() => /applies in one step/.test(document.querySelector('[data-testid="change-card"]')!.textContent!));
   await click(page, "Apply");
-  await page.waitForSelector('[data-testid="plugin-history"] [data-set]');
+  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="plugin-history"] [data-set]').length === n + 1, historyBefore);
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": false });
   await click(page, "Undo");
-  await page.waitForSelector('[data-testid="plugin-history"] [data-set]', { state: "detached" });
+  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="plugin-history"] [data-set]').length === n, historyBefore);
   assert.deepEqual(fs.readFileSync(claude), settingsBefore);
   await tab(page, "Profiles");
 
@@ -560,6 +602,7 @@ journey("desktop window drives every panel action through the shared engine", { 
 
   // Settings: the single-skill setting, fingerprints, and restore.
   await tab(page, "Settings");
+  await openAdvancedSettings(page);
   await page.getByRole("switch", { name: "Single-skill plugin takeover" }).click();
   await idle(page);
   assert.equal(await on(page, "Single-skill plugin takeover"), true);
@@ -567,12 +610,12 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.notEqual(await page.locator(".fingerprints").innerText(), "");
   await tab(page, "Profiles");
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.notEqual(fs.readFileSync(claude, "utf8"), original);
   await tab(page, "Settings");
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "All off");
+  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "No profiles on");
   assert.match(await page.locator("#messages .info").innerText(), /Claude Code\s+\/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
@@ -921,7 +964,7 @@ journey("with a short inherited PATH the app finds git and agent commands throug
   assert.equal(await page.getByRole("button", { name: "Whole pack added to Daily" }).count(), 1, "the pack is in Daily before Daily is switched on");
   await tab(page, "Profiles");
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
   const chips = await page.locator("#messages .notice.info .chip").evaluateAll((items) =>
@@ -1723,8 +1766,9 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   assert.equal(await copy("agents").getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
   assert.equal(await claude.getByRole("button", { name: /Infinitary crew/ }).count(), 0, "there is no crew skill switch");
   const move = (item: Locator) => item.getByRole("button", { name: /Kimi.*Moves shared folder/ });
-  assert.match((await move(copy("agents", "tdd")).getAttribute("title"))!, /also turns off .*Infinitary crew/);
-  assert.doesNotMatch((await move(copy("agents")).getAttribute("title"))!, /Infinitary crew/);
+  assert.equal(await move(copy("agents", "tdd")).getAttribute("title"), null);
+  assert.match((await move(copy("agents", "tdd")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  assert.doesNotMatch((await move(copy("agents")).getAttribute("aria-label"))!, /Infinitary crew/);
   await claude.getByRole("button", { name: /Toggle ub-mode for Claude/ }).click();
   await claude.getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
   await page.locator("#messages").getByText("Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: false }).waitFor();
@@ -1848,9 +1892,9 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   await tab(page, "Installed");
   // Quick Profile Pills toggle both on -> clash badge appears
   await page.locator('[data-focus-key="quick-profile:Daily"]').click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   await page.locator('[data-focus-key="quick-profile:Review"]').click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.match(await page.locator('[data-focus-key="quick-profile:Daily"]').innerText(), /clash/);
 
   // Card Grid -> Compact List -> Card Grid
@@ -1867,7 +1911,8 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   await page.keyboard.type("ub-mode");
   await page.locator('#skills-search[aria-busy="false"]').waitFor();
   assert.equal(await page.locator(".skill-card").count(), 1);
-  await page.getByRole("button", { name: "Turn off all skills" }).click();
+  await page.getByRole("button", { name: "Skill actions" }).click();
+  await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
   await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "detached" });
@@ -1960,6 +2005,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   // Restart and confirm tags survived
   const app2 = await launch(root, env);
   await tab(app2.page, "Installed");
+  await openFilters(app2.page);
   const tagFilter = app2.page.getByLabel("Filter by tag");
   assert.ok(await tagFilter.isVisible());
   await tagFilter.selectOption("workflow");
@@ -2463,6 +2509,7 @@ journey("the window sends and cancels with Claude Code, never offers a review to
 
   // Settings lists Antigravity with nothing to connect; Codex can still be disconnected and connected.
   await tab(page, "Settings");
+  await openAdvancedSettings(page);
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
   await row("Claude Code").waitFor({ timeout: ROUTES_CHECK_MS });
@@ -3245,6 +3292,7 @@ test("the window shows a running Send's reply as it is written, in the thread or
   await page.emulateMedia({ colorScheme: "light" });
 
   await tab(page, "Settings");
+  await openAdvancedSettings(page);
   await page.getByRole("radio", { name: "In a Live tab" }).or(page.getByRole("button", { name: "In a Live tab" })).first().click();
   await page.locator('#nav [data-focus-key="nav:live"]').click();
   await live.waitFor({ timeout: 30_000 });
@@ -3332,6 +3380,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   await shot(page, "live-build-raw");
 
   await tab(page, "Settings");
+  await openAdvancedSettings(page);
   await page.getByRole("radio", { name: "In a Live tab" }).click();
   await page.locator('#nav [data-focus-key="nav:live"]').click();
   await file.waitFor({ timeout: 30_000 });
@@ -3353,8 +3402,8 @@ test("the window shows a build Send's reply as it is written, holds the reader's
 });
 
 // Offline harness SVG icons (Copilot, Kimi, OpenCode), live-detected Infinitary harnesses
-// in Sidebar and Settings with Native/Quarantine and .agents sharing indicators, Grok dedupe mode setting,
-// Skills | Hooks | Agents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
+// in Sidebar and Settings with plain-English switching and .agents sharing explanations, Grok dedupe mode setting,
+// Skills | Hooks | Subagents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
 // interactive Test Run tab), Agent Inspector Overview, and Ctrl+K integration.
 test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound hook approval, Test Run, and Agent overview", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
@@ -3462,12 +3511,12 @@ if (payload.includes("rm -rf")) {
   await addPack(page, guardPack);
   await click(page, "Refresh");
 
-  // 1. Offline SVG icons + live-detected Infinitary harnesses in Sidebar & Settings
+  // 1. Offline SVG icons + live-detected harnesses in Sidebar & Settings (plain-English switching explanations)
   for (const id of ["copilot", "kimi", "opencode"]) {
     const sideRow = page.locator(`[data-sidebar-agent="${id}"]`);
     await sideRow.waitFor();
     assert.equal(await sideRow.locator("svg").count(), 1, `Sidebar renders inline SVG for ${id}`);
-    assert.match(await sideRow.innerText(), /Quarantine/);
+    assert.match((await sideRow.getAttribute("title")) ?? "", /moves skill folders/i);
     assert.match(await sideRow.innerText(), /\.agents/);
   }
   await tab(page, "Settings");
@@ -3477,16 +3526,18 @@ if (payload.includes("rm -rf")) {
     const row = agentsPanel.locator(`[data-settings-agent="${id}"]`);
     assert.equal(await row.locator("svg").count(), 1, `Settings renders inline SVG for ${id}`);
     assert.match(await row.innerText(), /Detected/);
+    assert.match(await row.innerText(), /Switches by moving folders/);
     assert.match(await row.innerText(), /\.agents shared/);
   }
   assert.match(await agentsPanel.locator('[data-settings-agent="cursor"]').innerText(), /Not detected/);
+  await openAdvancedSettings(page);
   const grokDedupeSelect = page.getByLabel("Grok deduplication mode");
   await grokDedupeSelect.selectOption("disable-compat");
   await idle(page);
   await grokDedupeSelect.selectOption("smart-omission");
   await idle(page);
 
-  // 2. Unified Skills | Hooks | Agents hub + Deduplicate banner
+  // 2. Unified Skills | Hooks | Subagents hub + Deduplicate banner
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
   await idle(page);
   const banner = page.locator('[data-testid="dedupe-banner"]');
@@ -3579,7 +3630,7 @@ if (payload.includes("rm -rf")) {
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText), "Test Run never writes approvals.json");
   await page.locator('[data-focus-key="close-inspector"]').click();
 
-  // 4. Agents tab & Agent Overview Inspector + Ctrl+K Command Palette
+  // 4. Subagents tab & Agent Overview Inspector + Ctrl+K Command Palette
   await page.locator('[data-focus-key="hub-tab:agents"]').click();
   await page.locator(".agent-card").first().waitFor();
   await page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "code-reviewer" }).click();
@@ -3624,13 +3675,15 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   const { page } = app;
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:commands"]').click();
-  const agent = page.getByLabel("Filter by agent", { exact: true });
   const library = page.locator('[data-command-id="library:review-tools:.:commands/check-tests.md"]');
   const toggle = page.getByRole("switch", { name: "Switch command /review-patch" });
   await toggle.waitFor();
   await library.waitFor();
   await shot(page, "native-commands");
+  await openFilters(page);
+  const agent = page.getByLabel("Filter by agent", { exact: true });
   assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude"]);
+  await page.keyboard.press("Escape");
   assert.equal(await page.locator('[data-command-id="codex:command:branch-summary.md"]').count(), 0);
   await toggle.click();
   await idle(page);
@@ -3815,6 +3868,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const shimPath = path.join(shimDir, windows ? "packdeck.cmd" : "packdeck");
 
   await click(page, "Settings");
+  await openAdvancedSettings(page);
   const section = page.locator('[data-testid="settings-cli-shim"]');
   await section.waitFor();
   assert.equal(await section.locator('[data-testid="cli-shim-badge"]').textContent(), "Not installed");
@@ -4211,10 +4265,10 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
 
   // Post-import switching: Daily still switches on and off even though Synced Review (off) references missing pack/skill.
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
   await profileSwitch(page, "Daily").click();
-  await idle(page);
+  await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
 
   // Importing again: Synced Writing's members are unchanged while its pack choice still decides the order, and a pack
@@ -4397,6 +4451,9 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   assert.equal(fs.existsSync(stagedMarker), false);
   await shot(page, "after-import-reach");
 
+  const addDialog = page.getByRole("dialog");
+  await addDialog.locator('[data-slot="dialog-close"]').click();
+  await addDialog.waitFor({ state: "detached" });
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   const openTest = page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first();

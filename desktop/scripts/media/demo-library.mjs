@@ -29,7 +29,7 @@ const installed = {
 };
 
 // Packs served from local repositories in place of GitHub through git's insteadOf rewrite, added before recording.
-// AI Studio's link review downloads from the real GitHub, so the pack the video adds comes from a folder (folderPack).
+// The Add pack link review downloads from the real GitHub, so the pack the video adds comes from a folder (folderPack).
 // test-first sits in two packs on purpose: with both profiles on, Packdeck shows the clash.
 export const packs = {
   "example-team/everyday-skills": {

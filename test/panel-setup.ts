@@ -104,7 +104,16 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   }
   // Buttons are found by their visible text, or by their accessible name when they show only an icon.
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
-  const nav = (view: string) => {
+  const nav = (view: string): void | Promise<void> => {
+    if (view === 'plugins') return (async () => {
+      button('Open command palette').click();
+      await waitForDom(doc, 'the command palette opens', () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]'));
+      type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'Go to Plugins');
+      await tick();
+      await waitForDom(doc, 'the Plugins action appears', () => doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]') && [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Go to Plugins')));
+      [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Go to Plugins'))!.click();
+      await tick();
+    })();
     const target = view === 'library' || view === 'installed' ? 'skills' : view;
     const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
     assert.ok(found, `Section ${view} exists`);
@@ -135,15 +144,38 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   // Add link or folder with a folder: the Review composer stages it, and its checks are ready once Save is drawn.
   const stage = async (source: string) => {
     button('Add link or folder').click();
-    type(doc.querySelector<HTMLInputElement>('#input-source')!, source);
+    await until('Add pack dialog opens', () => doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source'));
+    type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, source);
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
   return { dir, service, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
 }
 
-export function chooseFilter(doc: Document, label: string, value: string) {
-  const select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+export async function confirmProfileImpact(doc: Document, until: (what: string, ready: () => unknown) => Promise<void>) {
+  await until('profile impact preview is ready', () => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].some(b => b.textContent?.trim() === 'Confirm switch' && !b.disabled));
+  [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === 'Confirm switch')!.click();
+  await until('profile switch finishes', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
+}
+
+export function markProfileConfirmed(dom: JSDOM, requests: ReturnType<typeof createPanelRequests>, name: string) {
+  const profile = requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === name);
+  const key = JSON.stringify((profile?.members ?? []).map((m: { kind?: string; packId: string; skillName?: string; relativePath?: string; memberId?: string }) => [m.kind ?? 'skill', m.packId, m.skillName ?? '', m.relativePath ?? '', m.memberId ?? '']).sort());
+  const raw = dom.window.localStorage.getItem('packdeck-profile-impact-scopes');
+  const scopes = raw ? JSON.parse(raw) as Record<string, string> : {};
+  scopes[name] = key;
+  dom.window.localStorage.setItem('packdeck-profile-impact-seen', 'yes');
+  dom.window.localStorage.setItem('packdeck-profile-impact-scopes', JSON.stringify(scopes));
+}
+
+export async function chooseFilter(doc: Document, label: string, value: string) {
+  let select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+  if (!select) {
+    (doc.querySelector<HTMLButtonElement>('button[data-filters-trigger]')
+      ?? [...doc.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Filters' || button.textContent?.trim() === 'Filters'))?.click();
+    await waitForDom(doc, `${label} opens`, () => doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`));
+    select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+  }
   assert.ok(select && !select.disabled, `${label} is available`);
   select.focus();
   select.value = value;

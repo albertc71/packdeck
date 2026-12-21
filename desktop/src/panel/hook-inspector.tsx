@@ -383,7 +383,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             <HookCheckTriggerSection hook={hook} />
 
             <section className="flex flex-col gap-2">
-              <Cap>Per-harness status</Cap>
+              <Cap>Per-agent status</Cap>
               <div className="flex flex-col gap-1.5">
                 {hook.states.map((st) => {
                   const name = labels[st.harness] ?? st.harness

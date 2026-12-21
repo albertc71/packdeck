@@ -23,7 +23,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
-import { agentList, count, fuzzyScoreLowercase, packTitle, type Snapshot } from "./model"
+import { agentList, count, fuzzyScoreLowercase, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
@@ -96,6 +96,15 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       run: () => { close(); latestActions.current.startCreate() },
     },
     {
+      id: "action:save-current-profile",
+      kind: "action",
+      title: "Save current setup as profile",
+      subtitle: "Preview supported active items and list anything kept local",
+      badge: "Action",
+      icon: <LayersIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.startCaptureProfile() },
+    },
+    {
       id: "action:ai-ask",
       kind: "action",
       title: "Ask AI about your library",
@@ -126,8 +135,8 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       id: "action:add-from-link",
       kind: "action",
       title: "Add link or folder",
-      subtitle: "Review a GitHub link, archive link or local folder before it joins the Library",
-      badge: "AI Studio",
+      subtitle: "Review a GitHub link, archive link or local folder before it joins the Library (Add pack)",
+      badge: "Action",
       icon: <LinkIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.startAdd() },
     },
@@ -171,7 +180,7 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       id: "action:plugins",
       kind: "action",
       title: "Go to Plugins",
-      subtitle: "Switch parts of Packdeck on or off and undo the change",
+      subtitle: "Switch parts of Packdeck on or off, inspect Change set history, Direct switch receipts, and Undo",
       badge: "View",
       icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("plugins") },
@@ -206,8 +215,8 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     {
       id: "action:view-agents",
       kind: "action",
-      title: "Switch to Agents",
-      subtitle: "Browse and inspect subagents and personas across your agents",
+      title: "Switch to Subagents",
+      subtitle: "Browse and inspect subagents and personas across your coding agents",
       badge: "View",
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "agents") },
@@ -295,7 +304,7 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
       // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
-      badge: skill.isOn ? "On" : skill.kept.length ? `${agentList(skill.kept)} kept on` : "Off",
+      badge: skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
@@ -324,8 +333,8 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
       id: `agent:${agent.id}`,
       kind: "agent",
       title: agent.name,
-      subtitle: `${agent.agentKind === "persona" ? "Persona" : "Agent"}${agent.model ? ` · ${agent.model}` : ""} · ${harnessNames}${agentTags.length ? ` · #${agentTags.join(" #")}` : ""}`,
-      badge: `Agent · ${agentStatusLabel(agent)}`,
+      subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"}${agent.model ? ` · ${agent.model}` : ""} · ${harnessNames}${agentTags.length ? ` · #${agentTags.join(" #")}` : ""}`,
+      badge: `Subagent · ${agentStatusLabel(agent)}`,
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
     })
@@ -389,11 +398,11 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     })
   }
 
-  // An entry that would only lead into something switched off is not offered. Restore stays whatever is off.
+  // An entry that would only lead into something switched off is not offered. Restore and Add pack stay available.
   const needs = (id: string): string[] =>
     id === "action:ai-mix" ? ["studio", "mix-with-ai"]
-    : id.startsWith("action:ai-") || id === "action:add-from-link" ? ["studio"]
-    : id === "action:new-profile" ? ["profiles"]
+    : id.startsWith("action:ai-") ? ["studio"]
+    : id === "action:new-profile" || id === "action:save-current-profile" ? ["profiles"]
     : id.startsWith("action:view-") || id.startsWith("pack:") ? ["skills"]
     : id.startsWith("skill:") || id.startsWith("hook:") || id.startsWith("agent:") || id.startsWith("mcp:") || id.startsWith("command:") ? ["inspector"]
     : []

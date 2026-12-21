@@ -29,7 +29,7 @@ import {
 import { count, tagBadgeClass, type McpServerRecord } from "./model"
 import { usePanel, type McpSourceFilter, type McpStatusFilter, type McpTransportFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
-import { ClearFilters, FilterSelect } from "./skill-filters"
+import { ClearFilters, FilterSelect, FiltersPopover } from "./skill-filters"
 
 function tagOptionValue(tag: string) {
   const id = tag.toLowerCase()
@@ -151,7 +151,8 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
     }
   }, [mcpServers, tags])
 
-  const active = Boolean(query || mcpHarness !== "all" || mcpSource !== "all" || mcpTransport !== "all" || mcpStatus !== "all" || mcpTag !== "all")
+  const activeFilters = [mcpHarness, mcpSource, mcpTransport, mcpStatus, mcpTag].filter((value) => value !== "all").length
+  const active = Boolean(query || activeFilters > 0)
   const clear = () => {
     setSearch("")
     set({ mcpHarness: "all", mcpSource: "all", mcpTransport: "all", mcpStatus: "all", mcpTag: "all" })
@@ -207,6 +208,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
+        <FiltersPopover label="MCP filters" activeCount={activeFilters}>
         <FilterSelect<string>
           label="Filter by agent"
           focusKey="mcp-filter-harness"
@@ -266,6 +268,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
           ]}
           onChange={(v) => set({ mcpTag: v })}
         />
+        </FiltersPopover>
         <div className="ml-auto flex items-center gap-2">
           {active && filtered.length > 0 ? <ClearFilters onClear={clear} /> : null}
           <span role="status" className="text-xs text-muted-foreground tabular-nums">
