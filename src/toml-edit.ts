@@ -808,7 +808,7 @@ export function parseTomlTableEntries(body: string): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const statement of tomlStatements(body)) {
     if ("header" in statement || !statement.keys || statement.keys.length === 0) continue;
-    const val = parseTomlValueAt(body, statement.valueStart);
+    const val = parseTomlValueAt(body, statement.valueStart, true);
     if (val === undefined) continue;
     setOwnPath(out, statement.keys, val);
   }
@@ -917,7 +917,7 @@ export function parseTomlMcpServers(text: string): ParsedTomlMcpServer[] {
       const name = full[1];
       if (current.length < 2) {
         dottedConflicts.add(name);
-        const val = parseTomlValueAt(text, statement.valueStart);
+        const val = parseTomlValueAt(text, statement.valueStart, true);
         const rec = ensure(name, `[mcp_servers.${formatTomlKey(name)}]`, statement.valueStart, statement.valueStart);
         if (val && typeof val === "object" && !Array.isArray(val) && full.length === 2) {
           const obj = val as Record<string, unknown>;
@@ -1437,7 +1437,7 @@ function splitTomlTopLevel(inner: string): string[] {
   return parts;
 }
 
-function parseTomlScalar(raw: string): unknown {
+function parseTomlScalar(raw: string, allowDottedInline = false): unknown {
   const trimmed = stripTomlCommentsMultiline(raw).trim();
   if (!trimmed) return undefined;
   if (trimmed === "true") return true;
@@ -1447,10 +1447,12 @@ function parseTomlScalar(raw: string): unknown {
     try { return unquote(trimmed); } catch { return undefined; }
   }
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    return parseTomlInlineTableObject(trimmed);
+    return allowDottedInline ? parseTomlInlineTableObject(trimmed) : Object.fromEntries(parseTomlInlineTable(trimmed));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return splitTomlTopLevel(trimmed.slice(1, -1)).map((item) => parseTomlScalar(item)).filter((item) => item !== undefined);
+    return splitTomlTopLevel(trimmed.slice(1, -1))
+      .map((item) => parseTomlScalar(item, allowDottedInline))
+      .filter((item) => item !== undefined);
   }
   return undefined;
 }
@@ -1468,17 +1470,28 @@ function parseTomlInlineTableObject(raw: string): Record<string, unknown> {
     if (!match) continue;
     const keys = Array.from(match[1].matchAll(headerKey), ([token]) => keyName(token));
     if (keys.length === 0 || keys.some((key) => key === null)) continue;
-    const v = parseTomlScalar(match[2]);
+    const v = parseTomlScalar(match[2], true);
     if (v !== undefined) setOwnPath(out, keys as string[], v);
   }
   return out;
 }
 
 function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
-  return Object.entries(parseTomlInlineTableObject(raw));
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
+  const entries: Array<[string, unknown]> = [];
+  for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
+    const match = /^\s*("(?:\\.|[^"\\])*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*([\s\S]*)$/.exec(part);
+    if (!match) continue;
+    const k = keyName(match[1]);
+    if (k === null) continue;
+    const v = parseTomlScalar(match[2]);
+    if (v !== undefined) entries.push([k, v]);
+  }
+  return entries;
 }
 
-function parseTomlValueAt(text: string, start: number): unknown {
+function parseTomlValueAt(text: string, start: number, allowDottedInline = false): unknown {
   let i = start;
   while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
   const rest = text.slice(i);
@@ -1495,15 +1508,15 @@ function parseTomlValueAt(text: string, start: number): unknown {
   }
   if (rest.startsWith("[")) {
     const balanced = sliceTomlBalanced(text, i, "[", "]");
-    return balanced ? parseTomlScalar(balanced) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
   }
   if (rest.startsWith("{")) {
     const balanced = sliceTomlBalanced(text, i, "{", "}");
-    return balanced ? parseTomlScalar(balanced) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
   }
   const lineEnd = text.indexOf("\n", i);
   const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
-  return parseTomlScalar(line);
+  return parseTomlScalar(line, allowDottedInline);
 }
 
 function readBlockFields(body: string): Record<string, unknown> {

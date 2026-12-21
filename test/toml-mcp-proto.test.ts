@@ -6,7 +6,7 @@ import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { HIDDEN_VALUE, redactMcpMap } from "../src/mcp.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { parseTomlMcpServers, parseTomlTableEntries } from "../src/toml-edit.ts";
+import { parseTomlHooks, parseTomlMcpServers, parseTomlTableEntries, readTomlTableBooleans, readTomlTopLevel } from "../src/toml-edit.ts";
 
 // Intent (PACK-458): parseTomlMcpServers and parseTomlTableEntries read a key named __proto__
 // as an own key and never write to Object.prototype, and redacted MCP maps keep that own key.
@@ -413,6 +413,35 @@ test("redactMcpMap and engine MCP list, read and toggle preserve __proto__ as an
   assert.equal(onRes.mcp.enabled, true);
   assertRedactedProto(onRes.mcp, ["API_KEY", "__proto__"], ["X-Plain", "X-Team", "__proto__"], "toggle on");
   assert.equal(fs.readFileSync(codexToml, "utf8"), originalToml);
+});
+
+test("non-MCP TOML readers keep pre-existing single-key inline table behavior", () => {
+  const hookToml = [
+    `[[hooks]]`,
+    `event = "PreToolUse"`,
+    `command = "echo ok"`,
+    `env = { KEEP = "ok", nested.foo = "bar" }`,
+    `headers = { Authorization = "Bearer x", extra.part = "y" }`,
+    ``,
+    `[[hooks.PostToolUse]]`,
+    `matcher = "Edit"`,
+    `hooks = [{ type = "command", command = "echo grok", env = { GOOD = "1", sub.key = "2" } }]`,
+    ``,
+  ].join("\n");
+  const hooks = withUnchangedObjectPrototype("parseTomlHooks", () => parseTomlHooks(hookToml));
+  assert.equal(hooks.length, 2);
+  assert.deepEqual(hooks[0].env, { KEEP: "ok" });
+  assert.deepEqual(hooks[0].headers, { Authorization: "Bearer x" });
+  assert.deepEqual(hooks[1].env, { GOOD: "1" });
+
+  assert.deepEqual(
+    readTomlTableBooleans(`subagents = { toggle.reviewer = false }\n`, ["subagents", "toggle"]),
+    {},
+  );
+  assert.deepEqual(
+    readTomlTopLevel(`meta = { keep = "ok", nested.a = "1" }\n`),
+    { meta: { keep: "ok" } },
+  );
 });
 
 // Formal verification property test:
