@@ -14,6 +14,17 @@ function writeSkill(dir: string, name: string, desc: string, body: string) {
 }
 
 test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, toggles cells, and refreshes quietly on packdeckWatch events", async (t) => {
+  let holdNextSnapshot: (() => void) | null = null;
+  let snapshotGate: Promise<void> | null = null;
+  let holdNextVerify: (() => void) | null = null;
+  let verifyGate: Promise<void> | null = null;
+  // Register before panelWindow(t) so held bridge calls release before panelWindow drains pending promises.
+  t.after(() => {
+    snapshotGate = null;
+    holdNextSnapshot?.();
+    verifyGate = null;
+    holdNextVerify?.();
+  });
   const { dir, dom, mount } = panelWindow(t);
   let watchListener: ((event: { paths: string[]; at: number; limited?: boolean; warning?: string }) => void) | null = null;
   let unsubscribed = false;
@@ -88,17 +99,33 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   requests["packdeck.scan"]();
 
   const calls: string[] = [];
-  let holdNextSnapshot: (() => void) | null = null;
-  let snapshotGate: Promise<void> | null = null;
-  let holdNextVerify: (() => void) | null = null;
-  let verifyGate: Promise<void> | null = null;
+  const callWaiters = new Set<() => void>();
+  const waitForCalls = (predicate: () => boolean, label: string) =>
+    predicate()
+      ? Promise.resolve()
+      : new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            callWaiters.delete(check);
+            reject(new Error(`Timed out waiting for ${label}`));
+          }, 10_000);
+          const check = () => {
+            if (!predicate()) return;
+            clearTimeout(timer);
+            callWaiters.delete(check);
+            resolve();
+          };
+          callWaiters.add(check);
+        });
+  const notifyCallWaiters = () => { for (const check of [...callWaiters]) check(); };
   let verifyComputed = false;
   mount(async (name, input) => {
     calls.push(name);
+    notifyCallWaiters();
     const result = await requests[name](input);
     if (name === "packdeck.snapshot" && snapshotGate) await snapshotGate;
     if (name === "packdeck.hook.guardrail.verify") {
       verifyComputed = true;
+      notifyCallWaiters();
       if (verifyGate) await verifyGate;
     }
     return result;
@@ -243,10 +270,12 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   );
   const guardrailsBefore = calls.filter((name) => name === "packdeck.hook.guardrails").length;
   watchListener!({ paths: [hookScript], at: Date.now() });
-  await waitForDom(doc, "watch refresh completes and updates hook.id", () =>
-    calls.filter((name) => name === "packdeck.snapshot").length > snapshotsBefore &&
-    calls.filter((name) => name === "packdeck.hooks.read").length > readsBefore &&
-    calls.filter((name) => name === "packdeck.hook.guardrails").length > guardrailsBefore,
+  await waitForCalls(
+    () =>
+      calls.filter((name) => name === "packdeck.snapshot").length > snapshotsBefore &&
+      calls.filter((name) => name === "packdeck.hooks.read").length > readsBefore &&
+      calls.filter((name) => name === "packdeck.hook.guardrails").length > guardrailsBefore,
+    "watch refresh completes and updates hook.id",
   );
   await tick();
   assert.ok(!doc.querySelector(".inspector-drawer")?.textContent?.includes("Hook not found"), "hook inspector must not show Hook not found after script edit");
@@ -258,16 +287,18 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   verifyGate = new Promise<void>((resolve) => { holdNextVerify = resolve; });
   const cancelsBefore = calls.filter((name) => name === "packdeck.hook.cancel").length;
   verifyBtn!.click();
-  await waitForDom(doc, "verify finishes executing before hook edit", () => verifyComputed);
+  await waitForCalls(() => verifyComputed, "verify finishes executing before hook edit");
   const readsMidVerify = calls.filter((name) => name === "packdeck.hooks.read").length;
   const snapshotsMidVerify = calls.filter((name) => name === "packdeck.snapshot").length;
   const guardrailsMidVerify = calls.filter((name) => name === "packdeck.hook.guardrails").length;
   fs.writeFileSync(hookScript, `${editedGuard}// edited again\n`);
   watchListener!({ paths: [hookScript], at: Date.now() });
-  await waitForDom(doc, "mid-verify watch refresh finishes and updates hook.id", () =>
-    calls.filter((name) => name === "packdeck.snapshot").length > snapshotsMidVerify &&
-    calls.filter((name) => name === "packdeck.hooks.read").length > readsMidVerify &&
-    calls.filter((name) => name === "packdeck.hook.guardrails").length > guardrailsMidVerify,
+  await waitForCalls(
+    () =>
+      calls.filter((name) => name === "packdeck.snapshot").length > snapshotsMidVerify &&
+      calls.filter((name) => name === "packdeck.hooks.read").length > readsMidVerify &&
+      calls.filter((name) => name === "packdeck.hook.guardrails").length > guardrailsMidVerify,
+    "mid-verify watch refresh finishes and updates hook.id",
   );
   await tick();
   verifyGate = null;
