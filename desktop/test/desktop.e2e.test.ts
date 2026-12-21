@@ -3876,6 +3876,12 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const ownedBytes = fs.readFileSync(shimPath);
   if (windows) {
     assert.equal(fs.readFileSync(winPathFile, "utf8"), `${initialWinPath}${shimDir};`);
+    const packaged = process.env.PACKDECK_DESKTOP_EXE;
+    if (packaged) {
+      // PACK-434: a ZIP launch must target the extracted binary, not the build's unpacked output or installer.
+      const command = ownedBytes.toString("utf8").split("\r\n").find(line => line.endsWith(" --cli %*"));
+      assert.equal(command?.toLowerCase(), `"${path.resolve(packaged).replaceAll("%", "%%")}" --cli %*`.toLowerCase());
+    }
   } else {
     assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111);
   }

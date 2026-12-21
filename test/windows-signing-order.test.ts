@@ -21,7 +21,7 @@ async function preparedServices() {
   };
 }
 
-// PACK-391 requires the app before the NSIS uninstaller and the final installer.
+// PACK-391 orders the app, NSIS uninstaller and installer. PACK-434 adds no signing role for the ZIP.
 test('Windows signing accepts only the next allowlisted executable and skips known Electron files', () => {
   const output = path.resolve('desktop/release');
   const files = [
@@ -40,6 +40,7 @@ test('Windows signing accepts only the next allowlisted executable and skips kno
     for (const dll of ['d3dcompiler_47.dll', 'dxcompiler.dll', 'electron_wer.dll', 'ffmpeg.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']) {
       assert.equal(classify(path.join(output, 'win-unpacked', dll), output, '0.2.0', next), 'skip');
     }
+    assert.throws(() => classify(path.join(output, 'Packdeck-0.2.0-win.zip'), output, '0.2.0', next), /Unlisted/);
     assert.throws(() => classify(path.join(output, 'win-unpacked', 'other.dll'), output, '0.2.0', next), /Unlisted/);
     assert.throws(() => classify(path.join(tmpdir(), 'elevate-staging-abcd', 'resources', 'elevate.exe'), output, '0.2.0', next), /Unlisted/);
   }
@@ -48,6 +49,23 @@ test('Windows signing accepts only the next allowlisted executable and skips kno
 test('PACK-391 release build does not package the third-party elevation helper', async () => {
   const config = JSON.parse(await readFile(new URL('../desktop/release-sign-win.json', import.meta.url), 'utf8'));
   assert.equal(config.nsis.packElevateHelper, false);
+});
+
+test('protected release runner locks build targets to x64 NSIS and ZIP regardless of package.json win.target', () => {
+  const desktopRequire = createRequire(new URL('../desktop/package.json', import.meta.url));
+  const builder = desktopRequire('electron-builder');
+  const builderRequire = createRequire(desktopRequire.resolve('electron-builder'));
+  const { computeArchToTargetNamesMap } = builderRequire('app-builder-lib/out/targets/targetFactory');
+  const { releaseTargets } = require('../desktop/scripts/signpath-runner.cjs');
+  const targetMap = releaseTargets(builder);
+  const raw = targetMap.get(builder.Platform.WINDOWS);
+  assert.ok(raw, 'release targets must configure Windows');
+  const resolved = computeArchToTargetNamesMap(
+    raw,
+    { platformSpecificBuildOptions: { target: [{ target: 'portable', arch: ['ia32', 'arm64'] }] }, defaultTarget: ['nsis'] },
+    builder.Platform.WINDOWS,
+  );
+  assert.deepEqual([...resolved.entries()], [[builder.Arch.x64, ['nsis', 'zip']]]);
 });
 
 test('PACK-391 signing bridge waits for the pre-sign check and each matching result', async t => {

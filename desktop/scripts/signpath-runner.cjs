@@ -18,6 +18,10 @@ async function requireBuilder() {
   try { process.kill(state.pid, 0); }
   catch (error) { if (error.code === 'ESRCH') throw new Error('Release builder exited unexpectedly'); else throw error; }
 }
+function releaseTargets(builder) {
+  // Explicit x64 targets keep package.json per-target arch arrays from widening the signed build while sharing one signed win-unpacked directory.
+  return builder.Platform.WINDOWS.createTarget(['nsis', 'zip'], builder.Arch.x64);
+}
 async function main(command, role) {
   if (!root || process.env.RUNNER_OS !== 'Windows' || process.env.GITHUB_ACTIONS !== 'true') throw new Error('Signing runner requires a Windows Actions job');
   if (command === 'start') {
@@ -36,7 +40,7 @@ async function main(command, role) {
       const config = JSON.parse(await fs.readFile(path.resolve(__dirname, '..', 'release-sign-win.json'), 'utf8'));
       const version = require('app-builder-lib/package.json').version;
       if (version !== '26.18.0') throw new Error('Revalidate signing order for this electron-builder version');
-      await builder.build({ targets: builder.Platform.WINDOWS.createTarget('nsis', builder.Arch.x64), publish: 'never', config });
+      await builder.build({ targets: releaseTargets(builder), publish: 'never', config });
       for (const phase of roles) if (!await optional(path.join(root, phase, 'response.json'))) throw new Error(`Missing ${phase} verification`);
       await fs.writeFile(path.join(root, 'result.json'), JSON.stringify({ success: true }), { flag: 'wx' });
     } catch (error) {
@@ -85,4 +89,7 @@ async function main(command, role) {
   }
   throw new Error('Unknown signing runner command');
 }
-main(process.argv[2], process.argv[3]).catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) {
+  main(process.argv[2], process.argv[3]).catch(error => { console.error(error.message); process.exitCode = 1; });
+}
+module.exports = { releaseTargets };

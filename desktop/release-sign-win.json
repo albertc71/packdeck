@@ -1,7 +1,9 @@
 {
   "forceCodeSigning": true,
-  "artifactName": "Packdeck-Setup-${version}.${ext}",
-  "nsis": { "packElevateHelper": false },
+  "nsis": {
+    "artifactName": "Packdeck-Setup-${version}.${ext}",
+    "packElevateHelper": false
+  },
   "win": {
     "signExecutable": true,
     "signExts": [".dll"],
