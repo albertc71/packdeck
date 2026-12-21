@@ -5,18 +5,23 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { activeCopies, activeLine, assertGrokSettingsProtected, stillActive } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { blockedByPlainFile, defaultHomes } from "../src/paths.ts";
+import { loadApprovals } from "../src/approvals.ts";
+import { loadSwitches } from "../src/store.ts";
 
 // Intent (PACK-439): CLI skill and profile switches, multi-blocker homes, panel snapshot/hooks/agents,
-// Plugins change sets, and restore succeed when plain files occupy agent homes, while broken symlinks
-// and explicit switches targeting a blocked agent remain refused.
+// Plugins change sets, and restore succeed when confirmed plain files occupy agent homes, while broken or
+// redirected symlinks, symlinked Grok homes, and explicit switches targeting a blocked agent remain refused
+// or retain their audit notices, and previously recorded Grok copies under a plain-file home emit no false
+// removal advice.
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
-function runCli(root: string, args: string[]) {
+function runCli(root: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: root,
@@ -25,14 +30,17 @@ function runCli(root: string, args: string[]) {
     PACKDECK_HOME: path.join(root, ".packdeck"),
     PACKDECK_GROK_SYSTEM_DIR: "",
     PACKDECK_REGISTER_CLI: "0",
+    ...extraEnv,
   };
   const res = spawnSync(process.execPath, [bin, ...args], { cwd: root, env, encoding: "utf8" });
   if (res.error) throw res.error;
   return res;
 }
 
+const mkRoot = (prefix: string) => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+
 test("CLI skill and profile switches succeed with an empty file at ~/.kimi", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-agent-file-"));
+  const root = mkRoot("packdeck-cli-agent-file-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const claudeSettings = path.join(root, ".claude", "settings.json");
   const notesFile = path.join(root, ".claude", "skills", "notes", "SKILL.md");
@@ -77,7 +85,7 @@ test("CLI skill and profile switches succeed with an empty file at ~/.kimi", (t)
 });
 
 test("multiple blocked agent homes leave every plain file intact across switches, snapshot, plugins apply, and restore", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-multi-agent-file-"));
+  const root = mkRoot("packdeck-multi-agent-file-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(path.join(homes.claude, "skills", "notes"), { recursive: true });
@@ -125,7 +133,7 @@ test("multiple blocked agent homes leave every plain file intact across switches
 });
 
 test("a broken symlink at an agent home is still refused rather than skipped as a plain file", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-symlink-home-"));
+  const root = mkRoot("packdeck-symlink-home-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
@@ -140,4 +148,223 @@ test("a broken symlink at an agent home is still refused rather than skipped as 
   engine.createProfile("Daily");
   engine.addToProfile("Daily", pack.id, "tdd");
   assert.throws(() => engine.on("Daily"), /link/);
+});
+
+test("a separate skill root does not make a settings-backed agent with a plain-file home switchable", (t) => {
+  const root = mkRoot("packdeck-separate-root-blocked-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = defaultHomes(root);
+  const separateCodexSkills = path.join(root, "codex-skills");
+  const homes = {
+    ...base,
+    skillRoots: base.skillRoots.map((item) => (item.id === "codex" ? { ...item, path: separateCodexSkills } : item)),
+  };
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), '{"theme":"dark"}\n');
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), "[cli]\ninstaller = 'internal'\n");
+  fs.mkdirSync(path.join(separateCodexSkills, "codex-only"), { recursive: true });
+  fs.writeFileSync(path.join(separateCodexSkills, "codex-only", "SKILL.md"), "---\nname: codex-only\ndescription: Codex only skill.\n---\n# Codex only\n");
+  const sharedAgents = homes.skillRoots.find((item) => item.id === "agents")!.path;
+  fs.mkdirSync(path.join(sharedAgents, "shared-note"), { recursive: true });
+  fs.writeFileSync(path.join(sharedAgents, "shared-note", "SKILL.md"), "---\nname: shared-note\ndescription: Shared skill.\n---\n# Shared\n");
+  fs.writeFileSync(homes.codex, "keep codex blocker\n");
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(matt);
+
+  assert.equal(engine.harnesses().find((agent) => agent.id === "codex")?.folderFound, false);
+  const installed = engine.installed();
+  const codexOnly = installed.find((item) => item.packId === "installed:codex" && item.relativePath === "codex-only");
+  assert.ok(codexOnly);
+  assert.deepEqual(codexOnly.harnesses, []);
+  assert.deepEqual(codexOnly.states, []);
+  const shared = installed.find((item) => item.packId === "installed:agents" && item.relativePath === "shared-note");
+  assert.ok(shared);
+  assert.deepEqual(shared.harnesses, ["grok"]);
+
+  assert.throws(() => engine.skillSwitch("tdd", false, pack.id, { harness: "codex" }), /Packdeck found no Codex folder/);
+  assert.throws(() => engine.skillSwitch("codex-only", false, "installed:codex", { harness: "codex" }), /Packdeck found no Codex folder/);
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "codex-only", harness: "codex", enabled: false }), /Packdeck found no Codex folder/);
+  assert.throws(() => engine.toggleInstalledMany({ names: ["codex-only"], pack: "installed:codex", harness: "codex", enabled: false }), /Packdeck found no Codex folder/);
+  assert.throws(() => engine.skillSwitch("codex-only", false, "installed:codex"), /no agent Packdeck found on this computer reads codex-only/);
+  assert.deepEqual(loadSwitches(homes.packdeck), []);
+
+  const libReport = engine.skillSwitch("tdd", false, pack.id);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides?.tdd, "off");
+  assert.match(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), /"tdd"/);
+  assert.ok(!libReport.effects.some((line) => line.includes("Codex:")));
+
+  const sharedReport = engine.skillSwitch("shared-note", false, "installed:agents");
+  assert.match(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), /"shared-note"/);
+  assert.ok(!sharedReport.effects.some((line) => line.includes("Codex:")));
+  assert.equal(fs.readFileSync(homes.codex, "utf8"), "keep codex blocker\n");
+});
+
+test("redirected saved homes with plain files keep audit warnings and a symlinked Grok home to a plain file is not treated as absent", (t) => {
+  const root = mkRoot("packdeck-linked-plain-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const direct = path.join(root, "direct-plain");
+  fs.writeFileSync(direct, "plain\n");
+  assert.equal(blockedByPlainFile(direct), true);
+
+  for (const kind of ["codex", "gemini", "grok"] as const) {
+    const sub = path.join(root, `case-${kind}`);
+    fs.mkdirSync(sub, { recursive: true });
+    const homes = defaultHomes(sub);
+    const parent = path.join(sub, "saved-parent");
+    const savedHome = path.join(parent, kind);
+    fs.mkdirSync(savedHome, { recursive: true });
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    const firstHomes = { ...homes, [kind]: savedHome };
+    const first = openEngine({ home: homes.packdeck, homes: firstHomes, allowRoots: [sub], registerWithCli: false });
+    const pack = first.add(matt);
+    first.createProfile("Work");
+    first.addToProfile("Work", pack.id, "tdd");
+    first.on("Work");
+
+    const moved = path.join(sub, "moved-parent");
+    const redirected = path.join(sub, "redirected-parent");
+    fs.mkdirSync(redirected, { recursive: true });
+    fs.writeFileSync(path.join(redirected, kind), "plain file behind link\n");
+    fs.renameSync(parent, moved);
+    fs.symlinkSync(redirected, parent, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(blockedByPlainFile(savedHome), false, `${kind}: redirected parent must not count as confirmed plain blocker`);
+
+    const items = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck));
+    const notice = "copies Packdeck cannot check, since a folder on the way to this agent home Packdeck wrote to is now a link or cannot be read";
+    assert.ok(items.some((item) => item.id === notice && item.where === savedHome), `${kind}: expected saved-home link warning, got ${JSON.stringify(items)}`);
+  }
+
+  const grokSub = path.join(root, "grok-link-to-file");
+  fs.mkdirSync(grokSub, { recursive: true });
+  const grokHomes = defaultHomes(grokSub);
+  fs.mkdirSync(grokHomes.claude, { recursive: true });
+  fs.writeFileSync(path.join(grokHomes.claude, "settings.json"), "{}\n");
+  const targetFile = path.join(grokSub, "regular-file");
+  fs.writeFileSync(targetFile, "not a directory\n");
+  fs.symlinkSync(targetFile, grokHomes.grok, "file");
+  assert.equal(blockedByPlainFile(grokHomes.grok), false);
+
+  const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokSub], registerWithCli: false });
+  const pack = grokEngine.add(matt);
+  grokEngine.createProfile("Daily");
+  grokEngine.addToProfile("Daily", pack.id, "tdd");
+  assert.throws(() => assertGrokSettingsProtected({ homes: grokHomes, allowRoots: [grokSub] }, [path.join(grokHomes.claude, "settings.json")]), { code: "ENOTDIR" });
+  assert.throws(() => grokEngine.on("Daily"), { code: "ENOTDIR" });
+  assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
+});
+
+test("a recorded Grok copy under a plain-file home gives no false removal advice while linked or unreadable homes keep their warning", (t) => {
+  const root = mkRoot("packdeck-recorded-grok-plain-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const makePublished = (name: string, customGrok?: string) => {
+    const sub = path.join(root, name);
+    fs.mkdirSync(sub, { recursive: true });
+    const base = defaultHomes(sub);
+    const homes = customGrok ? { ...base, grok: path.join(sub, customGrok) } : base;
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    fs.mkdirSync(homes.grok, { recursive: true });
+    fs.writeFileSync(path.join(homes.grok, "config.toml"), "[cli]\ninstaller = 'internal'\n");
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [sub], registerWithCli: false });
+    const pack = engine.add(matt);
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", pack.id, "tdd");
+    engine.on("Daily");
+    const copy = path.join(homes.grok, "plugins", "pd-daily");
+    assert.ok(fs.existsSync(copy));
+    return { sub, base, homes, engine, copy };
+  };
+
+  // Current ~/.grok replaced by a plain file: copy provably cannot exist, so no false removal advice.
+  const plain = makePublished("plain");
+  fs.rmSync(plain.homes.grok, { recursive: true, force: true });
+  fs.writeFileSync(plain.homes.grok, "keep plain grok\n");
+  const offReport = plain.engine.off("Daily");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(plain.homes.claude, "settings.json"), "utf8")).enabledPlugins?.["pd-daily@packdeck"], false);
+  assert.deepEqual(activeCopies(plain.homes.packdeck, plain.homes, loadApprovals(plain.homes.packdeck)), []);
+  assert.ok(!offReport.effects.some((line) => line.includes("pd-daily") || line.includes("cannot verify")), offReport.effects.join("\n"));
+  const restored = plain.engine.restore();
+  assert.ok(!restored.some((line) => line.includes("pd-daily") || line.includes("Grok Build:")), restored.join("\n"));
+  assert.equal(fs.readFileSync(plain.homes.grok, "utf8"), "keep plain grok\n");
+
+  // Earlier recorded Grok home replaced by a plain file while current home is healthy: skipped cleanly.
+  const earlierPlain = makePublished("earlier-plain", "old-grok");
+  fs.rmSync(earlierPlain.homes.grok, { recursive: true, force: true });
+  fs.writeFileSync(earlierPlain.homes.grok, "plain\n");
+  assert.deepEqual(activeCopies(earlierPlain.homes.packdeck, earlierPlain.base, loadApprovals(earlierPlain.homes.packdeck)), []);
+
+  // Earlier recorded Grok home replaced by a symlink to a regular file: recorded-copy warning stays.
+  const linked = makePublished("linked", "old-grok");
+  fs.rmSync(linked.homes.grok, { recursive: true, force: true });
+  const target = path.join(linked.sub, "plain-target");
+  fs.writeFileSync(target, "target\n");
+  fs.symlinkSync(target, linked.homes.grok, "file");
+  const linkedItems = activeCopies(linked.homes.packdeck, linked.base, loadApprovals(linked.homes.packdeck));
+  assert.ok(linkedItems.some((item) => item.where === linked.copy && item.id.includes("cannot verify")), JSON.stringify(linkedItems));
+  const currentLinkedLines = stillActive(linked.homes.packdeck, linked.homes, loadApprovals(linked.homes.packdeck));
+  assert.ok(currentLinkedLines.some((line) => line.includes("could not be checked")), currentLinkedLines.join("\n"));
+
+  // Earlier recorded Grok home inside an unreadable parent: recorded-copy fallback keeps its warning (POSIX non-root).
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const unreadable = makePublished("unreadable", path.join("locked-parent", "grok"));
+    const lockedParent = path.dirname(unreadable.homes.grok);
+    fs.chmodSync(lockedParent, 0o000);
+    try {
+      const unreadableItems = activeCopies(unreadable.homes.packdeck, unreadable.base, loadApprovals(unreadable.homes.packdeck));
+      const unreadableLines = unreadableItems.map(activeLine);
+      assert.ok(unreadableItems.some((item) => item.where === unreadable.copy && item.id.includes("cannot verify")), unreadableLines.join("\n"));
+    } finally {
+      fs.chmodSync(lockedParent, 0o700);
+    }
+  }
+});
+
+test("CLI profile round trip with registration enabled skips a plain-file Codex home while updating Claude Code", (t) => {
+  const root = mkRoot("packdeck-cli-codex-file-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const claudeSettings = path.join(root, ".claude", "settings.json");
+  fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
+  fs.writeFileSync(claudeSettings, '{"permissions":{"defaultMode":"default"}}\n');
+  const tools = path.join(root, "tools");
+  const logFile = path.join(root, "cli.log");
+  fs.mkdirSync(tools, { recursive: true });
+  for (const name of ["claude", "codex"]) {
+    const script = path.join(tools, name);
+    fs.writeFileSync(script, `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "${logFile}"\nexit 0\n`, { mode: 0o755 });
+  }
+  const env: NodeJS.ProcessEnv = {
+    PATH: `${tools}${path.delimiter}${process.env.PATH ?? ""}`,
+    PACKDECK_REGISTER_CLI: "1",
+  };
+  for (const args of [
+    ["add", matt],
+    ["profile", "create", "Daily"],
+    ["profile", "add", "Daily", "--pack", "matt", "--skill", "tdd"],
+  ]) {
+    const setup = runCli(root, args);
+    assert.equal(setup.status, 0, setup.stderr + setup.stdout);
+  }
+
+  const codex = path.join(root, ".codex");
+  fs.writeFileSync(codex, "keep codex file\n");
+  const before = fs.lstatSync(codex, { bigint: true });
+
+  for (const [cmd, want] of [["on", true], ["off", false]] as const) {
+    const res = runCli(root, [cmd, "Daily"], env);
+    assert.equal(res.status, 0, `packdeck ${cmd} Daily: ${res.stderr}${res.stdout}`);
+    assert.doesNotMatch(res.stdout + res.stderr, /Codex: start a new session|ENOTDIR/);
+    assert.equal(JSON.parse(fs.readFileSync(claudeSettings, "utf8")).enabledPlugins?.["pd-daily@packdeck"], want);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, ".packdeck", "profiles.json"), "utf8"))[0].on, want);
+    const after = fs.lstatSync(codex, { bigint: true });
+    assert.equal(after.isFile(), true);
+    assert.equal(after.ino, before.ino);
+    assert.equal(fs.readFileSync(codex, "utf8"), "keep codex file\n");
+  }
+
+  const calls = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean) : [];
+  assert.ok(calls.some((line) => line.startsWith("claude ")), `expected claude registration call, got: ${calls.join("; ")}`);
+  assert.ok(!calls.some((line) => line.startsWith("codex ")), `unexpected codex call: ${calls.join("; ")}`);
 });
