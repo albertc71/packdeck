@@ -6,10 +6,28 @@ import path from "node:path";
 import test from "node:test";
 import { runInTerminal, terminalDriver, terminalSkipReason } from "./terminal-pty.ts";
 
-// Verify the PID still belongs to this fixture (via its unique pidFile path in argv) before asserting or signalling it.
+// Verify a live PID still belongs to this fixture (via its unique pidFile path in argv) before asserting or signalling it;
+// throw on ps lookup failure or signal interruption so an inspection error is never mistaken for process exit.
+function pidPresent(pid: number): "own" | "other-user" | "absent" {
+  try {
+    process.kill(pid, 0);
+    return "own";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return "absent";
+    if (code === "EPERM") return "other-user";
+    throw error;
+  }
+}
+
 function fixtureProcessAlive(pid: number, marker: string): boolean {
+  if (pidPresent(pid) !== "own") return false;
   const ps = spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" });
-  return ps.status === 0 && ps.stdout.includes(marker);
+  if (ps.error) throw ps.error;
+  if (ps.signal) throw new Error(`ps inspection of PID ${pid} stopped by signal ${ps.signal}`);
+  if (ps.status === 0) return ps.stdout.includes(marker);
+  if (ps.status === 1 && !ps.stdout.trim() && !ps.stderr.trim() && pidPresent(pid) !== "own") return false;
+  throw new Error(`ps inspection of PID ${pid} failed (status ${ps.status}): ${ps.stderr.trim() || "no output"}`);
 }
 
 function readPids(pidFile: string): number[] {
@@ -37,14 +55,23 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pty-timeout-"));
   const pidFiles: string[] = [];
   t.after(() => {
-    for (const pidFile of pidFiles) {
-      for (const pid of readPids(pidFile)) {
-        if (fixtureProcessAlive(pid, pidFile)) {
-          try { process.kill(pid, "SIGKILL"); } catch {}
+    let inspectError: unknown;
+    try {
+      for (const pidFile of pidFiles) {
+        for (const pid of readPids(pidFile)) {
+          try {
+            if (fixtureProcessAlive(pid, pidFile)) {
+              try { process.kill(pid, "SIGKILL"); } catch {}
+            }
+          } catch (error) {
+            inspectError ??= error;
+          }
         }
       }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    if (inspectError) throw inspectError;
   });
   const env = { PATH: process.env.PATH, HOME: root };
   // Each fixture arms its adverse state and records its PID(s) before printing ARMED so startup time comes out of
