@@ -186,7 +186,7 @@ test('an unexpected root skip identifies the rejected test and still fails', () 
 
 test('portable-release requires passing tests and rejects any skip', () => {
   assert.doesNotThrow(() => report('ok 1 - signing order\n# tests 1\n# pass 1\n# skipped 0', 'portable-release', undefined, undefined, 'win32'));
-  assert.throws(() => report('ok 1 - signing order\nok 2 - skipped # SKIP only Windows runs the release ZIP verifier\n# tests 2\n# pass 1\n# skipped 1', 'portable-release', undefined, undefined, 'win32'), /skipped safety checks/);
+  assert.throws(() => report('ok 1 - signing order\nok 2 - skipped # SKIP runs only on Linux x64\n# tests 2\n# pass 1\n# skipped 1', 'portable-release', undefined, undefined, 'win32'), /skipped safety checks/);
   assert.throws(() => report('# tests 0\n# pass 0\n# skipped 0', 'portable-release', undefined, undefined, 'win32'), assert.AssertionError);
 });
 
