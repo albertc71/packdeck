@@ -1224,7 +1224,17 @@ test("a waiting write opens the recovery claim only once during a live lock wait
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   setup(env);
   const transaction = new URL("../src/transaction.ts", import.meta.url).href;
-  const script = `import {withWriteLock} from ${JSON.stringify(transaction)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,350)});`;
+  const script = [
+    `import fs from 'node:fs';`,
+    `import {withWriteLock} from ${JSON.stringify(transaction)};`,
+    `const sleep = new Int32Array(new SharedArrayBuffer(4));`,
+    `withWriteLock(process.env.PACKDECK_HOME, () => {`,
+    `  process.stdout.write('ready\\n');`,
+    `  const limit = Date.now() + 10_000;`,
+    `  while (Date.now() < limit && !fs.readdirSync(process.env.PACKDECK_HOME).some((entry) => /^\\.lock-[A-Za-z0-9]{6}$/.test(entry))) Atomics.wait(sleep, 0, 0, 5);`,
+    `  Atomics.wait(sleep, 0, 0, 200);`,
+    `});`,
+  ].join("\n");
   const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => { if (child.exitCode === null) child.kill(); });
   await new Promise<void>((resolve, reject) => {
@@ -1274,4 +1284,54 @@ test("takeLibraryLock retries when .write-lock disappears right as renameSync fa
     fs.renameSync = renameSync;
   }
   assert.equal(simulated, true);
+});
+
+// Intent: a holder releasing .write-lock between opening a recovery claim and reading owner.json or retiring the lock must retry instead of throwing ENOENT.
+test("recoverDeadWriter retries when .write-lock disappears before reading owner.json or retiring the lock", (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const lock = path.resolve(env.PACKDECK_HOME, ".write-lock");
+  const ownerFile = path.join(lock, "owner.json");
+
+  // Sub-case 1: lock vanishes between claim creation and owner.json read.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.ppid }));
+  const readFileSync = fs.readFileSync;
+  let removedBeforeRead = false;
+  fs.readFileSync = ((target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (!removedBeforeRead && path.resolve(String(target)) === ownerFile) {
+      removedBeforeRead = true;
+      fs.rmSync(lock, { recursive: true, force: true });
+      throw Object.assign(new Error(`ENOENT: no such file or directory, open '${ownerFile}'`), { code: "ENOENT" });
+    }
+    return (readFileSync as (...args: unknown[]) => unknown)(target, ...rest);
+  }) as typeof fs.readFileSync;
+  try {
+    assert.equal(withWriteLock(env.PACKDECK_HOME, () => "after-read-enoent"), "after-read-enoent");
+  } finally {
+    fs.readFileSync = readFileSync;
+  }
+  assert.equal(removedBeforeRead, true);
+
+  // Sub-case 2: lock vanishes after owner.json confirms a dead pid and before retiring rename.
+  const deadPid = spawnSync(process.execPath, ["-e", ""]).pid!;
+  fs.mkdirSync(lock);
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: deadPid }));
+  const renameSync = fs.renameSync;
+  let removedBeforeRetire = false;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (!removedBeforeRetire && path.resolve(String(from)) === lock && path.basename(String(to)).startsWith(".retired-lock-")) {
+      removedBeforeRetire = true;
+      fs.rmSync(lock, { recursive: true, force: true });
+      throw Object.assign(new Error(`ENOENT: no such file or directory, rename '${lock}' -> '${String(to)}'`), { code: "ENOENT" });
+    }
+    return renameSync(from, to);
+  }) as typeof fs.renameSync;
+  try {
+    assert.equal(withWriteLock(env.PACKDECK_HOME, () => "after-retire-enoent"), "after-retire-enoent");
+  } finally {
+    fs.renameSync = renameSync;
+  }
+  assert.equal(removedBeforeRetire, true);
 });
