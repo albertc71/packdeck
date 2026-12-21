@@ -23,6 +23,7 @@ import {
 } from "../src/profile-sync.ts";
 import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 function makeTempEnv(prefix = "packdeck-sync-") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -482,22 +483,6 @@ test("import preview reports missing packs, commit/skill/part differences, and f
   }
 });
 
-// Non-executed PATH stand-in; Windows resolves bare names through PATHEXT and checks PE headers.
-function writeExecutableStandIn(dir: string, name: string): string {
-  fs.mkdirSync(dir, { recursive: true });
-  if (process.platform === "win32") {
-    const ext = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
-      .split(";")
-      .find((item) => item.toUpperCase() === ".EXE") ?? ".EXE";
-    const file = path.join(dir, `${name}${ext}`);
-    fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), file);
-    return file;
-  }
-  const file = path.join(dir, name);
-  fs.writeFileSync(file, "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
-  return file;
-}
-
 test("the package-runner setting decides only this computer's part status in the import preview, never the bundle or the content comparison", () => {
   // Intent: goal "executable parts requiring fresh local exact-byte approval on this computer", read beside the
   // opt-in package runners setting: the preview must say what this computer would do with a version-pinned npx server,
@@ -506,8 +491,7 @@ test("the package-runner setting decides only this computer's part status in the
   const targetEnv = makeTempEnv("packdeck-dst-");
   const binDir = path.join(targetEnv.root, "bin");
   writeExecutableStandIn(binDir, "npx");
-  const previousPath = process.env.PATH;
-  process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ""}`;
+  const restoreSearch = scopeExecutableSearch(binDir);
   const server = { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8", "--config", "${CLAUDE_PLUGIN_ROOT}/config.json"] };
   const writeRunnerPack = (home: string, id: string) => {
     writeHookPack(home, { id, source: `https://github.com/${id}`, commit: "4444444444444444444444444444444444444444", skills: [`${id.split("/")[1]}-helper`] });
@@ -557,8 +541,7 @@ test("the package-runner setting decides only this computer's part status in the
     }
     assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
   } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
+    restoreSearch();
     sourceEnv.cleanup();
     targetEnv.cleanup();
   }
@@ -773,7 +756,7 @@ test("portablePartDigests matches the same pack bytes whatever node this compute
   // Intent: identical pack bytes across computers with different node or python paths, or none installed, must not
   // report as changed, while an edit to a file the part runs must.
   const env = makeTempEnv("packdeck-digest-");
-  const previousPath = process.env.PATH;
+  const restoreSearch = scopeExecutableSearch(path.join(env.root, "no-programs"));
   try {
     const pack = writeHookPack(env.packdeckHome, {
       id: "acme/tools",
@@ -810,8 +793,7 @@ test("portablePartDigests matches the same pack bytes whatever node this compute
     assert.notEqual(digestOf(nodeAt(path.join(env.root, "usr-local-bin")).part), original);
     assert.notEqual(digestOf(nodeAt(null).part), original);
   } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
+    restoreSearch();
     env.cleanup();
   }
 });
