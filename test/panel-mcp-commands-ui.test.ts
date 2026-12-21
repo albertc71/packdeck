@@ -389,3 +389,145 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.equal(targetLine?.textContent, "Loaded by: Claude Code");
   assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
 });
+
+// Source: approved MCP connection guidance troubleshooting plan.
+test("MCP Inspector Check in agent separates config state from Connection not checked with no side effects", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const env = seedFullEnv(dir);
+  const secretSentinel = env.secretVal;
+
+  writeFile(path.join(dir, ".claude.json"), JSON.stringify({
+    mcpServers: {
+      "docs-http": { type: "http", url: "https://docs.example/mcp", headers: { Authorization: `Bearer ${secretSentinel}` } },
+      "shared-srv": { type: "http", url: "https://shared.example/mcp" },
+      "legacy-sse": { type: "sse", url: "https://events.example/sse" },
+      "ext-off": { type: "http", url: "https://off.example/mcp", disabled: true },
+    },
+  }, null, 2) + "\n");
+  writeFile(path.join(env.claude, "settings.json"), JSON.stringify({
+    mcpServers: {
+      "shared-srv": { type: "stdio", command: "node", args: ["settings.mjs"], env: { TOKEN: secretSentinel } },
+    },
+  }, null, 2) + "\n");
+  writeFile(path.join(env.homes.codex, "config.toml"), [
+    "[mcp_servers.shared-srv]",
+    'url = "https://codex-shared.example/mcp"',
+    "",
+    "[mcp_servers.codex-stdio]",
+    'command = "uv"',
+    'args = ["run", "srv"]',
+  ].join("\n") + "\n");
+
+  const engine = openEngine({
+    home: env.packdeck,
+    homes: env.homes,
+    allowRoots: [
+      env.packdeck,
+      env.claude,
+      env.homes.codex,
+      env.homes.gemini,
+      env.homes.grok,
+      env.homes.pi!,
+      env.homes.copilot!,
+      env.homes.opencode!,
+      env.homes.cursor!,
+      env.homes.agents!,
+    ],
+    registerWithCli: false,
+    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+  });
+
+  const handlers = createPanelRequests(engine);
+  const called: string[] = [];
+  mount(async (name, input) => {
+    called.push(name);
+    const fn = handlers[name as keyof typeof handlers];
+    if (!fn) return {};
+    return await fn(input as never);
+  });
+
+  const doc = dom.window.document;
+  const openMcp = async (id: string) => {
+    const closeBtn = doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]');
+    if (closeBtn) { closeBtn.click(); await tick(); }
+    await waitForDom(doc, `MCP row ${id}`, () => Boolean(doc.querySelector(`[data-mcp-id="${id}"]`)));
+    doc.querySelector<HTMLElement>(`[data-mcp-id="${id}"]`)!.click();
+    await waitForDom(doc, `Check in agent for ${id}`, () => Boolean(doc.querySelector('[data-testid="mcp-check-in-agent"]')));
+  };
+
+  await waitForDom(doc, "skills nav", () => Boolean(doc.querySelector('[data-focus-key="nav:skills"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
+  doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
+
+  const callsBeforeInspect = called.length;
+
+  // Installed HTTP server for Claude Code + help topics + no persistence after reopening.
+  await openMcp("claude-json:mcp:docs-http");
+  assert.match(doc.querySelector('[data-testid="mcp-config-scope"]')!.textContent ?? "", /User scope \(~\/\.claude\.json\)/);
+  assert.match(doc.querySelector('[data-testid="mcp-config-state"]')!.textContent ?? "", /Enabled on disk/);
+  assert.equal(doc.querySelector('[data-testid="mcp-connection-status"]')!.textContent?.trim(), "Connection not checked");
+  assert.match(doc.querySelector('[data-testid="mcp-guidance-steps"]')!.textContent ?? "", /\/mcp/);
+  assert.match(doc.querySelector('[data-testid="mcp-cli-list-note"]')!.textContent ?? "", /claude mcp list/);
+  const httpTransport = doc.querySelector('[data-testid="mcp-transport-guidance"]')!.textContent ?? "";
+  assert.match(httpTransport, /HTTP/);
+  assert.equal(doc.body.textContent?.includes(secretSentinel), false);
+  for (const topicId of ["absent", "auth-required", "other-failure", "connected"]) {
+    const details = doc.querySelector<HTMLDetailsElement>(`[data-testid="mcp-help-topic:${topicId}"]`)!;
+    details.open = true;
+    await tick();
+  }
+  assert.equal(doc.querySelector('[data-testid="mcp-connection-status"]')!.textContent?.trim(), "Connection not checked");
+  await openMcp("claude-json:mcp:docs-http");
+  assert.equal(doc.querySelector('[data-testid="mcp-connection-status"]')!.textContent?.trim(), "Connection not checked");
+
+  // Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
+  await openMcp("claude-settings:mcp:shared-srv");
+  assert.match(doc.querySelector('[data-testid="mcp-config-scope"]')!.textContent ?? "", /Scope not established \(settings\.json\)/);
+  const settingsSameName = doc.querySelector('[data-testid="mcp-same-name-sources"]')!.textContent ?? "";
+  assert.match(settingsSameName, /\.claude\.json/);
+  assert.match(settingsSameName, /config\.toml/);
+  const stdioTransport = doc.querySelector('[data-testid="mcp-transport-guidance"]')!.textContent ?? "";
+  assert.match(stdioTransport, /stdio/);
+  assert.notEqual(stdioTransport, httpTransport);
+
+  await openMcp("codex:mcp:shared-srv");
+  assert.match(doc.querySelector('[data-testid="mcp-config-scope"]')!.textContent ?? "", /User scope \(~\/\.codex\/config\.toml\)/);
+  assert.match(doc.querySelector('[data-testid="mcp-cli-list-note"]')!.textContent ?? "", /codex mcp list/);
+  assert.match(doc.querySelector('[data-testid="mcp-same-name-sources"]')!.textContent ?? "", /Scope not established \(settings\.json\)/);
+
+  // Distinct SSE transport guidance.
+  await openMcp("claude-json:mcp:legacy-sse");
+  const sseTransport = doc.querySelector('[data-testid="mcp-transport-guidance"]')!.textContent ?? "";
+  assert.match(sseTransport, /SSE/);
+  assert.notEqual(sseTransport, httpTransport);
+  assert.notEqual(sseTransport, stdioTransport);
+
+  // Externally off server is never presented as ready.
+  await openMcp("claude-json:mcp:ext-off");
+  assert.match(doc.querySelector('[data-testid="mcp-config-state"]')!.textContent ?? "", /Off on disk/);
+  assert.equal(doc.querySelector('[data-testid="mcp-connection-status"]')!.textContent?.trim(), "Connection not checked");
+
+  // Unsupported client gets explicit limit with no /mcp instructions.
+  await openMcp("grok:mcp:grok-srv");
+  assert.ok(doc.querySelector('[data-testid="mcp-unsupported-limit"]'));
+  assert.equal(doc.querySelector('[data-testid="mcp-cli-list-note"]'), null);
+  assert.doesNotMatch(doc.querySelector('[data-testid="mcp-check-in-agent"]')!.textContent ?? "", /\/mcp|claude mcp|codex mcp/i);
+
+  // Library pack server supports switching selected agent guidance across Claude, Codex, and Grok.
+  const safeEcho = engine.mcpServers().find((m) => m.name === "safe-echo")!;
+  await openMcp(safeEcho.id);
+  assert.match(doc.querySelector('[data-testid="mcp-config-scope"]')!.textContent ?? "", /Library pack/);
+  assert.match(doc.querySelector('[data-testid="mcp-config-state"]')!.textContent ?? "", /Needs approval/);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-guidance-agent:codex"]')!.click();
+  await waitForDom(doc, "codex guidance on library server", () =>
+    /codex mcp list/.test(doc.querySelector('[data-testid="mcp-cli-list-note"]')?.textContent ?? ""),
+  );
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-guidance-agent:grok"]')!.click();
+  await waitForDom(doc, "grok unsupported limit on library server", () => Boolean(doc.querySelector('[data-testid="mcp-unsupported-limit"]')));
+
+  // Inspecting and switching guidance triggers zero backend calls and never launches agy.
+  assert.equal(called.length, callsBeforeInspect);
+  assert.equal(fs.existsSync(env.agyLog), false);
+  assert.equal(loadApprovals(env.packdeck).length, 0);
+});
