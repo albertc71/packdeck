@@ -9,6 +9,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
+import { isUpdatablePack } from "./hub-shared"
 import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
@@ -158,7 +159,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {!p.id.startsWith("installed:") && !p.manifestHome && !p.builtWithAi && p.source !== "built into Packdeck" && p.refresh?.kind !== "parser" ? (
+          {isUpdatablePack(p) ? (
             state.data?.packUpdates === "on" ? (
               <Button variant="outline" size="sm" disabled={busy} title="Fetch an update from this pack's source" onClick={() => void run(() => request("packdeck.update", { id: p.id }), `Updating ${title}`)}>Update pack</Button>
             ) : (

@@ -1177,7 +1177,7 @@ test("a seven-agent folder reserves space for every switch in both layouts", asy
     assert.doesNotMatch(shared.textContent!, /Disabling marked agents moves a shared folder\./);
     for (const label of ["Antigravity", "Copilot", "Kimi", "OpenCode"]) {
       const chip = [...shared.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")].find((node) => node.querySelector(".truncate")?.textContent === label)!;
-      assert.match(chip.getAttribute("title") ?? "", /Disabling marked agents moves a shared folder\./);
+      assert.equal(chip.getAttribute("title"), null);
       assert.match(chip.getAttribute("aria-label") ?? "", /Disabling marked agents moves a shared folder\./);
     }
     const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
