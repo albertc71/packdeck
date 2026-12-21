@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import { TRAY_COMMAND_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
@@ -46,6 +47,15 @@ contextBridge.exposeInMainWorld("packdeckZoom", {
     ipcRenderer.on("packdeck:zoom-changed", handler);
     return () => ipcRenderer.removeListener("packdeck:zoom-changed", handler);
   },
+});
+
+contextBridge.exposeInMainWorld("packdeckTray", {
+  onCommand: (listener: (command: unknown) => void): (() => void) => {
+    const handler = (_event: unknown, command: unknown) => listener(command);
+    ipcRenderer.on(TRAY_COMMAND_CHANNEL, handler);
+    return () => ipcRenderer.removeListener(TRAY_COMMAND_CHANNEL, handler);
+  },
+  takePending: (): Promise<unknown[]> => ipcRenderer.invoke(TRAY_TAKE_PENDING_CHANNEL),
 });
 
 // This isolated world sees real input before page handlers. A call through

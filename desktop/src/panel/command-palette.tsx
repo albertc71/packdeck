@@ -7,6 +7,7 @@ import {
   CommandIcon,
   CpuIcon,
   FileIcon,
+  FolderIcon,
   GitCompareIcon,
   LayersIcon,
   LibraryIcon,
@@ -52,7 +53,7 @@ export type PaletteResultsProps = {
 // Kept for each snapshot, so opening the palette again does not index a large library again.
 const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
 
-function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "packs" | "hooks" | "subagents" | "mcpServers" | "commands" | "tags" | "labels" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
+function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions }: Pick<Panel, "set" | "profiles" | "bindings" | "packs" | "hooks" | "subagents" | "mcpServers" | "commands" | "tags" | "labels" | "getCatalog" | "latestActions"> & { data: Panel["state"]["data"] }) {
   const close = () => set({ paletteOpen: false })
 
   const allItems: PaletteItem[] = [
@@ -282,6 +283,22 @@ function buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, 
     })
   }
 
+  for (const binding of bindings) {
+    if (!binding.profileExists) continue
+    const segments = binding.directory.replace(/[\\/]+$/, "").split(/[\\/]/)
+    const folder = segments[segments.length - 1] || binding.directory
+    allItems.push({
+      id: `binding:${binding.directory}`,
+      kind: "profile",
+      title: `${folder} → ${binding.profile}`,
+      subtitle: `Bound folder · ${binding.directory} · switch to ${binding.profile} only${binding.exists ? "" : " · missing folder"}`,
+      badge: binding.active ? "Bound · On" : "Bound",
+      icon: <FolderIcon className="size-4 text-muted-foreground" />,
+      writes: true,
+      run: () => { close(); latestActions.current.useProfile(binding.profile, true) },
+    })
+  }
+
   for (const pack of packs) {
     const title = packTitle(pack)
     allItems.push({
@@ -431,17 +448,17 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
 }
 
 export function PaletteResults({ id: resultsId, query, activeIndex, highlighted, select, input, keys, onActive }: PaletteResultsProps) {
-  const { state, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions } = usePanel()
+  const { state, set, profiles, bindings, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions } = usePanel()
   const busy = state.busy
   const data = state.data
   const items = React.useMemo(() => {
     let found = data ? built.get(data) : undefined
     if (!found) {
-      found = buildItems({ data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions })
+      found = buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions })
       if (data) built.set(data, found)
     }
     return found
-  }, [data, set, profiles, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions])
+  }, [data, set, profiles, bindings, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions])
   const list = React.useRef<HTMLUListElement>(null)
   const deferred = React.useDeferredValue(query)
   const results = React.useMemo(() => rank(items, deferred), [items, deferred])

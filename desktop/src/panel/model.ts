@@ -88,6 +88,7 @@ export type Pack = {
 }
 export type Member = { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
+export type BindingView = { directory: string; profile: string; updatedAt: string; exists: boolean; profileExists: boolean; active: boolean }
 export type Clash = { name: string; profiles: string[]; kind?: ProfileMemberKind }
 export type Snapshot = {
   agents?: AgentIdentity[]
@@ -102,6 +103,8 @@ export type Snapshot = {
   dedupe?: DedupeReport
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
+  bindings?: BindingView[]
+  bindingsError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   tags?: Record<string, string[]>
   clashes: Clash[]
@@ -169,10 +172,15 @@ declare global {
       set: (action: "in" | "out" | "reset") => Promise<number>
       onChange: (listener: (factor: number) => void) => () => void
     }
+    packdeckTray?: {
+      onCommand: (listener: (command: TrayCommand) => void) => () => void
+      takePending: () => Promise<TrayCommand[]>
+    }
   }
 }
 
-export type { CliShimStatus }
+import type { TrayCommand } from "../tray"
+export type { CliShimStatus, TrayCommand }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.
