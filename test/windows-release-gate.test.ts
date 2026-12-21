@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { checkReleaseGate } from '../desktop/scripts/release-windows-gate.mjs';
 
 // PACK-391 requires an approved, protected release environment and excludes pull requests.
@@ -24,4 +27,16 @@ test('the Windows release gate requires every protected-tag and review condition
     if (event !== 'pull_request' && ref === refs[0] && protectedRef === 'true' && attempt === '1' && environment === environments[0] && (preflight || approval === reviews[0])) assert.doesNotThrow(run);
     else assert.throws(run);
   }
+});
+
+// Bounded check for Confirm-SignedPortableZip alone; deliverable retention belongs to verify-windows-release.ps1.
+test('Confirm-SignedPortableZip rejects missing, changed or signature-rejected Packdeck binaries and ignores unlisted DLLs', t => {
+  if (process.platform !== 'win32') return t.skip('only Windows runs the release ZIP verifier');
+  const powershell = path.join(process.env.SystemRoot!, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const fixture = fileURLToPath(new URL('./fixtures/windows-release/portable-archive.ps1', import.meta.url));
+  const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', fixture],
+    { encoding: 'utf8', timeout: 120_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.stdout.trim(), '15 byte-matching cases and 2 signature rejections passed');
 });

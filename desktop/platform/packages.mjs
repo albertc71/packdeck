@@ -230,6 +230,10 @@ export async function install(candidate, run, options = {}) {
     const info = installedUninstallInfo(target, before);
     uninstallKeys = info.keys;
     createdShortcuts = info.shortcuts;
+  } else if (kind === 'zip') {
+    assert.equal(process.platform, 'win32');
+    run('extract-zip', [path.join(process.env.SystemRoot, 'System32', 'tar.exe'), '-xf', file, '-C', target]);
+    exe = path.join(target, 'Packdeck.exe');
   } else {
     assert.equal(kind, 'deb');
     // Never elevate the test process. The worker pair ships outside the ASAR.
