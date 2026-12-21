@@ -821,7 +821,7 @@ function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps &
             type="button"
             variant="outline"
             size="xs"
-            title={shared ? `${SHARED_FOLDER_WARNING} ${state.detail ?? ""}`.trim() : state.detail ?? `Toggle ${item.name} for ${name}`}
+            title={shared ? undefined : state.detail ?? `Toggle ${item.name} for ${name}`}
             aria-label={`Toggle ${item.name} for ${name}: currently ${text}${shared ? `. ${SHARED_FOLDER_WARNING} ${state.detail ?? ""}` : ""}`}
             aria-pressed={on}
             disabled={busy}

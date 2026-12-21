@@ -220,10 +220,17 @@ export function openEngine(options: EngineOptions) {
   options = { ...initial };
   const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
   const reservedRoots = () => registry().reserved;
-  const refreshAgents = () => {
+  const effectiveHomes = () => {
     const { homes, all } = registry();
-    options.homes = homes;
-    options.allowRoots = [...initial.allowRoots, ...all.filter((root) => root.manifest || root.custom).map((root) => root.path)];
+    return {
+      homes,
+      allowRoots: [...initial.allowRoots, ...all.filter((root) => root.manifest || root.custom).map((root) => root.path)],
+    };
+  };
+  const refreshAgents = () => {
+    const current = effectiveHomes();
+    options.homes = current.homes;
+    options.allowRoots = current.allowRoots;
   };
   refreshAgents();
   onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
@@ -686,13 +693,7 @@ export function openEngine(options: EngineOptions) {
     profiles: () => loadProfiles(options.home),
     useAgents: (homes) => { options.homes = homes; },
     createProfile: (name) => void engine.createProfile(name),
-    removeProfile: (name) => {
-      const profiles = loadProfiles(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      if (profile.on) throw new PackdeckError(`profile ${name} is on`);
-      saveProfiles(options.home, profiles.filter((item) => item !== profile));
-    },
+    removeProfile: (name) => engine.deleteProfile(name),
     addMember: (name, member, checkedHomes) => addProfileMember(name, member.packId, member.skillName, member.relativePath, undefined, checkedHomes).report,
     // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
     // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
@@ -1560,13 +1561,7 @@ export function openEngine(options: EngineOptions) {
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`);
-      const trimmed = nextName.trim();
-      if (!trimmed) throw new PackdeckError("Enter a profile name.");
-      if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`);
-      if (profiles.some((item) => item !== profile && item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`);
-      const taken = profiles.find((item) => item !== profile && pluginSlug(item.name) === pluginSlug(trimmed));
-      if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`);
-      profile.name = trimmed;
+      profile.name = validateProfileName(profiles, nextName, profile);
       saveProfiles(options.home, profiles);
       return profile;
     },
@@ -1574,12 +1569,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const original = profiles.find((item) => item.name === name);
       if (!original) throw new PackdeckError(`no profile ${name}`);
-      const trimmed = nextName.trim();
-      if (!trimmed) throw new PackdeckError("Enter a profile name.");
-      if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`);
-      if (profiles.some((item) => item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`);
-      const taken = profiles.find((item) => pluginSlug(item.name) === pluginSlug(trimmed));
-      if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`);
+      const trimmed = validateProfileName(profiles, nextName);
       const profile = { ...structuredClone(original), name: trimmed, on: false };
       profiles.push(profile);
       saveProfiles(options.home, profiles);
@@ -1592,9 +1582,8 @@ export function openEngine(options: EngineOptions) {
       if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
       saveProfiles(options.home, profiles.filter((item) => item !== profile));
     },
-    previewCurrentStateProfile(): CurrentStateProfilePreview {
-      const { homes, all } = registry();
-      const allowRoots = [...initial.allowRoots, ...all.filter((root) => root.manifest || root.custom).map((root) => root.path)];
+    previewCurrentStateProfile(resolved = effectiveHomes()): CurrentStateProfilePreview {
+      const { homes, allowRoots } = resolved;
       const profiles = loadProfiles(options.home);
       const packs = loadPacks(options.home);
       const switches = loadSwitches(options.home);
@@ -1741,7 +1730,8 @@ export function openEngine(options: EngineOptions) {
           });
           continue;
         }
-        if (hook.sourceKind === "installed") {
+        const checked = profileHookMember(hook);
+        if (!checked.ok) {
           if (!hook.quarantined && !hook.stashed && hook.states.some((s) => s.status === "on")) {
             omitted.push({
               reason: "installed-hook",
@@ -1760,7 +1750,7 @@ export function openEngine(options: EngineOptions) {
             packId: hook.packId,
             name: hook.name,
             sourceKind: "library",
-            member: { packId: hook.packId, kind: "hook", memberId: hook.id, memberName: hook.name },
+            member: checked.member,
           });
         } else {
           omitted.push({
@@ -1786,20 +1776,21 @@ export function openEngine(options: EngineOptions) {
         }
         const activeInProfile = activeWholePackIds.has(srv.packId) || activeMcpIds.has(srv.id);
         if (!activeInProfile) continue;
-        if (srv.approvalStatus === "allowed" && !srv.declaredIn) {
+        const checked = profileMcpMember(srv);
+        if (checked.ok && srv.approvalStatus === "allowed") {
           addIncluded({
             kind: "mcp",
             packId: srv.packId,
             name: srv.name,
             sourceKind: "library",
-            member: { packId: srv.packId, kind: "mcp", memberId: srv.id, memberName: srv.name },
+            member: checked.member,
           });
         } else {
           omitted.push({
             reason: "unapproved-part",
             kind: "mcp",
             name: srv.name,
-            detail: `Library MCP server in ${srv.packId} is not approved and stays excluded.`,
+            detail: checked.ok ? `Library MCP server in ${srv.packId} is not approved and stays excluded.` : checked.error,
           });
         }
       }
@@ -1813,25 +1804,21 @@ export function openEngine(options: EngineOptions) {
           if (!activeInProfile) continue;
           const key = agent.name.toLowerCase();
           if (claimedAgents.has(key)) continue;
+          const checked = profileAgentMember(agent, homes, allowRoots);
+          if (!checked.ok) continue;
           claimedAgents.add(key);
           addIncluded({
             kind: "agent",
             packId: agent.packId,
             name: agent.name,
             sourceKind: "library",
-            member: { packId: agent.packId, kind: "agent", memberId: agent.id, memberName: agent.name },
+            member: checked.member,
           });
           continue;
         }
         if (agent.quarantined || !agent.states.some((s) => s.status === "on")) continue;
-        const harnessRoot = harnessRootForInstalledPack(homes, agent.packId);
-        const relPath = harnessRoot ? path.relative(harnessRoot, agent.sourceFile).split(path.sep).join("/") : "";
-        const supported =
-          agent.agentKind === "agent" &&
-          !agent.id.startsWith("codex:inline-agent:") &&
-          agent.sourceFile.toLowerCase().endsWith(".md") &&
-          Boolean(resolveInstalledAgentFile(homes, agent.packId, relPath, allowRoots));
-        if (!supported) {
+        const checked = profileAgentMember(agent, homes, allowRoots);
+        if (!checked.ok) {
           omitted.push({
             reason: "unsupported-subagent",
             kind: "agent",
@@ -1856,7 +1843,7 @@ export function openEngine(options: EngineOptions) {
           packId: agent.packId,
           name: agent.name,
           sourceKind: "installed",
-          member: { packId: agent.packId, kind: "agent", memberId: agent.id, memberName: agent.name, relativePath: relPath },
+          member: checked.member,
         });
       }
 
@@ -1869,20 +1856,21 @@ export function openEngine(options: EngineOptions) {
           if (!activeInProfile) continue;
           const key = cmd.name.toLowerCase();
           if (claimedCommands.has(key)) continue;
+          const checked = profileCommandMember(cmd, homes, allowRoots);
+          if (!checked.ok) continue;
           claimedCommands.add(key);
           addIncluded({
             kind: "command",
             packId: cmd.packId,
             name: cmd.name,
             sourceKind: "library",
-            member: { packId: cmd.packId, kind: "command", memberId: cmd.id, memberName: cmd.name },
+            member: checked.member,
           });
           continue;
         }
         if (cmd.quarantined || !cmd.states.some((s) => s.status === "on")) continue;
-        const harnessRoot = harnessRootForInstalledPack(homes, cmd.packId);
-        const relPath = harnessRoot ? path.relative(harnessRoot, cmd.sourceFile).split(path.sep).join("/") : "";
-        if (!resolveInstalledCommandFile(homes, cmd.packId, relPath, allowRoots)) {
+        const checked = profileCommandMember(cmd, homes, allowRoots);
+        if (!checked.ok) {
           omitted.push({
             reason: "unsupported-command",
             kind: "command",
@@ -1907,7 +1895,7 @@ export function openEngine(options: EngineOptions) {
           packId: cmd.packId,
           name: cmd.name,
           sourceKind: "installed",
-          member: { packId: cmd.packId, kind: "command", memberId: cmd.id, memberName: cmd.name, relativePath: relPath },
+          member: checked.member,
         });
       }
 
@@ -1929,24 +1917,23 @@ export function openEngine(options: EngineOptions) {
         note: "Starts off without changing agent settings. Turning this profile off later removes Packdeck's generated plugin while keeping your original agent folders.",
       };
     },
-    saveCurrentStateProfile(name: string, digest?: string): { profile: Profile; preview: CurrentStateProfilePreview } {
+    saveCurrentStateProfile(name: string, digest: string): { profile: Profile; preview: CurrentStateProfilePreview } {
+      if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
+        throw new PackdeckError("packdeck.profile.capture.save requires the exact 64-character digest returned by packdeck.profile.capture.preview");
+      }
       const profiles = loadProfiles(options.home);
-      const trimmed = name.trim();
-      if (!trimmed) throw new PackdeckError("Enter a profile name.");
-      if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`);
-      if (profiles.some((item) => item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`);
-      const taken = profiles.find((item) => pluginSlug(item.name) === pluginSlug(trimmed));
-      if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`);
+      const trimmed = validateProfileName(profiles, name);
 
-      const preview = engine.previewCurrentStateProfile();
-      if (digest !== undefined && digest !== preview.digest) {
+      const resolved = effectiveHomes();
+      const preview = engine.previewCurrentStateProfile(resolved);
+      if (digest !== preview.digest) {
         throw new PackdeckError("Your current setup changed since this preview was generated; review the updated preview before saving.");
       }
       if (preview.members.length === 0) {
         throw new PackdeckError("No supported active items were found to save in a profile.");
       }
       if (preview.members.some((member) => member.packId.startsWith("installed:"))) {
-        scanInstalled(options.homes, options.home);
+        scanInstalled(resolved.homes, options.home);
       }
       const profile: Profile = { name: trimmed, members: preview.members, on: false };
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), trimmed);
@@ -4044,6 +4031,74 @@ function fileHash(skill: SkillRecord): string {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
 }
 
+function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) throw new PackdeckError("Enter a profile name.");
+  if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`);
+  if (profiles.some((item) => item !== ignore && item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`);
+  const taken = profiles.find((item) => item !== ignore && pluginSlug(item.name) === pluginSlug(trimmed));
+  if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`);
+  return trimmed;
+}
+
+type MemberEligibility = { ok: true; member: ProfileMember } | { ok: false; error: string };
+
+function profileHookMember(found: HookRecord): MemberEligibility {
+  if (found.sourceKind !== "library") {
+    return { ok: false, error: `only library pack hooks can be added to a profile; toggle installed hook ${found.id} with packdeck hooks` };
+  }
+  return { ok: true, member: { packId: found.packId, kind: "hook", memberId: found.id, memberName: found.name } };
+}
+
+function profileMcpMember(found: McpServerRecord): MemberEligibility {
+  if (found.sourceKind !== "library") {
+    return { ok: false, error: `only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly` };
+  }
+  if (found.declaredIn) {
+    return { ok: false, error: `embedded MCP server ${found.id} is refused: ${found.refused ?? "agents do not start tool servers declared in front matter"}` };
+  }
+  return { ok: true, member: { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name } };
+}
+
+function profileAgentMember(found: AgentRecord, homes: Homes, allowRoots: string[]): MemberEligibility {
+  if (found.sourceKind === "installed") {
+    if (found.agentKind !== "agent" || found.id.startsWith("codex:inline-agent:") || !found.sourceFile.toLowerCase().endsWith(".md")) {
+      return { ok: false, error: `only plain markdown subagent files can be added to a profile; ${found.id} cannot be packaged` };
+    }
+    if (found.quarantined) {
+      return { ok: false, error: `agent ${found.id} is quarantined; re-enable it before adding it to a profile` };
+    }
+    const harnessRoot = harnessRootForInstalledPack(homes, found.packId);
+    const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
+    if (!resolveInstalledAgentFile(homes, found.packId, relPath, allowRoots)) {
+      return { ok: false, error: `agent ${found.id} is outside allowed agent folders, linked, or not a plain markdown file` };
+    }
+    return {
+      ok: true,
+      member: { packId: found.packId, kind: "agent", memberId: found.id, memberName: found.name, relativePath: relPath },
+    };
+  }
+  return { ok: true, member: { packId: found.packId, kind: "agent", memberId: found.id, memberName: found.name } };
+}
+
+function profileCommandMember(found: SlashCommandRecord, homes: Homes, allowRoots: string[]): MemberEligibility {
+  if (found.sourceKind === "installed") {
+    if (found.quarantined) {
+      return { ok: false, error: `command ${found.id} is quarantined; re-enable it before adding it to a profile` };
+    }
+    const harnessRoot = harnessRootForInstalledPack(homes, found.packId);
+    const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
+    if (!resolveInstalledCommandFile(homes, found.packId, relPath, allowRoots)) {
+      return { ok: false, error: `command ${found.id} is outside allowed command folders, linked, or not a plain markdown file` };
+    }
+    return {
+      ok: true,
+      member: { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name, relativePath: relPath },
+    };
+  }
+  return { ok: true, member: { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name } };
+}
+
 function resolveProfileMemberInput(
   options: EngineOptions,
   item: { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string },
@@ -4070,10 +4125,9 @@ function resolveProfileMemberInput(
       found = hooks.find((hook) => hook.id === item.packId);
     }
     if (!found) throw new PackdeckError(`no hook found: ${query}`);
-    if (found.sourceKind !== "library") {
-      throw new PackdeckError(`only library pack hooks can be added to a profile; toggle installed hook ${found.id} with packdeck hooks`);
-    }
-    return { packId: found.packId, kind: "hook", memberId: found.id, memberName: found.name };
+    const checked = profileHookMember(found);
+    if (!checked.ok) throw new PackdeckError(checked.error);
+    return checked.member;
   }
   if (item.kind === "agent") {
     const query = item.memberId ?? item.memberName ?? item.packId;
@@ -4097,32 +4151,9 @@ function resolveProfileMemberInput(
       found = agents.find((agent) => agent.id === item.packId);
     }
     if (!found) throw new PackdeckError(`no agent found: ${query}`);
-    if (found.sourceKind === "installed") {
-      if (found.agentKind !== "agent" || found.id.startsWith("codex:inline-agent:") || !found.sourceFile.toLowerCase().endsWith(".md")) {
-        throw new PackdeckError(`only plain markdown subagent files can be added to a profile; ${found.id} cannot be packaged`);
-      }
-      if (found.quarantined) {
-        throw new PackdeckError(`agent ${found.id} is quarantined; re-enable it before adding it to a profile`);
-      }
-      const harnessRoot = harnessRootForInstalledPack(options.homes, found.packId);
-      const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
-      if (!resolveInstalledAgentFile(options.homes, found.packId, relPath, options.allowRoots)) {
-        throw new PackdeckError(`agent ${found.id} is outside allowed agent folders, linked, or not a plain markdown file`);
-      }
-      return {
-        packId: found.packId,
-        kind: "agent",
-        memberId: found.id,
-        memberName: found.name,
-        relativePath: relPath,
-      };
-    }
-    return {
-      packId: found.packId,
-      kind: "agent",
-      memberId: found.id,
-      memberName: found.name,
-    };
+    const checked = profileAgentMember(found, options.homes, options.allowRoots);
+    if (!checked.ok) throw new PackdeckError(checked.error);
+    return checked.member;
   }
   if (item.kind === "mcp") {
     const query = item.memberId ?? item.memberName ?? item.packId;
@@ -4151,13 +4182,9 @@ function resolveProfileMemberInput(
       found = servers.find((srv) => srv.id === item.packId);
     }
     if (!found) throw new PackdeckError(`no MCP server found: ${query}`);
-    if (found.sourceKind !== "library") {
-      throw new PackdeckError(`only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly`);
-    }
-    if (found.declaredIn) {
-      throw new PackdeckError(`embedded MCP server ${found.id} is refused: ${found.refused ?? "agents do not start tool servers declared in front matter"}`);
-    }
-    return { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name };
+    const checked = profileMcpMember(found);
+    if (!checked.ok) throw new PackdeckError(checked.error);
+    return checked.member;
   }
   if (item.kind === "command") {
     const query = item.memberId ?? item.memberName ?? item.packId;
@@ -4186,18 +4213,9 @@ function resolveProfileMemberInput(
       found = commands.find((cmd) => cmd.id === item.packId);
     }
     if (!found) throw new PackdeckError(`no slash command found: ${query}`);
-    if (found.sourceKind === "installed") {
-      if (found.quarantined) {
-        throw new PackdeckError(`command ${found.id} is quarantined; re-enable it before adding it to a profile`);
-      }
-      const harnessRoot = harnessRootForInstalledPack(options.homes, found.packId);
-      const relPath = harnessRoot ? path.relative(harnessRoot, found.sourceFile).split(path.sep).join("/") : "";
-      if (!resolveInstalledCommandFile(options.homes, found.packId, relPath, options.allowRoots)) {
-        throw new PackdeckError(`command ${found.id} is outside allowed command folders, linked, or not a plain markdown file`);
-      }
-      return { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name, relativePath: relPath };
-    }
-    return { packId: found.packId, kind: "command", memberId: found.id, memberName: found.name };
+    const checked = profileCommandMember(found, options.homes, options.allowRoots);
+    if (!checked.ok) throw new PackdeckError(checked.error);
+    return checked.member;
   }
   return item.skillName === undefined
     ? { packId: item.packId }

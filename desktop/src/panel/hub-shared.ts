@@ -584,6 +584,13 @@ export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" 
   return item.isOn ? "On" : "Off"
 }
 
+export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
+  !pack.id.startsWith("installed:") &&
+  !pack.manifestHome &&
+  !pack.builtWithAi &&
+  pack.source !== "built into Packdeck" &&
+  pack.refresh?.kind !== "parser"
+
 export type ContentsCounts = {
   skills: number
   hooks: number

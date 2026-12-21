@@ -3,44 +3,104 @@ import test from "node:test";
 import { packSwitchState, skillSwitchText } from "../desktop/src/panel/hub-shared.ts";
 import type { HarnessSkillState, Pack, Profile } from "../desktop/src/panel/model.ts";
 
-// PACK-391: library switches distinguish Active in profile, In library, and Excluded without masking partial overrides.
-test("bounded check: skillSwitchText preserves partial overrides and never conflates library states", () => {
-  const stateVariants: HarnessSkillState[][] = [
-    [],
-    [{ harness: "claude", status: "on", mode: "config", canToggle: false }, { harness: "codex", status: "on", mode: "config", canToggle: false }],
-    [{ harness: "claude", status: "on", mode: "config", canToggle: true }, { harness: "codex", status: "off-packdeck", mode: "config", canToggle: true }],
-    [{ harness: "claude", status: "on", mode: "config", canToggle: true }, { harness: "codex", status: "on", mode: "config", canToggle: true }],
-    [{ harness: "claude", status: "off-packdeck", mode: "config", canToggle: true }, { harness: "codex", status: "off-packdeck", mode: "config", canToggle: true }],
+// PACK-391: user-level switch-clarity rules — Active in profile only when on and in an active profile,
+// split per-agent switches always show their fraction, library skills on without an active profile read In library,
+// excluded library skills read Excluded, and installed skills keep On/Off/No agent/Locked.
+test("bounded check: skillSwitchText obeys user-facing clarity rules across every bounded state", () => {
+  const stateVariants: Array<{
+    name: string;
+    states: HarnessSkillState[];
+    splitFraction: string | null;
+  }> = [
+    { name: "no-agents", states: [], splitFraction: null },
+    {
+      name: "read-only-all-on",
+      states: [
+        { harness: "claude", status: "on", mode: "config", canToggle: false },
+        { harness: "codex", status: "on", mode: "config", canToggle: false },
+      ],
+      splitFraction: null,
+    },
+    {
+      name: "split-1-of-2",
+      states: [
+        { harness: "claude", status: "on", mode: "config", canToggle: true },
+        { harness: "codex", status: "off-packdeck", mode: "config", canToggle: true },
+      ],
+      splitFraction: "1/2 on",
+    },
+    {
+      name: "all-toggleable-on",
+      states: [
+        { harness: "claude", status: "on", mode: "config", canToggle: true },
+        { harness: "codex", status: "on", mode: "config", canToggle: true },
+      ],
+      splitFraction: null,
+    },
+    {
+      name: "all-toggleable-off",
+      states: [
+        { harness: "claude", status: "off-packdeck", mode: "config", canToggle: true },
+        { harness: "codex", status: "off-packdeck", mode: "config", canToggle: true },
+      ],
+      splitFraction: null,
+    },
   ];
   let cases = 0;
   for (const installed of [false, true]) {
     for (const canToggle of [false, true]) {
       for (const isOn of [false, true]) {
         for (const activeInProfile of [false, true]) {
-          for (const states of stateVariants) {
+          for (const variant of stateVariants) {
             cases++;
+            const ctx = `installed=${installed} canToggle=${canToggle} isOn=${isOn} active=${activeInProfile} states=${variant.name}`;
             const label = skillSwitchText({
-              installed: installed ? ({ packId: "installed:claude", name: "tdd", relativePath: "tdd", harnesses: ["claude"], states, system: false, quarantined: false, isSymlink: false }) : undefined,
-              states,
+              installed: installed
+                ? {
+                    packId: "installed:claude",
+                    name: "tdd",
+                    relativePath: "tdd",
+                    harnesses: ["claude"],
+                    states: variant.states,
+                    system: false,
+                    quarantined: false,
+                    isSymlink: false,
+                  }
+                : undefined,
+              states: variant.states,
               canToggle,
               isOn,
               activeInProfile,
             });
-            const toggleable = states.filter((s) => s.canToggle);
-            const onCount = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length;
-            if (installed && states.length === 0) {
-              assert.equal(label, isOn ? "No agent" : "Off");
-            } else if (!canToggle) {
-              assert.equal(label, "Locked");
-            } else if (onCount > 0 && onCount < toggleable.length) {
-              assert.equal(label, `${onCount}/${toggleable.length} on`);
-            } else if (!installed) {
-              assert.equal(label, isOn ? (activeInProfile ? "Active in profile" : "In library") : "Excluded");
-              if (!activeInProfile) assert.notEqual(label, "Active in profile");
-              if (isOn) assert.notEqual(label, "Excluded");
-            } else {
-              assert.equal(label, isOn ? "On" : "Off");
+
+            // Rule 1: An installed folder with no found reading agent shows "No agent" when on and "Off" when off.
+            if (installed && variant.states.length === 0) {
+              assert.equal(label, isOn ? "No agent" : "Off", ctx);
+              continue;
             }
+            // Rule 2: A locked skill cannot be switched and always reads "Locked".
+            if (!canToggle) {
+              assert.equal(label, "Locked", ctx);
+              continue;
+            }
+            // Rule 3: Any split per-agent state must display its exact fraction and never collapse to a single label.
+            if (variant.splitFraction !== null) {
+              assert.equal(label, variant.splitFraction, ctx);
+              assert.doesNotMatch(label, /^(On|Off|Active in profile|In library|Excluded)$/, ctx);
+              continue;
+            }
+            // Rule 4: Library skills never use ambiguous "On" or "Off": Active in profile iff on & in an active profile,
+            // In library iff on & not in an active profile, and Excluded iff off.
+            if (!installed) {
+              assert.doesNotMatch(label, /^(On|Off)$/, ctx);
+              assert.equal(label === "Active in profile", isOn && activeInProfile, ctx);
+              assert.equal(label === "In library", isOn && !activeInProfile, ctx);
+              assert.equal(label === "Excluded", !isOn, ctx);
+              continue;
+            }
+            // Rule 5: Installed skills with active readers use On/Off and never library-only labels.
+            assert.doesNotMatch(label, /^(Active in profile|In library|Excluded)$/, ctx);
+            assert.equal(label, isOn ? "On" : "Off", ctx);
           }
         }
       }

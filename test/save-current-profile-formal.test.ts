@@ -99,7 +99,15 @@ test("bounded check: save-current-profile preview is read-only and save enforces
           assert.equal(reasons.has("duplicate-skill-name"), hasDuplicateSkill, `duplicate-skill-name mismatch in case ${cases}`);
           assert.equal(reasons.has("per-agent-switch"), hasPerAgentSwitch, `per-agent-switch mismatch in case ${cases}`);
 
-          // Stale digest must be refused without mutating profiles or agent settings.
+          // Missing, malformed, or stale digests must be refused without mutating profiles or agent settings.
+          assert.throws(
+            () => api["packdeck.profile.capture.save"]({ name: "Captured" }),
+            /64-character digest/,
+          );
+          assert.throws(
+            () => api["packdeck.profile.capture.save"]({ name: "Captured", digest: "not-a-digest" }),
+            /64-character digest/,
+          );
           assert.throws(
             () => api["packdeck.profile.capture.save"]({ name: "Captured", digest: "0".repeat(64) }),
             /changed since this preview/,

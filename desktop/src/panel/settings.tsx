@@ -10,7 +10,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
-import { harnessCapabilities } from "./hub-shared"
+import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
 import { request, type CliShimStatus } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -229,7 +229,7 @@ function PackUpdates() {
   const { state, run } = usePanel()
   const enabled = state.data?.packUpdates === "on"
   const [id, choose] = React.useState("")
-  const packs = (state.data?.packs ?? []).filter((pack) => !pack.id.startsWith("installed:") && !pack.manifestHome && !pack.builtWithAi && pack.source !== "built into Packdeck" && pack.refresh?.kind !== "parser")
+  const packs = (state.data?.packs ?? []).filter(isUpdatablePack)
   const selected = packs.find((pack) => pack.id === id)
   return (
     <section className="flex flex-col gap-2">

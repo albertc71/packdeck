@@ -1766,8 +1766,9 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   assert.equal(await copy("agents").getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
   assert.equal(await claude.getByRole("button", { name: /Infinitary crew/ }).count(), 0, "there is no crew skill switch");
   const move = (item: Locator) => item.getByRole("button", { name: /Kimi.*Moves shared folder/ });
-  assert.match((await move(copy("agents", "tdd")).getAttribute("title"))!, /also turns off .*Infinitary crew/);
-  assert.doesNotMatch((await move(copy("agents")).getAttribute("title"))!, /Infinitary crew/);
+  assert.equal(await move(copy("agents", "tdd")).getAttribute("title"), null);
+  assert.match((await move(copy("agents", "tdd")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  assert.doesNotMatch((await move(copy("agents")).getAttribute("aria-label"))!, /Infinitary crew/);
   await claude.getByRole("button", { name: /Toggle ub-mode for Claude/ }).click();
   await claude.getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
   await page.locator("#messages").getByText("Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: false }).waitFor();
