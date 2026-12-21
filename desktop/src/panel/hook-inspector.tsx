@@ -35,7 +35,6 @@ import { Textarea } from "@/components/ui/textarea"
 
 import {
   CLAUDE_TOOL_EVENTS,
-  HOOK_EVENT_MEANINGS,
   evaluateClaudeHookTrigger,
   type ClaudeToolEvent,
   type TriggerStatus,
@@ -574,6 +573,12 @@ function stepStatusStyle(status: TriggerStatus): {
   }
 }
 
+const SAMPLE_EVENT_LABELS: Record<ClaudeToolEvent, string> = {
+  PreToolUse: "PreToolUse · before tool",
+  PostToolUse: "PostToolUse · after success",
+  PostToolUseFailure: "PostToolUseFailure · after failure",
+}
+
 function initialSampleEvent(hook: HookRecord): ClaudeToolEvent {
   const recorded = hook.rawEvent ?? hook.event
   return (CLAUDE_TOOL_EVENTS as readonly string[]).includes(recorded) ? (recorded as ClaudeToolEvent) : "PreToolUse"
@@ -611,7 +616,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
               onChange={(e) => setSampleEvent(e.target.value as ClaudeToolEvent)}
             >
               {CLAUDE_TOOL_EVENTS.map((ev) => (
-                <NativeSelectOption key={ev} value={ev}>{`${ev} · ${HOOK_EVENT_MEANINGS[ev]}`}</NativeSelectOption>
+                <NativeSelectOption key={ev} value={ev}>{SAMPLE_EVENT_LABELS[ev]}</NativeSelectOption>
               ))}
             </NativeSelect>
           </div>
