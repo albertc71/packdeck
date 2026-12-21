@@ -88,6 +88,7 @@ export type Pack = {
 }
 export type Member = { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }
 export type Profile = { name: string; on: boolean; members: Member[] }
+export type BindingView = { directory: string; profile: string; updatedAt: string; exists: boolean; profileExists: boolean; active: boolean }
 export type Clash = { name: string; profiles: string[]; kind?: ProfileMemberKind }
 export type Snapshot = {
   agents?: AgentIdentity[]
@@ -102,6 +103,8 @@ export type Snapshot = {
   dedupe?: DedupeReport
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
+  bindings?: BindingView[]
+  bindingsError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   tags?: Record<string, string[]>
   clashes: Clash[]
@@ -168,6 +171,10 @@ declare global {
       get: () => Promise<number>
       set: (action: "in" | "out" | "reset") => Promise<number>
       onChange: (listener: (factor: number) => void) => () => void
+    }
+    packdeckTray?: {
+      onSnapshot: (listener: (payload: { snapshot?: Snapshot; effects?: string[]; error?: string }) => void) => () => void
+      onOpenProfileImpact: (listener: (impact: { name: string; enabled: boolean; exclusive?: boolean }) => void) => () => void
     }
   }
 }
