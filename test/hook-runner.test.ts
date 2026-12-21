@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { startsProgram } from "../src/ai-programs.ts";
 import { loadApprovals } from "../src/approvals.ts";
+import { needsShellExecution } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import {
   buildHookStdinPreset,
@@ -16,7 +17,6 @@ import {
   isBlockedMetadataHost,
   MAX_HOOK_OUTPUT_BYTES,
   MAX_HOOK_TIMEOUT_MS,
-  needsShellExecution,
   parseHookVerdict,
   resolveTimeoutMs,
   scrubHookEnv,
@@ -176,7 +176,9 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
-          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${scriptPath}`, timeout: 15 }] }],
+          // Quoted because a program path can hold a space, as Node's does under Program Files on Windows, and an
+          // unquoted space splits it into two words.
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${scriptPath}"`, timeout: 15 }] }],
         },
       }, null, 2),
     );
@@ -186,13 +188,13 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
       root,
       "my hook pack",
       `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(markerFile)}, "LIB_EXECUTED");\nconsole.log("{}");\n`,
-      `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
+      `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
     );
     const refusedPack = createLibraryPack(
       root,
       "bad-wrapper",
       `#!${process.execPath}\nconsole.log("{}");\n`,
-      `env ${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
+      `env "${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
     );
 
     const engine = openTestEngine(homes, env);
@@ -233,7 +235,8 @@ test("never auto-runs on preview or CLI without --run, expands plugin roots, scr
     assert.ok(libPreview.pluginRoot);
     assert.ok(libPreview.expansions.some((e) => e.variable === "${CLAUDE_PLUGIN_ROOT}" && e.value === libPreview.pluginRoot));
     assert.equal(libPreview.argv.some((a) => a.includes("${CLAUDE_PLUGIN_ROOT}")), false);
-    assert.ok(libPreview.argv.some((a) => a.endsWith(path.join("hooks", "guard.mjs"))));
+    // The root is put in as the command spells it, so on Windows the script's path mixes separators, which Windows reads alike.
+    assert.ok(libPreview.argv.some((a) => path.resolve(a) === path.join(libPreview.pluginRoot!, "hooks", "guard.mjs")));
     assert.ok(libPreview.warnings.some((w) => /approvals\.json/i.test(w)));
 
     // 3. Refused library hook is previewable with runnable=false and refused by runHookTest
@@ -328,7 +331,7 @@ console.log(JSON.stringify({
       root,
       "env-diff-pack",
       inspectScript,
-      `${process.execPath} "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
+      `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs"`,
     );
     const engine = openTestEngine(homes, env);
     engine.add(packDir, []);
@@ -558,7 +561,7 @@ if (mode === "claude-deny") {
   }
 });
 
-test("process-group containment kills hanging hook + SIGTERM-ignoring grandchild on timeout, packdeck.hook.cancel, and packdeck.stop-ai", { skip: process.platform === "win32" }, async () => {
+test("process-group containment kills hanging hook + SIGTERM-ignoring grandchild on timeout, packdeck.hook.cancel, and packdeck.stop-ai", { skip: process.platform === "win32" && "Windows has no POSIX process groups or SIGTERM" }, async () => {
   const { root, homes, env, cleanup } = makeTempEnv();
   try {
     const pidFile = path.join(root, "grandchild.pid");

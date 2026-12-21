@@ -56,6 +56,17 @@ function category(name, reason, suite, exe, platform) {
   if (win && /^(Windows (has no|reads no|finds only)|a Windows console|the watcher runs only|the (slow git|stuck git|login shell)|POSIX (stand-in|executable search|access bits)|needs macOS or Linux|needs script\(1\)|the [\d.]+ personal command has no native Windows launcher)/.test(reason)) return 'posix';
 }
 
+// Each skipped test with the known limitation that covers it, if any. It reads no counts, so the skips of a run that
+// also failed can be judged.
+export function skips(text, suite, exe, platform = process.platform) {
+  const found = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^\s*ok \d+ - (.+?) # SKIP(?: (.*))?$/);
+    if (match) found.push({ name: match[1], kind: category(match[1], match[2] || '', suite, exe, platform) });
+  }
+  return found;
+}
+
 // The guard suite passes another platform to check that platform's rules wherever it runs.
 export function report(text, suite, exe, unexpectedSkip, platform = process.platform) {
   const count = field => {
@@ -68,12 +79,9 @@ export function report(text, suite, exe, unexpectedSkip, platform = process.plat
   assert.ok(passed > 0 && passed + skipped === count('tests'));
   if (suite === 'guards' || suite === 'worker') assert.equal(skipped, 0, 'skipped safety checks');
   const reasons = {};
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.match(/^\s*ok \d+ - (.+?) # SKIP(?: (.*))?$/);
-    if (!match) continue;
-    const kind = category(match[1], match[2] || '', suite, exe, platform);
+  for (const { name, kind } of skips(text, suite, exe, platform)) {
     if (!kind) {
-      unexpectedSkip?.(match[1]);
+      unexpectedSkip?.(name);
       throw Error('unexpected skip');
     }
     reasons[kind] = (reasons[kind] || 0) + 1;

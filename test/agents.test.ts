@@ -9,6 +9,10 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots, pluginSlug } from "../src/paths.ts";
 import { loadEntityQuarantine, loadProfiles, saveProfiles } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
+import { installStandIns } from "./agent-env.ts";
+import { canLinkFiles } from "./link-swap.ts";
+
+installStandIns("sh");
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agents-"));
@@ -264,9 +268,10 @@ test("Grok native [subagents.toggle] toggles agents cleanly, handles quoted keys
   }
 });
 
-test("lossless quarantine handles Antigravity agent directories, Grok personas, symlinks, collision/tamper refusal, and restore", () => {
+test("lossless quarantine handles Antigravity agent directories, Grok personas, symlinks, collision/tamper refusal, and restore", (t) => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
+    const links = canLinkFiles(t, root);
     // Antigravity directory-based agent with sibling asset
     const plannerDir = path.join(homes.gemini, "agents", "planner");
     fs.mkdirSync(plannerDir, { recursive: true });
@@ -286,17 +291,16 @@ test("lossless quarantine handles Antigravity agent directories, Grok personas, 
     fs.writeFileSync(externalAgent, "---\nname: linked-bot\n---\nExternal\n");
     fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
     const linkedPath = path.join(homes.claude, "agents", "linked-bot.md");
-    fs.symlinkSync(externalAgent, linkedPath);
+    if (links) fs.symlinkSync(externalAgent, linkedPath);
 
     const engine = openTestEngine(homes);
     const planner = engine.agents().find((a) => a.name === "planner")!;
     const skeptic = engine.agents().find((a) => a.name === "skeptic")!;
-    const linked = engine.agents().find((a) => a.name === "linked-bot")!;
 
     // Quarantine all three
     engine.toggleAgent(planner.id, false);
     engine.toggleAgent(skeptic.id, false);
-    engine.toggleAgent(linked.id, false);
+    if (links) engine.toggleAgent(engine.agents().find((a) => a.name === "linked-bot")!.id, false);
 
     assert.equal(fs.existsSync(plannerDir), false);
     assert.equal(fs.existsSync(personaFile), false);
@@ -326,8 +330,10 @@ test("lossless quarantine handles Antigravity agent directories, Grok personas, 
     assert.equal(fs.readFileSync(path.join(plannerDir, "agent.md"), "utf8"), plannerMd);
     assert.equal(fs.readFileSync(path.join(plannerDir, "notes.txt"), "utf8"), plannerNotes);
     assert.equal(fs.readFileSync(personaFile, "utf8"), personaText);
-    assert.equal(fs.lstatSync(linkedPath).isSymbolicLink(), true);
-    assert.equal(fs.readlinkSync(linkedPath), externalAgent);
+    if (links) {
+      assert.equal(fs.lstatSync(linkedPath).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(linkedPath), externalAgent);
+    }
     assert.equal(loadEntityQuarantine(homes.packdeck).length, 0);
   } finally {
     cleanup();
@@ -474,9 +480,10 @@ test("hook/agent-only profiles never misclassify as whole-pack members across pa
   }
 });
 
-test("installed agent profile packaging rejects non-markdown/inline/linked agents, stores root-relative paths, and blocks path tampering", () => {
+test("installed agent profile packaging rejects non-markdown/inline/linked agents, stores root-relative paths, and blocks path tampering", (t) => {
   const { root, homes, env, cleanup } = makeTempEnv();
   try {
+    const links = canLinkFiles(t, root);
     // 1. Valid installed markdown agent
     fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
     fs.writeFileSync(path.join(homes.claude, "agents", "safe-bot.md"), "---\nname: safe-bot\ndescription: Safe\n---\nHello\n");
@@ -490,7 +497,7 @@ test("installed agent profile packaging rejects non-markdown/inline/linked agent
     // 4. Symlinked installed markdown agent
     const outsideSecret = path.join(root, "secret.md");
     fs.writeFileSync(outsideSecret, "TOP-SECRET-CONTENT\n");
-    fs.symlinkSync(outsideSecret, path.join(homes.claude, "agents", "linked-bot.md"));
+    if (links) fs.symlinkSync(outsideSecret, path.join(homes.claude, "agents", "linked-bot.md"));
 
     const engine = openTestEngine(homes);
     engine.createProfile("SafeProf");
@@ -499,7 +506,7 @@ test("installed agent profile packaging rejects non-markdown/inline/linked agent
     assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "codex:inline-agent:inline_bot" }), /plain markdown subagent/i);
     assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "codex:agent:agents/toml-bot.toml" }), /plain markdown subagent/i);
     assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "grok:persona:personas/p1.toml" }), /plain markdown subagent/i);
-    assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "claude:agent:agents/linked-bot.md" }), /outside allowed agent folders|linked/i);
+    if (links) assert.throws(() => engine.addToProfile("SafeProf", "", undefined, undefined, { kind: "agent", memberId: "claude:agent:agents/linked-bot.md" }), /outside allowed agent folders|linked/i);
 
     // CLI profile add --agent <name> WITHOUT --pack succeeds and stores root-relative path (not absolute)
     const cliAdd = spawnSync(
@@ -527,7 +534,7 @@ test("installed agent profile packaging rejects non-markdown/inline/linked agent
     tampered[0].members.push(
       { packId: "installed:claude", kind: "agent", memberId: "tamper-abs", memberName: "tamper-abs", relativePath: outsideSecret },
       { packId: "installed:claude", kind: "agent", memberId: "tamper-trav", memberName: "tamper-trav", relativePath: "agents/../../secret.md" },
-      { packId: "installed:claude", kind: "agent", memberId: "tamper-link", memberName: "tamper-link", relativePath: "agents/linked-bot.md" },
+      ...(links ? [{ packId: "installed:claude", kind: "agent" as const, memberId: "tamper-link", memberName: "tamper-link", relativePath: "agents/linked-bot.md" }] : []),
     );
     saveProfiles(homes.packdeck, tampered);
     const applied = engine.on("SafeProf");
@@ -542,9 +549,10 @@ test("installed agent profile packaging rejects non-markdown/inline/linked agent
   }
 });
 
-test("quarantined multi-harness and symlinked agents preserve all harnesses and read inside allowRoots only", () => {
+test("quarantined multi-harness and symlinked agents preserve all harnesses and read inside allowRoots only", (t) => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
+    const links = canLinkFiles(t, root);
     fs.mkdirSync(path.join(homes.agents!, "agents"), { recursive: true });
     fs.writeFileSync(path.join(homes.agents!, "agents", "shared-reviewer.md"), "---\nname: shared-reviewer\n---\nShared\n");
 
@@ -553,25 +561,29 @@ test("quarantined multi-harness and symlinked agents preserve all harnesses and 
     const outRootTarget = path.join(root, "outside-agent.md");
     fs.writeFileSync(outRootTarget, "---\nname: out-root\n---\nSecret\n");
     fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
-    fs.symlinkSync(inRootTarget, path.join(homes.claude, "agents", "in-root.md"));
-    fs.symlinkSync(outRootTarget, path.join(homes.claude, "agents", "out-root.md"));
+    if (links) {
+      fs.symlinkSync(inRootTarget, path.join(homes.claude, "agents", "in-root.md"));
+      fs.symlinkSync(outRootTarget, path.join(homes.claude, "agents", "out-root.md"));
+    }
 
     const engine = openTestEngine(homes);
     const shared = engine.agents().find((a) => a.name === "shared-reviewer")!;
-    const inRoot = engine.agents().find((a) => a.name === "in-root")!;
-    const outRoot = engine.agents().find((a) => a.name === "out-root")!;
-
     engine.toggleAgent(shared.id, false);
-    engine.toggleAgent(inRoot.id, false);
-    engine.toggleAgent(outRoot.id, false);
 
     // Multi-harness quarantined agent remains visible under secondary harness filter (codex)
     const sharedUnderCodex = engine.agents({ harness: "codex" }).find((a) => a.id === shared.id);
     assert.equal(sharedUnderCodex?.quarantined, true);
 
-    // Quarantined symlink read succeeds when target is in allowRoots and refuses when outside
-    assert.match(engine.readAgent(inRoot.id).body, /In-root body/);
-    assert.throws(() => engine.readAgent(outRoot.id), /outside allowed folders/i);
+    if (links) {
+      const inRoot = engine.agents().find((a) => a.name === "in-root")!;
+      const outRoot = engine.agents().find((a) => a.name === "out-root")!;
+      engine.toggleAgent(inRoot.id, false);
+      engine.toggleAgent(outRoot.id, false);
+
+      // Quarantined symlink read succeeds when target is in allowRoots and refuses when outside
+      assert.match(engine.readAgent(inRoot.id).body, /In-root body/);
+      assert.throws(() => engine.readAgent(outRoot.id), /outside allowed folders/i);
+    }
   } finally {
     cleanup();
   }

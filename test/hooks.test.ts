@@ -12,6 +12,10 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { parseTomlHooks, readTomlTableBooleans } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
+import { installStandIns } from "./agent-env.ts";
+import { canLinkFiles } from "./link-swap.ts";
+
+installStandIns("sh");
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hooks-"));
@@ -510,21 +514,23 @@ test("library hooks enforce PACK-37 hash-bound approvals across engine, panel IP
   }
 });
 
-test("refuses stashing through a symlinked settings file and keeps stash intact on concurrent write conflict", () => {
+test("refuses stashing through a symlinked settings file and keeps stash intact on concurrent write conflict", (t) => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
-    const outside = path.join(root, "outside.json");
-    fs.writeFileSync(
-      outside,
-      JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo outside" }] }] } }, null, 2),
-    );
-    fs.symlinkSync(outside, path.join(homes.codex, "hooks.json"));
+    if (canLinkFiles(t, root)) {
+      const outside = path.join(root, "outside.json");
+      fs.writeFileSync(
+        outside,
+        JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo outside" }] }] } }, null, 2),
+      );
+      fs.symlinkSync(outside, path.join(homes.codex, "hooks.json"));
 
-    const engine = openTestEngine(homes);
-    const linkedHook = engine.hooks({ harness: "codex" })[0];
-    assert.ok(linkedHook);
-    assert.throws(() => engine.toggleHook(linkedHook.id, false), /link/i);
-    assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+      const engine = openTestEngine(homes);
+      const linkedHook = engine.hooks({ harness: "codex" })[0];
+      assert.ok(linkedHook);
+      assert.throws(() => engine.toggleHook(linkedHook.id, false), /link/i);
+      assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+    }
 
     // Concurrent edit conflict rolls back disabled-hooks.json
     const claudeFile = path.join(homes.claude, "settings.json");
@@ -821,9 +827,10 @@ test("library hook disable revokes changed and refused-with-approval hooks and e
   }
 });
 
-test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusions, omitted Homes.pi, quarantined symlinks, and dedupe edge cases", () => {
+test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusions, omitted Homes.pi, quarantined symlinks, and dedupe edge cases", (t) => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
+    const links = canLinkFiles(t, root);
     // 1. Grok stem-disabled hook scans read-only; multiline TOML string does not trigger allow_managed_hooks_only
     fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
     fs.writeFileSync(
@@ -873,8 +880,10 @@ test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusi
     const outRootTarget = path.join(root, "outside-target.sh");
     fs.writeFileSync(outRootTarget, "#!/bin/sh\necho outside-secret\n");
     fs.mkdirSync(path.join(homes.codex, "hooks"), { recursive: true });
-    fs.symlinkSync(inRootTarget, path.join(homes.codex, "hooks", "in-root-link.sh"));
-    fs.symlinkSync(outRootTarget, path.join(homes.codex, "hooks", "out-root-link.sh"));
+    if (links) {
+      fs.symlinkSync(inRootTarget, path.join(homes.codex, "hooks", "in-root-link.sh"));
+      fs.symlinkSync(outRootTarget, path.join(homes.codex, "hooks", "out-root-link.sh"));
+    }
 
     // Create engine with Homes.pi intentionally omitted (relies on userHome/.pi/agent via resolveHarnessHomes)
     const homesWithoutPi: Homes = { ...homes };
@@ -913,12 +922,14 @@ test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusi
     assert.equal(piOn.hook.states[0].status, "on");
 
     // Quarantined symlink read: succeeds inside allowRoots, refuses outside allowRoots
-    const inLink = all.find((h) => h.id === "codex:file:hooks/in-root-link.sh")!;
-    const outLink = all.find((h) => h.id === "codex:file:hooks/out-root-link.sh")!;
-    engine.toggleHook(inLink.id, false);
-    engine.toggleHook(outLink.id, false);
-    assert.match(engine.readHook(inLink.id).content, /in-root-target/);
-    assert.throws(() => engine.readHook(outLink.id), /outside allowed folders/i);
+    if (links) {
+      const inLink = all.find((h) => h.id === "codex:file:hooks/in-root-link.sh")!;
+      const outLink = all.find((h) => h.id === "codex:file:hooks/out-root-link.sh")!;
+      engine.toggleHook(inLink.id, false);
+      engine.toggleHook(outLink.id, false);
+      assert.match(engine.readHook(inLink.id).content, /in-root-target/);
+      assert.throws(() => engine.readHook(outLink.id), /outside allowed folders/i);
+    }
   } finally {
     cleanup();
   }
