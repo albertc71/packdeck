@@ -13,6 +13,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, pluginSlug } from "../src/paths.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { loadSettings, packageRunnersAllowed } from "../src/store.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 function makeWorkspace(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-package-runners-"));
@@ -30,28 +31,15 @@ function makeWorkspace(t: TestContext) {
   fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
 
   // Local executable stand-ins so nothing ever touches the network or relies on host runners.
-  // Nothing here runs them; Windows resolves bare names through PATHEXT and checks PE headers, and System32\cmd.exe
-  // already exists so cmd is not shadowed there.
-  const windows = process.platform === "win32";
-  const winExeExt = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
-    .split(";")
-    .find((ext) => ext.toUpperCase() === ".EXE") ?? ".EXE";
-  const winStandInSource = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe") : null;
   const standIns = ["npx", "uvx", "bunx", "pnpm", "pipx", "npm", "yarn", "pnpx", "bun", "uv", "env", "cmd", "sh", "bash", "sudo"];
   const standInPaths: Record<string, string> = {};
   for (const name of standIns) {
-    if (windows && name === "cmd") continue;
-    const file = path.join(binDir, windows ? `${name}${winExeExt}` : name);
-    if (winStandInSource) fs.copyFileSync(winStandInSource, file);
-    else fs.writeFileSync(file, "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
-    standInPaths[name] = file;
+    standInPaths[name] = writeExecutableStandIn(binDir, name);
   }
 
-  const prevPath = process.env.PATH;
-  process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;
+  const restoreSearch = scopeExecutableSearch(binDir);
   t.after(() => {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
+    restoreSearch();
     fs.rmSync(root, { recursive: true, force: true });
   });
 
