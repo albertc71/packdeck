@@ -4252,7 +4252,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
 
 test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {
   timeout: 180_000 + QUIT_ROOM_MS,
-  skip: (windows && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+  skip: process.getuid?.() === 0 && "root lists folders whatever their permissions",
 }, async (t) => {
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
   // so." A pack with no skills is searched for plugin manifests, so a folder that cannot be listed may hide a plugin:
@@ -4306,7 +4306,13 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
 
   writeHooks("open", "lint.js", [["Write", ""], ["Glob", " --fix"]]);
   const locked = path.join(files, "plugins", "locked");
-  fs.chmodSync(locked, 0o000);
+  const icacls = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe");
+  // On Windows, chmod 000 does not block NTFS directory listing; denying Read Data (FILE_LIST_DIRECTORY) for Everyone
+  // blocks listing plugins/locked while leaving WRITE_DAC intact so cleanup can remove the deny entry.
+  if (windows) execFileSync(icacls, [locked, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore", windowsHide: true });
+  else fs.chmodSync(locked, 0o000);
+  let testError: unknown;
+  let unlockError: unknown;
   try {
     const here = await exportJson();
     const globId = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: Array<{ id: string; label: string }> }> }).packs[0].parts.find((part) => part.label === "hook on PostToolUse matching Glob")!.id;
@@ -4349,10 +4355,22 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
       await page.emulateMedia({ colorScheme: "light" });
     }
     await dialog.getByRole("button", { name: "Cancel" }).click();
+  } catch (error) {
+    testError = error;
   } finally {
     // The scratch folder's cleanup cannot remove a folder it cannot list.
-    fs.chmodSync(locked, 0o755);
+    try {
+      if (windows) execFileSync(icacls, [locked, "/remove:d", "*S-1-1-0"], { stdio: "ignore", windowsHide: true });
+      else fs.chmodSync(locked, 0o755);
+    } catch (error) {
+      unlockError = error;
+    }
   }
+  if (testError !== undefined && unlockError !== undefined) {
+    throw new AggregateError([testError, unlockError], "the unlistable folder test failed and could not restore folder permissions");
+  }
+  if (testError !== undefined) throw testError;
+  if (unlockError !== undefined) throw unlockError;
 });
 
 // Registered with test, not journey: the parallel suite above reads journey's list where it is declared, before this line.
