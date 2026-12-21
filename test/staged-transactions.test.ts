@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancelImport, inspectImport, stageFolder, stageImport } from "../src/import-draft.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { packFilesRoot } from "../src/paths.ts";
+import { LOCK_WAIT_MS, withWriteLock } from "../src/transaction.ts";
 import { pluginRootOf, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
 import { caseSensitive } from "./case-folders.ts";
 import { localGitTransport } from "./local-git-transport.ts";
@@ -1165,4 +1166,54 @@ test("concurrent profile saves refuse a competing writer without losing either s
   assert.equal(run(env, "profile", "create", "Second").status, 0);
   const profiles = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME, "profiles.json"), "utf8"));
   assert.deepEqual(profiles.map((profile: { name: string }) => profile.name).sort(), ["First", "Second", "Source"]);
+});
+
+// Intent: PACK-487 watch-snapshot-busy-race (captain chose lock-wait up to 2 s on card-67e91ade-review-pack-414-busy-race).
+test("a write waits out a brief competing library lock and refuses same-process re-entrancy immediately", async (t) => {
+  const { dir, env } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  setup(env);
+  const transaction = new URL("../src/transaction.ts", import.meta.url).href;
+  const store = new URL("../src/store.ts", import.meta.url).href;
+  const script = `import fs from 'node:fs'; import {withWriteLock} from ${JSON.stringify(transaction)}; import {loadProfiles,saveProfiles} from ${JSON.stringify(store)}; withWriteLock(process.env.PACKDECK_HOME,()=>{process.stdout.write('ready\\n'); fs.readSync(0,Buffer.alloc(1),0,1,null); const profiles=loadProfiles(process.env.PACKDECK_HOME); profiles.push({name:'Holder',members:[],on:false}); saveProfiles(process.env.PACKDECK_HOME,profiles)});`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env, stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once("data", () => resolve());
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`holder exited early: ${code}`)));
+  });
+
+  const cliProc = spawn(process.execPath, ["--experimental-strip-types", cli, "profile", "create", "Waited", "--json"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (cliProc.exitCode === null) cliProc.kill(); });
+  let cliStderr = "";
+  cliProc.stderr.on("data", (chunk) => { cliStderr += chunk.toString(); });
+  const cliExit = new Promise<number | null>((resolve) => cliProc.once("exit", resolve));
+  const holderExit = new Promise<number | null>((resolve) => child.once("exit", resolve));
+
+  // Wait until the CLI creates its candidate .lock-* folder so contention is guaranteed regardless of startup speed.
+  const sawCandidate = Date.now() + 5_000;
+  let contended = false;
+  while (Date.now() < sawCandidate && cliProc.exitCode === null) {
+    if (fs.readdirSync(env.PACKDECK_HOME).some((entry) => /^\.lock-[A-Za-z0-9]{6}$/.test(entry))) {
+      contended = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  child.stdin.end("x");
+
+  assert.equal(await holderExit, 0);
+  assert.equal(await cliExit, 0, cliStderr);
+  assert.equal(contended, true, "expected CLI to contend on .write-lock before holder released");
+  const profiles = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME, "profiles.json"), "utf8"));
+  assert.deepEqual(profiles.map((profile: { name: string }) => profile.name).sort(), ["Holder", "Source", "Waited"]);
+
+  const startedAt = Date.now();
+  assert.throws(
+    () => withWriteLock(env.PACKDECK_HOME, () => withWriteLock(env.PACKDECK_HOME, () => undefined)),
+    /Packdeck is writing this library; try again/,
+  );
+  assert.ok(Date.now() - startedAt < LOCK_WAIT_MS / 2, "same-process re-entrancy must not wait out the lock deadline");
 });
