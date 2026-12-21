@@ -35,7 +35,7 @@ import {
 import { count, tagBadgeClass, type HarnessId, type HookRecord } from "./model"
 import { usePanel, type HookSourceFilter, type HookStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
-import { ClearFilters, FilterSelect } from "./skill-filters"
+import { ClearFilters, FilterSelect, FiltersPopover } from "./skill-filters"
 
 function tagOptionValue(tag: string) {
   const id = tag.toLowerCase()
@@ -149,7 +149,8 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
     return { harnessCounts, sourceCounts, eventCounts, tagOptions, untagged }
   }, [hooks, tags, hookTag])
 
-  const active = Boolean(search || hookHarness !== "all" || hookSource !== "all" || hookEvent !== "all" || hookStatus !== "all" || hookTag !== "all")
+  const activeFilters = [hookHarness, hookSource, hookEvent, hookStatus, hookTag].filter((value) => value !== "all").length
+  const active = Boolean(search || activeFilters > 0)
   const clear = () => {
     setSearch("")
     set({ hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all" })
@@ -164,7 +165,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
           </EmptyMedia>
           <EmptyTitle className="text-[15px] font-semibold">No hooks discovered</EmptyTitle>
           <EmptyDescription>
-            Packdeck scans hooks and extensions from your harness configs and library packs. Add a pack or click Refresh after adding hook configs.
+            Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs.
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="flex-row flex-wrap justify-center">
@@ -177,7 +178,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
-        <div role="group" aria-label="Hook filters" className="filters grid min-w-0 max-w-[740px] flex-1 grid-cols-5 gap-1.5 max-[900px]:grid-cols-2 [&>div]:w-full">
+        <FiltersPopover label="Hook filters" activeCount={activeFilters}>
           <FilterSelect
             label="Filter hooks by agent"
             focusKey="hooks-harness"
@@ -234,7 +235,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
             options={[["all", "All tags"], ["__untagged__", "Untagged", untagged], ...tagOptions]}
             onChange={(next) => set({ hookTag: next })}
           />
-        </div>
+        </FiltersPopover>
         <div className="ml-auto flex items-center gap-2 max-[710px]:flex-col">
           {active && filtered.length > 0 ? <ClearFilters onClear={clear} /> : null}
           <span role="status" className="text-xs text-muted-foreground tabular-nums">

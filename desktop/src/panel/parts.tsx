@@ -5,6 +5,7 @@ import { AgentImage } from "@/components/harness-icons"
 import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
@@ -68,6 +69,17 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
   )
 }
 
+export function SwitchActions({ label, action, disabled, onAction }: { label: string; action: string; disabled?: boolean; onAction: () => void }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem disabled={disabled} onClick={onAction}>{action}</DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
 // A muted line of information inside a pane, such as "No packs or skills in this profile yet."
 // A brand note is the Library's Add to line.
 export function Note({ children, brand = false }: { children: React.ReactNode; brand?: boolean }) {
@@ -100,8 +112,8 @@ export const switchLabel = (label: string, copies: number, pack = "", reach: Rea
 }
 
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
-export function PanelSwitch({ checked, label, disabled, onChange, focusKey }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void; focusKey?: string }) {
-  return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
+export function PanelSwitch({ checked, label, disabled, onChange, focusKey, allowedOnly }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void; focusKey?: string; allowedOnly?: boolean }) {
+  return <Switch nativeButton render={<button type="button" />} checked={checked} aria-label={label} title={allowedOnly ? `${label}. Allowed in profiles; not currently active.` : undefined} className={allowedOnly ? "data-checked:bg-muted-foreground" : undefined} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
 }
 
 // The left pane of Profiles and Library: a head with its controls over the rows.

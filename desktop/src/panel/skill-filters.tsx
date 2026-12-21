@@ -1,4 +1,5 @@
 import * as React from "react"
+import { Popover } from "@base-ui/react/popover"
 
 import { XIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
@@ -6,6 +7,23 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { type CatalogSkill, type HarnessId } from "./model"
 import { usePanel, type InstalledStatusFilter, type SkillsSourceFilter } from "./panel-state"
+
+export function FiltersPopover({ label, activeCount = 0, children }: { label: string; activeCount?: number; children: React.ReactNode }) {
+  return (
+    <Popover.Root>
+      <Popover.Trigger render={<Button variant="outline" size="sm" aria-label="Filters" data-filters-trigger="" />}>
+        Filters{activeCount > 0 ? <span className="ml-1 rounded-full bg-brand-soft px-1.5 py-px font-mono text-[10.5px] text-brand-foreground tabular-nums">{activeCount}</span> : null}
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner sideOffset={6} align="start" className="z-50">
+          <Popover.Popup aria-label={label} className="w-64 max-w-[calc(100vw-2rem)] rounded-lg border bg-popover p-3 text-popover-foreground shadow-md">
+            <div role="group" aria-label={label} className="grid gap-2 [&>div]:w-full">{children}</div>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  )
+}
 
 export function FilterSelect<T extends string>({ label, focusKey, value, options, onChange }: {
   label: string
@@ -117,8 +135,9 @@ export const SkillFilters = React.memo(function SkillFilters({ catalog }: { cata
     if (tag !== "all" && tag !== "__untagged__" && !tags.has(tag)) options.push([tag, tag.replace(/^#/, ""), 0])
     return options
   }, [tags, tag])
+  const activeCount = [agent, state.installedStatus, state.skillsSource, tag].filter((value) => value !== "all").length
   return (
-    <div role="group" aria-label="Skill filters" className="filters grid min-w-0 max-w-[580px] flex-1 grid-cols-4 gap-1.5 max-[710px]:grid-cols-2 [&>div]:w-full">
+    <FiltersPopover label="Skill filters" activeCount={activeCount}>
       <FilterSelect label="Filter by agent" focusKey="skills-harness" value={agent}
         options={[["all", "All agents"], ...Object.entries(labels)
           .filter(([id]) => agents.has(id) || id === agent)
@@ -133,6 +152,6 @@ export const SkillFilters = React.memo(function SkillFilters({ catalog }: { cata
       <FilterSelect label="Filter by tag" focusKey="skills-tag" value={tag}
         options={[["all", "All tags"], ["__untagged__", "Untagged", untagged], ...tagOptions]}
         onChange={(skillsTag) => set({ skillsTag })} />
-    </div>
+    </FiltersPopover>
   )
 })

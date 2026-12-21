@@ -10,7 +10,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
-import { harnessCapabilities } from "./hub-shared"
+import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
 import { request, type CliShimStatus } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -41,6 +41,8 @@ function AiConnections() {
   React.useLayoutEffect(() => {
     if (!state.focusConnections) return
     const section = document.getElementById("ai-connections")
+    const advanced = section?.closest("details")
+    if (advanced) advanced.open = true
     section?.focus()
     section?.scrollIntoView?.({ block: "start" })
     keep({ focusConnections: false })
@@ -227,7 +229,7 @@ function PackUpdates() {
   const { state, run } = usePanel()
   const enabled = state.data?.packUpdates === "on"
   const [id, choose] = React.useState("")
-  const packs = (state.data?.packs ?? []).filter((pack) => !pack.id.startsWith("installed:") && !pack.manifestHome && !pack.builtWithAi && pack.source !== "built into Packdeck" && pack.refresh?.kind !== "parser")
+  const packs = (state.data?.packs ?? []).filter(isUpdatablePack)
   const selected = packs.find((pack) => pack.id === id)
   return (
     <section className="flex flex-col gap-2">
@@ -254,7 +256,7 @@ function PackUpdates() {
 }
 
 export function Settings() {
-  const { state, set, run, agents } = usePanel()
+  const { state, set, run, agents, actions } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
@@ -268,6 +270,8 @@ export function Settings() {
   const customRoots = state.data?.customSkillRoots ?? []
   const crew = state.data?.crew
   const crewStatus = crew?.state === "unknown" ? CREW_UNKNOWN : crew?.state === "off" ? "Infinitary's switch is off" : crew?.state === "on" ? "Badges on" : "Badges off in Plugins"
+  const [advanced, setAdvanced] = React.useState(false)
+  React.useEffect(() => { if (state.focusConnections) setAdvanced(true) }, [state.focusConnections])
   const [zoom, setZoom] = React.useState(1)
   React.useEffect(() => {
     const bridge = window.packdeckZoom
@@ -294,6 +298,7 @@ export function Settings() {
   return (
     <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
+        <h2 className="text-sm font-semibold">Basic</h2>
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
@@ -314,6 +319,130 @@ export function Settings() {
           </Card>
         </section>
         <PackUpdates />
+        <section className="flex flex-col gap-2">
+          <Cap>Custom skill folders</Cap>
+          <Card size="sm" className="gap-0 py-0">
+            <form
+              className="flex flex-wrap items-center gap-2 px-3.5 py-3"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const folder = state.customRootInput.trim()
+                if (!folder) return
+                void run(async () => {
+                  await request("packdeck.customRoot.add", { path: folder })
+                  set({ customRootInput: "" })
+                }, "Adding custom skill folder")
+              }}
+            >
+              <Input
+                id="input-custom-root"
+                className="flex-[1_1_240px]"
+                placeholder="Path to extra skill folder"
+                aria-label="Path to extra skill folder"
+                value={state.customRootInput}
+                onChange={(e) => set({ customRootInput: e.target.value })}
+              />
+              {window.packdeckPickDirectory ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void window.packdeckPickDirectory?.().then((folder) => { if (folder) set({ customRootInput: folder }) }).catch((error) => set({ error: message(error) }))}
+                >
+                  Browse folder
+                </Button>
+              ) : null}
+              <Button type="submit" variant="outline" size="sm" disabled={busy || !state.customRootInput.trim()}>
+                Add folder
+              </Button>
+            </form>
+            {customRoots.map((root) => (
+              <div key={root.id} className="flex items-center gap-3 border-t px-3.5 py-2.5 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={root.path}>{root.path}</span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={busy}
+                  onClick={() => void run(() => request("packdeck.customRoot.remove", { id: root.id }), "Removing custom skill folder")}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+          </Card>
+        </section>
+        <section className="flex flex-col gap-2" data-testid="settings-agents-panel">
+          <Cap>Agents</Cap>
+          <Card size="sm" className="py-0">
+            <Table>
+              <TableBody>
+                {[...agents].sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
+                  const { id, display: name, profile, reload } = agent
+                  const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
+                  const step = reload[0].toUpperCase() + reload.slice(1)
+                  const cap = harnessCapabilities(agent)
+                  return <TableRow key={id} data-settings-agent={id} className="hover:bg-transparent">
+                    <TableCell className="px-3 whitespace-normal">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <HarnessIcon harness={id} />
+                        <b className="font-semibold [overflow-wrap:anywhere]">{name}</b>
+                        {cap.infinitary && crew && crew.state !== "hidden" ? <Badge variant="brand" className="h-4 px-1.5 py-0 text-[10px] font-normal">Infinitary</Badge> : null}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1">
+                          <i className={`size-1.5 rounded-full ${cap.detected ? "bg-success" : "bg-muted-foreground/40"}`} />
+                          {cap.detected ? "Detected" : "Not detected"}
+                        </span>
+                        {agent.command ? <span className="font-mono">· {agent.command}</span> : null}
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 whitespace-normal">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span>{cap.mode === "native" ? "Switches through settings" : cap.mode === "mixed" ? "Switches through settings or by moving folders" : "Switches by moving folders"}</span>
+                        {cap.sharesAgents ? (
+                          <Badge
+                            variant="outline"
+                            title={cap.agentsSwitchMode === "settings" ? "Reads shared ~/.agents/skills and switches via native settings" : "Reads shared ~/.agents/skills; disabling moves the shared folder"}
+                            className="font-mono text-[10.5px]"
+                          >
+                            .agents shared
+                          </Badge>
+                        ) : null}
+                        <Badge variant={level === "Full" ? "success" : "secondary"}>{level}</Badge>
+                      </div>
+                    </TableCell>
+                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
+                  </TableRow>
+                })}
+                {crew && crew.state !== "hidden" ? <TableRow aria-label={CREW_LABEL} className="hover:bg-transparent">
+                  <TableCell className="px-3 whitespace-normal"><b className="font-semibold">{CREW_LABEL}</b><p className="text-xs text-muted-foreground">{crewStatus}</p></TableCell>
+                  <TableCell className="px-3"><Badge variant="secondary">Shows only</Badge></TableCell>
+                  <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Start a new task</TableCell>
+                </TableRow> : null}
+              </TableBody>
+            </Table>
+            {crew && crew.state !== "hidden" ? <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2.5">
+              <label className="text-xs font-medium" htmlFor="crew-source">Infinitary crew source</label>
+              <NativeSelect id="crew-source" size="sm" disabled={busy} value={crew?.source ?? "your-word"} onChange={(event) => {
+                const value = event.target.value
+                void run(() => request("packdeck.plugins.apply", { set: { operations: [{ op: "set", id: CREW_ID, key: "source", value }] } }), "Saving Infinitary crew source")
+              }}>
+                <NativeSelectOption value="your-word">Packdeck switch</NativeSelectOption>
+                <NativeSelectOption value="ask-infinitary">Ask Infinitary</NativeSelectOption>
+              </NativeSelect>
+              <p className="w-full text-xs text-muted-foreground">Enable the badges in Plugins. Packdeck switch assumes Global instructions and skills is on. Ask Infinitary needs Infinitary open and its local command enabled. Ask Infinitary cannot answer on Windows; use Packdeck switch there.</p>
+              <p className="w-full text-xs text-muted-foreground">{CREW_LIMITS}</p>
+            </div> : null}
+          </Card>
+        </section>
+        <details open={advanced} onToggle={(event) => setAdvanced(event.currentTarget.open)} className="rounded-lg border bg-card">
+          <summary className="cursor-pointer px-3.5 py-3 text-sm font-semibold">Advanced</summary>
+          <div className="flex flex-col gap-[18px] border-t p-3.5">
+            <section className="flex flex-col gap-2">
+              <Cap>Packdeck modules</Cap>
+              <Button variant="outline" className="self-start" onClick={() => actions.go("plugins")}>Open Plugins and History</Button>
+            </section>
         <CommandLineTool />
         <section className="flex flex-col gap-2">
           <Cap>Switching</Cap>
@@ -344,7 +473,7 @@ export function Settings() {
                   void run(() => request("packdeck.setting.grokDedupe", { mode }), "Saving Grok deduplication mode")
                 }}
               >
-                <NativeSelectOption value="smart-omission">Per-harness omission (default)</NativeSelectOption>
+                <NativeSelectOption value="smart-omission">Per-agent omission (default)</NativeSelectOption>
                 <NativeSelectOption value="disable-compat">Disable Grok Claude/Cursor compat</NativeSelectOption>
               </NativeSelect>
             </Setting>
@@ -360,112 +489,6 @@ export function Settings() {
                 ))}
               </div>
             </Setting>
-          </Card>
-        </section>
-        <section className="flex flex-col gap-2">
-          <Cap>Custom skill folders</Cap>
-          <Card size="sm" className="gap-0 py-0">
-            <form
-              className="flex flex-wrap items-center gap-2 px-3.5 py-3"
-              onSubmit={(e) => {
-                e.preventDefault()
-                const folder = state.customRootInput.trim()
-                if (!folder) return
-                void run(async () => {
-                  await request("packdeck.customRoot.add", { path: folder })
-                  set({ customRootInput: "" })
-                }, "Adding custom skill folder")
-              }}
-            >
-              <Input
-                id="input-custom-root"
-                className="flex-[1_1_240px]"
-                placeholder="Path to extra skill folder"
-                aria-label="Path to extra skill folder"
-                value={state.customRootInput}
-                onChange={(e) => set({ customRootInput: e.target.value })}
-              />
-              <Button type="submit" variant="outline" size="sm" disabled={busy || !state.customRootInput.trim()}>
-                Add folder
-              </Button>
-            </form>
-            {customRoots.map((root) => (
-              <div key={root.id} className="flex items-center gap-3 border-t px-3.5 py-2.5 text-xs">
-                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={root.path}>{root.path}</span>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => void run(() => request("packdeck.customRoot.remove", { id: root.id }), "Removing custom skill folder")}
-                >
-                  Remove
-                </Button>
-              </div>
-            ))}
-          </Card>
-        </section>
-        <section className="flex flex-col gap-2" data-testid="settings-agents-panel">
-          <Cap>Agents</Cap>
-          <Card size="sm" className="py-0">
-            <Table>
-              <TableBody>
-                {agents.map((agent) => {
-                  const { id, display: name, profile, reload } = agent
-                  const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
-                  const step = reload[0].toUpperCase() + reload.slice(1)
-                  const cap = harnessCapabilities(agent)
-                  return <TableRow key={id} data-settings-agent={id} className="hover:bg-transparent">
-                    <TableCell className="px-3 whitespace-normal">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <HarnessIcon harness={id} />
-                        <b className="font-semibold [overflow-wrap:anywhere]">{name}</b>
-                        {cap.infinitary ? <Badge variant="brand" className="h-4 px-1.5 py-0 text-[10px] font-normal">Infinitary</Badge> : null}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <span className="inline-flex items-center gap-1">
-                          <i className={`size-1.5 rounded-full ${cap.detected ? "bg-success" : "bg-muted-foreground/40"}`} />
-                          {cap.detected ? "Detected" : "Not detected"}
-                        </span>
-                        {agent.command ? <span className="font-mono">· {agent.command}</span> : null}
-                      </div>
-                    </TableCell>
-                    <TableCell className="px-3 whitespace-normal">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Badge variant={cap.mode === "native" ? "success" : cap.mode === "mixed" ? "brand" : "warning"}>{cap.modeLabel}</Badge>
-                        {cap.sharesAgents ? (
-                          <Badge
-                            variant="outline"
-                            title={cap.agentsSwitchMode === "settings" ? "Reads shared ~/.agents/skills and switches via native settings" : "Reads shared ~/.agents/skills; disabling moves the shared folder"}
-                            className="font-mono text-[10.5px]"
-                          >
-                            .agents shared
-                          </Badge>
-                        ) : null}
-                        <Badge variant={level === "Full" ? "success" : "secondary"}>{level}</Badge>
-                      </div>
-                    </TableCell>
-                    <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground [overflow-wrap:anywhere]">{step}</TableCell>
-                  </TableRow>
-                })}
-                <TableRow aria-label={CREW_LABEL} className="hover:bg-transparent">
-                  <TableCell className="px-3 whitespace-normal"><b className="font-semibold">{CREW_LABEL}</b><p className="text-xs text-muted-foreground">{crewStatus}</p></TableCell>
-                  <TableCell className="px-3"><Badge variant="secondary">Shows only</Badge></TableCell>
-                  <TableCell className="px-3 text-xs whitespace-normal text-muted-foreground">Start a new task</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-            <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2.5">
-              <label className="text-xs font-medium" htmlFor="crew-source">Infinitary crew source</label>
-              <NativeSelect id="crew-source" size="sm" disabled={busy} value={crew?.source ?? "your-word"} onChange={(event) => {
-                const value = event.target.value
-                void run(() => request("packdeck.plugins.apply", { set: { operations: [{ op: "set", id: CREW_ID, key: "source", value }] } }), "Saving Infinitary crew source")
-              }}>
-                <NativeSelectOption value="your-word">Packdeck switch</NativeSelectOption>
-                <NativeSelectOption value="ask-infinitary">Ask Infinitary</NativeSelectOption>
-              </NativeSelect>
-              <p className="w-full text-xs text-muted-foreground">Enable the badges in Plugins. Packdeck switch assumes Global instructions and skills is on. Ask Infinitary needs Infinitary open and its local command enabled. Ask Infinitary cannot answer on Windows; use Packdeck switch there.</p>
-              <p className="w-full text-xs text-muted-foreground">{CREW_LIMITS}</p>
-            </div>
           </Card>
         </section>
         <AiConnections />
@@ -511,6 +534,8 @@ export function Settings() {
             ) : null}
           </Card>
         </section>
+          </div>
+        </details>
         <section ref={restore} className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
