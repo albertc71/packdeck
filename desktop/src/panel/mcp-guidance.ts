@@ -35,12 +35,10 @@ export interface McpConfigState {
 
 export interface McpSameNameSource {
   id: string
-  name: string
   agents: HarnessId[]
   scopeLabel: string
   configStateLabel: string
   relativePath: string
-  sourceKind: "installed" | "library"
 }
 
 export interface McpHelpTopic {
@@ -51,18 +49,12 @@ export interface McpHelpTopic {
 }
 
 export interface McpTransportGuidance {
-  transport: McpTransportKind
   label: string
   guidance: string
 }
 
 export interface McpAgentGuidance {
-  agent: HarnessId
-  agentLabel: string
   supported: boolean
-  commandToCheck: "/mcp" | null
-  connectionStatus: "not-checked"
-  connectionLabel: typeof CONNECTION_NOT_CHECKED_LABEL
   scope: McpConfigScope
   configState: McpConfigState
   headline: string
@@ -72,7 +64,6 @@ export interface McpAgentGuidance {
   transportGuidance: McpTransportGuidance
   helpTopics: McpHelpTopic[]
   sameNameSources: McpSameNameSource[]
-  sameNameListAvailable: boolean
 }
 
 const DEFAULT_AGENT_LABELS: Partial<Record<HarnessId, string>> = {
@@ -187,7 +178,7 @@ export function resolveMcpConfigState(mcp: Pick<
         kind: "refused",
         configured: false,
         label: "Refused",
-        detail: "Refused by Packdeck safety policy. It is not written into profile output and is not ready for the agent.",
+        detail: "Refused by Packdeck safety policy. It is not written into profile output, so Packdeck does not pass it to the agent.",
       }
     }
     if (mcp.approvalStatus === "still-active") {
@@ -253,7 +244,7 @@ export function resolveMcpConfigState(mcp: Pick<
           kind: "read-only-off",
           configured: false,
           label: "Off on disk (read-only)",
-          detail: "Disabled in the scanned config file, which Packdeck leaves read-only. The agent will not treat this entry as enabled until it is changed in its own config.",
+          detail: "Disabled in the scanned config file, which Packdeck leaves read-only. This does not establish whether the agent loads or skips this entry.",
         }
   }
   return mcp.enabled
@@ -277,7 +268,6 @@ export function resolveTransportGuidance(
 ): McpTransportGuidance {
   if (transport === "stdio") {
     return {
-      transport,
       label: "stdio (local process)",
       guidance: agent === "codex"
         ? "Codex starts a stdio server as a local child process. Check that the command is installed on Codex's PATH, args and cwd exist, required env or env_vars are present, and inspect startup errors in Codex."
@@ -288,7 +278,6 @@ export function resolveTransportGuidance(
   }
   if (transport === "http") {
     return {
-      transport,
       label: "HTTP (remote endpoint)",
       guidance: agent === "codex"
         ? "Codex reaches remote HTTP servers using Streamable HTTP. Check the HTTPS endpoint URL, reachability from your executor (local vs remote), TLS/network access, and OAuth or bearer/header settings in Codex."
@@ -299,7 +288,6 @@ export function resolveTransportGuidance(
   }
   if (transport === "sse") {
     return {
-      transport,
       label: "SSE (legacy remote endpoint)",
       guidance: agent === "codex"
         ? "Codex documents Streamable HTTP for remote servers rather than legacy SSE. Check whether this server exposes a Streamable HTTP URL, and verify network, TLS, and auth in Codex."
@@ -309,7 +297,6 @@ export function resolveTransportGuidance(
     }
   }
   return {
-    transport: "unknown",
     label: "Unknown transport",
     guidance: "Packdeck could not establish whether this entry uses stdio, HTTP, or SSE from the scanned config fields. Check the server's command, url, and type fields in the client's own documentation.",
   }
@@ -485,19 +472,16 @@ export function buildMcpConnectionGuidance(
   const scope = resolveMcpConfigScope(mcp)
   const configState = resolveMcpConfigState(mcp)
   const transportGuidance = resolveTransportGuidance(mcp.transport, selectedAgent)
-  const sameNameListAvailable = Array.isArray(allMcpServers)
-  const sameNameSources: McpSameNameSource[] = sameNameListAvailable
+  const sameNameSources: McpSameNameSource[] = Array.isArray(allMcpServers)
     ? allMcpServers
         .filter((other) => other.id !== mcp.id && other.name.toLowerCase() === mcp.name.toLowerCase())
         .sort((a, b) => a.sourceKind.localeCompare(b.sourceKind) || a.relativePath.localeCompare(b.relativePath) || a.id.localeCompare(b.id))
         .map((other) => ({
           id: other.id,
-          name: other.name,
           agents: other.harnesses,
           scopeLabel: resolveMcpConfigScope(other).label,
           configStateLabel: resolveMcpConfigState(other).label,
           relativePath: other.relativePath,
-          sourceKind: other.sourceKind,
         }))
     : []
 
@@ -505,12 +489,7 @@ export function buildMcpConnectionGuidance(
 
   if (selectedAgent === "claude") {
     return {
-      agent: selectedAgent,
-      agentLabel,
       supported: true,
-      commandToCheck: "/mcp",
-      connectionStatus: "not-checked",
-      connectionLabel: CONNECTION_NOT_CHECKED_LABEL,
       scope,
       configState,
       headline: "Check this server inside Claude Code with /mcp",
@@ -526,18 +505,12 @@ export function buildMcpConnectionGuidance(
       transportGuidance,
       helpTopics,
       sameNameSources,
-      sameNameListAvailable,
     }
   }
 
   if (selectedAgent === "codex") {
     return {
-      agent: selectedAgent,
-      agentLabel,
       supported: true,
-      commandToCheck: "/mcp",
-      connectionStatus: "not-checked",
-      connectionLabel: CONNECTION_NOT_CHECKED_LABEL,
       scope,
       configState,
       headline: "Check this server inside Codex with /mcp",
@@ -553,17 +526,11 @@ export function buildMcpConnectionGuidance(
       transportGuidance,
       helpTopics,
       sameNameSources,
-      sameNameListAvailable,
     }
   }
 
   return {
-    agent: selectedAgent,
-    agentLabel,
     supported: false,
-    commandToCheck: null,
-    connectionStatus: "not-checked",
-    connectionLabel: CONNECTION_NOT_CHECKED_LABEL,
     scope,
     configState,
     headline: `Guided connection check is not available for ${agentLabel}`,
@@ -575,6 +542,5 @@ export function buildMcpConnectionGuidance(
     transportGuidance,
     helpTopics,
     sameNameSources,
-    sameNameListAvailable,
   }
 }

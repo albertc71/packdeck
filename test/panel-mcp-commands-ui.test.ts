@@ -390,7 +390,8 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
 });
 
-// Source: approved MCP connection guidance troubleshooting plan.
+// Source: Check in agent keeps agent, scope, and config state separate from Connection not checked, shows /mcp steps
+// only for Claude Code and Codex, omits secret values, and sends zero backend requests while inspecting or switching.
 test("MCP Inspector Check in agent separates config state from Connection not checked with no side effects", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const env = seedFullEnv(dir);
