@@ -350,6 +350,23 @@ test("a credential inside a flag's value, or in a list named for credentials, is
   ]);
 });
 
+// A config file is outside input: a table named __proto__ must be read as that name, not as JavaScript's prototype.
+test("a Codex table named __proto__ is checked like any other, and reading it changes nothing outside the report", (t) => {
+  const home = scratch(t);
+  const keys = Object.getOwnPropertyNames(Object.prototype);
+  t.after(() => {
+    for (const key of Object.getOwnPropertyNames(Object.prototype)) if (!keys.includes(key)) delete (Object.prototype as Record<string, unknown>)[key];
+  });
+  write(path.join(home, ".codex", "config.toml"), [
+    '[mcp_servers.__proto__]\ncommand = "proto-mcp"\napi_token = "Hk3Lm8Pq2Rs7Tv4Wx9"\n',
+    '[mcp_servers.billing]\ncommand = "billing-mcp"\n',
+    '[mcp_servers.billing.__proto__]\nclient_secret = "Gd5Nw1Xc6Bj9Ty3Fz7"\n',
+  ].join("\n"));
+  const secrets = runDoctor(defaultHomes(home)).findings.filter((finding) => finding.kind === "secret").map((finding) => `${finding.server}:${finding.field}`).sort();
+  assert.deepEqual(Object.getOwnPropertyNames(Object.prototype), keys);
+  assert.deepEqual(secrets, ["__proto__:api_token", "billing:__proto__.client_secret"]);
+});
+
 test("an unreadable or unparseable MCP file is named as unchecked instead of skipped silently", (t) => {
   const home = scratch(t);
   write(path.join(home, ".cursor", "mcp.json"), "{ not json");
