@@ -9,6 +9,7 @@ import {
   CheckIcon,
   CopyIcon,
   GlobeIcon,
+  InfoIcon,
   LockIcon,
   PlusIcon,
   ServerIcon,
@@ -34,6 +35,10 @@ import {
   mcpStatusLabel,
   mcpTagKey,
 } from "./hub-shared"
+import {
+  CONNECTION_NOT_CHECKED_LABEL,
+  buildMcpConnectionGuidance,
+} from "./mcp-guidance"
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -48,6 +53,9 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
   const { state, set, mcpServers, tags, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+  const [guidanceAgent, setGuidanceAgent] = React.useState<string | null>(
+    state.mcpHarness !== "all" ? state.mcpHarness : null,
+  )
   const mounted = React.useRef(true)
   const copyTimer = React.useRef<number | null>(null)
   React.useEffect(() => () => {
@@ -99,6 +107,16 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
   const addToProfileAllowed = canAddMcpToProfile(mcp, target)
   const canToggle = mcpCanDirectToggle(mcp)
   const on = mcpIsOn(mcp)
+  const selectedGuidanceAgent =
+    guidanceAgent && mcp.harnesses.includes(guidanceAgent as (typeof mcp.harnesses)[number])
+      ? (guidanceAgent as (typeof mcp.harnesses)[number])
+      : mcp.harnesses[0] ?? "custom"
+  const guidance = buildMcpConnectionGuidance(
+    mcp,
+    selectedGuidanceAgent,
+    state.data ? mcpServers : undefined,
+    labels,
+  )
 
   const addTag = () => {
     const clean = tagDraft.trim()
@@ -289,6 +307,148 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                 <AlertDescription className="text-xs">Read-only: {mcp.readOnlyReason}</AlertDescription>
               </Alert>
             ) : null}
+
+            <section data-testid="mcp-check-in-agent" className="flex flex-col gap-2">
+              <Cap>Check in agent</Cap>
+              <div className="flex flex-col gap-3 rounded-lg border bg-surface/50 p-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">Agent</span>
+                  {mcp.harnesses.length > 1 ? (
+                    <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Select agent for connection guidance">
+                      {mcp.harnesses.map((h) => (
+                        <Button
+                          key={h}
+                          type="button"
+                          variant={selectedGuidanceAgent === h ? "secondary" : "ghost"}
+                          size="xs"
+                          aria-pressed={selectedGuidanceAgent === h}
+                          data-focus-key={`mcp-guidance-agent:${h}`}
+                          onClick={() => setGuidanceAgent(h)}
+                          className={selectedGuidanceAgent === h ? "gap-1 bg-brand-soft font-semibold text-brand-foreground" : "gap-1 text-muted-foreground"}
+                        >
+                          <HarnessIcon harness={h} className="size-3.5" />
+                          {labels[h] ?? h}
+                        </Button>
+                      ))}
+                    </div>
+                  ) : (
+                    <Badge variant="secondary" className="gap-1.5 px-2 py-0.5 text-xs font-normal" data-testid="mcp-guidance-agent-badge">
+                      <HarnessIcon harness={selectedGuidanceAgent} className="size-3.5" />
+                      {labels[selectedGuidanceAgent] ?? selectedGuidanceAgent}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="rounded-md border bg-background/70 px-2.5 py-2" data-testid="mcp-config-scope">
+                    <div className="text-[11px] font-medium text-muted-foreground">Config scope</div>
+                    <div className="mt-0.5 font-medium text-foreground [overflow-wrap:anywhere]">{guidance.scope.label}</div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{guidance.scope.detail}</div>
+                  </div>
+                  <div className="rounded-md border bg-background/70 px-2.5 py-2" data-testid="mcp-config-state">
+                    <div className="text-[11px] font-medium text-muted-foreground">Config state</div>
+                    <div className="mt-0.5 font-medium text-foreground [overflow-wrap:anywhere]">{guidance.configState.label}</div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{guidance.configState.detail}</div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">Live connection</span>
+                  <Badge variant="outline" data-testid="mcp-connection-status" className="gap-1 font-medium text-foreground">
+                    <InfoIcon className="size-3 text-muted-foreground" />
+                    {CONNECTION_NOT_CHECKED_LABEL}
+                  </Badge>
+                </div>
+
+                {guidance.supported ? (
+                  <div className="flex flex-col gap-1.5" data-testid="mcp-guidance-steps">
+                    <div className="font-medium text-foreground">{guidance.headline}</div>
+                    <ol className="m-0 list-decimal space-y-1 pl-4 leading-snug text-muted-foreground">
+                      {guidance.steps.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-2 rounded-md border bg-muted/40 px-2.5 py-2 text-muted-foreground" data-testid="mcp-unsupported-limit">
+                    <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <div className="flex flex-col gap-0.5">
+                      <div className="font-medium text-foreground">{guidance.headline}</div>
+                      <div className="leading-snug">{guidance.steps[0]}</div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="text-[11px] leading-snug text-muted-foreground">{guidance.clientLimitNote}</div>
+                {guidance.cliListNote ? (
+                  <div data-testid="mcp-cli-list-note" className="text-[11px] leading-snug text-muted-foreground">
+                    {guidance.cliListNote}
+                  </div>
+                ) : null}
+
+                {guidance.sameNameSources.length > 0 ? (
+                  <div data-testid="mcp-same-name-sources" className="flex flex-col gap-1.5 border-t pt-2.5">
+                    <div className="text-[11px] font-medium text-muted-foreground">
+                      Same-name sources ({guidance.sameNameSources.length})
+                    </div>
+                    <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                      {guidance.sameNameSources.map((other) => (
+                        <li key={other.id} className="rounded-md border bg-background/60 px-2.5 py-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-medium text-foreground [overflow-wrap:anywhere]">
+                              {other.agents.map((h) => labels[h] ?? h).join(", ")} · {other.scopeLabel}
+                            </span>
+                            <span className="text-muted-foreground">{other.configStateLabel}</span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground [overflow-wrap:anywhere]">
+                            {other.relativePath}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                <div data-testid="mcp-transport-guidance" className="flex flex-col gap-1 border-t pt-2.5">
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    Transport guidance · <span className="font-mono text-foreground">{guidance.transportGuidance.label}</span>
+                  </div>
+                  <div className="text-[11px] leading-snug text-muted-foreground">
+                    {guidance.transportGuidance.guidance}
+                  </div>
+                </div>
+
+                <div data-testid="mcp-help-topics" className="flex flex-col gap-1.5 border-t pt-2.5">
+                  <div className="flex flex-col gap-0.5">
+                    <div className="text-[11px] font-medium text-muted-foreground">Troubleshooting help topics</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      Help topics only — nothing selected here is checked, saved, or treated as a live status.
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {guidance.helpTopics.map((topic) => (
+                      <details
+                        key={topic.id}
+                        data-testid={`mcp-help-topic:${topic.id}`}
+                        className="rounded-md border bg-background/60"
+                      >
+                        <summary className="cursor-pointer rounded-md px-2.5 py-1.5 text-[11.5px] font-medium text-foreground select-none hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                          {topic.title}
+                        </summary>
+                        <div className="flex flex-col gap-1 border-t px-2.5 py-2 text-[11px] leading-snug text-muted-foreground">
+                          <div>{topic.summary}</div>
+                          <ul className="m-0 list-disc space-y-0.5 pl-4">
+                            {topic.steps.map((step) => (
+                              <li key={step}>{step}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      </details>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
 
             <section className="flex flex-col gap-2">
               <Cap>Endpoint</Cap>
