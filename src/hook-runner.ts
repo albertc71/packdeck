@@ -9,11 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
-import { loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
-import { MANIFESTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks } from "./toml-edit.ts";
@@ -326,17 +326,6 @@ const SENSITIVE_HEADER_PATTERNS: RegExp[] = [
   /password/i,
   /auth/i,
 ];
-
-const PLUGIN_ROOT_VARS = [
-  "${CLAUDE_PLUGIN_ROOT}",
-  "$CLAUDE_PLUGIN_ROOT",
-  "${GROK_PLUGIN_ROOT}",
-  "$GROK_PLUGIN_ROOT",
-  "${CURSOR_PLUGIN_ROOT}",
-  "$CURSOR_PLUGIN_ROOT",
-  "${PLUGIN_ROOT}",
-  "$PLUGIN_ROOT",
-] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -1055,26 +1044,6 @@ export function expandPluginRootTokens(
   return { expanded: out, expansions };
 }
 
-function hasPluginRootToken(text: string): boolean {
-  return PLUGIN_ROOT_VARS.some((token) => text.includes(token));
-}
-
-function detectPluginRoot(hook: HookRecord): string | null {
-  if (hook.pluginRoot) return hook.pluginRoot;
-  if (!hook.sourceFile) return null;
-  const dir = path.dirname(hook.sourceFile);
-  const candidates = path.basename(dir).toLowerCase() === "hooks" ? [path.dirname(dir), dir] : [dir];
-  for (const candidate of candidates) {
-    for (const manifest of MANIFESTS) {
-      if (fs.existsSync(path.join(candidate, manifest))) return candidate;
-    }
-  }
-  if (hook.command && hasPluginRootToken(hook.command)) {
-    return candidates[0];
-  }
-  return null;
-}
-
 function findLibraryPart(home: string, hook: HookRecord): { part: ExecPart; root: string } | null {
   if (hook.sourceKind !== "library") return null;
   const pack = loadPacks(home).find((item) => item.id === hook.packId);
@@ -1406,7 +1375,7 @@ function resolvePreviewInternal(
 
   const libraryFound = findLibraryPart(home, hook);
   const part = libraryFound?.part ?? null;
-  const pluginRoot = libraryFound?.root ?? detectPluginRoot(hook);
+  const pluginRoot = libraryFound?.root ?? detectHookPluginRoot(hook);
 
   const rawEventInput = options.event ?? options.preset ?? hook.rawEvent ?? hook.event;
   const event = canonicalEventForDialect(dialect, rawEventInput);

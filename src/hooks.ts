@@ -25,7 +25,7 @@ import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
-import { packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { MANIFESTS, packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
@@ -2234,6 +2234,33 @@ export interface HookSourceRead {
   scriptContent?: string;
 }
 
+const HOOK_PLUGIN_ROOT_VARS = [
+  "${CLAUDE_PLUGIN_ROOT}",
+  "$CLAUDE_PLUGIN_ROOT",
+  "${GROK_PLUGIN_ROOT}",
+  "$GROK_PLUGIN_ROOT",
+  "${CURSOR_PLUGIN_ROOT}",
+  "$CURSOR_PLUGIN_ROOT",
+  "${PLUGIN_ROOT}",
+  "$PLUGIN_ROOT",
+] as const;
+
+export function detectHookPluginRoot(hook: HookRecord): string | null {
+  if (hook.pluginRoot) return hook.pluginRoot;
+  if (!hook.sourceFile) return null;
+  const dir = path.dirname(hook.sourceFile);
+  const candidates = path.basename(dir).toLowerCase() === "hooks" ? [path.dirname(dir), dir] : [dir];
+  for (const candidate of candidates) {
+    for (const manifest of MANIFESTS) {
+      if (fs.existsSync(path.join(candidate, manifest))) return candidate;
+    }
+  }
+  if (hook.command && HOOK_PLUGIN_ROOT_VARS.some((token) => hook.command!.includes(token))) {
+    return candidates[0];
+  }
+  return null;
+}
+
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
   const hook = scanHooks(homes, home).find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -2285,17 +2312,19 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   let scriptPath: string | undefined;
   let scriptContent: string | undefined;
   if (hook.command && hook.storage !== "standalone-file") {
-    const expanded = hook.pluginRoot
+    const pluginRoot = process.platform === "win32" ? hook.pluginRoot : detectHookPluginRoot(hook);
+    const expanded = pluginRoot
       ? hook.command
-          .replaceAll("${CLAUDE_PLUGIN_ROOT}", hook.pluginRoot)
-          .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
+          .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
+          .replaceAll("${PLUGIN_ROOT}", pluginRoot)
       : hook.command;
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
     const candidate = tokens.length >= 2 && /^(?:sh|bash|zsh|node|python3?|pwsh|powershell)$/i.test(path.basename(tokens[0]))
       ? tokens[1]
       : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
-      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(path.dirname(resolved), candidate);
+      const baseDir = process.platform === "win32" ? path.dirname(resolved) : (pluginRoot ?? path.dirname(hook.sourceFile));
+      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
       const realScript = safeRealPath(fullScript);
       if (realScript && insideRoot(realScript, allowRoots)) {
         try {
