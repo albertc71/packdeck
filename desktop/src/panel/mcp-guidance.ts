@@ -6,19 +6,6 @@ export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
 export type McpHelpTopicId = "absent" | "auth-required" | "other-failure" | "connected"
 
-export type McpConfigStateKind =
-  | "enabled"
-  | "off"
-  | "stashed"
-  | "read-only-on"
-  | "read-only-off"
-  | "needs-approval"
-  | "changed"
-  | "refused"
-  | "still-active"
-  | "approved-active"
-  | "approved-inactive"
-
 export interface McpConfigScope {
   established: boolean
   kind: "user" | "library" | "unknown"
@@ -27,7 +14,6 @@ export interface McpConfigScope {
 }
 
 export interface McpConfigState {
-  kind: McpConfigStateKind
   configured: boolean
   label: string
   detail: string
@@ -175,7 +161,6 @@ export function resolveMcpConfigState(mcp: Pick<
   if (mcp.sourceKind === "library") {
     if (mcp.refused || mcp.approvalStatus === "refused") {
       return {
-        kind: "refused",
         configured: false,
         label: "Refused",
         detail: "Refused by Packdeck safety policy. It is not written into profile output, so Packdeck does not pass it to the agent.",
@@ -183,7 +168,6 @@ export function resolveMcpConfigState(mcp: Pick<
     }
     if (mcp.approvalStatus === "still-active") {
       return {
-        kind: "still-active",
         configured: false,
         label: "Still active",
         detail: "An older copy is still active outside current approval. Review and remove or re-approve it before relying on it.",
@@ -191,7 +175,6 @@ export function resolveMcpConfigState(mcp: Pick<
     }
     if (mcp.approvalStatus === "changed") {
       return {
-        kind: "changed",
         configured: false,
         label: "Changed · re-approve",
         detail: "This server changed since it was last approved. Packdeck requires a fresh exact-byte approval before writing it again.",
@@ -201,7 +184,6 @@ export function resolveMcpConfigState(mcp: Pick<
       const profiles = mcp.activeInProfiles ?? []
       if (mcp.effectiveActive) {
         return {
-          kind: "approved-active",
           configured: true,
           label: "Approved · active in profile",
           detail: profiles.length > 0
@@ -210,14 +192,12 @@ export function resolveMcpConfigState(mcp: Pick<
         }
       }
       return {
-        kind: "approved-inactive",
         configured: false,
         label: "Approved · inactive",
         detail: "Exact bytes approved, but this server is not present in any active generated profile output.",
       }
     }
     return {
-      kind: "needs-approval",
       configured: false,
       label: "Needs approval",
       detail: "Not approved yet. Packdeck omits unapproved library MCP servers from generated profile output.",
@@ -226,7 +206,6 @@ export function resolveMcpConfigState(mcp: Pick<
 
   if (mcp.stashed) {
     return {
-      kind: "stashed",
       configured: false,
       label: "Stashed by Packdeck",
       detail: "Disabled by Packdeck and moved into its private stash record. Toggle it on or run Restore to put back the original config bytes.",
@@ -235,13 +214,11 @@ export function resolveMcpConfigState(mcp: Pick<
   if (mcp.readOnlyReason) {
     return mcp.enabled
       ? {
-          kind: "read-only-on",
           configured: true,
           label: "Enabled on disk (read-only)",
           detail: "Present and enabled in the scanned config file, which Packdeck leaves read-only. The agent's live connection has not been checked.",
         }
       : {
-          kind: "read-only-off",
           configured: false,
           label: "Off on disk (read-only)",
           detail: "Disabled in the scanned config file, which Packdeck leaves read-only. This does not establish whether the agent loads or skips this entry.",
@@ -249,13 +226,11 @@ export function resolveMcpConfigState(mcp: Pick<
   }
   return mcp.enabled
     ? {
-        kind: "enabled",
         configured: true,
         label: "Enabled on disk",
         detail: "Present and enabled in the scanned config file. This does not confirm the server starts, authenticates, or connects.",
       }
     : {
-        kind: "off",
         configured: false,
         label: "Off on disk",
         detail: "Present in the scanned config file, currently switched off.",
