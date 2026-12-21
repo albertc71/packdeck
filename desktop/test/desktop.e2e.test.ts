@@ -4423,7 +4423,6 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
   if (failures.length) throw new AggregateError(failures, "the unlistable folder test failed and could not restore folder permissions");
 });
 
-// Registered with test, not journey: the parallel suite above reads journey's list where it is declared, before this line.
 test("PACK-393 reviews capability reach before saving and verifies saved guardrails locally", { timeout: 150_000 + 9 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
