@@ -459,6 +459,7 @@ export interface Homes {
   claude: string;
   codex: string;
   gemini: string;
+  geminiCli?: string;
   grok: string;
   // System policy directory for Grok enforced hooks (defaults to /etc/grok on Unix; overrideable in tests).
   grokSystem?: string;

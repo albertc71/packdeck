@@ -1009,6 +1009,14 @@ export function readTomlMcpServerTrees(text: string): Array<{ name: string; valu
   return Object.entries(root).filter((entry): entry is [string, Record<string, unknown>] => isTable(entry[1])).map(([name, values]) => ({ name, values }));
 }
 
+export function tomlMcpNameTaken(text: string, serverName: string): boolean {
+  const target = ["mcp_servers", serverName];
+  return hasDottedTableConflict(text, target) || [...tomlTableHeaders(text)].some((header) => {
+    const keys = Array.from(header.slice(1, -1).matchAll(headerKey), ([key]) => keyName(key));
+    return target.every((key, index) => keys[index] === key);
+  });
+}
+
 export interface TomlMcpServerDefinition {
   mainBlock: TableBlock;
   fullCanonical: string;

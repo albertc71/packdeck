@@ -21,6 +21,8 @@ import type { HarnessId, Homes } from "../src/types.ts";
 const agentHomes = (homes: Homes): Record<string, string[]> => ({
   claude: [homes.claude], codex: [homes.codex], antigravity: [homes.gemini], grok: [homes.grok], pi: [homes.pi!],
   copilot: [homes.copilot!], kimi: [homes.kimi!, homes.kimiCode!], opencode: [homes.opencode!], cursor: [homes.cursor!],
+  // Gemini CLI shares its folder with Antigravity, so its own settings files, not the folder, make it found.
+  "gemini-cli": [path.join(homes.geminiCli!, "settings.json"), path.join(homes.geminiCli!, "GEMINI.md")],
 });
 
 // Every file under the home with its bytes, Packdeck's own records of saved switches and moved folders included.

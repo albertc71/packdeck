@@ -44,27 +44,32 @@ function skill(root: string, name: string, description: string, body = "Steps.\n
   return dir;
 }
 
-function cli(home: string, args: string[]) {
-  return spawnSync(process.execPath, [bin, "doctor", ...args], {
-    env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home },
+// Omit NODE_COMPILE_CACHE and NODE_DISABLE_COMPILE_CACHE so src/bin.js exercises its own cache bootstrap even under test/run-tests.mjs.
+function runBin(home: string, argv: string[], extraEnv: NodeJS.ProcessEnv = {}) {
+  return spawnSync(process.execPath, [bin, ...argv], {
+    env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, ...extraEnv },
     encoding: "utf8",
     timeout: 30_000,
   });
 }
 
-// Every file, folder and link under the home, with each file's bytes hashed.
+function cli(home: string, args: string[]) {
+  return runBin(home, ["doctor", ...args]);
+}
+
+// Every file, folder and link under the home, with mtime and each file's bytes hashed.
 function digest(dir: string): string {
   const rows: string[] = [];
   const walk = (current: string): void => {
     for (const name of fs.readdirSync(current).sort()) {
       const full = path.join(current, name);
-      const stat = fs.lstatSync(full);
+      const stat = fs.lstatSync(full, { bigint: true });
       const rel = path.relative(dir, full);
       if (stat.isSymbolicLink()) rows.push(`l ${rel} ${fs.readlinkSync(full)}`);
       else if (stat.isDirectory()) {
-        rows.push(`d ${rel}`);
+        rows.push(`d ${rel} ${stat.mtimeNs}`);
         walk(full);
-      } else rows.push(`f ${rel} ${stat.mode} ${createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`);
+      } else rows.push(`f ${rel} ${stat.mode} ${stat.mtimeNs} ${createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`);
     }
   };
   walk(dir);
@@ -138,6 +143,52 @@ test("doctor writes nothing, including no Packdeck folder, and --check exits 2 o
   assert.equal(cli(home, ["--check", "--json"]).status, 2);
   assert.equal(digest(home), dirty);
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
+});
+
+// Intent: running packdeck doctor with an existing ~/.packdeck writes no files there, matching the README's claim.
+test("doctor writes no compile-cache or other files when ~/.packdeck or PACKDECK_HOME already exists", (t) => {
+  const invocations: Array<{ argv: string[]; format: "text" | "json" | "error"; expectedStatus: (populated: boolean) => number }> = [
+    { argv: ["doctor"], format: "text", expectedStatus: () => 0 },
+    { argv: ["doctor", "--json"], format: "json", expectedStatus: () => 0 },
+    { argv: ["--json", "doctor"], format: "json", expectedStatus: () => 0 },
+    { argv: ["doctor", "--check", "--threshold", "0.7"], format: "text", expectedStatus: (populated) => (populated ? 2 : 0) },
+    { argv: ["--json", "doctor", "--check"], format: "json", expectedStatus: (populated) => (populated ? 2 : 0) },
+    { argv: ["doctor", "--fix"], format: "error", expectedStatus: () => 1 },
+  ];
+  for (const homeMode of ["default", "custom"] as const) {
+    for (const homeState of ["empty", "populated"] as const) {
+      const home = scratch(t);
+      const packdeckHome = homeMode === "default" ? path.join(home, ".packdeck") : path.join(home, "custom-packdeck");
+      const populated = homeState === "populated";
+      fs.mkdirSync(packdeckHome, { recursive: true });
+      if (populated) {
+        write(path.join(packdeckHome, "settings.json"), JSON.stringify({ singleSkillSwitch: "on" }));
+        fs.mkdirSync(path.join(packdeckHome, "library"), { recursive: true });
+        fs.mkdirSync(path.join(packdeckHome, "compile-cache"), { recursive: true });
+        plantConfigs(home);
+      }
+      const extraEnv = homeMode === "custom" ? { PACKDECK_HOME: packdeckHome } : {};
+      const before = digest(home);
+      const beforeEntries = fs.readdirSync(packdeckHome).sort();
+      for (const { argv, format, expectedStatus } of invocations) {
+        const label = `${homeMode} ${homeState}: ${argv.join(" ")}`;
+        const result = runBin(home, argv, extraEnv);
+        assert.equal(result.status, expectedStatus(populated), `${label}: ${result.stderr}`);
+        if (format === "json") {
+          const report = JSON.parse(result.stdout) as DoctorReport;
+          assert.equal(report.summary.error, populated ? 11 : 0, label);
+        } else if (format === "text") {
+          assert.match(result.stdout, populated ? /11 errors/ : /No problems found/, label);
+        } else {
+          assert.match(result.stderr, /doctor does not take --fix/, label);
+        }
+        assert.deepEqual(fs.readdirSync(packdeckHome).sort(), beforeEntries, label);
+        if (populated) assert.deepEqual(fs.readdirSync(path.join(packdeckHome, "compile-cache")), [], label);
+        else assert.equal(fs.existsSync(path.join(packdeckHome, "compile-cache")), false, label);
+        assert.equal(digest(home), before, label);
+      }
+    }
+  }
 });
 
 test("doctor reports dangling and looping links at any depth, in every agent, command and prompt folder, and leaves working links, plain files and plain folders alone", (t) => {

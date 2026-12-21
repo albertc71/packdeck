@@ -28,6 +28,7 @@ import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentS
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
 import { libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
@@ -2335,6 +2336,12 @@ export function openEngine(options: EngineOptions) {
     instructions(): InstructionsDriftReport {
       return scanInstructionsAndRules(options.homes);
     },
+    previewMcpTranslation(bytes: Buffer) {
+      return previewMcpTranslation(bytes, options);
+    },
+    applyMcpTranslation(bytes: Buffer, approved: string) {
+      return applyMcpTranslation(bytes, approved, options);
+    },
     mcpSnapshot() {
       const ctx = createMcpAuditContext(options.homes, options.home);
       return scanMcpAndPartSummaries(options.homes, options.home, ctx);
@@ -2657,6 +2664,13 @@ export function openEngine(options: EngineOptions) {
         } catch (err) {
           notices.push(`Packdeck could not restore stashed MCP servers: ${err instanceof Error ? err.message : String(err)}`);
         }
+        try {
+          const translated = restoreMcpTranslations({ ...current, home: options.home });
+          notices.push(...translated.notices);
+          if (includeReloads) reloads.push(...translated.effects);
+        } catch (err) {
+          notices.push(`Packdeck could not restore translated MCP servers: ${err instanceof Error ? err.message : String(err)}`);
+        }
         const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
@@ -2758,6 +2772,7 @@ export function openEngine(options: EngineOptions) {
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => engine.toggleHooksMany(...args)),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => engine.toggleAgent(...args)),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => engine.toggleAgentsMany(...args)),
+    applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => engine.toggleMcpServer(...args)),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => engine.toggleMcpServersMany(...args)),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => engine.toggleCommand(...args)),

@@ -128,14 +128,15 @@ function checkedLocation(target: string): string {
   }
 }
 
-// Permits writes either inside allowRoots (via settingsPlace) OR strictly to the single user ~/.claude.json file
-// without opening the entire userHome directory as an allow root.
+// Permits writes either inside allowRoots (via settingsPlace) OR strictly to one of two single files, the user's
+// ~/.claude.json and Gemini CLI's ~/.gemini/settings.json, without opening the user's home or the ~/.gemini folder that
+// Antigravity's settings share as an allow root.
 export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots: string[]): string {
   const target = path.resolve(sourceFile);
-  const claudeJson = path.resolve(claudeJsonPath(homes));
-  if (checkedLocation(target) === checkedLocation(claudeJson)) {
-    const resolved = resolveHarnessHomes(homes);
-    const parentStat = fs.lstatSync(resolved.userHome, { throwIfNoEntry: false });
+  const resolved = resolveHarnessHomes(homes);
+  for (const [single, parent] of [[claudeJsonPath(homes), resolved.userHome], [path.join(resolved.geminiCli, "settings.json"), resolved.geminiCli]]) {
+    if (checkedLocation(target) !== checkedLocation(path.resolve(single))) continue;
+    const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
     if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
       throw new PackdeckError(`refusing to edit ${target}: parent home folder is missing or a symbolic link`);
     }
@@ -195,26 +196,32 @@ function guardedWriteMcpFile(
   atomicWrite(place, nextText, check, undefined, preserveMode);
 }
 
-export function redactMcpArg(arg: string, prevArg?: string): string {
-  if (prevArg && SENSITIVE_ARG_FLAG_RE.test(prevArg)) return HIDDEN_VALUE;
+function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
+  if (prevArg && SENSITIVE_ARG_FLAG_RE.test(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
   const eqAt = arg.indexOf("=");
   if (eqAt > 0) {
     const left = arg.slice(0, eqAt);
     if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left)) {
-      return `${left}=${HIDDEN_VALUE}`;
+      return { text: `${left}=${HIDDEN_VALUE}`, hidden: true };
     }
     if (arg.slice(eqAt + 1).includes("://")) {
-      return `${left}=${redactMcpUrl(arg.slice(eqAt + 1)).url}`;
+      const shown = redactMcpUrl(arg.slice(eqAt + 1));
+      return { text: `${left}=${shown.url}`, hidden: shown.hidden };
     }
   }
   const colonAt = arg.indexOf(":");
   if (colonAt > 0 && (/^authorization$/i.test(arg.slice(0, colonAt)) || /^x-api-key$/i.test(arg.slice(0, colonAt)))) {
-    return `${arg.slice(0, colonAt)}: ${HIDDEN_VALUE}`;
+    return { text: `${arg.slice(0, colonAt)}: ${HIDDEN_VALUE}`, hidden: true };
   }
   if (arg.includes("://")) {
-    return redactMcpUrl(arg).url;
+    const shown = redactMcpUrl(arg);
+    return { text: shown.url, hidden: shown.hidden };
   }
-  return arg;
+  return { text: arg, hidden: false };
+}
+
+export function redactMcpArg(arg: string, prevArg?: string): string {
+  return redactArg(arg, prevArg).text;
 }
 
 export function redactMcpArgs(args: string[] | undefined): string[] | undefined {
@@ -222,25 +229,33 @@ export function redactMcpArgs(args: string[] | undefined): string[] | undefined 
   return args.map((arg, index) => redactMcpArg(arg, index > 0 ? args[index - 1] : undefined));
 }
 
-export function redactMcpUrl(raw: string): { url: string; host: string | null } {
+// Whether showing these arguments hides any part of one: a credential, or an address that cannot be shown safely.
+export function mcpArgsHideValues(args: string[]): boolean {
+  return args.some((arg, index) => redactArg(arg, index > 0 ? args[index - 1] : undefined).hidden);
+}
+
+export function redactMcpUrl(raw: string): { url: string; host: string | null; hidden: boolean } {
   try {
     const parsed = new URL(raw);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host) {
-      return { url: "(unparsed address hidden)", host: null };
+      return { url: "(unparsed address hidden)", host: null, hidden: true };
     }
+    let hidden = false;
     if (parsed.username || parsed.password) {
       parsed.username = "hidden";
       parsed.password = "hidden";
+      hidden = true;
     }
     for (const key of [...parsed.searchParams.keys()]) {
       if (SENSITIVE_QUERY_KEY_RE.test(key)) {
         parsed.searchParams.set(key, HIDDEN_VALUE);
+        hidden = true;
       }
     }
-    return { url: parsed.toString(), host: parsed.host };
+    return { url: parsed.toString(), host: parsed.host, hidden };
   } catch {
     // Fail closed when a URL cannot be parsed cleanly so embedded credentials or tokens never leak.
-    return { url: "(unparsed address hidden)", host: null };
+    return { url: "(unparsed address hidden)", host: null, hidden: true };
   }
 }
 
@@ -393,6 +408,7 @@ const VALID_SOURCE_BINDINGS: Record<string, { rootId: string; format: "json" | "
   "claude-settings": { rootId: "claude", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
   "cursor": { rootId: "cursor", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
   "gemini": { rootId: "gemini", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp_config.json"] },
+  "gemini-cli": { rootId: "gemini-cli", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
   "copilot": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp-config.json"] },
   "copilot-mcp": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
   "pi": { rootId: "pi", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
@@ -675,6 +691,7 @@ function jsonMcpSources(homes: Homes): JsonMcpSource[] {
     { idPrefix: "claude-settings", rootId: "claude", packId: "installed:claude", harnesses: ["claude"], filePath: path.join(resolved.claude, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "cursor", rootId: "cursor", packId: "installed:cursor", harnesses: ["cursor"], filePath: path.join(resolved.cursor, "mcp.json"), relativePath: "mcp.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "gemini", rootId: "gemini", packId: "installed:gemini", harnesses: ["antigravity"], filePath: path.join(resolved.gemini, "mcp_config.json"), relativePath: "mcp_config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "gemini-cli", rootId: "gemini-cli", packId: "installed:gemini-cli", harnesses: ["gemini-cli"], filePath: path.join(resolved.geminiCli, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "opencode", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.json"), relativePath: "opencode.json", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
     { idPrefix: "opencode-jsonc", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.jsonc"), relativePath: "opencode.jsonc", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
     { idPrefix: "copilot", rootId: "copilot", packId: "installed:copilot", harnesses: ["copilot"], filePath: path.join(resolved.copilot, "mcp-config.json"), relativePath: "mcp-config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
@@ -1557,6 +1574,58 @@ function assertJsoncEditable(text: string, containerPath: string[], serverKey?: 
       throw new PackdeckError(`server "${serverKey}" contains duplicate keys; refusing to edit`);
     }
   }
+}
+
+export function assertUnambiguousMcpJson(text: string): void {
+  assertJsoncEditable(text, []);
+}
+
+// The translator owns a single insertion, never a reserialization of the existing settings.
+export function insertMcpJson(text: string, container: string, name: string, value: unknown): { at: number; added: string; scope: string[] } | null {
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) throw new PackdeckError("settings do not contain a JSON object");
+  assertJsoncEditable(text, []);
+  const hadContainer = Object.hasOwn(parsed.value, container);
+  const scope = hadContainer ? [container] : [];
+  assertJsoncEditable(text, scope);
+  const object = findObjectSpanJsonc(text, scope)!;
+  if (hadContainer && findPropertyInObjectJsonc(text, object, name)) return null;
+  const key = hadContainer ? name : container;
+  const payload = hadContainer ? value : { [name]: value };
+  const newline = text.match(/\r?\n/)?.[0] ?? "\n";
+  const added = `${newline}${hadContainer ? "    " : "  "}${JSON.stringify(key)}: ${JSON.stringify(payload)}${listPropertiesInObjectJsonc(text, object).length ? "," : ""}`;
+  return { at: object.open + 1, added, scope };
+}
+
+export function removeMcpJson(text: string, container: string, name: string, added: string, createdContainer: boolean): string {
+  assertValidJsonc(text);
+  assertJsoncEditable(text, [container]);
+  const ownerPath = [container];
+  const owner = findObjectSpanJsonc(text, ownerPath)!;
+  const part = findPropertyInObjectJsonc(text, owner, name);
+  const generated = `{${added.replace(/,$/, "")}}`;
+  const genRoot = findObjectSpanJsonc(generated, [])!;
+  const genOwner = createdContainer ? findObjectSpanJsonc(generated, ownerPath)! : genRoot;
+  const genPart = findPropertyInObjectJsonc(generated, genOwner, name)!;
+  if (!part || text.slice(part.keyStart, part.valueEnd) !== generated.slice(genPart.keyStart, genPart.valueEnd)) {
+    throw new PackdeckError("the translated server no longer matches the exact entry Packdeck wrote");
+  }
+  const outer = findPropertyInObjectJsonc(text, findObjectSpanJsonc(text, [])!, container)!;
+  const genOuter = createdContainer ? findPropertyInObjectJsonc(generated, genRoot, container)! : null;
+  const whole = genOuter && text.slice(outer.keyStart, outer.valueEnd) === generated.slice(genOuter.keyStart, genOuter.valueEnd);
+  const position = (whole ? outer : part).keyStart - (added.length - added.trimStart().length);
+  // Cutting exactly the added bytes leaves "a,}" once a person adds a key ahead of an entry Packdeck wrote last in its
+  // object. The JSONC reader forgives that comma and strict JSON readers do not, so that cut falls to the span removal.
+  const scope = whole ? [] : ownerPath;
+  const dangling = (json: string) => {
+    const last = listPropertiesInObjectJsonc(json, findObjectSpanJsonc(json, scope)!).at(-1);
+    return last !== undefined && json[skipSpaceAndComments(json, last.valueEnd)] === ",";
+  };
+  if ((!createdContainer || whole) && position >= 0 && text.slice(position, position + added.length) === added) {
+    const next = text.slice(0, position) + text.slice(position + added.length);
+    if (parseJsonOrJsonc(next) && dangling(next) === dangling(text)) return next;
+  }
+  return removeSpanForProperty(text, whole ? outer : part).afterText;
 }
 
 function removeJsonPropertyWithDelta(

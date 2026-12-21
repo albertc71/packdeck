@@ -283,6 +283,48 @@ test("servers added to a switched-on profile one at a time compete like any othe
   );
 });
 
+test("library servers that reach Grok Build only through its generated plugin compete when their profile is on", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  writeFile(path.join(homes.grok, "config.toml"), '[mcp_servers.devtools]\ncommand = "npx"\nargs = ["-y", "chrome-devtools-mcp@latest"]\n');
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
+  const kit = path.join(tmp, "browser-kit");
+  writeFile(path.join(kit, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "browser-kit", version: "1.0.0" }));
+  writeFile(path.join(kit, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      browserbase: { type: "http", url: "https://mcp.browserbase.example.test/mcp" },
+      playwright: { type: "http", url: "https://playwright.example.test/mcp" },
+      puppeteer: { type: "http", url: "https://puppeteer.example.test/mcp" },
+    },
+  }));
+  const pack = engine.add(kit, []);
+  for (const server of engine.mcpServers().filter((item) => item.packId === pack.id && item.name !== "puppeteer")) {
+    engine.allowPart(server.id, server.approvalHash!);
+  }
+  engine.createProfile("Browse");
+  engine.addToProfile("Browse", pack.id);
+  engine.on("Browse");
+
+  assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-browse", ".mcp.json")), true);
+  const grokCompeting = () =>
+    computeBlindSpots(homes, homes.packdeck).competingServers
+      .filter((item) => item.display === "Grok Build")
+      .map(({ group, servers }) => ({ group, servers }));
+
+  assert.deepEqual(grokCompeting(), [{
+    group: "browser",
+    servers: [
+      { name: "browserbase", source: `${pack.id}/.mcp.json` },
+      { name: "devtools", source: path.join(homes.grok, "config.toml") },
+      { name: "playwright", source: `${pack.id}/.mcp.json` },
+    ],
+  }]);
+
+  engine.off("Browse");
+  assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-browse")), false);
+  assert.deepEqual(grokCompeting(), []);
+});
+
 // The platform check exports PACKDECK_*_SKILLS for the whole suite, and the spawned audit would read those folders instead of this fixture's.
 function fixtureEnv(homes: Homes, tmp: string): NodeJS.ProcessEnv {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^PACKDECK_.+_SKILLS$/.test(key)));
