@@ -94,9 +94,16 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
   });
 }
 
-// Built-in agents whose folder Packdeck did not find. A skill switch acts only for found agents, so switching a skill
-// never creates a missing agent's settings or moves a folder for it. An agent added from a manifest is never in this
-// set: its manifest is the person's word that it is there.
+// Built-in agents whose folder Packdeck did not find. A skill or profile switch acts only for found agents, so
+// switching never creates a missing agent's settings or moves a folder for it. An agent added from a manifest is never
+// in this set: its manifest is the person's word that it is there.
 export function absentAgents(homes: Homes): Set<HarnessId> {
   return new Set(harnessReports(homes).filter((report) => !report.folderFound).map((report) => report.id));
+}
+
+// Reuses inactiveAgents so apply, dedupe and Plugins change sets skip absent built-in agents through the same path as paused agents.
+export function withPresentAgents(homes: Homes): Homes {
+  const missing = absentAgents(homes);
+  if (!missing.size) return homes;
+  return { ...homes, inactiveAgents: [...new Set([...(homes.inactiveAgents ?? []), ...missing])] };
 }

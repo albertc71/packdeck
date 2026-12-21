@@ -8,6 +8,7 @@ import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
@@ -459,8 +460,9 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
     touchesSettings = true;
     try {
       const { homes, specs } = registry();
-      const agents = specs.filter((spec) => spec.settings && !homes.inactiveAgents.includes(spec.id)).map((spec) => spec.id);
-      const files = library.checkProfileSettings(homes, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      const present = withPresentAgents(homes);
+      const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
+      const files = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
       destinations.push({ n, agents, files });
       for (const agent of agents) recipients.add(agent);
     }

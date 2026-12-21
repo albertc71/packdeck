@@ -35,6 +35,8 @@ function library(t: TestContext, start: Start) {
     antigravitySkills: path.join(homes.gemini, "skills.json"),
   };
   const write = (next: Start) => {
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.mkdirSync(homes.gemini, { recursive: true });
     for (const agent of agents) {
       if (next[agent] === null) continue;
       fs.mkdirSync(path.dirname(files[agent]), { recursive: true });

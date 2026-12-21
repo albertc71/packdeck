@@ -650,6 +650,7 @@ for (const change of ["origin", "linked"] as const) test(`the watcher leaves alo
 // A Packdeck library with a profile on, so a restore that goes ahead changes Claude Code's settings. Gives a reader
 // of those settings, null once restore has removed the file Packdeck created.
 function libraryWithProfileOn(root: string, homes: Homes): () => string | null {
+  fs.mkdirSync(homes.claude, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = engine.add(path.join(import.meta.dirname, "fixtures", "matt"));
   engine.createProfile("Daily mix");
