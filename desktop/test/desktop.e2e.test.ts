@@ -3252,10 +3252,6 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   await quit(t, app);
 });
 
-if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
-  for (const register of independent) register();
-});
-
 // Intent: PACK-163 in the real window, the reply shows while a Send runs: under its request by default, with the
 // sidebar and thread row saying Sending, in both themes at the two minimum widths; Settings can move it to a Live tab;
 // and Cancel keeps the text written so far as a reply never checked. The program is a stand-in that streams one piece.
@@ -3981,6 +3977,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   fs.writeFileSync(shimPath, edited);
   await click(page, "Profiles");
   await click(page, "Settings");
+  await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
   assert.ok((await section.locator('[data-testid="cli-shim-message"]').textContent())?.includes(shimPath));
   assert.equal(await section.getByRole("button", { name: "Remove command" }).count(), 0);
@@ -3990,6 +3987,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   fs.writeFileSync(shimPath, ownedBytes);
   await click(page, "Profiles");
   await click(page, "Settings");
+  await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
   await section.getByRole("button", { name: "Remove command" }).click();
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Not installed" }).waitFor();
@@ -4004,6 +4002,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   fs.writeFileSync(shimPath, foreign);
   await click(page, "Profiles");
   await click(page, "Settings");
+  await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
   assert.ok((await section.locator('[data-testid="cli-shim-message"]').textContent())?.includes(shimPath));
   assert.equal(await section.getByRole("button", { name: "Install command" }).count(), 0);
@@ -4544,4 +4543,8 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   assert.doesNotMatch(await reach.innerText(), /ISSUE_TRACKER_TOKEN/);
   await shot(page, "after-mcp-reach");
   await quit(t, app);
+});
+
+if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
+  for (const register of independent) register();
 });
