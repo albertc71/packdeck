@@ -31,7 +31,7 @@ fs.mkdirSync(out, { recursive: true });
 const root = path.join(out, "scratch");
 const env = createDemoHome(root);
 fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
-// AI Studio's review shows a folder's full path, so the pack the video adds sits at a short path that names no one.
+// The Add pack review shows a folder's full path, so the pack the video adds sits at a short path that names no one.
 const demoFolders = process.platform === "win32" ? path.join(path.parse(desktop).root, "packdeck-demo") : "/tmp/packdeck-demo";
 if (fs.existsSync(demoFolders)) throw new Error(`${demoFolders} already exists; remove it before recording`);
 const folderPack = path.join(demoFolders, "docs-pack");
@@ -122,6 +122,15 @@ async function record(page) {
     await page.mouse.down();
     await wait(90);
     await page.mouse.up();
+  };
+  const confirmImpactIfOpen = async (usePress = false) => {
+    const confirm = page.getByRole("button", { name: "Confirm switch", exact: true });
+    if (await confirm.waitFor({ timeout: 1500 }).then(() => true, () => false)) {
+      await wait(300);
+      if (usePress) await press(confirm);
+      else await confirm.click();
+      await confirm.waitFor({ state: "detached" });
+    }
   };
   const section = (name) => page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) });
   const skillsView = async (mode) => {
@@ -253,11 +262,13 @@ async function record(page) {
     await wait(1600);
     await moveTo(page.locator(".skill-card").nth(1));
     await wait(700);
+    await press(page.locator("[data-filters-trigger]"));
     const agentFilter = page.getByLabel("Filter by agent");
     await moveTo(agentFilter);
     await agentFilter.selectOption("codex");
     await wait(900);
     await agentFilter.selectOption("all");
+    await page.keyboard.press("Escape");
     await wait(300);
     await press(page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "commit-message" }));
     await page.locator(".inspector-drawer").waitFor();
@@ -283,18 +294,20 @@ async function record(page) {
     await press(page.locator(".list .row-main", { hasText: "Daily" }));
     await wait(1600);
     await press(page.locator(".list").getByRole("switch", { name: "Switch Daily" }));
+    await confirmImpactIfOpen(true);
     await idle();
     await wait(1900);
     await press(page.locator(".list .row-main", { hasText: "Review" }));
     await wait(1000);
     await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }));
+    await confirmImpactIfOpen(true);
     await idle();
     await holdUntil(started, scene["stack-profiles"].duration, 0.3);
   });
 
   await recordScene("add-a-pack", async () => {
     const started = Date.now();
-    // Add link or folder opens AI Studio to review and save the folder.
+    // Add link or folder opens the Add pack modal to review and save the folder.
     await press(page.locator("#open-add"));
     const field = page.locator("#input-source");
     await field.waitFor();
@@ -316,6 +329,8 @@ async function record(page) {
     await page.locator('[aria-label="Saved"]').waitFor();
     await holdUntil(started, scene["add-a-pack"].duration, 0.3);
   });
+  await page.keyboard.press("Escape");
+  await page.locator('[role="dialog"]').waitFor({ state: "detached" }).catch(() => undefined);
 
   // The terminal shows the packdeck command's real output in the same scratch home the app uses.
   const command = "packdeck off Review";
@@ -360,7 +375,7 @@ async function record(page) {
     await wait(300);
     await press(page.getByRole("button", { name: "Confirm restore", exact: true }));
     await idle();
-    await page.getByRole("complementary").getByText("All off", { exact: true }).waitFor({ timeout: 5_000 });
+    await page.getByRole("complementary").getByText("No profiles on", { exact: true }).waitFor({ timeout: 5_000 });
     // The end card comes up in the narration's pause before "Packdeck is free and open source".
     await holdUntil(started, timing.endCardAt - scene["restore-and-end"].start);
     await overlay(endCard, cardCss);
@@ -375,6 +390,7 @@ async function record(page) {
   await view(1280, 800, 1);
   await section("Profiles").click();
   await page.locator(".list").getByRole("switch", { name: "Switch Daily" }).click();
+  await confirmImpactIfOpen(false);
   await idle();
   await page.locator(".list .row-main", { hasText: "Daily" }).click();
   // The reload reminder is dismissed so the screenshots show the views themselves.
@@ -416,6 +432,7 @@ async function record(page) {
     await press(section("Profiles"));
     await wait(700);
     await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }));
+    await confirmImpactIfOpen(true);
     await idle();
     await wait(1800);
     await page.keyboard.press("Control+K");
