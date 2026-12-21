@@ -4,8 +4,8 @@ import path from "node:path";
 import type { ApplyOptions } from "./apply.ts";
 import { programKind, setsStartupEnv } from "./checks.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
-import { geminiCliFound } from "./harnesses.ts";
-import { assertUnambiguousMcpJson, HIDDEN_VALUE, insertMcpJson, loadStashedMcp, redactMcpArgs, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
+import { geminiCliFound, isFolder } from "./harnesses.ts";
+import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
 import { insideRoot, readPlain, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { checkWriteRoute, replacePluginPath, withPluginWrites } from "./plugin-writes.ts";
 import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
@@ -54,7 +54,7 @@ function serverSpec(bytes: Buffer): Server {
     const args = data.args === undefined ? [] : data.args;
     const envVars = data.envVars === undefined ? [] : data.envVars;
     if (!plainWord(data.command) || !data.command.trim() || /^[~-]/.test(data.command)) throw new PackdeckError("stdio needs one installed program, without interpolation");
-    if (!Array.isArray(args) || args.length > 96 || !args.every(plainWord) || args.some((arg) => SECRET_ARG.test(arg)) || redactMcpArgs(args)?.some((arg, i) => arg !== args[i] && arg.includes(HIDDEN_VALUE))) {
+    if (!Array.isArray(args) || args.length > 96 || !args.every(plainWord) || args.some((arg) => SECRET_ARG.test(arg)) || mcpArgsHideValues(args)) {
       throw new PackdeckError("stdio arguments must be plain text without substitutions or credential arguments; use envVars for names");
     }
     if (!Array.isArray(envVars) || envVars.length > 64 || !envVars.every((key) => typeof key === "string" && ENV_NAME.test(key)) ||
@@ -92,13 +92,19 @@ function targets(homes: ApplyOptions["homes"]): Target[] {
   ];
 }
 
+// lstatSync, so a link where a settings file belongs is found and then refused by the read; a path under a file is not
+// there, though lstatSync throws ENOTDIR for it even with throwIfNoEntry false.
 function exists(file: string): boolean {
-  return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+  try { return fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    throw error;
+  }
 }
 
 function detected(target: Target, homes: ApplyOptions["homes"]): boolean {
-  if (target.harness === "claude") return exists(target.file) || exists(target.folder);
-  return target.harness === "gemini-cli" ? geminiCliFound(homes) : exists(target.folder);
+  if (target.harness === "claude") return exists(target.file) || isFolder(target.folder);
+  return target.harness === "gemini-cli" ? geminiCliFound(homes) : isFolder(target.folder);
 }
 
 function envReference(key: string): string {
@@ -140,7 +146,11 @@ function read(file: string, limit: number): Snapshot {
   if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
   if (!stat) return { file, parent, text: null, sha256: null };
   if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
-  const bytes = readPlain(file, folder, stat, (fd) => {
+  return { file, parent, stat, ...readText(file, stat) };
+}
+
+function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
+  const bytes = readPlain(file, path.dirname(file), stat, (fd) => {
     const buffer = Buffer.alloc(Number(stat.size) + 1);
     let used = 0;
     for (let count; used < buffer.length && (count = fs.readSync(fd, buffer, used, buffer.length - used, null)) > 0;) used += count;
@@ -149,13 +159,19 @@ function read(file: string, limit: number): Snapshot {
   });
   const text = bytes.toString("utf8");
   if (!Buffer.from(text).equals(bytes)) throw new PackdeckError("not valid UTF-8");
-  return { file, parent, stat, text, sha256: digest(bytes) };
+  return { text, sha256: digest(bytes) };
 }
 
+// The spec is only read, so any folder may hold it, and that folder is read where it resolves; the spec itself must not
+// be a link, so the bytes the preview's SHA-256 binds are the bytes of the file named.
 export function readMcpSpec(file: string): Buffer {
-  const input = read(path.resolve(file), MCP_SPEC_LIMIT);
-  if (input.text === null) throw new PackdeckError("the MCP spec file does not exist");
-  return Buffer.from(input.text);
+  const named = path.resolve(file);
+  const parent = path.dirname(named);
+  const given = fs.statSync(parent, { throwIfNoEntry: false })?.isDirectory() ? path.join(fs.realpathSync.native(parent), path.basename(named)) : null;
+  const stat = given === null ? undefined : fs.lstatSync(given, { bigint: true, throwIfNoEntry: false });
+  if (given === null || !stat) throw new PackdeckError("the MCP spec file does not exist");
+  if (!stat.isFile() || stat.size > BigInt(MCP_SPEC_LIMIT)) throw new PackdeckError("the MCP spec must be a plain file, not a link, of at most 32 KiB");
+  return Buffer.from(readText(given, stat).text);
 }
 
 function expected(before: Snapshot): [string, string] {
@@ -229,7 +245,6 @@ function saveJournal(snapshot: Snapshot, entries: Owned[]): void {
 }
 
 function programDigest(program: string): string {
-  if (!plainWord(program)) throw new PackdeckError("the installed program path is not portable without interpolation");
   const fd = fs.openSync(program, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
@@ -250,10 +265,11 @@ function plan(bytes: Buffer, options: Options) {
   const spec = serverSpec(bytes);
   const journal = loadJournal(options.home);
   const stashed = loadStashedMcp(options.home);
-  let program: { path: string; sha256: string } | null = null;
+  let program: { path: string; file: string; sha256: string } | null = null;
   if (spec.transport === "stdio") {
-    const file = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
-    program = { path: file, sha256: programDigest(file) };
+    const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
+    if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
+    program = { ...launch, sha256: programDigest(launch.file) };
   }
   const changes: Array<{ target: Target; before: Snapshot; edit: Added; next: string }> = [];
   const skipped: Array<{ harness: string; reason: string }> = [];
@@ -323,7 +339,7 @@ export function applyMcpTranslation(bytes: Buffer, approved: string, options: Op
     const owned = changes.map(({ target, before, edit }, index) => ({ ...edit, target: target.key, file: before.file,
       name: preview.name, before: before.sha256, after: preview.writes[index].afterSha256, approval: approved }));
     saveJournal(journal.snapshot, [...journal.entries, ...owned]);
-    if (preview.program && programDigest(preview.program.path) !== preview.program.sha256) throw new PackdeckError("the installed MCP program changed; preview it again");
+    if (preview.program && (fs.realpathSync.native(preview.program.path) !== preview.program.file || programDigest(preview.program.file) !== preview.program.sha256)) throw new PackdeckError("the installed MCP program changed; preview it again");
     for (const { before, next } of changes) publish(before, next, options);
     return preview;
   }, [expected(journal.snapshot), ...changes.map(({ before }) => expected(before))]);

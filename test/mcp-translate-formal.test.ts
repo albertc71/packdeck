@@ -50,6 +50,36 @@ for (const state of ["unchanged", "user formatted elsewhere", "user changed serv
   });
 }
 
+// VISION.md: Restore removes only Packdeck's entry and leaves valid settings when a person adds a key ahead of it in
+// settings Packdeck started or a server list it found empty, where cutting only the entry would leave a dangling comma.
+test("bounded Restore: every native format with a key added ahead of an entry written last", (t) => {
+  const { homes, files } = translationSettings(scratchFolder(t, "packdeck-translate-ahead-"));
+  for (const harness of ["claude", "codex", "grok", "gemini-cli", "opencode"] as const) fs.unlinkSync(files[harness]);
+  fs.writeFileSync(path.join(homes.geminiCli!, "GEMINI.md"), "# Linear workflow\n");
+  files.opencode = path.join(homes.opencode!, "opencode.json");
+  fs.writeFileSync(files.antigravity, '{"mcpServers":{}}\n');
+  const engines = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const engine = engines();
+  engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+  const ahead = {
+    claude: ["{", '\n  "theme": "dark",'], "gemini-cli": ["{", '\n  "general": {"preferredEditor":"vim"},'],
+    opencode: ["{", '\n  "$schema": "https://opencode.ai/config.json",'],
+    antigravity: ['{"mcpServers":{', '"sentry":{"serverUrl":"https://mcp.sentry.dev/mcp"},'],
+    codex: ["", 'model = "gpt-5.4"\n'], grok: ["", "# Work profile\n"],
+  } as const;
+  for (const [harness, [after, key]] of Object.entries(ahead) as Array<[keyof typeof files, readonly [string, string]]>) {
+    const written = fs.readFileSync(files[harness], "utf8");
+    assert.ok(written.startsWith(after) && written.includes(linearUrl), harness);
+    fs.writeFileSync(files[harness], after + key + written.slice(after.length));
+  }
+  assert.deepEqual(engines().restore().filter((line) => Object.values(files).some((file) => line.includes(file))), []);
+  assert.deepEqual(Object.fromEntries(Object.entries(files).map(([harness, file]) => [harness, fs.readFileSync(file, "utf8")])), {
+    claude: '{\n  "theme": "dark"}\n', codex: 'model = "gpt-5.4"\n', grok: "# Work profile\n",
+    antigravity: '{"mcpServers":{"sentry":{"serverUrl":"https://mcp.sentry.dev/mcp"}}}\n',
+    opencode: '{\n  "$schema": "https://opencode.ai/config.json"}\n', "gemini-cli": '{\n  "general": {"preferredEditor":"vim"}}\n',
+  });
+});
+
 for (const changed of ["no approval", "spec", "JSON", "JSONC", "TOML"] as const) {
   test(`bounded approval: no settings are written with ${changed === "no approval" ? changed : `changed ${changed} bytes`}`, (t) => {
     const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-translate-approval-"));

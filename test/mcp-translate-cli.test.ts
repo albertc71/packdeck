@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -33,7 +34,7 @@ function terminal(args: string[], env: NodeJS.ProcessEnv, answer: string): Promi
 }
 
 function setup(t: test.TestContext) {
-  const root = scratchFolder(t, "packdeck-cli-mcp-translation-");
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-cli-mcp-translation-"));
   const { homes, files, current } = translationSettings(root);
   const env = {
     PATH: process.env.PATH,
@@ -44,10 +45,10 @@ function setup(t: test.TestContext) {
   const spec = path.join(root, "linear.json");
   fs.writeFileSync(spec, linearSpec);
   const run = (...args: string[]) => spawnSync(process.execPath, [bin, ...args], { env, encoding: "utf8", timeout: 25_000 });
-  return { files, current, env, spec, run };
+  return { root, files, current, env, spec, run };
 }
 
-// PACK-393 and VISION.md: no standalone apply script can supply a person's exact-byte yes.
+// VISION.md: no standalone apply script can supply a person's exact-byte yes.
 test("CLI previews without changing settings and rejects a noninteractive apply", (t) => {
   const { files, current, spec, run } = setup(t);
   const shown = run(...translate, spec, "--json");
@@ -59,8 +60,8 @@ test("CLI previews without changing settings and rejects a noninteractive apply"
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });
 
-// PACK-393: one real CLI confirmation writes all six configured formats, and Restore takes them back.
-test("terminal preview, decline, exact-byte yes, installed inventory and Restore", { skip: process.platform === "win32" && "Windows does not supply the script pseudo-terminal launcher" }, async (t) => {
+// Intent: one confirmation at a real terminal writes all six configured formats, and Restore takes them back.
+test("terminal preview, decline, exact-byte yes, installed inventory and Restore", { skip: process.platform === "win32" && "needs script(1), which Windows does not supply" }, async (t) => {
   const { files, current, env, spec, run } = setup(t);
   const shown = run(...translate, spec, "--json");
   assert.equal(shown.status, 0, shown.stderr);
@@ -81,4 +82,55 @@ test("terminal preview, decline, exact-byte yes, installed inventory and Restore
   const restored = run("restore");
   assert.equal(restored.status, 0, restored.stderr);
   assert.deepEqual(settings(), Object.values(current));
+});
+
+// Intent: the spec is only read, so a folder reached through a link may hold it; a spec that is a link is refused so
+// the SHA-256 the preview shows is of the file named.
+test("the spec is read from a folder reached through a link, and refused when it is a link itself", (t) => {
+  const { root, spec, run } = setup(t);
+  const specs = path.join(root, "specs");
+  fs.mkdirSync(specs);
+  fs.renameSync(spec, path.join(specs, "linear.json"));
+  try { fs.symlinkSync(specs, path.join(root, "shared"), "dir"); }
+  catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { t.skip("this account cannot make file links"); return; }
+    throw error;
+  }
+  const shown = run(...translate, path.join(root, "shared", "linear.json"), "--json");
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.equal(JSON.parse(shown.stdout).specSha256, createHash("sha256").update(linearSpec).digest("hex"));
+  fs.symlinkSync(path.join(specs, "linear.json"), spec, "file");
+  const refused = run(...translate, spec, "--json");
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.match(refused.stderr, /must be a plain file, not a link/);
+});
+
+// VISION.md: settings start only what the person approved. bun acts as bunx only when started by that name, and a link
+// called uvx that leads to env is not uvx.
+test("a package runner is written by its own name, and only when its link leads to that runner", { skip: process.platform === "win32" && "needs macOS or Linux file links for runner names" }, (t) => {
+  const { root, env, run } = setup(t);
+  const tools = path.join(root, "bin");
+  const bun = path.join(root, "Cellar", "bun", "1.2.0", "bin", "bun");
+  fs.mkdirSync(path.dirname(bun), { recursive: true });
+  fs.mkdirSync(tools);
+  fs.copyFileSync("/usr/bin/true", bun);
+  fs.chmodSync(bun, 0o755);
+  fs.symlinkSync(path.relative(tools, bun), path.join(tools, "bunx"));
+  fs.symlinkSync("/usr/bin/env", path.join(tools, "uvx"));
+  env.PATH = `${tools}${path.delimiter}${env.PATH}`;
+  assert.equal(run("setting", "package-runners", "on").status, 0);
+  const preview = (name: string, command: string, args: string[]) => {
+    const spec = path.join(root, `${name}.json`);
+    fs.writeFileSync(spec, JSON.stringify({ name, transport: "stdio", command, args }));
+    return run(...translate, spec, "--json");
+  };
+  const filesystem = preview("filesystem", "bunx", ["@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"]);
+  assert.equal(filesystem.status, 0, filesystem.stderr);
+  const shown = JSON.parse(filesystem.stdout) as { program: { path: string; file: string }; writes: { harness: string; added: string }[] };
+  assert.deepEqual([shown.program.path, shown.program.file], [path.join(tools, "bunx"), bun]);
+  const opencode = shown.writes.find((write) => write.harness === "opencode")!.added;
+  assert.ok(opencode.includes(JSON.stringify([path.join(tools, "bunx"), "@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"])), opencode);
+  const fetch = preview("fetch", "uvx", ["mcp-server-fetch==2025.4.7"]);
+  assert.equal(fetch.status, 1, fetch.stdout);
+  assert.ok(fetch.stderr.includes(`which is ${fs.realpathSync.native("/usr/bin/env")}, not the package runner uvx`), fetch.stderr);
 });

@@ -1116,7 +1116,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
   line(`MCP translation: ${preview.name}`);
-  if (preview.program) line(`Installed program: ${literal(preview.program.path)} (SHA-256 ${preview.program.sha256})`);
+  if (preview.program) {
+    const { path: word, file, sha256 } = preview.program;
+    line(`Installed program: ${literal(word)}${file === word ? "" : `, which is ${literal(file)}`} (SHA-256 ${sha256})`);
+  }
   for (const write of preview.writes) {
     line(`${write.harness}: ${literal(write.file)}${write.createsFile ? " (new settings file)" : ""}`);
     line(`  ${literal(JSON.stringify(write.added))}`);
