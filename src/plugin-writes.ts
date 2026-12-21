@@ -111,6 +111,17 @@ export function watchPluginCopy(file: string, hash: string): void {
   current?.expected.set(path.resolve(file), checkedTree(file, hash));
 }
 
+// Whether a file or folder is covered by the active change set's captured targets (always true outside a set or during recovery).
+export function isPluginTracked(file: string): boolean {
+  if (!current || current.recovering) return true;
+  const resolved = path.resolve(file);
+  if (current.expected.has(resolved)) return true;
+  for (const root of current.expected.keys()) {
+    if (childrenOf(root, resolved) !== null) return true;
+  }
+  return false;
+}
+
 // History takes its ending state from the initial tree plus the replacements we made, not a rescan of the live files.
 export function pluginExpectedDigest(file: string): string {
   const resolved = path.resolve(file);
