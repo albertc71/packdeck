@@ -2312,18 +2312,19 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   let scriptPath: string | undefined;
   let scriptContent: string | undefined;
   if (hook.command && hook.storage !== "standalone-file") {
-    const pluginRoot = process.platform === "win32" ? hook.pluginRoot : detectHookPluginRoot(hook);
-    const expanded = pluginRoot
+    const expanded = hook.pluginRoot
       ? hook.command
-          .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
-          .replaceAll("${PLUGIN_ROOT}", pluginRoot)
+          .replaceAll("${CLAUDE_PLUGIN_ROOT}", hook.pluginRoot)
+          .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
       : hook.command;
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
     const candidate = tokens.length >= 2 && /^(?:sh|bash|zsh|node|python3?|pwsh|powershell)$/i.test(path.basename(tokens[0]))
       ? tokens[1]
       : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
-      const baseDir = process.platform === "win32" ? path.dirname(resolved) : (pluginRoot ?? path.dirname(hook.sourceFile));
+      const baseDir = process.platform === "win32"
+        ? path.dirname(resolved)
+        : (detectHookPluginRoot(hook) ?? path.dirname(hook.sourceFile));
       const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
       const realScript = safeRealPath(fullScript);
       if (realScript && insideRoot(realScript, allowRoots)) {

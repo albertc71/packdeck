@@ -180,6 +180,19 @@ test("POSIX Test Hook keeps unquoted non-breaking spaces inside one argument at 
   const symResult = await engine.runHookTest(symHook.id, { confirmed: true, previewHash: symPreview.previewHash });
   assert.equal(symResult.exitCode, 0);
   assert.deepEqual(JSON.parse(symResult.stdout), ["--sym"]);
+
+  // readHook keeps plugin-root substitution limited to explicit hook.pluginRoot so an inferred root does not expand a literal shell reference.
+  fs.writeFileSync(
+    realSettings,
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" '\${PLUGIN_ROOT}/rel\u00a0hook.mjs' && true` }] }],
+      },
+    }),
+  );
+  const [inferredHook] = engine.hooks({ harness: "claude" });
+  assert.ok(inferredHook);
+  assert.equal(engine.readHook(inferredHook.id).scriptPath, undefined);
 });
 
 // Formal verification (Bounded check):
