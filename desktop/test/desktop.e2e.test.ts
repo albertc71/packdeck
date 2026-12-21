@@ -4252,7 +4252,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
 
 test("Profiles UI names a pack folder Packdeck could not list, in Export's warning and in the import preview's Not compared row and Folder not listed badge", {
   timeout: 180_000 + QUIT_ROOM_MS,
-  skip: (windows && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+  skip: process.getuid?.() === 0 && "root lists folders whatever their permissions",
 }, async (t) => {
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
   // so." A pack with no skills is searched for plugin manifests, so a folder that cannot be listed may hide a plugin:
@@ -4306,14 +4306,21 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
 
   writeHooks("open", "lint.js", [["Write", ""], ["Glob", " --fix"]]);
   const locked = path.join(files, "plugins", "locked");
-  fs.chmodSync(locked, 0o000);
+  const icacls = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe");
+  // On Windows, chmod 000 does not block NTFS directory listing; denying Read Data (FILE_LIST_DIRECTORY) for Everyone
+  // blocks listing plugins/locked while leaving WRITE_DAC intact so cleanup can remove the deny entry.
+  if (windows) execFileSync(icacls, [locked, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore", windowsHide: true });
+  else fs.chmodSync(locked, 0o000);
+  const failures: unknown[] = [];
   try {
     const here = await exportJson();
     const globId = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: Array<{ id: string; label: string }> }> }).packs[0].parts.find((part) => part.label === "hook on PostToolUse matching Glob")!.id;
     const [bundledGlob, localGlob] = [globId(whole), globId(here)];
     assert.notEqual(bundledGlob, localGlob);
+    const exportWarnings = page.getByTestId("profile-export-warnings");
+    assert.equal(await exportWarnings.count(), 1, "Export shows a warning when a pack folder cannot be listed");
     assert.equal(
-      (await page.getByTestId("profile-export-warnings").innerText()).trim(),
+      (await exportWarnings.innerText()).trim(),
       "A plugin or part in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins and their parts.",
     );
     await shot(page, "after-export-warning");
@@ -4349,10 +4356,18 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
       await page.emulateMedia({ colorScheme: "light" });
     }
     await dialog.getByRole("button", { name: "Cancel" }).click();
-  } finally {
-    // The scratch folder's cleanup cannot remove a folder it cannot list.
-    fs.chmodSync(locked, 0o755);
+  } catch (error) {
+    failures.push(error);
   }
+  // The scratch folder's cleanup cannot remove a folder it cannot list.
+  try {
+    if (windows) execFileSync(icacls, [locked, "/remove:d", "*S-1-1-0"], { stdio: "ignore", windowsHide: true });
+    else fs.chmodSync(locked, 0o755);
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "the unlistable folder test failed and could not restore folder permissions");
 });
 
 // Registered with test, not journey: the parallel suite above reads journey's list where it is declared, before this line.

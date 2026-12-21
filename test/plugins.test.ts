@@ -93,7 +93,7 @@ test("the built-in registry holds the core of four and every part kind", () => {
   assert.deepEqual(all.filter((plugin) => plugin.kind === "route").map((plugin) => plugin.id).sort(), ["route:antigravity", "route:claude-code", "route:codex", "route:grok"]);
   const prompts = ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "send", "send-agent", "organize", "converse", "change-plan"];
   assert.deepEqual(all.filter((plugin) => plugin.kind === "prompt").map((plugin) => plugin.id).sort(), prompts.map((id) => `prompt:${id}`).sort());
-  assert.equal(count("agent"), 10);
+  assert.equal(count("agent"), 11);
   assert.equal(all.find((plugin) => plugin.id === "agent:infinitary-crew")?.enabled, false, "PACK-312 starts with crew badges off");
   assert.equal(new Set(all.map((plugin) => plugin.id)).size, all.length);
 });
@@ -252,7 +252,7 @@ test("an agent that is off is left out of a build and refused by name", (t) => {
 test("the list holds the built-in harnesses and the Infinitary crew reader, not custom folders", (t) => {
   const { engine } = scratch(t);
   const agents = engine.plugins.list().filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id);
-  assert.deepEqual(agents, ["claude", "codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode", "cursor", "infinitary-crew"].map((id) => `agent:${id}`));
+  assert.deepEqual(agents, ["claude", "codex", "antigravity", "gemini-cli", "grok", "pi", "copilot", "kimi", "opencode", "cursor", "infinitary-crew"].map((id) => `agent:${id}`));
   engine.plugins.apply({ operations: [{ op: "switch", id: "agent:opencode", enabled: false }] });
   assert.equal(engine.plugins.list().find((plugin) => plugin.id === "agent:opencode")!.enabled, false);
 });
