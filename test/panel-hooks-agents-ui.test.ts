@@ -564,3 +564,109 @@ test("Adding library hook to profile does not mark skills/whole pack as added, C
   });
   assert.ok(calls.filter((c) => c.name === "packdeck.hooks.read").length >= 2);
 });
+
+test("Hook Inspector Check trigger previews Claude Code events and matchers without invoking the runner or mutating files", async (t) => {
+  const { dir, claudeHome, packdeckHome, doc, nav, type, selectOption, calls, requests, idle } = await setupHub(t);
+  const marker = path.join(dir, "trigger-preview-marker.txt");
+  const formatScript = path.join(claudeHome, "hooks", "format.mjs");
+  fs.writeFileSync(
+    formatScript,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "ran");\nprocess.stdout.write('{"continue":true}\\n');\n`,
+    "utf8",
+  );
+  const settingsPath = path.join(claudeHome, "settings.json");
+  const existing = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+  existing.hooks.PostToolUse = [
+    { matcher: "Edit|Write", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(formatScript)}` }] },
+    { matcher: "mcp__memory__.*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(formatScript)}` }] },
+  ];
+  existing.hooks.PreToolUse.push(
+    { matcher: "*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(formatScript)}` }] },
+    { matcher: "Bash", hooks: [{ type: "command", if: "Bash(rm *)", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(formatScript)}` }] },
+    { matcher: ["Edit", "Write"], hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(formatScript)}` }] },
+  );
+  const settingsBefore = JSON.stringify(existing, null, 2);
+  fs.writeFileSync(settingsPath, settingsBefore, "utf8");
+
+  requests["packdeck.scan"]();
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Refresh"], [data-focus-key="refresh"]')?.click();
+  await idle();
+  await waitForDom(doc, "Edit|Write hook card rendered", () =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) => b.textContent?.includes("Edit|Write")),
+  );
+
+  const openByText = async (text: string) => {
+    const btn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) => b.textContent?.includes(text));
+    assert.ok(btn, `expected hook button containing ${text}`);
+    btn.click();
+    await waitForDom(doc, `check trigger shown for ${text}`, () => doc.querySelector('[data-testid="hook-check-trigger"]'));
+  };
+
+  const runnerCallsBefore = calls.filter((c) => c.name.startsWith("packdeck.hook.")).length;
+
+  await openByText("Edit|Write");
+  const eventSel = () => doc.querySelector<HTMLSelectElement>("#hook-trigger-event")!;
+  const toolInput = () => doc.querySelector<HTMLInputElement>("#hook-trigger-tool")!;
+  const statusText = () => doc.querySelector('[data-testid="hook-trigger-status"]')!.textContent!.trim();
+  const resultText = () => doc.querySelector('[data-testid="hook-trigger-result"]')!.textContent!;
+
+  assert.equal(eventSel().value, "PostToolUse");
+  type(toolInput(), "Write");
+  assert.equal(statusText(), "Match");
+  assert.match(doc.querySelector('[data-testid="hook-trigger-disclaimer"]')!.textContent!, /does not prove/i);
+
+  selectOption(eventSel(), "PostToolUseFailure");
+  assert.equal(statusText(), "Does not match");
+  assert.match(resultText(), /PostToolUse.*PostToolUseFailure/);
+
+  selectOption(eventSel(), "PostToolUse");
+  type(toolInput(), "Read");
+  assert.equal(statusText(), "Does not match");
+  assert.match(resultText(), /Read/);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await openByText("PreToolUse:*:");
+  assert.equal(toolInput().value, "", "Check trigger input resets on hook switch");
+  type(toolInput(), "WebFetch");
+  assert.equal(statusText(), "Match");
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await openByText("mcp__memory__.*");
+  type(toolInput(), "mcp__memory__get");
+  assert.equal(statusText(), "Not evaluated");
+  assert.match(resultText(), /regular expression/i);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  const ifHookBtn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) =>
+    b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:Bash:"),
+  )!;
+  assert.ok(ifHookBtn, "expected PreToolUse Bash hook with if condition");
+  ifHookBtn.click();
+  await waitForDom(doc, "if hook inspector open", () => doc.querySelector('[data-testid="hook-trigger-conditions-check"]'));
+  type(toolInput(), "Bash");
+  assert.equal(statusText(), "Not evaluated");
+  assert.match(doc.querySelector('[data-testid="hook-trigger-conditions-check"]')!.textContent!, /Bash\(rm \*\)/);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  const nonStringCandidates = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].filter((b) =>
+    b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:*:"),
+  );
+  assert.ok(nonStringCandidates.length >= 2, "expected wildcard and non-string matcher hooks");
+  nonStringCandidates[nonStringCandidates.length - 1]!.click();
+  await waitForDom(doc, "non-string matcher hook inspector open", () => doc.querySelector('[data-testid="hook-trigger-conditions-check"]'));
+  type(toolInput(), "Write");
+  assert.equal(statusText(), "Not evaluated");
+  assert.match(doc.querySelector('[data-testid="hook-trigger-conditions-check"]')!.textContent!, /non-string matcher/);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await openByText("PreToolUse:run_command:");
+  assert.equal(statusText(), "Not evaluated");
+  assert.match(doc.querySelector('[data-testid="hook-trigger-dialect"]')!.textContent!, /Not evaluated/);
+
+  assert.equal(calls.filter((c) => c.name.startsWith("packdeck.hook.")).length, runnerCallsBefore, "Check trigger never calls hook runner IPC");
+  assert.equal(fs.existsSync(marker), false, "Check trigger never runs hook script");
+  assert.equal(fs.readFileSync(settingsPath, "utf8"), settingsBefore, "settings.json unchanged");
+  assert.equal(loadApprovals(packdeckHome).length, 0, "approvals.json untouched");
+});
