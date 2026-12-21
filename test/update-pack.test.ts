@@ -203,6 +203,19 @@ test("Git updates compare each selected tree across direct adds and staged impor
     assert.equal((await direct.update(added.id)).changed, true);
     assert.ok(direct.list().skills.some(({ name }) => name === "review-tests"));
 
+    // A direct --skills container folder picks up a new sibling skill even when every saved skill tree stays unchanged.
+    const containerHomes = defaultHomes(path.join(root, "container"));
+    const container = openEngine({ home: containerHomes.packdeck, homes: containerHomes, allowRoots: [root] });
+    const wholeFolder = container.add("example/skills", ["skills"]);
+    container.setPackUpdates(true);
+    const sibling = path.join(repo, "skills", "check-docs");
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(path.join(sibling, "SKILL.md"), "---\nname: check-docs\ndescription: Check changed docs.\n---\nCompare doc claims against behavior.\n");
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-qm", "Add a sibling docs-check skill"]);
+    assert.equal((await container.update(wholeFolder.id)).changed, true);
+    assert.ok(container.list().skills.some(({ name }) => name === "check-docs"));
+
     // The update rule also preserves an existing pack's plugin parts when it contains no skills.
     fs.rmSync(path.join(repo, "skills"), { recursive: true });
     runGit(repo, ["commit", "-qam", "Keep the plugin without skills"]);
