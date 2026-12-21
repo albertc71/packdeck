@@ -5,6 +5,7 @@ import test from "node:test";
 import tls from "node:tls";
 import { openEngine } from "../src/engine.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
+import { gitSkillTrees } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
@@ -234,4 +235,55 @@ test("Git updates compare each selected tree across direct adds and staged impor
   } finally {
     await server.close();
   }
+});
+
+test("gitSkillTrees looks up root and special-named trees and rejects non-tree paths", (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-trees-"));
+  const repo = plainRepository(root);
+  const special = ["skills/my skill", "skills/a:b", "skills/x^{tree}"];
+  for (const folder of special) {
+    fs.mkdirSync(path.join(repo, folder), { recursive: true });
+    fs.writeFileSync(path.join(repo, folder, "SKILL.md"), "---\nname: sample\ndescription: Sample skill.\n---\nBody.\n");
+  }
+  fs.writeFileSync(path.join(repo, "README.md"), "# Sample\n");
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "-qm", "Add special skill folders and README"]);
+  const commit = runGit(repo, ["rev-parse", "HEAD"]);
+  const pack = (dirs: string[]): PackRecord => ({
+    id: "example/skills",
+    source: "example/skills",
+    author: "example",
+    commit,
+    branch: "main",
+    defaultBranch: "main",
+    installedPluginNames: [],
+    skills: dirs.map((rel, i) => ({ name: `s${i}`, description: "", directory: rel ? path.join(repo, rel) : repo, author: "example", packId: "example/skills" })),
+  });
+  const looked = ["", "skills/tdd", ...special];
+  assert.deepEqual(
+    gitSkillTrees(repo, pack(looked)),
+    looked.map((folder) => ({ folder, sha: runGit(repo, ["rev-parse", folder ? `${commit}:${folder}` : `${commit}^{tree}`]) })),
+  );
+  assert.throws(() => gitSkillTrees(repo, pack(["README.md"])), /Cannot verify the Git tree for README\.md/);
+  const missing = path.join(repo, "skills", "uncommitted");
+  fs.mkdirSync(missing);
+  assert.throws(() => gitSkillTrees(repo, pack(["skills/uncommitted"])), /Cannot verify the Git tree for skills\/uncommitted/);
+});
+
+test("gitSkillTrees resolves on-disk letter case on case-insensitive volumes", (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-trees-case-"));
+  const repo = plainRepository(root);
+  if (!fs.existsSync(path.join(repo, "SKILLS", "TDD"))) return t.skip("this volume tells letter case apart");
+  const commit = runGit(repo, ["rev-parse", "HEAD"]);
+  const pack: PackRecord = {
+    id: "example/skills",
+    source: "example/skills",
+    author: "example",
+    commit,
+    branch: "main",
+    defaultBranch: "main",
+    installedPluginNames: [],
+    skills: [{ name: "tdd", description: "", directory: path.join(repo, "SKILLS", "TDD"), author: "example", packId: "example/skills" }],
+  };
+  assert.deepEqual(gitSkillTrees(repo, pack), [{ folder: "skills/tdd", sha: runGit(repo, ["rev-parse", `${commit}:skills/tdd`]) }]);
 });

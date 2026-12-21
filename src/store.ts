@@ -668,26 +668,33 @@ function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource
 
 export function gitSkillTrees(directory: string, pack: PackRecord): NonNullable<NonNullable<PackRecord["refresh"]>["gitTrees"]> | undefined {
   if (!pack.commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(pack.commit)) return undefined;
-  const folders = [...new Set(pack.skills.map((skill) => path.relative(directory, skill.directory).split(path.sep).join("/")))];
-  if (folders.length === 0) return undefined;
-  const git = (args: string[]) => execFileSync("git", args, {
-    ...commandLimit(), cwd: directory, env: gitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024,
-  });
-  const wanted = new Set(folders);
-  const trees = new Map<string, string>();
-  if (wanted.has("")) trees.set("", git(["rev-parse", "--verify", `${pack.commit}^{tree}`]).trim());
-  for (const entry of git(["ls-tree", "-d", "-r", "-z", "--full-tree", pack.commit]).split("\0")) {
-    const tab = entry.indexOf("\t");
-    if (tab < 0) continue;
-    const folder = entry.slice(tab + 1);
-    if (!wanted.has(folder)) continue;
-    const [, kind, sha] = entry.slice(0, tab).split(" ");
-    if (kind === "tree") trees.set(folder, sha);
+  if (pack.skills.length === 0) return undefined;
+  // On case-insensitive volumes, --skills can differ in letter case from Git's tree entries.
+  const root = fs.realpathSync.native(directory);
+  const folders = [...new Set(pack.skills.map((skill) => {
+    const resolved = fs.realpathSync.native(skill.directory);
+    if (!insideSource(resolved, root)) throw new PackdeckError(`Cannot verify the Git tree for ${skill.name}`);
+    return path.relative(root, resolved).split(path.sep).join("/");
+  }))];
+  if (folders.some((folder) => /[\r\n]/.test(folder))) {
+    throw new PackdeckError("Cannot verify the Git trees for this pack");
   }
-  return folders.map((folder) => {
-    const sha = trees.get(folder);
-    if (!sha) throw new PackdeckError(`Cannot verify the Git tree for ${folder || "the root skill"}`);
-    return { folder, sha };
+  const output = execFileSync("git", ["cat-file", "--batch-check=%(objecttype) %(objectname)"], {
+    ...commandLimit(),
+    cwd: root,
+    env: gitEnv(),
+    encoding: "utf8",
+    input: folders.map((folder) => (folder === "" ? `${pack.commit}^{tree}` : `${pack.commit}:${folder}`)).join("\n") + "\n",
+    stdio: ["pipe", "pipe", "pipe"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const lines = output.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length !== folders.length) throw new PackdeckError("Cannot verify the Git trees for this pack");
+  return folders.map((folder, index) => {
+    const match = /^tree ([0-9a-f]{40}|[0-9a-f]{64})$/.exec(lines[index]);
+    if (!match) throw new PackdeckError(`Cannot verify the Git tree for ${folder || "the root skill"}`);
+    return { folder, sha: match[1] };
   });
 }
 
