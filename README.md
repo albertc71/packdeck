@@ -48,7 +48,9 @@ npm install
 npm start
 ```
 
-The app and the command share one library, so a profile you make in one shows in the other. Open **Settings → Advanced → Command line** to install or remove a per-user `packdeck` shim backed by the desktop app's headless `--cli` mode (no Node.js or repository clone needed, with Electron's `runAsNode` fuse kept off). [desktop/README.md](desktop/README.md) says how to build its installers.
+The app and the command share one library, so a profile you make in one shows in the other. Open **Settings → Advanced → Command line** to install or remove a per-user `packdeck` shim backed by the desktop app's headless `--cli` mode (no Node.js or repository clone needed, with Electron's `runAsNode` fuse kept off). [desktop/README.md](desktop/README.md) says how to build its installers and Windows ZIP.
+
+**Windows x64 downloads.** Use the NSIS installer, or extract the entire `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. The ZIP shares the installed app's user-profile data, `~/.packdeck` library, and agent settings; it does not carry your data with it. Unsigned builds can trigger SmartScreen warnings and can be blocked by Smart App Control.
 
 ### Install the app on a Mac
 

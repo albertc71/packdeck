@@ -173,6 +173,33 @@ async function main() {
       console.log(`CHECK ${key}`);
     }
   }
+  // On Windows electron-builder checks %LOCALAPPDATA%\electron\Cache for SHASUMS256.txt instead of electron_config_cache.
+  const dist = () => run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
+  if (mode === 'portable') {
+    assert.ok(win);
+    report(run('portable-release', [node, '--test', '--test-reporter=tap', 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']), 'portable-release');
+    dist();
+    phase = 'package-integrity';
+    const { version } = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+    const installer = built();
+    assert.equal(path.basename(installer.file), `Packdeck Setup ${version}.exe`);
+    const file = path.join(path.dirname(installer.file), `Packdeck-${version}-win.zip`);
+    const sha256 = digest(file);
+    for (const artifact of [installer, { file, sha256 }]) {
+      console.log(`CHECK artifact ${path.basename(artifact.file)} ${artifact.sha256}`);
+    }
+    const target = path.join(root, 'Portable Packdeck');
+    const before = nsisState(target);
+    const candidate = await install({ kind: 'zip', file, sha256 }, run, { target });
+    fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
+    journey(candidate);
+    suite('e2e', npm('run', 'test:e2e'), candidate.exe);
+    phase = 'package-integrity';
+    verify(file, sha256);
+    assert.deepEqual(nsisState(target), before, 'portable launch registered an installer or shortcut');
+    console.log('CHECK no-install-registration');
+    return finish();
+  }
   if (mode !== 'installed' && mode !== 'unpacked') journey();
   if (['installed', 'broad', 'unpacked'].includes(mode)) {
     if (mode !== 'installed') {
@@ -183,8 +210,7 @@ async function main() {
         }
         console.log(`CHECK cargo-lock ${digest('runner/Cargo.lock')}`);
       }
-      // On Windows electron-builder checks %LOCALAPPDATA%\electron\Cache for SHASUMS256.txt instead of electron_config_cache.
-      run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
+      dist();
     }
     phase = 'package-integrity';
     const input = mode === 'installed' ? staged() : built();
