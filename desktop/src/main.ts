@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
 import { createTrayController } from "./tray.ts";
+import { TRAY_COMMAND_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -193,7 +194,7 @@ const trayController = createTrayController({
   showWindow: showMainWindow,
   sendIfReady: (command) => {
     if (!window || window.isDestroyed() || !rendererReadyForTray) return false;
-    window.webContents.send("packdeck:tray-command", command);
+    window.webContents.send(TRAY_COMMAND_CHANNEL, command);
     return true;
   },
   onMenuChange: () => {
@@ -240,7 +241,7 @@ else {
       if (name === "packdeck.snapshot" && answer.ok) trayController.updateSnapshot(answer.value);
       return answer;
     });
-    ipcMain.handle("packdeck:tray-take-pending", (event) => {
+    ipcMain.handle(TRAY_TAKE_PENDING_CHANNEL, (event) => {
       if (!isFromPanel(event)) return [];
       rendererReadyForTray = true;
       return trayController.takePending();

@@ -1343,7 +1343,9 @@ function usePanelState() {
     const offCommand = bridge.onCommand(handle)
     void bridge.takePending().then((queued) => {
       for (const command of queued) handle(command)
-    }).catch(() => undefined)
+    }).catch((error) => {
+      if (active) set({ error: error instanceof Error ? error.message : String(error) })
+    })
     return () => {
       active = false
       offCommand()
@@ -1351,8 +1353,13 @@ function usePanelState() {
   }, [dispatchTrayCommand])
   React.useEffect(() => {
     if (state.busy || !state.data || state.profileImpact || state.confirmOff || deferredTrayCommands.current.length === 0) return
-    const next = deferredTrayCommands.current.shift()!
-    dispatchTrayCommand(next)
+    // Dispatch outside React's effect pass so set and run's flushSync updates flush immediately.
+    const timer = setTimeout(() => {
+      if (busy.current || !hasData.current || trayModalOpen.current || deferredTrayCommands.current.length === 0) return
+      const next = deferredTrayCommands.current.shift()!
+      dispatchTrayCommand(next)
+    }, 0)
+    return () => clearTimeout(timer)
   }, [state.busy, state.data, state.profileImpact, state.confirmOff, dispatchTrayCommand])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
