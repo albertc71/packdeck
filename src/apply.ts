@@ -370,9 +370,10 @@ export function apply(
       isFolder(rawOptions.homes.claude) &&
       (!claudePlace || (placeIf(path.join(rawOptions.homes.claude, "settings.json"), options.allowRoots) === claudePlace && isFolder(path.dirname(claudePlace))));
     const codexReady = () =>
-      !withPresentAgents(rawOptions.homes).inactiveAgents?.includes("codex") &&
-      isFolder(rawOptions.homes.codex) &&
-      (!codexPlace || (placeIf(path.join(rawOptions.homes.codex, "config.toml"), options.allowRoots) === codexPlace && isFolder(path.dirname(codexPlace))));
+      !rawOptions.homes.inactiveAgents?.includes("codex") &&
+      (codexPlace
+        ? isFolder(path.dirname(codexPlace)) && placeIf(codexPlace, options.allowRoots) === codexPlace
+        : !withPresentAgents(rawOptions.homes).inactiveAgents?.includes("codex") && isFolder(rawOptions.homes.codex));
     const register = () => {
       if (deferred) guard();
       const written = new Set(profiles.map((profile) => JSON.stringify(profile)));
