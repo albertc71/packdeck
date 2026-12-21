@@ -148,6 +148,8 @@ export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots:
     }
     return checkedLocation(target);
   }
+  const geminiCli = resolveHarnessHomes(homes).geminiCli;
+  if (target === path.resolve(geminiCli, "settings.json")) return settingsPlace(target, [geminiCli]);
   return settingsPlace(target, allowRoots);
 }
 
@@ -393,6 +395,7 @@ const VALID_SOURCE_BINDINGS: Record<string, { rootId: string; format: "json" | "
   "claude-settings": { rootId: "claude", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
   "cursor": { rootId: "cursor", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
   "gemini": { rootId: "gemini", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp_config.json"] },
+  "gemini-cli": { rootId: "gemini-cli", format: "json", action: "stash", container: "mcpServers", basenames: ["settings.json"] },
   "copilot": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp-config.json"] },
   "copilot-mcp": { rootId: "copilot", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
   "pi": { rootId: "pi", format: "json", action: "stash", container: "mcpServers", basenames: ["mcp.json"] },
@@ -675,6 +678,7 @@ function jsonMcpSources(homes: Homes): JsonMcpSource[] {
     { idPrefix: "claude-settings", rootId: "claude", packId: "installed:claude", harnesses: ["claude"], filePath: path.join(resolved.claude, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "cursor", rootId: "cursor", packId: "installed:cursor", harnesses: ["cursor"], filePath: path.join(resolved.cursor, "mcp.json"), relativePath: "mcp.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "gemini", rootId: "gemini", packId: "installed:gemini", harnesses: ["antigravity"], filePath: path.join(resolved.gemini, "mcp_config.json"), relativePath: "mcp_config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
+    { idPrefix: "gemini-cli", rootId: "gemini-cli", packId: "installed:gemini-cli", harnesses: ["gemini-cli"], filePath: path.join(resolved.geminiCli, "settings.json"), relativePath: "settings.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
     { idPrefix: "opencode", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.json"), relativePath: "opencode.json", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
     { idPrefix: "opencode-jsonc", rootId: "opencode", packId: "installed:opencode", harnesses: ["opencode"], filePath: path.join(resolved.opencode, "opencode.jsonc"), relativePath: "opencode.jsonc", containerKey: "mcp", storage: "json-opencode", opencodeStyle: true },
     { idPrefix: "copilot", rootId: "copilot", packId: "installed:copilot", harnesses: ["copilot"], filePath: path.join(resolved.copilot, "mcp-config.json"), relativePath: "mcp-config.json", containerKey: "mcpServers", storage: "json-mcp-servers" },
@@ -1557,6 +1561,51 @@ function assertJsoncEditable(text: string, containerPath: string[], serverKey?: 
       throw new PackdeckError(`server "${serverKey}" contains duplicate keys; refusing to edit`);
     }
   }
+}
+
+export function assertUnambiguousMcpJson(text: string): void {
+  assertJsoncEditable(text, []);
+}
+
+// The translator owns a single insertion, never a reserialization of the existing settings.
+export function insertMcpJson(text: string, container: string, name: string, value: unknown): { at: number; added: string; scope: string[] } | null {
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) throw new PackdeckError("settings do not contain a JSON object");
+  assertJsoncEditable(text, []);
+  const hadContainer = Object.hasOwn(parsed.value, container);
+  const scope = hadContainer ? [container] : [];
+  assertJsoncEditable(text, scope);
+  const object = findObjectSpanJsonc(text, scope)!;
+  if (hadContainer && findPropertyInObjectJsonc(text, object, name)) return null;
+  const key = hadContainer ? name : container;
+  const payload = hadContainer ? value : { [name]: value };
+  const newline = text.match(/\r?\n/)?.[0] ?? "\n";
+  const added = `${newline}${hadContainer ? "    " : "  "}${JSON.stringify(key)}: ${JSON.stringify(payload)}${listPropertiesInObjectJsonc(text, object).length ? "," : ""}`;
+  return { at: object.open + 1, added, scope };
+}
+
+export function removeMcpJson(text: string, container: string, name: string, added: string, createdContainer: boolean): string {
+  assertValidJsonc(text);
+  assertJsoncEditable(text, [container]);
+  const ownerPath = [container];
+  const owner = findObjectSpanJsonc(text, ownerPath)!;
+  const part = findPropertyInObjectJsonc(text, owner, name);
+  const generated = `{${added.replace(/,$/, "")}}`;
+  const genRoot = findObjectSpanJsonc(generated, [])!;
+  const genOwner = createdContainer ? findObjectSpanJsonc(generated, ownerPath)! : genRoot;
+  const genPart = findPropertyInObjectJsonc(generated, genOwner, name)!;
+  if (!part || text.slice(part.keyStart, part.valueEnd) !== generated.slice(genPart.keyStart, genPart.valueEnd)) {
+    throw new PackdeckError("the translated server no longer matches the exact entry Packdeck wrote");
+  }
+  const outer = findPropertyInObjectJsonc(text, findObjectSpanJsonc(text, [])!, container)!;
+  const genOuter = createdContainer ? findPropertyInObjectJsonc(generated, genRoot, container)! : null;
+  const whole = genOuter && text.slice(outer.keyStart, outer.valueEnd) === generated.slice(genOuter.keyStart, genOuter.valueEnd);
+  const position = (whole ? outer : part).keyStart - (added.length - added.trimStart().length);
+  if ((!createdContainer || whole) && position >= 0 && text.slice(position, position + added.length) === added) {
+    const next = text.slice(0, position) + text.slice(position + added.length);
+    if (parseJsonOrJsonc(next)) return next;
+  }
+  return removeSpanForProperty(text, whole ? outer : part).afterText;
 }
 
 function removeJsonPropertyWithDelta(

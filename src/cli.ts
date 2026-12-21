@@ -2,6 +2,7 @@
 import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
+import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { PackdeckError, loadSettings } from "./store.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -644,6 +645,29 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       return;
     }
+    if (action === "translate") {
+      const [, file, apply, hashFlag, pinned, ...extra] = rest;
+      if (!file || file.startsWith("--") || (apply !== undefined && apply !== "--apply") ||
+        (hashFlag !== undefined && (hashFlag !== "--hash" || !pinned || !/^[a-f0-9]{64}$/.test(pinned))) || extra.length) {
+        throw new PackdeckError("usage: packdeck mcp translate <spec.json> [--apply [--hash <preview-sha256>]]");
+      }
+      if (apply && !interactive()) throw new PackdeckError("mcp translate --apply needs an interactive terminal; nothing was written");
+      const preview = engine.previewMcpTranslation(readMcpSpec(file));
+      if (!apply) {
+        if (asJson) emit(preview);
+        else showMcpTranslation(preview, console.log);
+        return;
+      }
+      if (pinned && pinned !== preview.sha256) throw new PackdeckError("the MCP translation changed; preview it again before applying");
+      showMcpTranslation(preview, console.error);
+      if (!preview.writes.length) throw new PackdeckError("there are no writable destinations in this MCP preview");
+      const answer = await askLine("Type yes to write these exact entries, or anything else to cancel: ");
+      if (answer.trim() !== "yes") throw new PackdeckError("nothing was written");
+      const result = engine.applyMcpTranslation(readMcpSpec(file), preview.sha256);
+      if (asJson) emit(result);
+      else console.log(`Wrote ${result.writes.length} MCP entries. Start new agent sessions to load them; run packdeck restore to undo.`);
+      return;
+    }
     if (action === "read") {
       emit(engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id")));
       return;
@@ -662,7 +686,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       emit(res);
       return;
     }
-    throw new PackdeckError("mcp needs list, read <id>, on <id>, or off <id>");
+    throw new PackdeckError("mcp needs list, read <id>, on <id>, off <id>, or translate <spec.json>");
   }
   if (command === "commands") {
     const action = rest[0];
@@ -1088,6 +1112,17 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+}
+
+function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
+  line(`MCP translation: ${preview.name}`);
+  if (preview.program) line(`Installed program: ${literal(preview.program.path)} (SHA-256 ${preview.program.sha256})`);
+  for (const write of preview.writes) {
+    line(`${write.harness}: ${literal(write.file)}${write.createsFile ? " (new settings file)" : ""}`);
+    line(`  ${literal(JSON.stringify(write.added))}`);
+  }
+  for (const item of preview.skipped) line(`${item.harness}: not written (${item.reason})`);
+  line(`Preview SHA-256: ${preview.sha256}`);
 }
 
 // Only a person at an interactive terminal can answer the typed-name prompt; an agent driving the command through

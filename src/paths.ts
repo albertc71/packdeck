@@ -81,6 +81,7 @@ export function defaultHomes(home = os.homedir()): Homes {
     claude: path.join(home, ".claude"),
     codex: path.join(home, ".codex"),
     gemini: path.join(home, ".gemini", "config"),
+    geminiCli: path.join(home, ".gemini"),
     grok: path.join(home, ".grok"),
     ...(process.platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
     pi: path.join(home, ".pi", "agent"),
@@ -132,6 +133,7 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     claude,
     codex,
     gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
+    geminiCli: env.PACKDECK_GEMINI_CLI_HOME ?? path.join(env.GEMINI_CLI_HOME || fallback, ".gemini"),
     grok,
     ...(grokSystem ? { grokSystem } : {}),
     pi,
@@ -156,6 +158,7 @@ export function resolveHarnessHomes(homes: Homes): {
   claude: string;
   codex: string;
   gemini: string;
+  geminiCli: string;
   grok: string;
   grokSystem: string | null;
   pi: string;
@@ -178,6 +181,7 @@ export function resolveHarnessHomes(homes: Homes): {
     claude: homes.claude,
     codex: homes.codex,
     gemini: homes.gemini,
+    geminiCli: homes.geminiCli ?? path.join(userHome, ".gemini"),
     grok: homes.grok,
     grokSystem: homes.grokSystem !== undefined ? (homes.grokSystem || null) : null,
     pi: homes.pi ?? rootParent("pi", path.join(userHome, ".pi", "agent")),

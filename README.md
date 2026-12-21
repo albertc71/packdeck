@@ -307,6 +307,7 @@ packdeck agents read <agent-id>
 packdeck mcp [list] [--harness <id>] [--source installed|library] [--transport stdio|http|sse|unknown]
 packdeck mcp read <mcp-id>
 packdeck mcp on|off <installed-mcp-id> [--harness <id>]   # installed switches only; use `packdeck parts allow|deny <id>` for library servers
+packdeck mcp translate <spec.json> [--apply [--hash <preview-sha256>]]
 packdeck commands [list] [--harness <id>] [--source installed|library]
 packdeck commands read <command-id>
 packdeck commands on|off <command-id>
@@ -397,6 +398,26 @@ packdeck hooks test <hook-id> --remove-case <case-id>
 ```
 
 Saved guardrails use local command hooks with a hashable file, a fresh scratch folder per case, and no environment overrides or HTTP opt-in. They stay in the local Packdeck home; use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script. Changed hook bytes or fixtures require a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
+
+### Translate one MCP server for several agents
+
+Save one JSON spec, for example `linear.json`:
+
+```json
+{"name":"linear","transport":"http","url":"https://mcp.linear.app/mcp"}
+```
+
+1. Run `packdeck mcp translate linear.json`. Read each destination and its added entry, the tools Packdeck would leave alone, and the preview's SHA-256. Add `--json` for machine-readable output.
+2. Run `packdeck mcp translate linear.json --apply` in a terminal. Add `--hash <preview-sha256>` to insist on the earlier preview. Read what will be written and type `yes`. Packdeck refuses to apply from a pipe or if the reviewed bytes changed.
+3. Start new agent sessions to load the entries. Use `packdeck mcp list` to inspect them, or `packdeck restore` to remove Packdeck's entries. Restore puts back the original settings bytes when unchanged, preserves other edits, and names any translated entry it cannot match to its journal.
+
+Translation targets detected Claude Code (`.claude.json`), Codex and Grok Build (`config.toml`), Antigravity (`mcp_config.json`), OpenCode (`opencode.jsonc` or `opencode.json`), and Gemini CLI (`.gemini/settings.json`, distinct from Antigravity). It does not write a missing tool's settings or replace a same-name entry. It never launches a server or signs in to an agent.
+
+Use `transport: "stdio"` with `command` (an installed native executable), optional `args` and optional `envVars` (an array of variable names). Packdeck refuses shell wrappers and script files; import script-based MCP servers as a pack instead. Native package runners still need the package-runner setting and a pinned invocation. For Streamable HTTP, use `transport: "http"`, `url`, and optionally `bearerTokenEnvVar` (the name of a variable for a static bearer token). Use HTTPS except for unauthenticated loopback. Do not put keys in a URL, command, argument, or JSON field. Packdeck never reads the named variables' values. If a target has no supported way to reference them, the preview skips it rather than copying values or dropping authentication.
+
+To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, use `packdeck add <folder>` and `packdeck parts`, or import it into the desktop library. Packdeck recognises the 1.0 and 1.1 root `plugin.json`, `mcp.json` and `skills/` layout. It lists servers from `mcp.json` separately for approval and requires a new yes when the declaration file changes, even if the parsed entry is the same. Entries that require unsupported root substitutions, working directories, or unsafe launches stay refused. Packdeck does not install native plugins or implement the standard's hook or plugin data runtime.
+
+### Test an agent from the terminal
 
 `packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
 

@@ -39,6 +39,8 @@ export const HARNESSES: HarnessSpec[] = [
   { ...folders, id: "antigravity", label: "Antigravity", short: "Antigravity", display: "Antigravity", mark: "antigravity",
     profile: "installed-settings", restore: "journal-and-copies", reload: "start a new conversation", settings: { home: "gemini", file: "skills.json" },
     infinitary: true, command: "agy", reads: ["agents", "gemini"], configRoots: ["gemini"], own: ["gemini"] },
+  { ...folders, id: "gemini-cli", label: "Gemini CLI", short: "Gemini CLI", display: "Gemini CLI",
+    infinitary: false, reads: [], configRoots: [], own: [] },
   { ...folders, id: "grok", label: "Grok Build CLI", short: "Grok", display: "Grok Build", mark: "grok",
     profile: "grok-copy", restore: "journal-and-copies", settings: { home: "grok", file: "config.toml" },
     infinitary: true, command: "grok", reads: ["grok", "agents", "claude", "cursor"], configRoots: ["grok", "agents", "claude", "cursor"], own: ["grok"] },

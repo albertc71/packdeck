@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes, entityAllowRoots, packFilesRoot } from "../src/paths.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+import { linearSpec, linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
+
+// PACK-393: one env-name-only spec, with an explicit reason when a harness cannot represent it.
+test("translation shows each supported bearer reference without reading an environment value", (t) => {
+  const { homes } = translationSettings(scratchFolder(t, "packdeck-mcp-env-names-"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const preview = engine.previewMcpTranslation(Buffer.from(JSON.stringify({
+    name: "linear", transport: "http", url: linearUrl, bearerTokenEnvVar: "LINEAR_MCP_TOKEN",
+  })));
+  const contents = Object.fromEntries(preview.writes.map((write) => [write.harness, write.added.trim().replace(/,$/, "")]));
+  assert.deepEqual(contents, {
+    claude: '"linear": {"type":"http","url":"https://mcp.linear.app/mcp","headers":{"Authorization":"Bearer ${LINEAR_MCP_TOKEN}"}}',
+    codex: '[mcp_servers.linear]\r\nurl = "https://mcp.linear.app/mcp"\r\nbearer_token_env_var = "LINEAR_MCP_TOKEN"',
+    grok: '[mcp_servers.linear]\nurl = "https://mcp.linear.app/mcp"\nbearer_token_env_var = "LINEAR_MCP_TOKEN"',
+    opencode: '"linear": {"type":"remote","url":"https://mcp.linear.app/mcp","headers":{"Authorization":"Bearer {env:LINEAR_MCP_TOKEN}"}}',
+    "gemini-cli": '"mcpServers": {"linear":{"httpUrl":"https://mcp.linear.app/mcp","headers":{"Authorization":"Bearer ${LINEAR_MCP_TOKEN}"}}}',
+  });
+  assert.deepEqual(preview.skipped, [{ harness: "antigravity", reason: "no documented environment reference for this entry" }]);
+});
+
+test("a native stdio launch keeps argv boundaries and maps named environment variables", (t) => {
+  const { homes } = translationSettings(scratchFolder(t, "packdeck-mcp-stdio-"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const preview = engine.previewMcpTranslation(Buffer.from(JSON.stringify({
+    name: "git-tools", transport: "stdio", command: "git", args: ["-C", "Work projects"], envVars: ["GIT_AUTHOR_NAME"],
+  })));
+  const program = preview.program?.path;
+  assert.ok(program);
+  assert.match(path.basename(program), /^git(?:\.exe)?$/i);
+  const native = (harness: string) => preview.writes.find((write) => write.harness === harness)!.added;
+  assert.ok(native("opencode").includes(JSON.stringify({ type: "local", command: [program, "-C", "Work projects"], environment: { GIT_AUTHOR_NAME: "{env:GIT_AUTHOR_NAME}" } })));
+  assert.match(native("codex"), /^env_vars = \["GIT_AUTHOR_NAME"\]\r?$/m);
+  assert.match(native("grok"), /^env = \{ GIT_AUTHOR_NAME = "\$\{GIT_AUTHOR_NAME\}" \}$/m);
+  assert.deepEqual(preview.skipped, [{ harness: "antigravity", reason: "no documented environment reference for this entry" }]);
+});
+
+test("detected settings with an occupied name and an absent tool are not changed", (t) => {
+  const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-mcp-detection-"));
+  fs.rmSync(homes.opencode!, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const spec = Buffer.from(JSON.stringify({ name: "sentry", transport: "http", url: "https://mcp.sentry.dev/mcp" }));
+  const preview = engine.previewMcpTranslation(spec);
+  assert.deepEqual(preview.writes.map((write) => write.harness), ["gemini-cli"]);
+  engine.applyMcpTranslation(spec, preview.sha256);
+  assert.deepEqual(JSON.parse(fs.readFileSync(files["gemini-cli"], "utf8")).mcpServers, { sentry: { httpUrl: "https://mcp.sentry.dev/mcp" } });
+  assert.equal(fs.existsSync(homes.opencode!), false);
+  assert.deepEqual([files.claude, files.codex, files.grok, files.antigravity].map((file) => fs.readFileSync(file, "utf8")),
+    [current.claude, current.codex, current.grok, current.antigravity]);
+});
+
+// PACK-393 asked for Gemini CLI detection; Antigravity's settings live under the same ~/.gemini folder.
+test("Gemini CLI is found by its own settings, not by Antigravity's folder", (t) => {
+  const { homes, files } = translationSettings(scratchFolder(t, "packdeck-gemini-cli-found-"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const found = () => engine.harnesses().find((report) => report.id === "gemini-cli")?.folderFound;
+  const geminiCliTarget = () => engine.previewMcpTranslation(linearSpec).skipped.find((item) => item.harness === "gemini-cli")?.reason;
+  assert.equal(found(), true);
+  assert.equal(geminiCliTarget(), undefined);
+  fs.unlinkSync(files["gemini-cli"]);
+  assert.equal(fs.existsSync(path.join(homes.gemini, "mcp_config.json")), true);
+  assert.equal(found(), false);
+  assert.equal(geminiCliTarget(), "not detected");
+  fs.writeFileSync(path.join(homes.geminiCli!, "GEMINI.md"), "Prefer small commits.\n");
+  assert.equal(found(), true);
+  assert.equal(geminiCliTarget(), undefined);
+});
+
+test("unsupported shared credential forms and launchers are refused before editing settings", (t) => {
+  const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-mcp-refused-"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const local = { name: "filesystem", transport: "stdio" };
+  const remote = { name: "linear", transport: "http", url: linearUrl };
+  for (const [spec, error] of [
+    [{ ...remote, headers: { Authorization: "Bearer replace-me" } }, /unsupported field/],
+    [{ ...remote, url: "https://mcp.linear.app/mcp?token=replace-me" }, /secret parameters/],
+    [{ ...remote, bearerTokenEnvVar: "Bearer replace-me" }, /must name an environment variable/],
+    [{ ...local, command: "python3", args: ["--api-key", "replace-me"] }, /credential arguments/],
+    [{ ...local, command: "mcp-server-filesystem", env: { API_TOKEN: "replace-me" } }, /unsupported field/],
+    [{ ...local, command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"] }, /package runner/],
+    [{ ...local, command: process.execPath, args: ["server.js"] }, /not a file in the pack/],
+  ] as const) assert.throws(() => engine.previewMcpTranslation(Buffer.from(JSON.stringify(spec))), error);
+  assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
+});
+
+// PACK-393 builds on the installed MCP switch rather than leaving a second active copy after Restore.
+test("Restore takes a translated server back even after switching it off in the MCP hub", (t) => {
+  const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-translate-switches-"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+  const servers = engine.mcpServers({ sourceKind: "installed" }).filter((item) => item.name === "linear");
+  assert.equal(servers.length, 6);
+  for (const server of servers) assert.equal(engine.toggleMcpServer(server.id, false).mcp.enabled, false);
+  const notices = engine.restore();
+  assert.ok(notices.every((line) => !line.includes("could not restore") && !line.includes("kept the ownership record")), notices.join("\n"));
+  assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
+});
+
+// VISION.md: a native path swap must never redirect Restore to the replacement file.
+test("Restore leaves the translated record and the target of a replacement symbolic link intact", (t) => {
+  const root = scratchFolder(t, "packdeck-translate-link-");
+  const { homes, files } = translationSettings(root);
+  const other = path.join(root, "other-settings.json");
+  fs.writeFileSync(other, '{"mcpServers":{"grafana":{"type":"http","url":"https://grafana.example/mcp"}}}\n');
+  const testLink = path.join(root, "probe-link");
+  try { fs.symlinkSync(other, testLink, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { t.skip("Windows account cannot create file symlinks"); return; }
+    throw error;
+  }
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+  fs.unlinkSync(files.claude);
+  fs.renameSync(testLink, files.claude);
+  const next = engine.restore();
+  assert.ok(next.some((notice) => notice.includes("linear") && /symbolic link|not reached/.test(notice)));
+  assert.equal(fs.readFileSync(other, "utf8"), '{"mcpServers":{"grafana":{"type":"http","url":"https://grafana.example/mcp"}}}\n');
+  assert.equal(fs.lstatSync(files.claude).isSymbolicLink(), true);
+});
+
+// PACK-393: the root Agent Plugins manifest, mcp.json, and skills/ import together without native installation.
+test("Agent Plugins import lists the skill and servers and binds approval to the bytes of mcp.json", (t) => {
+  const root = scratchFolder(t, "packdeck-agent-plugins-");
+  const homes = defaultHomes(path.join(root, "home"));
+  fs.mkdirSync(homes.userHome!, { recursive: true });
+  const folder = path.join(root, "linear-work");
+  const skill = path.join(folder, "skills", "triage-issues");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: triage-issues\ndescription: Triage issues from the Linear inbox.\n---\nReview priority and project.\n");
+  fs.writeFileSync(path.join(folder, "plugin.json"), JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json", name: "linear-work" }));
+  const config = JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json", mcpServers: {
+    linear: { type: "streamable-http", url: linearUrl },
+    wrapped: { type: "stdio", command: "env", args: ["mcp-server-filesystem", "/workspace"] },
+  } }, null, 2) + "\n";
+  fs.writeFileSync(path.join(folder, "mcp.json"), config);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const pack = engine.add(folder);
+  assert.deepEqual(pack.skills.map((item) => item.name), ["triage-issues"]);
+  const servers = () => engine.mcpServers({ sourceKind: "library" });
+  const linear = servers().find((server) => server.name === "linear");
+  assert.equal(linear?.approvalStatus, "needs-yes");
+  assert.equal(linear?.url, linearUrl);
+  assert.equal(linear?.relativePath, "mcp.json");
+  const wrapped = servers().find((server) => server.name === "wrapped");
+  assert.equal(wrapped?.approvalStatus, "refused");
+  assert.ok(wrapped?.refused);
+  engine.allowPart(linear!.id, linear!.sha256);
+  assert.equal(servers().find((server) => server.id === linear!.id)?.approvalStatus, "allowed");
+  fs.appendFileSync(path.join(packFilesRoot(homes.packdeck, pack.id), "mcp.json"), "\n");
+  assert.equal(servers().find((server) => server.id === linear!.id)?.approvalStatus, "changed");
+  const manifestless = path.join(root, "linear-skill-only");
+  fs.cpSync(folder, manifestless, { recursive: true });
+  fs.unlinkSync(path.join(manifestless, "plugin.json"));
+  const skillOnly = engine.add(manifestless);
+  assert.equal(servers().some((server) => server.packId === skillOnly.id), false);
+});

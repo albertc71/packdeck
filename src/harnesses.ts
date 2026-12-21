@@ -59,6 +59,13 @@ export const isFolder = (dir: string): boolean => {
   }
 };
 
+// Antigravity keeps its own settings under ~/.gemini as well, so that folder alone does not show Gemini CLI was used
+// here; Gemini CLI's own settings.json or GEMINI.md beside it does.
+export function geminiCliFound(homes: Homes): boolean {
+  const folder = homes.geminiCli ?? path.join(homes.userHome ?? path.dirname(homes.claude), ".gemini");
+  return isFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => fs.statSync(path.join(folder, name), { throwIfNoEntry: false })?.isFile() ?? false);
+}
+
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
 // setups for Copilot CLI, Kimi Code, OpenCode, and Cursor are also live-detected.
 function ownHomeDirs(spec: HarnessSpec, homes: Homes): string[] {
@@ -94,7 +101,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
       // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
-      folderFound: ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))),
+      folderFound: spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };
