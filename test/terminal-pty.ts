@@ -3,8 +3,9 @@ import { spawn } from "node:child_process";
 // On macOS, Node's spawn connects stdio with Unix socketpairs, which causes BSD script(1) to fail with
 // "tcgetattr/ioctl: Operation not supported on socket" (and even behind a real pipe, BSD script(1) writes ^D on
 // stdin EOF before a child can read its confirmation line). Use Python's pty.fork() on macOS instead, which works
-// under platform/mac.py's scrubbed system PATH (/usr/bin/python3), keeps stdin EOF from injecting ^D, stops and
-// reaps the child session on relay signal or owner process exit (ppid change), and exits with the child's status.
+// under platform/mac.py's scrubbed system PATH (/usr/bin/python3). runInTerminal keeps stdin open after writing the
+// answer, so stdin EOF happens only when the caller disconnects or dies (even before Python starts) and triggers
+// bounded SIGTERM+SIGCONT then SIGKILL cleanup of the child session without injecting ^D.
 const PYTHON_PTY = `
 import errno, os, pty, select, signal, sys, time
 
@@ -23,7 +24,6 @@ argv = sys.argv[1:]
 if not argv:
     sys.exit(2)
 
-owner_ppid = os.getppid()
 pid, master = pty.fork()
 if pid == 0:
     try:
@@ -62,18 +62,13 @@ def on_signal(signum, _frame):
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, on_signal)
 
-stdin_open = True
 stop_sig = None
 eof = False
 status = None
 try:
     while True:
-        if os.getppid() != owner_ppid:
-            stop_sig = signal.SIGTERM
-            break
-        rfds = [master, 0] if stdin_open else [master]
         try:
-            ready, _, _ = select.select(rfds, [], [], 0.25)
+            ready, _, _ = select.select([master, 0], [], [])
         except InterruptedError:
             continue
         if master in ready:
@@ -96,15 +91,16 @@ try:
             except OSError as err:
                 if err.errno == errno.EINTR:
                     continue
-                stdin_open = False
-                continue
+                stop_sig = signal.SIGTERM
+                break
             if not chunk:
-                stdin_open = False
-            else:
-                try:
-                    write_all(master, chunk)
-                except OSError:
-                    stdin_open = False
+                stop_sig = signal.SIGTERM
+                break
+            try:
+                write_all(master, chunk)
+            except OSError:
+                eof = True
+                break
 except StopSignal as stop:
     stop_sig = stop.signum
 finally:
@@ -158,7 +154,7 @@ export function runInTerminal(
     ready?: string;
     startupTimeoutMs?: number;
   },
-): Promise<{ status: number | null; text: string }> {
+): Promise<{ status: number | null; text: string; afterReadyMs?: number }> {
   const driver = terminalDriver(argv);
   if (!driver) throw new Error(`no pseudo-terminal driver for ${process.platform}`);
   const timeoutMs = options.timeoutMs ?? 25_000;
@@ -173,6 +169,7 @@ export function runInTerminal(
     let closed = false;
     let timedOut = false;
     let readySeen = options.ready === undefined;
+    let readyAt: number | undefined;
     let timer: NodeJS.Timeout | undefined;
     let forceKill: NodeJS.Timeout | undefined;
     const clearTimers = () => {
@@ -183,8 +180,13 @@ export function runInTerminal(
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
-        // Signal the relay first so macOS PYTHON_PTY runs its bounded SIGTERM+SIGCONT -> SIGKILL reap of the child
-        // session created by pty.fork() before the 3s fallback SIGKILL fires.
+        // Signal the relay and close its answer stream so macOS PYTHON_PTY runs its bounded SIGTERM+SIGCONT -> SIGKILL
+        // reap of the child session before the 3s fallback SIGKILL fires.
+        try {
+          child.stdin.end();
+        } catch {
+          // Stream already closed.
+        }
         try {
           child.kill("SIGTERM");
         } catch {
@@ -204,11 +206,13 @@ export function runInTerminal(
       text += chunk;
       if (!readySeen && !timedOut && options.ready !== undefined && text.includes(options.ready)) {
         readySeen = true;
+        readyAt = Date.now();
         armTimeout(timeoutMs);
       }
       if (!replied && !timedOut && text.includes(options.prompt)) {
         replied = true;
-        child.stdin.end(`${options.answer}\n`);
+        // Leave stdin open after writing the answer so stdin EOF unambiguously signals caller disconnect or death.
+        child.stdin.write(`${options.answer}\n`);
       }
     });
     child.stderr.on("data", (chunk: string) => { text += chunk; });
@@ -227,7 +231,12 @@ export function runInTerminal(
     child.on("close", (status) => {
       closed = true;
       clearTimers();
-      resolve({ status: timedOut ? null : status, text });
+      child.stdin.destroy();
+      resolve({
+        status: timedOut ? null : status,
+        text,
+        ...(readyAt !== undefined ? { afterReadyMs: Date.now() - readyAt } : {}),
+      });
     });
   });
 }
