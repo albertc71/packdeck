@@ -100,11 +100,12 @@ class PrerequisiteRule(unittest.TestCase):
 
 class BoundaryAndCleanupRule(unittest.TestCase):
     """Intent: docs/platform-checks.md direct unisolated macOS host opt-in prerequisites.
-    Rule: no trial process outlives a round, whatever its outcome; every direct macOS round runs with a
-    scrubbed environment pointing HOME and TMPDIR inside its scratch folder and PATH restricted to the
+    Rule: no trial process outlives a round, whatever its outcome (normal exit, exit 0 without
+    CHECK complete, nonzero failure, or interrupt); every direct macOS round runs with a scrubbed
+    environment pointing HOME and TMPDIR inside its scratch folder and PATH restricted to the
     Node 24 bin directory and system directories, reports CHECK complete only after confirming zero
-    trial processes remain, stops lingering trial processes on failure or interrupt while the scratch
-    folder still exists, and removes the scratch folder and read-only candidate files whatever happens.
+    trial processes remain, stops lingering trial processes while the scratch folder still exists,
+    and removes the scratch folder and read-only candidate files whatever happens.
     """
 
     def setUp(self):
@@ -160,7 +161,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
         }))
 
         cases = 0
-        for outcome, with_candidate, leaked in product(('normal', 'fail', 'interrupt'), (False, True), (False, True)):
+        for outcome, with_candidate, leaked in product(('normal', 'incomplete', 'fail', 'interrupt'), (False, True), (False, True)):
             case_dir = self.folder / f'run-{cases}'
             case_dir.mkdir()
             record_file = case_dir / 'seen.json'
@@ -181,6 +182,8 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                 '    os.kill(os.getppid(), signal.SIGINT)\n'
                 '    signal.pause()\n'
                 'print("CHECK unisolated-host darwin arm64 v24.24.0")\n'
+                'if outcome == "incomplete":\n'
+                '    raise SystemExit(0)\n'
                 'if outcome == "fail":\n'
                 '    print("CHECK failed guards")\n'
                 '    raise SystemExit(1)\n'
@@ -221,7 +224,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                 if outcome == 'interrupt':
                     with self.assertRaises(KeyboardInterrupt):
                         check.main()
-                elif outcome == 'fail':
+                elif outcome in ('fail', 'incomplete'):
                     with self.assertRaises(RuntimeError):
                         check.main()
                 elif leaked:
@@ -253,7 +256,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                 self.assertNotIn('CHECK complete', lines)
                 self.assertNotIn('CHECK workers-drained', lines)
             cases += 1
-        self.assertEqual(cases, 12)
+        self.assertEqual(cases, 16)
 
     def test_reap_processes_raises_when_pid_survives_sigkill(self):
         killed = []
