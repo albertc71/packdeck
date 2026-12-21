@@ -426,8 +426,12 @@ async function on(page: Page, name: string): Promise<boolean> {
 // On a private display, run only independent profiles together. Copy needs exclusive
 // focus, and the quit-during-sign-in check must not share port 1455 with Settings.
 // Register those as ordinary top-level tests, outside the concurrent suite.
+// The concurrent suite reads this list once, at the end of this file, and node:test runs a describe callback as soon as
+// it is declared, so a journey declared after it would never register. journey() refuses one in either display mode.
 const independent: Array<() => void> = [];
+let independentRead = false;
 function journey(name: string, options: TestOptions, check: (t: TestContext) => Promise<void>) {
+  if (independentRead) throw new Error(`journey "${name}" is declared after the independent desktop windows suite read its list; declare it above that suite, which must stay last in this file`);
   if (parallel) independent.push(() => test(name, options, check));
   else test(name, options, check);
 }
@@ -4636,6 +4640,8 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
   await quit(t, app);
 });
 
+// Stays last: journey() refuses any journey declared after this reads its list.
+independentRead = true;
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });
