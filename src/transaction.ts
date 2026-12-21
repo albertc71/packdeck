@@ -147,6 +147,11 @@ function prepareWrite(home: string, candidate: string, onRecoveryTrouble?: (erro
   }
 }
 
+function isDestinationRaceError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOTEMPTY" || code === "EEXIST" || code === "EPERM" || code === "EBUSY";
+}
+
 function takeLibraryLock(home: string) {
   const lock = path.join(home, ".write-lock");
   const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
@@ -156,12 +161,23 @@ function takeLibraryLock(home: string) {
   try {
     fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
     let checkedRecovery = false;
+    let retriedVanished = false;
+    const shouldRetryVanished = (error: unknown): boolean => {
+      if (retriedVanished || !isDestinationRaceError(error)) return false;
+      retriedVanished = true;
+      return true;
+    };
     for (;;) {
       try {
         fs.renameSync(candidate, lock);
         break;
       } catch (error) {
-        if (!fs.existsSync(lock)) throw error;
+        if (!fs.existsSync(lock)) {
+          // A holder can release .write-lock between renameSync failing with ENOTEMPTY and existsSync running.
+          if (shouldRetryVanished(error)) continue;
+          throw error;
+        }
+        retriedVanished = false;
         const remaining = deadline - Date.now();
         // Open a recovery claim only on first contention and once more at the deadline;
         // polling with renameSync avoids holding an open file inside a live lock on Windows.
@@ -175,7 +191,10 @@ function takeLibraryLock(home: string) {
               fs.renameSync(candidate, lock);
               break;
             } catch (next) {
-              if (!fs.existsSync(lock)) throw next;
+              if (!fs.existsSync(lock)) {
+                if (shouldRetryVanished(next)) continue;
+                throw next;
+              }
             }
           }
           if (remaining <= 0) return busy();
