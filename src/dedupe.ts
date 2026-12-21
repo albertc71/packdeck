@@ -1263,7 +1263,7 @@ function scanAgentDirectory(
   }
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
-    if (lstatOrAbsent(nested, within) === undefined) return;
+    if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
     const identity = canonicalFileIdentity(nested, warnings, harness);
     if (!identity) return;
     const name = readAgentName(nested, fallbackName);
@@ -1451,8 +1451,9 @@ export function scanRootItems(
 ): { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState } {
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
+  const homeScope = homes.userHome ?? "";
   const grokConfig = path.join(homes.grok, "config.toml");
-  const diskCompat = readGrokCompatState(grokConfig, warnings, homes.userHome);
+  const diskCompat = readGrokCompatState(grokConfig, warnings, homeScope);
   const grokCompat = grokCompatOverride ?? diskCompat;
   if (grokCompat.dottedConflict) {
     warnings.push({
@@ -1465,7 +1466,7 @@ export function scanRootItems(
 
   // 1. Skills across all configured user roots (respecting per-harness disabled/quarantined state).
   const discoveredSkills = homes.skillRoots.flatMap((root) => {
-    scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0], homes.userHome);
+    scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0], homeScope);
     if (!fs.existsSync(root.path)) return [];
     return discoverSkills(root.path, `installed:${root.id}`, root.id, true, undefined, {
       rootId: root.id,
@@ -1523,8 +1524,8 @@ export function scanRootItems(
   }
 
   const resolvedHomes = resolveHarnessHomes(homes);
-  const grokDisabledHooks = readGrokDisabledHookNames(homes.grok, homes.userHome);
-  const grokSubagentToggles = readGrokSubagentTogglesFromFile(grokConfig, warnings, homes.userHome);
+  const grokDisabledHooks = readGrokDisabledHookNames(homes.grok, homeScope);
+  const grokSubagentToggles = readGrokSubagentTogglesFromFile(grokConfig, warnings, homeScope);
 
   // 2. User-root hooks across supported harnesses.
   const grokHooksDir = path.join(homes.grok, "hooks");
@@ -1533,7 +1534,7 @@ export function scanRootItems(
       for (const entry of fs.readdirSync(grokHooksDir, { withFileTypes: true })) {
         if (!entry.name.endsWith(".json")) continue;
         const full = path.join(grokHooksDir, entry.name);
-        const parsed = readJsonSafe(full, warnings, "grok", homes.userHome);
+        const parsed = readJsonSafe(full, warnings, "grok");
         if (!parsed) continue;
         const stem = entry.name.replace(/\.json$/i, "");
         if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
@@ -1572,23 +1573,23 @@ export function scanRootItems(
       warnings.push({ code: "unreadable-path", harness: "grok", path: grokHooksDir, message: `${grokHooksDir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
   }
-  const grokConfigText = readGrokConfigText(grokConfig, undefined, homes.userHome);
+  const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
   if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, grokDisabledHooks, "config.toml");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
-    const parsed = readJsonSafe(file, warnings, "claude", homes.userHome);
+    const parsed = readJsonSafe(file, warnings, "claude", homeScope);
     if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
-  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homes.userHome);
+  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
   if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks));
 
   const codexHooks = path.join(homes.codex, "hooks.json");
-  const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homes.userHome);
+  const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
   if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
-  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homes.userHome);
+  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
   if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
 
   for (const [rootId, dir, harness] of [
@@ -1602,7 +1603,7 @@ export function scanRootItems(
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (!entry.name.endsWith(".json")) continue;
         const full = path.join(dir, entry.name);
-        const parsed = readJsonSafe(full, warnings, harness, homes.userHome);
+        const parsed = readJsonSafe(full, warnings, harness);
         if (parsed) extractHooksFromObject(parsed, rootId, full, items, dir);
       }
     } catch (error) {
@@ -1628,18 +1629,18 @@ export function scanRootItems(
 
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
-  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok", homes.userHome);
-  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok", homes.userHome);
-  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude", homes.userHome);
-  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex", homes.userHome);
-  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode", homes.userHome);
-  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi", homes.userHome);
+  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok", homeScope);
+  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok", homeScope);
+  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude", homeScope);
+  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex", homeScope);
+  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi", homeScope);
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
   for (let i = agentsStart; i < items.length; i += 1) {
@@ -1944,9 +1945,10 @@ export function evaluateGrokFallbacks(
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
+  const homeScope = homes.userHome ?? "";
   if (!isFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const text = readGrokConfigText(grokConfig, warnings, homes.userHome);
+  const text = readGrokConfigText(grokConfig, warnings, homeScope);
   const safeArray = (table: string, key: string): Set<string> => {
     try {
       return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
@@ -1983,7 +1985,7 @@ export function evaluateGrokFallbacks(
     const inGrokEnabled = grokEnabled.has(slug);
     const inGrokDisabled = grokDisabled.has(slug);
     const grokFolder = path.join(grokPluginsDir, slug);
-    const foreign = !recordedSet.has(slug) && lstatOrAbsent(grokFolder, homes.userHome) !== undefined;
+    const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
     const claudeCouldLeak = sources.has("claude-enabled") || sources.has("claude-installed");
     const leaked = !foreign && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
@@ -2227,10 +2229,10 @@ function scanPublishedPluginForHarness(
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
       ? "plugin.json"
-      : harness === "grok" && lstatOrAbsent(path.join(pluginDir, "plugin.json"), pluginDir)
+      : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
-  const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness, pluginDir);
+  const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
 
   // 1. Published skills from the harness's manifest roots.
   const rawSkillRoots = manifest?.skills;
@@ -2267,7 +2269,7 @@ function scanPublishedPluginForHarness(
   // 2. Published hooks for this harness.
   if (harness === "antigravity") {
     const agyHooksFile = path.join(pluginDir, "hooks.json");
-    const parsed = readJsonSafe(agyHooksFile, warnings, harness, pluginDir);
+    const parsed = readJsonSafe(agyHooksFile, warnings, harness);
     if (parsed) {
       const before = items.length;
       for (const value of Object.values(parsed)) {
@@ -2287,7 +2289,7 @@ function scanPublishedPluginForHarness(
       ? manifest.hooks
       : "hooks/hooks.json";
     const hooksFile = path.resolve(pluginDir, hooksRel);
-    const parsed = readJsonSafe(hooksFile, warnings, harness, pluginDir);
+    const parsed = readJsonSafe(hooksFile, warnings, harness);
     if (parsed) {
       const before = items.length;
       extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), pluginDir);
@@ -2308,7 +2310,7 @@ function scanPublishedPluginForHarness(
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
         const full = path.resolve(pluginDir, relAgent);
-        if (lstatOrAbsent(full, pluginDir) === undefined) continue;
+        if (fs.lstatSync(full, { throwIfNoEntry: false }) === undefined) continue;
         const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
         const fallbackName = path.basename(full).replace(/\.md$/i, "");
@@ -2328,7 +2330,7 @@ function scanPublishedPluginForHarness(
       }
     } else {
       const before = items.length;
-      scanAgentDirectory(path.join(pluginDir, "agents"), `published:${slug}`, items, warnings, harness, pluginDir);
+      scanAgentDirectory(path.join(pluginDir, "agents"), `published:${slug}`, items, warnings, harness);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
         items[i].profileName = profile.name;

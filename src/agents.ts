@@ -476,8 +476,9 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
   const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
   const grokConfigFile = path.join(homes.grok, "config.toml");
-  const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homes.userHome);
-  const grokCompat = readGrokCompatState(grokConfigFile, undefined, homes.userHome);
+  const homeScope = homes.userHome ?? "";
+  const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
+  const grokCompat = readGrokCompatState(grokConfigFile, undefined, homeScope);
   const grokExists = isDirectory(homes.grok);
 
   // Grok 2.0.15 still discovers ~/.claude/agents even when compat.claude.agents is false.

@@ -9,9 +9,10 @@ export { HARNESSES, configReadersOfRoot, readersOfRoot, type HarnessSpec } from 
 // Settings-backed agents whose settings home (or an ancestor of it) is a confirmed plain file cannot hold settings
 // or plugins; share this check across inventory, named switches, and apply.
 export function blockedSettingsAgents(homes: Homes, specs = HARNESSES): Set<HarnessId> {
+  const homeScope = homes.userHome ?? "";
   return new Set(
     specs
-      .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!, homes.userHome))
+      .filter((spec) => spec.settings && homes[spec.settings.home] && blockedByPlainFile(homes[spec.settings.home]!, homeScope))
       .map((spec) => spec.id),
   );
 }

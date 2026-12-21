@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { activeCopies, activeLine, assertGrokSettingsProtected, stillActive } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { blockedByPlainFile, defaultHomes } from "../src/paths.ts";
+import { blockedByPlainFile, defaultHomes, lstatOrAbsent } from "../src/paths.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { loadSwitches } from "../src/store.ts";
 import { fileOnlyEnv, standInPath, watcherTools } from "./agent-env.ts";
@@ -307,6 +307,101 @@ test("a plain file below an aliased home directory is skipped while links below 
   assert.equal(fs.readFileSync(homes.kimi!, "utf8"), "");
   assert.equal(fs.readFileSync(homes.codex, "utf8"), "keep codex\n");
   assert.equal(fs.readFileSync(homes.grok, "utf8"), "keep grok\n");
+
+  // Explicitly configured Grok home below a stable macOS /var -> /private/var alias outside a normal login home.
+  if (process.platform !== "win32") {
+    const loginHome = path.join(outer, "login-home");
+    const privateVar = path.join(outer, "private-var");
+    const varFolders = path.join(privateVar, "folders");
+    const realGrokFile = path.join(varFolders, "grok-home");
+    const realRedirect = path.join(varFolders, "redirect");
+    const realElsewhere = path.join(varFolders, "elsewhere");
+    fs.mkdirSync(path.join(loginHome, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(loginHome, ".claude", "settings.json"), '{"theme":"dark"}\n');
+    fs.mkdirSync(realElsewhere, { recursive: true });
+    fs.writeFileSync(realGrokFile, "keep var grok\n");
+    fs.writeFileSync(path.join(realElsewhere, "grok-home"), "behind link\n");
+    fs.symlinkSync(realElsewhere, realRedirect, "dir");
+
+    const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    const origLstat = fs.lstatSync;
+    const origStat = fs.statSync;
+    const origExists = fs.existsSync;
+    const origRealNative = fs.realpathSync.native;
+    const fakeVarLink = path.join(outer, "var-link");
+    fs.symlinkSync(privateVar, fakeVarLink, "dir");
+    const mapVar = (value: fs.PathLike) => {
+      const s = String(value);
+      if (s === "/var") return fakeVarLink;
+      if (s.startsWith("/var/")) return path.join(privateVar, s.slice("/var/".length));
+      return value;
+    };
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    t.mock.method(fs, "lstatSync", (p: fs.PathLike, opts?: unknown) => origLstat(mapVar(p), opts as never));
+    t.mock.method(fs, "statSync", (p: fs.PathLike, opts?: unknown) => origStat(mapVar(p), opts as never));
+    t.mock.method(fs, "existsSync", (p: fs.PathLike) => origExists(mapVar(p)));
+    t.mock.method(fs.realpathSync, "native", (p: fs.PathLike, opts?: unknown) => (String(p) === "/var" ? "/private/var" : origRealNative(mapVar(p), opts as never)));
+    try {
+      const configuredGrok = "/var/folders/grok-home";
+      assert.equal(blockedByPlainFile(configuredGrok, loginHome), true);
+      assert.equal(lstatOrAbsent(`${configuredGrok}/config.toml`, loginHome), undefined);
+      assert.equal(blockedByPlainFile("/var/folders/redirect/grok-home", loginHome), false);
+      assert.equal(blockedByPlainFile(configuredGrok), false);
+
+      const varHomes = { ...defaultHomes(loginHome), grok: configuredGrok };
+      assert.doesNotThrow(() => assertGrokSettingsProtected({ homes: varHomes, allowRoots: [loginHome, "/var/folders"] }, [path.join(varHomes.claude, "settings.json")]));
+      const varEngine = openEngine({ home: varHomes.packdeck, homes: varHomes, allowRoots: [loginHome, "/var/folders"], registerWithCli: false });
+      const varPack = varEngine.add(matt);
+      varEngine.createProfile("VarDaily");
+      varEngine.addToProfile("VarDaily", varPack.id, "tdd");
+      assert.equal(varEngine.dedupe().warnings.length, 0);
+      const varOn = varEngine.on("VarDaily");
+      const varOff = varEngine.off("VarDaily");
+      assert.ok(!varOn.effects.some((line) => line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+      assert.ok(!varOff.effects.some((line) => line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+      assert.equal(fs.readFileSync(realGrokFile, "utf8"), "keep var grok\n");
+    } finally {
+      if (origPlatform) Object.defineProperty(process, "platform", origPlatform);
+    }
+  }
+});
+
+test("malformed published plugin or Grok plugins file stays strict rather than being hidden as absent", (t) => {
+  const root = mkRoot("packdeck-malformed-plugin-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // File replacing Codex's .codex-plugin directory inside a reachable published plugin must still fail with ENOTDIR.
+  const codexSub = path.join(root, "codex-manifest");
+  fs.mkdirSync(codexSub, { recursive: true });
+  const codexHomes = defaultHomes(codexSub);
+  fs.mkdirSync(codexHomes.claude, { recursive: true });
+  fs.writeFileSync(path.join(codexHomes.claude, "settings.json"), "{}\n");
+  fs.mkdirSync(codexHomes.codex, { recursive: true });
+  fs.writeFileSync(path.join(codexHomes.codex, "config.toml"), 'model = "gpt-5"\n');
+  const codexEngine = openEngine({ home: codexHomes.packdeck, homes: codexHomes, allowRoots: [codexSub], registerWithCli: false });
+  const pack = codexEngine.add(matt);
+  codexEngine.createProfile("Daily");
+  codexEngine.addToProfile("Daily", pack.id, "tdd");
+  codexEngine.on("Daily");
+  const codexManifestDir = path.join(codexHomes.packdeck, "generated", "marketplace", "plugins", "pd-daily", ".codex-plugin");
+  fs.rmSync(codexManifestDir, { recursive: true, force: true });
+  fs.writeFileSync(codexManifestDir, "not a directory\n");
+  assert.throws(() => codexEngine.dedupe(), { code: "ENOTDIR" });
+
+  // File replacing ~/.grok/plugins inside a healthy Grok home directory must still fail with ENOTDIR in fallback checks.
+  const grokSub = path.join(root, "grok-plugins-file");
+  fs.mkdirSync(grokSub, { recursive: true });
+  const grokHomes = defaultHomes(grokSub);
+  fs.mkdirSync(grokHomes.claude, { recursive: true });
+  fs.writeFileSync(path.join(grokHomes.claude, "settings.json"), "{}\n");
+  fs.mkdirSync(grokHomes.grok, { recursive: true });
+  fs.writeFileSync(path.join(grokHomes.grok, "config.toml"), "[cli]\ninstaller = 'internal'\n");
+  const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokSub], registerWithCli: false });
+  const grokPack = grokEngine.add(matt);
+  grokEngine.createProfile("Daily");
+  grokEngine.addToProfile("Daily", grokPack.id, "tdd");
+  fs.writeFileSync(path.join(grokHomes.grok, "plugins"), "not a directory\n");
+  assert.throws(() => grokEngine.dedupe(), { code: "ENOTDIR" });
 });
 
 test("a recorded Grok copy under a plain-file home gives no false removal advice, survives restore for retry, and keeps warnings for linked or unreadable homes", (t) => {
@@ -397,7 +492,7 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   }
 });
 
-test("CLI profile round trip with registration enabled skips a plain-file Codex home while updating Claude Code", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
+test("CLI profile round trip with registration enabled skips a plain-file Codex home while updating Claude Code", { skip: process.platform === "win32" && "POSIX executable search" }, (t) => {
   const root = mkRoot("packdeck-cli-codex-file-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const claudeSettings = path.join(root, ".claude", "settings.json");
