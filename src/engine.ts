@@ -12,6 +12,7 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, appl
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -171,12 +172,7 @@ export function openEngine(options: EngineOptions) {
   const initial = options;
   const baseHomes = initial.homes;
   options = { ...initial };
-  const registry = (base = baseHomes, images = false) => {
-    let records;
-    try { records = loadPlugins(options.home).plugins; }
-    catch { records = []; } // A broken plugin list must not prevent Restore or scanning the built-ins.
-    return agentRegistry(base, records, images);
-  };
+  const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
   const reservedRoots = () => registry().reserved;
   const refreshAgents = () => {
     const { homes, all } = registry();
@@ -2112,13 +2108,7 @@ export function openEngine(options: EngineOptions) {
       return applied ? { ...report, applied } : report;
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
-      const rawDir = typeof opts?.workspaceDir === "string" ? opts.workspaceDir.trim() : "";
-      if (rawDir.includes("\0")) throw new PackdeckError("workspace path cannot contain a null byte");
-      const expanded = rawDir === "~"
-        ? os.homedir()
-        : /^~[\\/]/.test(rawDir)
-          ? path.join(os.homedir(), rawDir.slice(2))
-          : rawDir;
+      const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
       return computeLoadout(registry().homes, options.home, {
         ...(expanded ? { workspaceDir: expanded } : {}),
         ...(opts?.pendingReloads?.length ? { pendingReloads: opts.pendingReloads } : {}),
@@ -2834,6 +2824,28 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
   if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
   const compatibility = JSON.stringify(compatibilityFor(["skills"]), null, 2);
   return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
+}
+
+function configuredAgentRegistry(base: Homes, home: string, images = false) {
+  let records;
+  try { records = loadPlugins(home).plugins; }
+  catch { records = []; } // A broken plugin list must not prevent Restore or scanning the built-ins.
+  return agentRegistry(base, records, images);
+}
+
+function auditWorkspace(dir: string | undefined, userHome: string): string {
+  const raw = typeof dir === "string" ? dir.trim() : "";
+  if (raw.includes("\0")) throw new PackdeckError("workspace path cannot contain a null byte");
+  return raw === "~" ? userHome : /^~[\\/]/.test(raw) ? path.join(userHome, raw.slice(2)) : raw;
+}
+
+// Opening the regular engine creates library directories, even for a command that never switches anything.
+export function blindSpotsFromEnv(opts: BlindSpotOptions, env: NodeJS.ProcessEnv = process.env) {
+  const base = homesFromEnv(env);
+  const { customSkillRoots } = loadSettings(base.packdeck);
+  const homes = configuredAgentRegistry(withCustomSkillRoots(base, customSkillRoots ?? []), base.packdeck).homes;
+  const workspaceDir = auditWorkspace(opts.workspaceDir, base.userHome ?? os.homedir());
+  return computeBlindSpots(homes, base.packdeck, { workspaceDir, contextWindowTokens: opts.contextWindowTokens });
 }
 
 // worker is where approved code runs; the default is the one npm run build:runner makes in this checkout.
