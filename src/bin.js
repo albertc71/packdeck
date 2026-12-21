@@ -8,7 +8,8 @@ import path from "node:path";
 
 try {
   const home = process.env.PACKDECK_HOME ?? path.join(os.homedir(), ".packdeck");
-  if (home) {
+  // A diagnostic run must not write cache files even when the Packdeck home already exists.
+  if (home && process.argv.slice(2).find((arg) => arg !== "--json") !== "blind-spots") {
     const cache = path.join(home, "compile-cache");
     // Caching must not be what creates the home (a refused command leaves none behind), and a linked cache folder
     // would have Node write outside it.
