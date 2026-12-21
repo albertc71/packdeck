@@ -1,6 +1,7 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
 import type { CliShimStatus } from "../cli-shim"
+import type { ReachCard, skillDetails } from "../../../src/checks"
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
@@ -12,9 +13,10 @@ import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } fro
 
 export { inProfile, isSkillMember, isWholePackMember } from "./hub-shared"
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord, TerminalTestTarget }
-export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string }
+export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
-export type McpSourceRead = { mcp: McpServerRecord; content: string }
+export type McpSourceRead = { mcp: McpServerRecord & { reach?: ReachCard }; content: string }
+export type SkillDetails = ReturnType<typeof skillDetails>
 export type CommandSourceRead = { command: SlashCommandRecord; content: string }
 export type PartItem = {
   id?: string
@@ -97,7 +99,7 @@ export type Snapshot = {
   installed?: InstalledSkill[]
   hooks?: HookRecord[]
   subagents?: AgentRecord[]
-  mcpServers?: McpServerRecord[]
+  mcpServers?: McpSourceRead["mcp"][]
   partSummaries?: PartItem[]
   mcpStashError?: string
   commands?: SlashCommandRecord[]

@@ -23,6 +23,7 @@ import {
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
+import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
@@ -346,6 +347,79 @@ function buildHookIdentity(
   return { sha256: identity.sha256, ...(argv && argv.length > 0 ? { argv } : {}) };
 }
 
+const KNOWN_HOOK_HANDLER_FIELDS = new Set([
+  "type",
+  "command",
+  "prompt",
+  "args",
+  "url",
+  "timeout",
+  "onFailure",
+  "failClosed",
+  "fail_closed",
+  "env",
+  "headers",
+  "allowedEnvVars",
+  "statusMessage",
+  "async",
+  "asyncRewake",
+  "shell",
+  "model",
+  "description",
+]);
+const KNOWN_HOOK_GROUP_FIELDS = new Set(["matcher", "hooks"]);
+const SUPPORTED_HOOK_TYPES = new Set(["command", "http", "prompt", "agent"]);
+
+function collectGroupHookConditions(
+  group: Record<string, unknown>,
+  flatEntry: boolean,
+): string[] {
+  const out: string[] = [];
+  if (group.matcher !== undefined && typeof group.matcher !== "string") {
+    out.push("non-string matcher");
+  } else if (typeof group.matcher === "string" && group.matcher.length > HOOK_MATCHER_MAX) {
+    out.push(`matcher exceeds ${HOOK_MATCHER_MAX} characters`);
+  }
+  if (!flatEntry) {
+    for (const key of Object.keys(group)) {
+      if (!KNOWN_HOOK_GROUP_FIELDS.has(key)) out.push(`group field "${key}"`);
+    }
+  }
+  return out;
+}
+
+function collectHandlerHookConditions(
+  handler: Record<string, unknown>,
+  flatEntry: boolean,
+  includeOnce: boolean,
+): string[] {
+  const out: string[] = [];
+  if (handler.type !== undefined) {
+    if (typeof handler.type !== "string") {
+      out.push("non-string handler type");
+    } else if (!SUPPORTED_HOOK_TYPES.has(handler.type.toLowerCase())) {
+      out.push(`handler type "${handler.type}"`);
+    }
+  }
+  if (handler.if !== undefined) {
+    if (typeof handler.if === "string" && handler.if.trim()) {
+      const value = handler.if.trim();
+      out.push(`if: ${value.length > 80 ? `${value.slice(0, 77)}...` : value}`);
+    } else {
+      out.push("if condition");
+    }
+  }
+  if (includeOnce && handler.once !== undefined) {
+    out.push("once condition");
+  }
+  for (const key of Object.keys(handler)) {
+    if (key === "if" || key === "once" || KNOWN_HOOK_HANDLER_FIELDS.has(key)) continue;
+    if (flatEntry && key === "matcher") continue;
+    out.push(`handler field "${key}"`);
+  }
+  return out;
+}
+
 function extractHookDetails(record: Record<string, unknown>): {
   kind: HookKind;
   command?: string;
@@ -421,6 +495,7 @@ function removeInlineJsonHook(
 ): {
   afterText: string;
   entryJson: Record<string, unknown>;
+  groupConditions: string[];
   removedGroup: boolean;
   removedEvent: boolean;
   removedHooksContainer: boolean;
@@ -447,6 +522,7 @@ function removeInlineJsonHook(
   let removedEvent = false;
   let removedHooksContainer = false;
   let entryJson: Record<string, unknown>;
+  let groupConditions: string[] = [];
 
   if (hook.flatEntry) {
     const target = eventList[groupIndex];
@@ -454,6 +530,7 @@ function removeInlineJsonHook(
       throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`);
     }
     entryJson = structuredClone(target);
+    if (hook.rootId === "claude") groupConditions = collectGroupHookConditions(target, true);
     eventList.splice(groupIndex, 1);
     removedGroup = true;
   } else {
@@ -466,6 +543,7 @@ function removeInlineJsonHook(
       throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`);
     }
     entryJson = structuredClone(target);
+    if (hook.rootId === "claude") groupConditions = collectGroupHookConditions(group, false);
     group.hooks.splice(hookIndex, 1);
     if (group.hooks.length === 0) {
       eventList.splice(groupIndex, 1);
@@ -483,7 +561,7 @@ function removeInlineJsonHook(
   }
 
   const afterText = stringifyJsonMatching(doc, beforeText);
-  return { afterText, entryJson, removedGroup, removedEvent, removedHooksContainer };
+  return { afterText, entryJson, groupConditions, removedGroup, removedEvent, removedHooksContainer };
 }
 
 function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): string {
@@ -645,6 +723,8 @@ export function stashInlineHook(
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
         ...(hook.env !== undefined ? { env: hook.env } : {}),
+        // Persist only group-level facts entryJson cannot recover; handler conditions are re-derived on scan.
+        ...(edited.groupConditions.length ? { groupConditions: edited.groupConditions } : {}),
       },
     };
   } else {
@@ -839,6 +919,10 @@ function scanStandardJsonHookFile(
       for (const { rec, hookIndex, flatEntry } of innerList) {
         const details = extractHookDetails(rec);
         if (!details) continue;
+        // Apply Claude Code's field sets only to Claude Code configs; `once` is ignored in settings files.
+        const unsupportedConditions = opts.rootId === "claude"
+          ? [...collectGroupHookConditions(group, flatEntry), ...collectHandlerHookConditions(rec, flatEntry, false)]
+          : [];
         const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir);
         const grokHookName = opts.grokSource
           ? `${opts.grokSource}:${rawEvent}[${groupIndex}].hooks[${hookIndex}]`
@@ -931,6 +1015,7 @@ function scanStandardJsonHookFile(
           relativePath: relPath,
           harnesses: opts.harnesses,
           states,
+          ...(unsupportedConditions.length > 0 ? { unsupportedConditions } : {}),
           sha256: identity.sha256,
           duplicateStatus: { status: "unique" },
         });
@@ -1453,6 +1538,11 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
         const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
         const stateStatus: EntityStateStatus = approvalStatus;
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
+        const unsupportedConditions = [
+          ...(hook.matcherIssue === "non-string" ? ["non-string matcher"] : []),
+          ...(hook.matcherIssue === "too-long" ? [`matcher exceeds ${HOOK_MATCHER_MAX} characters`] : []),
+          ...collectHandlerHookConditions(hook.entry, true, true),
+        ];
 
         records.push({
           id: hook.id,
@@ -1484,6 +1574,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           approvalStatus,
           refused: hook.refused,
           ...(files.length > 0 ? { files } : {}),
+          ...(unsupportedConditions.length > 0 ? { unsupportedConditions: [...new Set(unsupportedConditions)] } : {}),
           sha256: identity.sha256,
           duplicateStatus: { status: "unique" },
         });
@@ -1546,6 +1637,12 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       path.dirname(entry.sourceFile),
     );
     const harnesses: HarnessId[] = entry.harnesses?.length ? [...entry.harnesses] : [entry.harness];
+    const unsupportedConditions = entry.rootId === "claude" && entry.format === "json"
+      ? [...new Set([
+          ...(entry.hookSnapshot.groupConditions ?? []),
+          ...(entry.entryJson ? collectHandlerHookConditions(entry.entryJson, Boolean(entry.flatEntry), false) : []),
+        ])]
+      : [];
     records.push({
       id: entry.id,
       name: entry.hookSnapshot.name,
@@ -1578,6 +1675,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
         mode: "stash",
       })),
       stashed: true,
+      ...(unsupportedConditions.length > 0 ? { unsupportedConditions } : {}),
       sha256: identity.sha256,
       duplicateStatus: { status: "unique" },
     });

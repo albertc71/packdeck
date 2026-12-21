@@ -2937,6 +2937,274 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   await form.getByRole("button", { name: "Stage for review" }).waitFor();
 });
 
+// Source: MCP Inspector Check in agent keeps config state separate from Connection not checked, restricts /mcp steps
+// to Claude Code and Codex, shows same-name sources and distinct transport guidance, fits 760x560 without container
+// overflow, and writes no files or launches no agent stand-ins while inspecting.
+journey("MCP Inspector Check in agent keeps config state separate from Connection not checked", { timeout: 180_000 + 8 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const grokSystem = path.join(root, "grok-system");
+  fs.mkdirSync(grokSystem, { recursive: true });
+  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
+  for (const name of ["CURSOR", "PI", "COPILOT", "OPENCODE", "AGENTS", "KIMI", "KIMI_CODE"]) {
+    const dir = path.join(root, name.toLowerCase());
+    fs.mkdirSync(dir, { recursive: true });
+    env[`PACKDECK_${name}_HOME`] = dir;
+  }
+  const secretSentinel = "PACKDECK_MCP_GUIDANCE_SECRET_9911";
+  const bin = programFolder(root);
+  const standInLogs = ["claude", "codex", "grok", "agy"].map((name) => path.join(root, `${name}.log`));
+  const logScript = path.join(root, "log-and-exit.mjs");
+  const claudeWrapper = path.join(root, "claude-log-wrapper.mjs");
+  fs.writeFileSync(logScript, `import fs from "node:fs";\nconst [logFile, label, ...rest] = process.argv.slice(2);\nfs.appendFileSync(logFile, label + " " + rest.join(" ") + "\\n");\nprocess.exit(1);\n`);
+  const claudeStandIn = path.resolve(desktop, "..", "test", "claude-stand-in.ts");
+  fs.writeFileSync(claudeWrapper, `import { spawnSync } from "node:child_process";\nimport fs from "node:fs";\nconst [logFile, ...rest] = process.argv.slice(2);\nfs.appendFileSync(logFile, "claude " + rest.join(" ") + "\\n");\nconst res = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", ${JSON.stringify(claudeStandIn)}, ...rest], { stdio: "inherit", env: process.env });\nprocess.exit(res.status ?? 1);\n`);
+  if (windows) {
+    const builtExe = path.join(root, "stand-in-program.exe");
+    fs.writeFileSync(path.join(bin, "claude.exe.target"), [process.execPath, claudeWrapper, path.join(root, "claude.log")].join("\n"));
+    for (const name of ["codex", "grok"]) {
+      fs.copyFileSync(builtExe, path.join(bin, `${name}.exe`));
+      fs.writeFileSync(path.join(bin, `${name}.exe.target`), [process.execPath, logScript, path.join(root, `${name}.log`), name].join("\n"));
+    }
+  } else {
+    fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh\nset -a\n. ${shellQuote(path.join(bin, "claude.env"))}\nset +a\nexec ${shellQuote(process.execPath)} ${shellQuote(claudeWrapper)} ${shellQuote(path.join(root, "claude.log"))} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(logScript)} ${shellQuote(path.join(root, "codex.log"))} codex "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "grok"), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(logScript)} ${shellQuote(path.join(root, "grok.log"))} grok "$@"\n`, { mode: 0o755 });
+  }
+  const claudeJson = path.join(root, ".claude.json");
+  const claudeSettings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const codexToml = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const grokToml = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+
+  fs.writeFileSync(claudeJson, JSON.stringify({
+    mcpServers: {
+      "docs-http": { type: "http", url: "https://docs.example.test/mcp", headers: { Authorization: `Bearer ${secretSentinel}` } },
+      "shared-tool": { type: "http", url: "https://shared-claude.example.test/mcp" },
+      "local-stdio": { type: "stdio", command: "node", args: ["server.mjs"], env: { API_TOKEN: secretSentinel } },
+      "legacy-sse": { type: "sse", url: "https://events.example.test/sse" },
+      "ext-off": { type: "http", url: "https://off.example.test/mcp", disabled: true },
+    },
+  }, null, 2) + "\n");
+  fs.writeFileSync(claudeSettings, JSON.stringify({
+    mcpServers: {
+      "shared-tool": { type: "stdio", command: "node", args: ["settings-server.mjs"] },
+    },
+  }, null, 2) + "\n");
+  fs.writeFileSync(codexToml, [
+    "[mcp_servers.shared-tool]",
+    'url = "https://shared-codex.example.test/mcp"',
+    "",
+    "[mcp_servers.codex-stdio]",
+    'command = "uv"',
+    'args = ["run", "mcp-server"]',
+  ].join("\n") + "\n");
+  fs.writeFileSync(grokToml, [
+    "[mcp_servers.grok-helper]",
+    'command = "echo"',
+    'args = ["ok"]',
+  ].join("\n") + "\n");
+
+  const packDir = path.join(root, "mcp-guidance-pack");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "skills", "guide"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mcp-guidance-pack" }));
+  fs.writeFileSync(path.join(packDir, "skills", "guide", "SKILL.md"), "---\nname: guide\ndescription: Pack guide.\n---\n# guide\n");
+  fs.writeFileSync(path.join(packDir, "scripts", "echo.mjs"), "export const ok = true;\n");
+  fs.writeFileSync(path.join(packDir, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      "pack-echo": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/echo.mjs"] },
+      "pack-refused": { command: "npx", args: ["-y", "remote-srv"] },
+    },
+  }, null, 2) + "\n");
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await addPack(page, packDir);
+  await page.setViewportSize({ width: 760, height: 560 });
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+
+  // Stash local-stdio via the real UI switch so disabled-mcp.json contains a Packdeck-stashed entry.
+  const stashToggle = page.getByRole("switch", { name: "Switch MCP server local-stdio" });
+  await stashToggle.waitFor();
+  await stashToggle.click();
+  await idle(page);
+
+  const hashFile = (filePath: string) =>
+    fs.existsSync(filePath) ? createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") : null;
+  const watchedFiles = [
+    claudeJson,
+    claudeSettings,
+    codexToml,
+    grokToml,
+    path.join(env.PACKDECK_HOME!, "disabled-mcp.json"),
+    path.join(env.PACKDECK_HOME!, "approvals.json"),
+  ];
+  const beforeHashes = watchedFiles.map((filePath) => [filePath, hashFile(filePath)] as const);
+  assert.notEqual(beforeHashes[4][1], null, "disabled-mcp.json exists after stashing local-stdio");
+  assert.equal(beforeHashes[5][1], null, "approvals.json does not exist before any approval");
+
+  const openMcp = async (id: string) => {
+    const closeBtn = page.getByRole("button", { name: "Close inspector" });
+    if (await closeBtn.count()) {
+      await closeBtn.click();
+      await closeBtn.waitFor({ state: "detached" });
+    }
+    await page.locator(`[data-mcp-id="${id}"]`).click();
+    await page.getByTestId("mcp-check-in-agent").waitFor();
+  };
+
+  const readLog = (filePath: string) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null);
+  const beforeStandInLogs = standInLogs.map((filePath) => [filePath, readLog(filePath)] as const);
+
+  const assertNoHorizontalOverflow = async (label: string) => {
+    const metrics = await page.evaluate(() => {
+      const drawer = document.querySelector(".inspector-drawer");
+      const scroll = document.querySelector(".inspector-drawer .doc-scroll");
+      const section = document.querySelector('[data-testid="mcp-check-in-agent"]');
+      const scrollRect = scroll?.getBoundingClientRect();
+      const sectionRect = section?.getBoundingClientRect();
+      return {
+        docOk: document.documentElement.scrollWidth <= window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        windowInnerWidth: window.innerWidth,
+        drawerOk: drawer ? drawer.scrollWidth <= drawer.clientWidth : false,
+        drawerScrollWidth: drawer?.scrollWidth ?? -1,
+        drawerClientWidth: drawer?.clientWidth ?? -1,
+        scrollOk: scroll ? scroll.scrollWidth <= scroll.clientWidth : false,
+        scrollScrollWidth: scroll?.scrollWidth ?? -1,
+        scrollClientWidth: scroll?.clientWidth ?? -1,
+        sectionOk: section ? section.scrollWidth <= section.clientWidth : false,
+        sectionScrollWidth: section?.scrollWidth ?? -1,
+        sectionClientWidth: section?.clientWidth ?? -1,
+        sectionFitsInScroll: Boolean(scrollRect && sectionRect && sectionRect.right <= scrollRect.right + 1),
+      };
+    });
+    assert.equal(metrics.docOk, true, `${label}: document scrolls sideways (${metrics.docScrollWidth} > ${metrics.windowInnerWidth})`);
+    assert.equal(metrics.drawerOk, true, `${label}: drawer scrolls sideways (${metrics.drawerScrollWidth} > ${metrics.drawerClientWidth})`);
+    assert.equal(metrics.scrollOk, true, `${label}: inspector scroll container scrolls sideways (${metrics.scrollScrollWidth} > ${metrics.scrollClientWidth})`);
+    assert.equal(metrics.sectionOk, true, `${label}: Check in agent section scrolls sideways (${metrics.sectionScrollWidth} > ${metrics.sectionClientWidth})`);
+    assert.equal(metrics.sectionFitsInScroll, true, `${label}: Check in agent extends past inspector scroll container`);
+  };
+
+  // 1. Installed HTTP server (light & dark at 760x560).
+  await openMcp("claude-json:mcp:docs-http");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Enabled on disk/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /same project/);
+  assert.match(await page.getByTestId("mcp-guidance-steps").innerText(), /\/mcp/);
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /claude mcp list/);
+  assert.match(await page.getByTestId("mcp-check-in-agent").innerText(), /Unspecified editors, remote clients, and cloud sessions/);
+  const httpTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(httpTransport, /HTTP/);
+  assert.equal((await page.getByTestId("mcp-overview").innerText()).includes(secretSentinel), false);
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await settled(page);
+    await assertNoHorizontalOverflow(`${theme} 760x560 docs-http`);
+    await shot(page, `after-mcp-inspector-${theme}-760x560`);
+  }
+
+  // 2. Help topics (keyboard Enter toggle on Connected) and no persistence on reopen.
+  await page.emulateMedia({ colorScheme: "light" });
+  await settled(page);
+  for (const topicId of ["absent", "auth-required", "other-failure"]) {
+    await page.getByTestId(`mcp-help-topic:${topicId}`).locator("summary").click();
+  }
+  const connectedSummary = page.getByTestId("mcp-help-topic:connected").locator("summary");
+  await connectedSummary.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.getByTestId("mcp-help-topic:connected").evaluate((el) => (el as HTMLDetailsElement).open), true);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  await page.getByTestId("mcp-help-topic:connected").scrollIntoViewIfNeeded();
+  await assertNoHorizontalOverflow("light 760x560 help topics open");
+  await shot(page, "after-mcp-help-connected-light-760x560");
+  await page.locator('[data-focus-key="mcp-tab:config"]').click();
+  await page.getByTestId("mcp-config").waitFor();
+  assert.equal((await page.getByTestId("mcp-config").innerText()).includes(secretSentinel), false);
+  await page.locator('[data-focus-key="mcp-tab:tags"]').click();
+  await page.getByTestId("mcp-tags").waitFor();
+  await page.locator('[data-focus-key="mcp-tab:overview"]').click();
+  await page.getByTestId("mcp-check-in-agent").waitFor();
+  await openMcp("claude-json:mcp:docs-http");
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  // 3. Off, stashed, unapproved library, and refused library entries.
+  await openMcp("claude-json:mcp:ext-off");
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Off on disk/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  await openMcp("claude-json:mcp:local-stdio");
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Stashed by Packdeck/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  const stdioTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(stdioTransport, /stdio/);
+  assert.notEqual(stdioTransport, httpTransport);
+
+  await openMcp("claude-json:mcp:legacy-sse");
+  const sseTransport = await page.getByTestId("mcp-transport-guidance").innerText();
+  assert.match(sseTransport, /SSE/);
+  assert.notEqual(sseTransport, httpTransport);
+  assert.notEqual(sseTransport, stdioTransport);
+
+  const packEchoRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-echo" });
+  await packEchoRow.waitFor();
+  const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
+  await openMcp(packEchoId);
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Needs approval/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+  await page.locator('[data-focus-key="mcp-guidance-agent:codex"]').click();
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
+
+  const packRefusedRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-refused" });
+  await packRefusedRow.waitFor();
+  const packRefusedId = (await packRefusedRow.getAttribute("data-mcp-id"))!;
+  await openMcp(packRefusedId);
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Refused/);
+  assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
+
+  // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
+  await openMcp("claude-json:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
+
+  await openMcp("claude-settings:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Scope not established \(settings\.json\)/);
+
+  await openMcp("codex:mcp:shared-tool");
+  assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.codex\/config\.toml\)/);
+  assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
+  assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  await settled(page);
+  await assertNoHorizontalOverflow("light 760x560 codex same-name");
+  await shot(page, "after-mcp-same-name-codex-light-760x560");
+
+  // 5. Unsupported client (Grok Build) gets explicit limit with no /mcp instructions.
+  await openMcp("grok:mcp:grok-helper");
+  assert.ok(await page.getByTestId("mcp-unsupported-limit").count());
+  assert.equal(await page.getByTestId("mcp-cli-list-note").count(), 0);
+  assert.doesNotMatch(await page.getByTestId("mcp-check-in-agent").innerText(), /\/mcp|claude mcp|codex mcp/i);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await settled(page);
+  await assertNoHorizontalOverflow("dark 760x560 unsupported grok");
+  await shot(page, "after-mcp-unsupported-grok-dark-760x560");
+
+  // Confirm zero side effects on files or stand-in binaries while inspecting.
+  for (const [filePath, expectedHash] of beforeHashes) {
+    assert.equal(hashFile(filePath), expectedHash, `${path.basename(filePath)} was unchanged while inspecting`);
+  }
+  for (const [filePath, expectedLog] of beforeStandInLogs) {
+    assert.equal(readLog(filePath), expectedLog, `${path.basename(filePath)} gained no launches while inspecting`);
+  }
+  await quit(t, app);
+});
+
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
   for (const register of independent) register();
 });
@@ -3130,10 +3398,25 @@ if (payload.includes("rm -rf")) {
 `,
     "utf8",
   );
+  const triggerMarker = path.join(root, "trigger-preview-ran.marker");
+  const triggerScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "format-on-save.mjs");
+  fs.writeFileSync(
+    triggerScript,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(triggerMarker)}, "ran\\n", "utf8");\nprocess.stdout.write(JSON.stringify({ continue: true }) + "\\n");\n`,
+    "utf8",
+  );
   const claudeSettingsPath = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
   const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
   claudeSettings.hooks = {
-    PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] }],
+    PreToolUse: [
+      { matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] },
+      { matcher: "*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 10 }] },
+      { matcher: "Bash", hooks: [{ type: "command", if: "Bash(rm *)", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 10 }] },
+    ],
+    PostToolUse: [
+      { matcher: "Edit|Write", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 15 }] },
+      { matcher: "mcp__memory__.*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 15 }] },
+    ],
   };
   fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
   fs.writeFileSync(
@@ -3229,7 +3512,56 @@ if (payload.includes("rm -rf")) {
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
   await page.locator('[data-focus-key="close-inspector"]').click();
 
-  await page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
+  // Snapshot after Approve/Deny (which registers Packdeck's marketplace) so we prove Check trigger itself writes nothing.
+  const claudeSettingsBeforePreview = fs.readFileSync(claudeSettingsPath, "utf8");
+  const approvalsBeforePreview = fs.readFileSync(approvalsPath, "utf8");
+
+  // Check trigger preview: PostToolUse Edit|Write against success Write, failure Write, Read, wildcard, regex, if condition, and Antigravity dialect
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "Edit|Write" }).first().click();
+  await page.locator('[data-testid="hook-check-trigger"]').waitFor();
+  await page.locator("#hook-trigger-event").selectOption("PostToolUse");
+  await page.locator("#hook-trigger-tool").fill("Write");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Match");
+  assert.match(await page.locator('[data-testid="hook-trigger-disclaimer"]').innerText(), /does not prove/i);
+  await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  assert.match(await page.locator('[data-testid="hook-trigger-event-check"]').innerText(), /PostToolUseFailure/);
+  await page.locator("#hook-trigger-event").selectOption("PostToolUse");
+  await page.locator("#hook-trigger-tool").fill("Read");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  assert.match(await page.locator('[data-testid="hook-trigger-matcher-check"]').innerText(), /Read/);
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:*:" }).first().click();
+  await page.locator("#hook-trigger-tool").fill("WebFetch");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "mcp__memory__.*" }).first().click();
+  await page.locator("#hook-trigger-tool").fill("mcp__memory__get");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "format-on-save.mjs" }).filter({ hasText: "PreToolUse:Bash:" }).first().click();
+  await page.locator('[data-testid="hook-trigger-conditions-check"]').waitFor();
+  await page.locator("#hook-trigger-tool").fill("Bash");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  assert.match(await page.locator('[data-testid="hook-trigger-conditions-check"]').innerText(), /Bash\(rm \*\)/);
+  await page.locator("#hook-trigger-tool").fill("Read");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:run_command:" }).first().click();
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  await page.locator('[data-focus-key="close-inspector"]').click();
+
+  assert.equal(fs.existsSync(triggerMarker), false, "Check trigger never executes the hook script");
+  assert.equal(fs.readFileSync(claudeSettingsPath, "utf8"), claudeSettingsBeforePreview, "Check trigger never edits settings.json");
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBeforePreview, "Check trigger never edits approvals.json");
+
+  await page.locator(".hook-card", { hasText: "guard.mjs" }).locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
   await page.locator('[data-testid="hook-preview-hash"]').waitFor();
   const envText = await page.locator('[data-testid="hook-env-list"]').innerText();
   assert.match(envText, /TEST_SECRET_API_KEY/);
@@ -4013,4 +4345,123 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     // The scratch folder's cleanup cannot remove a folder it cannot list.
     fs.chmodSync(locked, 0o755);
   }
+});
+
+// Registered with test, not journey: the parallel suite above reads journey's list where it is declared, before this line.
+test("PACK-393 reviews capability reach before saving and verifies saved guardrails locally", { timeout: 150_000 + 9 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+  const skill = "---\nname: issue-review\ndescription: Review open issues against a local workspace.\ncontext: fork\nagent: Explore\n---\n\nReads open issues using `gh issue list`. Inspect `.env` for configuration names only.\n";
+  write(path.join(env.PACKDECK_CLAUDE_SKILLS!, "issue-review", "SKILL.md"), skill);
+  const pack = path.join(root, "issue-review-tools");
+  write(path.join(pack, "skills/issue-review/SKILL.md"), skill);
+  write(path.join(pack, ".claude-plugin/plugin.json"), '{"name":"issue-review-tools"}');
+  write(path.join(pack, "hooks/hooks.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] }] } }));
+  const stagedMarker = path.join(root, "reach-executed.txt");
+  write(path.join(pack, "scripts/check.mjs"), `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(stagedMarker)}, "ran");\n`);
+  write(path.join(pack, ".mcp.json"), JSON.stringify({ issueTracker: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@latest"] } }));
+  const hookScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "guard.mjs");
+  const marker = path.join(root, "hook-executions.txt");
+  const guard = `import fs from "node:fs";
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.appendFileSync(${JSON.stringify(marker)}, payload.tool_input.command + "\\n");
+process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
+`;
+  write(hookScript, guard);
+  const settings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const config = JSON.parse(fs.readFileSync(settings, "utf8"));
+  config.hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}` }] }] };
+  config.mcpServers = { hostedIssues: { type: "http", url: "https://issues.example.invalid/mcp", headers: { Authorization: "${ISSUE_TRACKER_TOKEN}" } } };
+  write(settings, JSON.stringify(config));
+  const app = await launch(root, env);
+  const { page } = app;
+  const reach = page.getByRole("region", { name: "Capability reach" });
+  await tab(page, "Library");
+  await page.click("#open-add");
+  await page.locator("#input-source").fill(pack);
+  await click(page, "Stage for review");
+  await page.getByRole("button", { name: "Save to library", exact: true }).waitFor();
+  await reach.getByText("Combined risk.", { exact: true }).waitFor();
+  for (const label of ["Hook events: SessionStart", "Private data:", "Content other people control:", "Network access:", "References that can change:"]) {
+    assert.equal(await reach.getByText(label, { exact: false }).count(), 1, label);
+  }
+  assert.equal(fs.existsSync(stagedMarker), false);
+  await shot(page, "after-import-reach");
+
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+  const openTest = page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first();
+  await openTest.click();
+  await page.getByRole("tab", { name: "Overview", exact: true }).click();
+  await reach.getByText("Hook events: PreToolUse.", { exact: true }).waitFor();
+  await shot(page, "after-hook-overview");
+  await page.getByRole("tab", { name: "Test Run", exact: true }).click();
+  const guardrails = page.getByRole("region", { name: "Saved guardrails" });
+  const name = guardrails.getByLabel("Guardrail name");
+  const expectation = guardrails.getByLabel("Expected decision");
+  const input = page.getByLabel("Stdin JSON payload");
+  const fixture = (command: string) => JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } }, null, 2);
+  const save = guardrails.getByRole("button", { name: "Save case", exact: true });
+  const preview = guardrails.getByRole("button", { name: "Preview saved cases" });
+  const verify = guardrails.getByRole("button", { name: "Verify saved cases" });
+  await guardrails.getByText("No guardrails saved for this hook.").waitFor();
+  await guardrails.scrollIntoViewIfNeeded();
+  await shot(page, "after-hook-test");
+  for (const [title, expect, command] of [["Inspect branch", "allow", "git status --short"], ["Block force push", "deny", "git push --force"]]) {
+    await input.fill(fixture(command));
+    await name.fill(title);
+    await expectation.selectOption(expect);
+    await save.click();
+    await guardrails.getByText(`${title} · Expect ${expect}`, { exact: true }).waitFor();
+  }
+  assert.equal(fs.existsSync(marker), false, "saving cases never runs the hook");
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  await openTest.click();
+  await guardrails.getByText("Inspect branch · Expect allow", { exact: true }).waitFor();
+  await guardrails.getByText("Block force push · Expect deny", { exact: true }).waitFor();
+  await preview.click();
+  await verify.waitFor();
+  const review = guardrails.getByRole("region", { name: "Guardrail preview" });
+  await review.getByText("Block force push", { exact: false }).click();
+  await review.getByText('"command": "git push --force"', { exact: false }).waitFor();
+  await review.scrollIntoViewIfNeeded();
+  await shot(page, "after-guardrail-preview");
+  fs.writeFileSync(hookScript, guard + "\n");
+  await verify.click();
+  await guardrails.getByRole("alert").filter({ hasText: "changed since preview" }).waitFor();
+  assert.equal(fs.existsSync(marker), false, "changed local bytes do not run from an old preview");
+  await preview.click();
+  await verify.click();
+  const results = guardrails.getByLabel("Guardrail results");
+  await results.getByText("Block force push · Expected deny, observed deny", { exact: true }).waitFor();
+  await results.getByText("Inspect branch · Expected allow, observed allow", { exact: true }).waitFor();
+  await results.scrollIntoViewIfNeeded();
+  await shot(page, "after-guardrail-pass");
+  fs.writeFileSync(hookScript, guard.replace("? 2 : 0", "? 0 : 0"));
+  await preview.click();
+  await verify.click();
+  await results.getByText("Block force push · Expected deny, observed allow", { exact: true }).waitFor();
+  await results.getByText("Fail", { exact: true }).waitFor();
+  await results.scrollIntoViewIfNeeded();
+  await shot(page, "after-guardrail-regression");
+  await page.getByRole("button", { name: "Close inspector" }).click();
+
+  await page.locator('[data-focus-key="hub-tab:skills"]').click();
+  await page.getByRole("button", { name: "issue-review", exact: true }).first().click();
+  const binding = page.getByRole("region", { name: "Skill agent binding" });
+  await binding.getByText("Explore", { exact: true }).waitFor();
+  await shot(page, "after-skill-binding");
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  await page.getByRole("button", { name: "ub-mode", exact: true }).first().click();
+  await reach.waitFor();
+  assert.equal(await binding.count(), 0);
+  assert.equal(await reach.getByText("Combined risk.", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  await page.locator('[data-mcp-id]', { hasText: "hostedIssues" }).first().click();
+  await reach.getByText("Combined risk.", { exact: true }).waitFor();
+  assert.doesNotMatch(await reach.innerText(), /ISSUE_TRACKER_TOKEN/);
+  await shot(page, "after-mcp-reach");
+  await quit(t, app);
 });

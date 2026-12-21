@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
+import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
@@ -106,6 +107,7 @@ export interface ExecPart {
   entry: Record<string, unknown>;
   event?: string;
   matcher?: string;
+  matcherIssue?: "non-string" | "too-long";
   // Files from the pack the part runs or reads, relative to the plugin root, with the bytes that were hashed.
   support: Map<string, Buffer>;
   // Support files the agent starts directly, which keep their execute permission.
@@ -758,7 +760,7 @@ const NESTED = "nested too deep or too wide";
 const nestedTooDeep = refusedAs(`it nests lists or maps more than ${DEEPEST} deep or holds more than ${WIDEST} values in one, more than Packdeck reads`);
 // The longest matcher Packdeck reads. One it writes names a few tools; a longer one is refused, in listing and in the copy
 // audit alike, so a matcher repeated for every hook of its group cannot multiply into work or memory.
-const MATCHER_MAX = 512;
+const MATCHER_MAX = HOOK_MATCHER_MAX;
 // The fields Packdeck reads and writes for a hook; another, such as Codex's commandWindows or a shell choice, could
 // change what runs, so a hook setting one is refused rather than written without it.
 const HOOK_FIELDS = new Set(["type", "command", "timeout"]);
@@ -887,7 +889,8 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const label = `hook on ${event}${matcher ? ` matching ${matcher}` : ""}`;
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK)?.map(canonicalRoot) ?? null : null;
-        const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
+        const matcherIssue = oddMatcher ? ("non-string" as const) : longMatcher ? ("too-long" as const) : undefined;
+        const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), ...(matcherIssue ? { matcherIssue } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
         let judged: Judged;
         if (nested) judged = nestedTooDeep;
         else if (!EVENT_NAME.test(event)) judged = refusedAs("its event is not a plain event name");

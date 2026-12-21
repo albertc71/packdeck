@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -14,7 +14,7 @@ import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type O
 
 export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
 
-function mcpPreviewFromRecord(mcp: McpServerRecord): McpSourceRead {
+function mcpPreviewFromRecord(mcp: McpSourceRead["mcp"]): McpSourceRead {
   const preview: Record<string, unknown> = {
     name: mcp.name,
     transport: mcp.transport,
@@ -126,6 +126,7 @@ export type State = {
   files: string[]
   file: string
   text: string | null
+  skillDetails: SkillDetails | null
   hookRead: HookSourceRead | null
   agentRead: AgentSourceRead | null
   mcpRead: McpSourceRead | null
@@ -212,7 +213,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -448,12 +449,12 @@ function usePanelState() {
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
-  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string }>, refreshWhenIdle = false) => {
+  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string; skillDetails?: SkillDetails }>, refreshWhenIdle = false) => {
     const seq = ++readSeq.current
     const shouldRefresh = refreshWhenIdle && !busy.current
     const rSeq = shouldRefresh ? ++refreshSeq.current : refreshSeq.current
     const epoch = writeEpoch.current
-    set({ ...start, text: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
+    set({ ...start, text: null, skillDetails: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
     void load().then(
       async (result) => {
         if (readSeq.current !== seq) {
@@ -464,6 +465,7 @@ function usePanelState() {
           ...(result.files !== undefined ? { files: result.files } : {}),
           ...(result.file !== undefined ? { file: result.file } : {}),
           text: result.text,
+          skillDetails: result.skillDetails ?? null,
           readerError: "",
         })
         if (!shouldRefresh) return
@@ -832,7 +834,7 @@ function usePanelState() {
         const result = r.draft
           ? await request("packdeck.draft.read", { id: r.draft, file })
           : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
-        return { text: typeof result.text === "string" ? result.text : "" }
+        return { text: typeof result.text === "string" ? result.text : "", skillDetails: result.skillDetails }
       })
     },
     openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
@@ -853,8 +855,8 @@ function usePanelState() {
       }, async () => {
         const { files } = await request("packdeck.read", source) as { files: string[] }
         const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-        const text = file ? (await request("packdeck.read", { ...source, file })).text : ""
-        return { files, file, text: typeof text === "string" ? text : "" }
+        const result = file ? await request("packdeck.read", { ...source, file }) : null
+        return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
       }, true)
     },
     openHookInspector: (hookId: string, tab: InspectorTab = "overview") => {
@@ -1013,8 +1015,8 @@ function usePanelState() {
       }, async () => {
         const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
         const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
-        const text = file ? (await request("packdeck.draft.read", { id, file })).text : ""
-        return { files, file, text: typeof text === "string" ? text : "" }
+        const result = file ? await request("packdeck.draft.read", { id, file }) : null
+        return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
       })
     },
     closeReader: () => {

@@ -16,6 +16,8 @@ export interface FrontMatter {
   fields: Map<string, FrontMatterField>;
   // Line numbers of top-level lines that are not a key, a comment or a continuation.
   malformed: number[];
+  // Line number of the closing --- or ..., so the body starts on the next line; 0 without front matter.
+  end: number;
 }
 
 // Skill discovery and front matter parsing read at most this much of a SKILL.md. The scanner reads each file
@@ -212,9 +214,9 @@ export function readFrontMatter(text: string): FrontMatter {
   const malformed: number[] = [];
   const bounded = text.length > SKILL_MD_BYTES ? text.slice(0, SKILL_MD_BYTES) : text;
   const lines = (bounded.charCodeAt(0) === 0xfeff ? bounded.slice(1) : bounded).split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return { present: false, fields, malformed };
+  if (lines[0]?.trim() !== "---") return { present: false, fields, malformed, end: 0 };
   const end = lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line));
-  if (end < 0) return { present: false, fields, malformed };
+  if (end < 0) return { present: false, fields, malformed, end: 0 };
   for (let index = 1; index < end; index++) {
     // A key may be plain or quoted, as YAML allows: name, "name" or 'name'.
     const match = /^(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:(?:\s+(.*?))?\s*$/.exec(lines[index]);
@@ -238,7 +240,7 @@ export function readFrontMatter(text: string): FrontMatter {
     const earlier = fields.get(key);
     fields.set(key, { ...decoded, malformed: decoded.malformed ?? false, line, repeated: Boolean(earlier) });
   }
-  return { present: true, fields, malformed };
+  return { present: true, fields, malformed, end: end + 1 };
 }
 
 export function frontMatterText(source: string | FrontMatter, key: string): string | null {
