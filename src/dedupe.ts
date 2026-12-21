@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
-import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
+import { isDirectory, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
@@ -1262,7 +1262,7 @@ function scanAgentDirectory(
   }
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
-    if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
+    if (lstatOrAbsent(nested) === undefined) return;
     const identity = canonicalFileIdentity(nested, warnings, harness);
     if (!identity) return;
     const name = readAgentName(nested, fallbackName);
@@ -1356,7 +1356,7 @@ export function readGrokDisabledHookNames(grokHome: string): Set<string> {
   const file = path.join(grokHome, "disabled-hooks");
   const out = new Set<string>();
   try {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    const stat = lstatOrAbsent(file);
     if (!stat || !stat.isFile()) return out;
     for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
       const trimmed = raw.trim();
@@ -1982,7 +1982,7 @@ export function evaluateGrokFallbacks(
     const inGrokEnabled = grokEnabled.has(slug);
     const inGrokDisabled = grokDisabled.has(slug);
     const grokFolder = path.join(grokPluginsDir, slug);
-    const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
+    const foreign = !recordedSet.has(slug) && lstatOrAbsent(grokFolder) !== undefined;
     const claudeCouldLeak = sources.has("claude-enabled") || sources.has("claude-installed");
     const leaked = !foreign && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
@@ -2226,7 +2226,7 @@ function scanPublishedPluginForHarness(
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
       ? "plugin.json"
-      : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
+      : harness === "grok" && lstatOrAbsent(path.join(pluginDir, "plugin.json"))
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
   const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
@@ -2307,7 +2307,7 @@ function scanPublishedPluginForHarness(
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
         const full = path.resolve(pluginDir, relAgent);
-        if (fs.lstatSync(full, { throwIfNoEntry: false }) === undefined) continue;
+        if (lstatOrAbsent(full) === undefined) continue;
         const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
         const fallbackName = path.basename(full).replace(/\.md$/i, "");
