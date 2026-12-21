@@ -307,7 +307,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
             </section>
 
             <section className="flex flex-col gap-2">
-              <Cap>Per-harness status</Cap>
+              <Cap>Per-agent status</Cap>
               <div className="flex flex-col gap-1.5">
                 {agent.states.map((st) => {
                   const name = labels[st.harness] ?? st.harness

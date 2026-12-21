@@ -14,7 +14,7 @@ import { commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandState
 import { count, tagBadgeClass, type SlashCommandRecord } from "./model"
 import { usePanel, type CommandSourceFilter, type CommandStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
-import { ClearFilters, FilterSelect } from "./skill-filters"
+import { ClearFilters, FilterSelect, FiltersPopover } from "./skill-filters"
 
 function tagOptionValue(tag: string) {
   const id = tag.toLowerCase()
@@ -121,7 +121,8 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
     }
   }, [commands, tags])
 
-  const active = Boolean(query || commandHarness !== "all" || commandSource !== "all" || commandStatus !== "all" || commandTag !== "all")
+  const activeFilters = [commandHarness, commandSource, commandStatus, commandTag].filter((value) => value !== "all").length
+  const active = Boolean(query || activeFilters > 0)
   const clear = () => {
     setSearch("")
     set({ commandHarness: "all", commandSource: "all", commandStatus: "all", commandTag: "all" })
@@ -142,6 +143,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
+        <FiltersPopover label="Command filters" activeCount={activeFilters}>
         <FilterSelect<string>
           label="Filter by agent"
           focusKey="command-filter-harness"
@@ -187,6 +189,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
           ]}
           onChange={(v) => set({ commandTag: v })}
         />
+        </FiltersPopover>
         <div className="ml-auto flex items-center gap-2">
           {active && filtered.length > 0 ? <ClearFilters onClear={clear} /> : null}
           <span role="status" className="text-xs text-muted-foreground tabular-nums">

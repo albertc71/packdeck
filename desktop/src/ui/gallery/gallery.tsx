@@ -155,7 +155,7 @@ function Showcase() {
       <Section title="Badge">
         <Row>
           <Badge>Default</Badge>
-          <Badge variant="secondary">All off</Badge>
+          <Badge variant="secondary">No profiles on</Badge>
           <Badge variant="outline">Outline</Badge>
           <Badge variant="brand">Reload</Badge>
           <Badge variant="success">2 on</Badge>
