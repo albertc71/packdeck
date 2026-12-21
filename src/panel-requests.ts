@@ -306,6 +306,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands: engine.commands(),
         dedupe: engine.dedupe(),
+        drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
         pluginsOff,

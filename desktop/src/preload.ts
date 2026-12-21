@@ -58,6 +58,13 @@ contextBridge.exposeInMainWorld("packdeckTray", {
   takePending: (): Promise<unknown[]> => ipcRenderer.invoke(TRAY_TAKE_PENDING_CHANNEL),
 });
 
+contextBridge.exposeInMainWorld("packdeckWatch", {
+  onChange: (listener: (event: { paths: string[]; at: number; limited?: boolean; warning?: string }) => void): (() => void) => {
+    const handler = (_event: unknown, payload: { paths: string[]; at: number; limited?: boolean; warning?: string }) => listener(payload);
+    ipcRenderer.on("packdeck:fs-changed", handler);
+    return () => ipcRenderer.removeListener("packdeck:fs-changed", handler);
+  },
+});
 // This isolated world sees real input before page handlers. A call through
 // packdeckRequest, a programmatic click or a pasted value supplies no gesture.
 let typed = "";

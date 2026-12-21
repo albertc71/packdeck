@@ -15,6 +15,7 @@ import {
   PuzzleIcon,
   SearchIcon,
   ServerIcon,
+  Table2Icon,
   TagIcon,
   TerminalIcon,
   TriangleAlertIcon,
@@ -34,6 +35,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 
 import { AgentsView } from "./agents-view"
 import { CommandsView } from "./commands-view"
+import { CoverageMatrixView } from "./coverage-matrix-view"
 import { DedupeBanner } from "./dedupe-banner"
 import { HooksView } from "./hooks-view"
 import { InstructionsView } from "./instructions-view"
@@ -158,7 +160,7 @@ export function Skills() {
                 ? "Search skills, agents, packs or tags"
                 : "Search packs and skills"
 
-  const emptySkills = hubTab === "skills" && !packs.length && !installed.length
+  const emptySkills = hubTab === "skills" && state.skillsLayout !== "matrix" && !packs.length && !installed.length
 
   return (
     <div className="skills-hub flex min-h-0 flex-1 flex-col overflow-auto">
@@ -226,7 +228,7 @@ export function Skills() {
             ) : null}
             {all && !isReadOnlyTab ? (
               <div role="group" aria-label="Layout" className="flex gap-0.5">
-                {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon]] as const).map(([layout, label, Icon]) => (
+                {([["grid", "Card Grid", LayoutGridIcon], ["list", "Compact List", ListIcon], ["matrix", "Coverage Matrix", Table2Icon]] as const).map(([layout, label, Icon]) => (
                   <Toggle key={layout} size="sm" aria-label={label} title={label}
                     pressed={state.skillsLayout === layout}
                     onPressedChange={(pressed) => { if (pressed) set({ skillsLayout: layout }) }}
@@ -254,7 +256,13 @@ export function Skills() {
               <SwitchActions label="Skill actions" action="Turn off all skills" disabled={busy || !anyPackOn} onAction={actions.allPacksOff} />
             ) : null}
           </div>
-          {hubTab === "hooks" ? (
+          {hubTab === "native-plugins" ? (
+            <ThirdPartyPluginsView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "instructions" ? (
+            <InstructionsView search={deferred} setSearch={setSearch} />
+          ) : all && state.skillsLayout === "matrix" ? (
+            <CoverageMatrixView search={deferred} setSearch={setSearch} />
+          ) : hubTab === "hooks" ? (
             <HooksView search={deferred} setSearch={setSearch} />
           ) : hubTab === "agents" ? (
             <AgentsView search={deferred} setSearch={setSearch} />
@@ -262,10 +270,6 @@ export function Skills() {
             <McpView search={deferred} setSearch={setSearch} />
           ) : hubTab === "commands" ? (
             <CommandsView search={deferred} setSearch={setSearch} />
-          ) : hubTab === "native-plugins" ? (
-            <ThirdPartyPluginsView search={deferred} setSearch={setSearch} />
-          ) : hubTab === "instructions" ? (
-            <InstructionsView search={deferred} setSearch={setSearch} />
           ) : all ? (
             <AllSkills search={deferred} setSearch={setSearch} />
           ) : (

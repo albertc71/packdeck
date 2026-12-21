@@ -57,6 +57,7 @@ import {
   type HookTestInputState,
 } from "./hub-shared"
 import {
+  findOpenHook,
   request,
   tagBadgeClass,
   type HookDialect,
@@ -107,7 +108,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
   }, [])
 
-  const hook = state.data ? (hooks.find((item) => item.id === hookId) ?? null) : (state.hookRead?.hook ?? null)
+  const hook = state.data ? findOpenHook(hooks, hookId, state.hookRead?.hook) : (state.hookRead?.hook ?? null)
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
   const key = hookTagKey(hookId)
   const hookTags = tags[key] ?? []
@@ -440,7 +441,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
         ) : null}
 
         {tab === "test-run" ? (
-          <HookTestRunTab key={hook.id} hook={hook} />
+          <HookTestRunTab key={hookId} hook={hook} />
         ) : null}
 
         {tab === "source" ? (
