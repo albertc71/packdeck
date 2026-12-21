@@ -270,6 +270,25 @@ test("gitSkillTrees looks up root and special-named trees and rejects non-tree p
   assert.throws(() => gitSkillTrees(repo, pack(["skills/uncommitted"])), /Cannot verify the Git tree for skills\/uncommitted/);
 });
 
+test("gitSkillTrees resolves a directory alias to the canonical Git folder path", (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-trees-alias-"));
+  const repo = plainRepository(root);
+  const skillsAlias = path.join(repo, "skills-alias");
+  fs.symlinkSync(path.join(repo, "skills"), skillsAlias, "junction");
+  const commit = runGit(repo, ["rev-parse", "HEAD"]);
+  const pack: PackRecord = {
+    id: "example/skills",
+    source: "example/skills",
+    author: "example",
+    commit,
+    branch: "main",
+    defaultBranch: "main",
+    installedPluginNames: [],
+    skills: [{ name: "tdd", description: "", directory: path.join(skillsAlias, "tdd"), author: "example", packId: "example/skills" }],
+  };
+  assert.deepEqual(gitSkillTrees(repo, pack), [{ folder: "skills/tdd", sha: runGit(repo, ["rev-parse", `${commit}:skills/tdd`]) }]);
+});
+
 test("gitSkillTrees resolves on-disk letter case on case-insensitive volumes", (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-trees-case-"));
   const repo = plainRepository(root);
