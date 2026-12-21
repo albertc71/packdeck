@@ -13,6 +13,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, pluginSlug } from "../src/paths.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { loadSettings, packageRunnersAllowed } from "../src/store.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 function makeWorkspace(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-package-runners-"));
@@ -33,15 +34,12 @@ function makeWorkspace(t: TestContext) {
   const standIns = ["npx", "uvx", "bunx", "pnpm", "pipx", "npm", "yarn", "pnpx", "bun", "uv", "env", "cmd", "sh", "bash", "sudo"];
   const standInPaths: Record<string, string> = {};
   for (const name of standIns) {
-    const file = path.join(binDir, name);
-    fs.writeFileSync(file, "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
-    standInPaths[name] = file;
+    standInPaths[name] = writeExecutableStandIn(binDir, name);
   }
 
-  const prevPath = process.env.PATH;
-  process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;
+  const restoreSearch = scopeExecutableSearch(binDir);
   t.after(() => {
-    process.env.PATH = prevPath;
+    restoreSearch();
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -73,7 +71,7 @@ function rng(seed: number) {
   };
 }
 
-test("default-off setting omits packageRunners from settings.json and refuses all package runners", { skip: process.platform === "win32" }, (t) => {
+test("default-off setting omits packageRunners from settings.json and refuses all package runners", (t) => {
   const { packSrc, homes, open } = makeWorkspace(t);
   writeFiles(packSrc, {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "runner-pack", description: "Test pack.", version: "1.0.0" }),
@@ -110,7 +108,7 @@ test("default-off setting omits packageRunners from settings.json and refuses al
   }
 });
 
-test("case check: opt-in setting permits only direct exact-version-pinned invocations across runner, wrapper, env, and spec cases", { skip: process.platform === "win32" }, (t) => {
+test("case check: opt-in setting permits only direct exact-version-pinned invocations across runner, wrapper, env, and spec cases", (t) => {
   const { packSrc, homes, open } = makeWorkspace(t);
   const cases: Array<{ name: string; entry: Record<string, unknown>; expectedWhenOff: "refused"; expectedWhenOn: "needs-yes" | "refused" }> = [
     // Direct pinned opt-in runners (must be refused when off, needs-yes when on)
@@ -274,7 +272,7 @@ test("property test: 500 seeded npm, pipx, and uvx version specifiers match exac
   assert.equal(checkOptInRunner(["sh", "-c", "npx -y pkg@1.2.3"]).allowed, false);
 });
 
-test("exact-byte approval writes resolved runner path, invalidates on command or file change, and withdraws on disable", { skip: process.platform === "win32" }, (t) => {
+test("exact-byte approval writes resolved runner path, invalidates on command or file change, and withdraws on disable", (t) => {
   const { packSrc, homes, standInPaths, open } = makeWorkspace(t);
   writeFiles(packSrc, {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "approve-pack", description: "Approval test.", version: "1.0.0" }),
@@ -380,7 +378,7 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
   assert.throws(() => requests["packdeck.part.allow"]({ id: afterCmdEdit.id, hash: afterCmdEdit.hash }), /cannot be switched on/);
 });
 
-test("importing a pack while package runners are off still retains files referenced by pinned runner parts", { skip: process.platform === "win32" }, (t) => {
+test("importing a pack while package runners are off still retains files referenced by pinned runner parts", (t) => {
   const { packSrc, homes, standInPaths, open } = makeWorkspace(t);
   writeFiles(packSrc, {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "import-runner-pack", description: "Import retention test.", version: "1.0.0" }),
@@ -422,7 +420,7 @@ test("importing a pack while package runners are off still retains files referen
   assert.deepEqual(afterOn.files, ["config/server.json"]);
 });
 
-test("CLI setting package-runners toggles the setting and prints apply report clashes on disable", { skip: process.platform === "win32" }, (t) => {
+test("CLI setting package-runners toggles the setting and prints apply report clashes on disable", (t) => {
   const { root, homes, packSrc, open } = makeWorkspace(t);
   const otherSrc = path.join(root, "other-pack");
   fs.mkdirSync(otherSrc, { recursive: true });

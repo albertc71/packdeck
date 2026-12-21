@@ -24,6 +24,9 @@ test("profile and pack tests use only their own agent commands or none", { skip:
     home = path.join(root, label);
     const bin = path.join(home, "bin");
     fs.mkdirSync(bin, { recursive: true });
+    // Claude Code and Codex folders exist here so profile switches attempt their stand-in commands.
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
     for (const [agent, state] of Object.entries({ claude, codex, agy: "ready" })) {
       if (state !== "missing") fs.writeFileSync(path.join(bin, agent), record, { mode: state === "ready" ? 0o755 : 0o644 });
     }

@@ -10,13 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
-
-function makeExecutable(dir: string, name: string, body = "#!/bin/sh\nexit 0\n") {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, name);
-  fs.writeFileSync(file, body, { mode: 0o755 });
-  return file;
-}
+import { assertLaunch, launchFolder, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
 async function setupTerminalPanel(
   t: test.TestContext,
@@ -26,24 +20,17 @@ async function setupTerminalPanel(
   const detectedClis = opts.detectedClis ?? ["grok", "claude", "codex", "agy", "pi"];
   const includeTerminal = opts.includeTerminal ?? true;
 
-  const binDir = path.join(dir, "bin");
+  // Apart from the panel's folder, whose removal does not wait for Windows to let go of what a launch touched.
+  const launches = launchFolder(t, "packdeck-panel-launch-");
+  const binDir = path.join(launches, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  for (const bin of detectedClis) makeExecutable(binDir, bin);
+  for (const bin of detectedClis) makeCli(binDir, bin);
 
-  const launchLog = path.join(dir, "launch-log.json");
-  const fakeTerminal = includeTerminal
-    ? makeExecutable(
-        binDir,
-        "fake-terminal",
-        `#!${process.execPath}
-import fs from "node:fs";
-fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }, null, 2));
-`,
-      )
-    : undefined;
+  const launchLog = path.join(launches, "launch-log.json");
+  const terminalEnv = includeTerminal ? standInTerminal(binDir, launchLog) : {};
 
-  const workspace = path.join(dir, "my-workspace");
-  const pickedWorkspace = path.join(dir, "picked-workspace");
+  const workspace = path.join(launches, "my-workspace");
+  const pickedWorkspace = path.join(launches, "picked-workspace");
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(pickedWorkspace, { recursive: true });
 
@@ -78,7 +65,9 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
     PATH: binDir,
-    ...(fakeTerminal ? { PACKDECK_TERMINAL: fakeTerminal } : {}),
+    ...terminalEnv,
+    // Windows PowerShell is found in the Windows folder; one without it leaves Windows with no terminal.
+    ...(windows && !includeTerminal ? { SystemRoot: path.join(dir, "windows") } : {}),
     PACKDECK_HOME: packdeckHome,
     PACKDECK_CLAUDE_HOME: claudeHome,
     PACKDECK_CODEX_HOME: codexHome,
@@ -118,10 +107,14 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
     return pickedWorkspace;
   };
 
+  // Each launch request as it is sent, so a second one counts even while the first is still starting the terminal.
+  const terminalLaunches: Promise<{ pid: number | null }>[] = [];
   mount(async (name, input) => {
     const fn = (handlers as Record<string, (arg: unknown) => unknown>)[name];
     if (!fn) throw new Error(`Unknown request: ${name}`);
-    return await fn(input);
+    const result = (async () => fn(input))();
+    if (name === "packdeck.terminal.launch") terminalLaunches.push(result as Promise<{ pid: number | null }>);
+    return result;
   });
 
   const doc = dom.window.document;
@@ -144,11 +137,11 @@ fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.ar
     el.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
   };
 
-  return { dir, dom, doc, workspace, pickedWorkspace, launchLog, copied, type, getPickerCalls: () => pickerCalls };
+  return { dir, dom, doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls: () => pickerCalls };
 }
 
 test("Skill card, Compact List, Agent card, and Inspector drawers open Test in terminal dialog with editing, Copy fallback, Browse, and launch", async (t) => {
-  const { doc, workspace, pickedWorkspace, launchLog, copied, type, getPickerCalls } = await setupTerminalPanel(t);
+  const { doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls } = await setupTerminalPanel(t);
 
   // 1. Open from Skill card in Card Grid
   const skillTestBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]');
@@ -208,17 +201,8 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.click();
   await waitForDom(doc, "dialog closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
 
-  let recorded: { argv: string[]; cwd: string } | null = null;
-  for (let i = 0; i < 40; i += 1) {
-    if (fs.existsSync(launchLog)) {
-      recorded = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(recorded);
-  assert.equal(recorded.cwd, pickedWorkspace);
-  assert.ok(recorded.argv.some((a) => a.includes("agy -i 'Verify ub-mode triggers cleanly'")));
+  assert.equal(terminalLaunches.length, 1, "one submit asked for more than one launch");
+  await assertLaunch(launchLog, (await terminalLaunches[0]).pid, pickedWorkspace, "agy -i 'Verify ub-mode triggers cleanly'");
 
   // 6. Compact List mode also shows Test in terminal button on Skill row
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
@@ -264,6 +248,7 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   await waitForDom(doc, "agent terminal closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "agent inspector closed", () => !doc.querySelector(".inspector-drawer") ? true : null);
+  assert.equal(terminalLaunches.length, 1, "a later dialog launched the terminal");
 });
 
 test("Unsaved staged draft opened in Skill Inspector hides Test in terminal button", async (t) => {

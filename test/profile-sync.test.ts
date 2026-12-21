@@ -23,6 +23,7 @@ import {
 } from "../src/profile-sync.ts";
 import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 function makeTempEnv(prefix = "packdeck-sync-") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -482,17 +483,15 @@ test("import preview reports missing packs, commit/skill/part differences, and f
   }
 });
 
-test("the package-runner setting decides only this computer's part status in the import preview, never the bundle or the content comparison", { skip: process.platform === "win32" && "the npx stand-in is a shell script" }, () => {
+test("the package-runner setting decides only this computer's part status in the import preview, never the bundle or the content comparison", () => {
   // Intent: goal "executable parts requiring fresh local exact-byte approval on this computer", read beside the
   // opt-in package runners setting: the preview must say what this computer would do with a version-pinned npx server,
   // report pack-content drift only when the pack's bytes differ, and claim no verdict for a pack this computer lacks.
   const sourceEnv = makeTempEnv("packdeck-src-");
   const targetEnv = makeTempEnv("packdeck-dst-");
   const binDir = path.join(targetEnv.root, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.writeFileSync(path.join(binDir, "npx"), "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
-  const previousPath = process.env.PATH;
-  process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ""}`;
+  writeExecutableStandIn(binDir, "npx");
+  const restoreSearch = scopeExecutableSearch(binDir);
   const server = { command: "npx", args: ["-y", "@modelcontextprotocol/server-github@2025.4.8", "--config", "${CLAUDE_PLUGIN_ROOT}/config.json"] };
   const writeRunnerPack = (home: string, id: string) => {
     writeHookPack(home, { id, source: `https://github.com/${id}`, commit: "4444444444444444444444444444444444444444", skills: [`${id.split("/")[1]}-helper`] });
@@ -542,7 +541,7 @@ test("the package-runner setting decides only this computer's part status in the
     }
     assert.equal(fs.existsSync(path.join(targetEnv.packdeckHome, "approvals.json")), false);
   } finally {
-    process.env.PATH = previousPath;
+    restoreSearch();
     sourceEnv.cleanup();
     targetEnv.cleanup();
   }
@@ -753,11 +752,11 @@ test("import rejects smuggled local-only fields, stale digests, active profile m
   }
 });
 
-test("portablePartDigests matches the same pack bytes whatever node this computer finds, or none, and changes when a named file changes", { skip: process.platform === "win32" && "the node stand-ins are shell scripts" }, () => {
+test("portablePartDigests matches the same pack bytes whatever node this computer finds, or none, and changes when a named file changes", () => {
   // Intent: identical pack bytes across computers with different node or python paths, or none installed, must not
   // report as changed, while an edit to a file the part runs must.
   const env = makeTempEnv("packdeck-digest-");
-  const previousPath = process.env.PATH;
+  const restoreSearch = scopeExecutableSearch(path.join(env.root, "no-programs"));
   try {
     const pack = writeHookPack(env.packdeckHome, {
       id: "acme/tools",
@@ -768,36 +767,33 @@ test("portablePartDigests matches the same pack bytes whatever node this compute
     });
     const filesRoot = packFilesRoot(env.packdeckHome, pack.id);
     const nodeAt = (folder: string | null) => {
-      if (folder) {
-        fs.mkdirSync(folder, { recursive: true });
-        fs.writeFileSync(path.join(folder, "node"), "#!/bin/sh\necho stand-in\n", { mode: 0o755 });
-      }
+      const bin = folder ? writeExecutableStandIn(folder, "node") : null;
       process.env.PATH = folder ?? path.join(env.root, "no-programs");
       const hooks = packParts(filesRoot, pack).flatMap((group) => group.hooks);
       assert.equal(hooks.length, 1);
-      return hooks[0];
+      return { part: hooks[0], bin };
     };
     const here = nodeAt(path.join(env.root, "usr-local-bin"));
     const elsewhere = nodeAt(path.join(env.root, "opt-homebrew-bin"));
     const without = nodeAt(null);
-    assert.equal(here.program, path.join(env.root, "usr-local-bin", "node"));
-    assert.equal(elsewhere.program, path.join(env.root, "opt-homebrew-bin", "node"));
-    assert.notEqual(here.hash, elsewhere.hash);
-    assert.match(without.refused ?? "", /neither inside the pack nor installed on this computer/);
-    const digestOf = (part: typeof here) => {
+    assert.equal(here.part.program, here.bin);
+    assert.equal(elsewhere.part.program, elsewhere.bin);
+    assert.notEqual(here.part.hash, elsewhere.part.hash);
+    assert.match(without.part.refused ?? "", /neither inside the pack nor installed on this computer/);
+    const digestOf = (part: typeof here.part) => {
       const digest = portablePartDigests([part], filesRoot).get(part.id);
       assert.ok(digest && "hash" in digest, `expected a digest, got ${JSON.stringify(digest)}`);
       return digest.hash;
     };
-    const original = digestOf(here);
-    assert.equal(digestOf(elsewhere), original);
-    assert.equal(digestOf(without), original);
+    const original = digestOf(here.part);
+    assert.equal(digestOf(elsewhere.part), original);
+    assert.equal(digestOf(without.part), original);
 
     fs.writeFileSync(path.join(filesRoot, "check.js"), "console.log('changed');\n");
-    assert.notEqual(digestOf(nodeAt(path.join(env.root, "usr-local-bin"))), original);
-    assert.notEqual(digestOf(nodeAt(null)), original);
+    assert.notEqual(digestOf(nodeAt(path.join(env.root, "usr-local-bin")).part), original);
+    assert.notEqual(digestOf(nodeAt(null).part), original);
   } finally {
-    process.env.PATH = previousPath;
+    restoreSearch();
     env.cleanup();
   }
 });
@@ -897,7 +893,7 @@ test("the content comparison reads no more of a plugin's files than its budget a
 });
 
 test("a pack file that cannot be read spends none of its plugin's file budget, so a later part that fits keeps its files", {
-  skip: (process.platform === "win32" && "file permissions work differently on Windows") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+  skip: (process.platform === "win32" && "POSIX access bits to deny file reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
 }, () => {
   // Intent: the per-plugin bound (SUPPORT_LIMITS) counts the files a plugin's parts bring with them; a file Packdeck
   // could not read brings nothing, so it must not leave a later part that fits refused as too many.
@@ -937,7 +933,7 @@ test("a pack file that cannot be read spends none of its plugin's file budget, s
 });
 
 test("a part whose named pack files cannot be read is not compared, on either computer, and every other part still is", {
-  skip: (process.platform === "win32" && "folder permissions and links work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+  skip: (process.platform === "win32" && "POSIX access bits to deny folder listing; the fixture also creates file symlinks") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
 }, () => {
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
   // so." A read failure is neither matching nor changed bytes, and it stops no other part's comparison.
@@ -1002,9 +998,11 @@ test("a part whose named pack files cannot be read is not compared, on either co
   }
 });
 
+const UNLISTABLE_SKIP = (process.platform === "win32" && "POSIX access bits to deny folder listing") || (process.getuid?.() === 0 && "root lists folders whatever their permissions");
+
 // A pack with skills finds its plugin root from them; one with none finds it by walking its files for a manifest.
 for (const variant of [{ name: "with a skill", skills: ["vendor-helper"] }, { name: "with no skills", skills: [] }]) test(`a folder the parts reader cannot list refuses only the part that brings it: the parts list, switching and export keep every other part (${variant.name})`, {
-  skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions"),
+  skip: UNLISTABLE_SKIP,
 }, () => {
   // Intent: VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says
   // so", applied as the per-part refusal chosen for this case: the part whose folder cannot be listed is refused and
@@ -1061,8 +1059,6 @@ for (const variant of [{ name: "with a skill", skills: ["vendor-helper"] }, { na
     env.cleanup();
   }
 });
-
-const UNLISTABLE_SKIP = (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions");
 
 // A pack with no skills, acme/suite, whose plugins each bring one hook; each entry gives the plugin's folder inside the
 // pack's files, the hook's matcher and the script it runs.
@@ -1365,7 +1361,9 @@ test("the CLI import preview tells apart two parts of one pack that share a labe
   }
 });
 
-test("a pack folder Packdeck cannot list is written so that import reads it back: a name of only spaces as it is, a name a bundle may not carry as not shared", { skip: UNLISTABLE_SKIP }, () => {
+test("a pack folder Packdeck cannot list is written so that import reads it back: a name of only spaces as it is, a name a bundle may not carry as not shared", {
+  skip: (process.platform === "win32" && "POSIX access bits and a spaces-only folder name") || UNLISTABLE_SKIP,
+}, () => {
   // Intent: export and import are deterministic portable JSON (task goal), so a bundle Packdeck writes is one it reads
   // back; a folder name made only of spaces is a name a pack can hold.
   const sourceEnv = makeTempEnv("packdeck-src-");

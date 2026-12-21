@@ -20,7 +20,7 @@ import { loadProfiles, loadState, saveState } from "../src/store.ts";
 import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatter, literal, readPayload, SOURCE_LIMITS, unexpectedPayload, type Inventory } from "../src/plugin-parts.ts";
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
-import { standInPath, useStandInPath } from "./agent-env.ts";
+import { installStandIns, standInPath, useStandInPath } from "./agent-env.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -40,15 +40,8 @@ const nodeWord = pathWord(nodePath);
 // line, and an agent's POSIX shell there would find that program itself, so Packdeck writes the sh it finds on PATH
 // before the file, read back as <sh>. On Windows the tests put a stand-in sh.exe first on PATH, so which sh is found
 // does not depend on what this computer has installed; nothing here starts it.
-const shPath = process.platform === "win32" ? standInSh() : null;
-function standInSh(): string {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-sh-"));
-  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
-  const sh = path.join(folder, "sh.exe");
-  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), sh);
-  process.env.PATH = `${folder}${path.delimiter}${process.env.PATH}`;
-  return sh;
-}
+const standIns = installStandIns("sh");
+const shPath = standIns ? path.join(standIns, "sh.exe") : null;
 const shWord = shPath ? pathWord(shPath) : null;
 // Decide from the path before replacing it with a placeholder: a space in Program Files needs POSIX quotes
 // and rules the hook out for Antigravity. PowerShell always quotes the program; server commands are not shell text.
@@ -73,6 +66,7 @@ function setup(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
   const pack = engine.add(toolkit);
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
@@ -2231,6 +2225,7 @@ function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultH
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
   const runner: CommandRunner = { run: (agent, args) => (run(homes, agent, args), success) };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
   const pack = engine.add(toolkit);
@@ -3206,6 +3201,7 @@ test("a pack whose plugin has a generated plugin's name leaves an Antigravity co
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
   const source = path.join(root, "source", "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
   const manifest = path.join(source, ".claude-plugin", "plugin.json");
@@ -3378,6 +3374,7 @@ test("restore keeps an edit made to a settings file it is about to remove", (t) 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = engine.add(toolkit);
   engine.createProfile("Work");
@@ -3626,6 +3623,7 @@ test("restore preserves Antigravity copies with retained or changed server refer
     fs.mkdirSync(path.join(kit, "skills", "second"), { recursive: true });
     fs.writeFileSync(path.join(kit, "skills", "second", "SKILL.md"), "---\nname: second\ndescription: Another skill.\n---\n\nYou help.\n");
     const homes = defaultHomes(root);
+    fs.mkdirSync(homes.gemini, { recursive: true });
     const sent: string[] = [];
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: { run: (agent) => (sent.push(agent), success) } });
     const pack = engine.add(kit);
@@ -4681,6 +4679,7 @@ test("the audit walks the place an agent home was made in, not its spelling thro
   const link = path.join(root, "agents");
   fs.symlinkSync(first, link, "junction");
   const gemini = path.join(link, "gemini");
+  fs.mkdirSync(gemini, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes: { ...homes, gemini }, allowRoots: [root], registerWithCli: false });
   const pack = engine.add(toolkit);
   engine.createProfile("Work");
@@ -6863,6 +6862,7 @@ test("codex plugin add runs in the Codex home whose settings were written, thoug
   for (const folder of [first, second]) fs.mkdirSync(folder);
   fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
   fs.symlinkSync(first, homes.codex, "junction");
+  fs.mkdirSync(homes.gemini, { recursive: true });
   // Only Codex needs a child process. A claude.cmd would not contain Claude lookup on Windows:
   // the launcher takes .cmd only for Codex and would keep looking for a Claude executable.
   const tools = path.join(root, "tools");
@@ -6979,6 +6979,7 @@ test("codex settings are not written beside a copy Packdeck did not install, tho
   fs.mkdirSync(path.join(second, "plugins", "cache", "packdeck", "pd-work", "0.1.0"), { recursive: true });
   fs.mkdirSync(path.dirname(homes.codex), { recursive: true });
   fs.symlinkSync(first, homes.codex, "junction");
+  fs.mkdirSync(homes.claude, { recursive: true });
   const sent: string[][] = [];
   let moved = false;
   const engine = openEngine({

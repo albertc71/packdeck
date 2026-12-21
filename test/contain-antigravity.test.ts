@@ -83,6 +83,8 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-plugin-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.mkdirSync(homes.codex, { recursive: true });
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
   for (const agent of ["agy", "claude", "codex"]) {

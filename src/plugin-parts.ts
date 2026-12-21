@@ -1192,7 +1192,8 @@ function antigravityMatcher(matcher: string | undefined): string | null | undefi
   return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
 }
 
-const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
+// Characters a POSIX shell neither expands nor splits outside quotes, so a word of only these needs no quoting.
+export const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
 
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
