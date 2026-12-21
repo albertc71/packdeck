@@ -4559,6 +4559,8 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
 
   const app = await launch(root, env);
   const { page } = app;
+  // Confirm main.ts's tray take-pending handler matches the preload IPC channel.
+  assert.deepEqual(await page.evaluate(() => (window as any).packdeckTray.takePending()), []);
   await page.evaluate(async ([mattPath, betaPath]) => {
     const req = (window as any).packdeckRequest;
     await req("packdeck.add", { source: mattPath, folders: [] });

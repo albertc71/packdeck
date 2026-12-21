@@ -221,7 +221,18 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
     },
   };
 
-  mount(async (name, input) => requests[name](input));
+  let releaseSnapshot: (() => void) | undefined;
+  let snapshotAsked = false;
+  const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+
+  mount(async (name, input) => {
+    const result = requests[name](input);
+    if (name === "packdeck.snapshot" && !snapshotAsked) {
+      snapshotAsked = true;
+      await snapshotGate;
+    }
+    return result;
+  });
   const doc = dom.window.document;
   const until = async (what: string, ready: () => unknown) => {
     for (const end = Date.now() + 10_000; !ready();) {
@@ -230,9 +241,19 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
     }
   };
 
-  // Queued exclusive switch waits until the initial snapshot finishes, then still previews because active WithExec holds an executable part.
+  // While the initial snapshot is still in flight, the queued tray command stays deferred with no dialog opened yet.
+  try {
+    await until("takePending ran while initial snapshot is held", () => taken === 1 && snapshotAsked);
+    await tick();
+    await tick();
+    assert.ok(!doc.querySelector('[role="dialog"]'), "queued tray command waits for the initial snapshot before opening a dialog");
+  } finally {
+    // Release before panelWindow's after hook drains pending bridge requests.
+    releaseSnapshot?.();
+  }
+
+  // Once the snapshot finishes, the queued exclusive switch previews because active WithExec holds an executable part.
   await until("queued tray switch opens ProfileImpact after load", () =>
-    taken === 1 &&
     doc.querySelector("#app[aria-busy=false]") &&
     /Switch to Safe only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
     /Turns off WithExec and turns on Safe/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),

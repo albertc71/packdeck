@@ -211,11 +211,36 @@ test("bounded check: profile rename/delete keep bindings consistent, active prof
     };
     for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
     const api = createPanelRequests(openEngine({ home: linkedPackdeck, homes, allowRoots: [root], registerWithCli: false }));
+    const repo = path.join(root, "linked-repo");
+    fs.mkdirSync(repo, { recursive: true });
     api["packdeck.profile.create"]({ name: "Daily" });
+    api["packdeck.bindings.set"]({ profile: "Daily", directory: repo });
     api["packdeck.profile.rename"]({ name: "Daily", nextName: "Work" });
     assert.deepEqual(api["packdeck.snapshot"]().profiles.map((p) => p.name), ["Work"]);
+    assert.deepEqual(
+      api["packdeck.bindings.list"]().map((b) => [path.basename(b.directory), b.profile]),
+      [["linked-repo", "Work"]],
+    );
     api["packdeck.profile.delete"]({ name: "Work" });
     assert.deepEqual(api["packdeck.snapshot"]().profiles, []);
+    assert.deepEqual(api["packdeck.bindings.list"](), []);
+
+    api["packdeck.profile.create"]({ name: "Linked" });
+    const profilesFile = path.join(linkedPackdeck, "profiles.json");
+    const beforeProfiles = fs.readFileSync(profilesFile, "utf8");
+    const externalBindings = path.join(root, "external-bindings.json");
+    fs.writeFileSync(externalBindings, JSON.stringify({ version: 1, bindings: [] }));
+    fs.rmSync(path.join(realPackdeck, BINDINGS_FILE), { force: true });
+    fs.symlinkSync(externalBindings, path.join(realPackdeck, BINDINGS_FILE));
+    assert.throws(
+      () => api["packdeck.profile.rename"]({ name: "Linked", nextName: "Renamed" }),
+      /must be a plain file, not a link or folder/,
+    );
+    assert.throws(
+      () => api["packdeck.profile.delete"]({ name: "Linked" }),
+      /must be a plain file, not a link or folder/,
+    );
+    assert.equal(fs.readFileSync(profilesFile, "utf8"), beforeProfiles);
   }
 
   // Exclusive use leaves unapproved hook/MCP parts unapproved and preserves exact-byte restore and bindings.json.
