@@ -180,7 +180,8 @@ export function removeDirFromPathValue(current: string, dir: string, platform: N
 
 export function posixPathHint(shimDir: string, home: string): string {
   const normalizedDir = normalizePathEntry(shimDir, "linux");
-  const normalizedDefault = normalizePathEntry(path.join(home, ".local", "bin"), "linux");
+  // posixPathHint compares POSIX paths even when called from cross-platform code or tests on Windows.
+  const normalizedDefault = normalizePathEntry(path.posix.join(home, ".local", "bin"), "linux");
   if (normalizedDir === normalizedDefault) return 'export PATH="$HOME/.local/bin:$PATH"';
   return `export PATH=${quotePosix(shimDir)}:"$PATH"`;
 }
