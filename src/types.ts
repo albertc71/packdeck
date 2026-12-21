@@ -203,7 +203,7 @@ export interface StashedHookEntry {
     timeout?: number;
     failClosed?: boolean;
     env?: Record<string, string>;
-    unsupportedConditions?: string[];
+    groupConditions?: string[];
   };
 }
 

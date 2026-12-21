@@ -38,8 +38,7 @@ import {
   HOOK_EVENT_MEANINGS,
   evaluateClaudeHookTrigger,
   type ClaudeToolEvent,
-  type StepStatus,
-  type TriggerPreviewStatus,
+  type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
 import {
   buildHookTestRequest,
@@ -378,7 +377,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
               </div>
             </section>
 
-            <HookCheckTriggerSection key={hook.id} hook={hook} />
+            <HookCheckTriggerSection hook={hook} />
 
             <section className="flex flex-col gap-2">
               <Cap>Per-harness status</Cap>
@@ -551,7 +550,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
   )
 }
 
-function triggerStatusStyle(status: TriggerPreviewStatus): {
+function triggerStatusStyle(status: TriggerStatus): {
   variant: "success" | "destructive" | "warning" | "secondary"
   label: string
 } {
@@ -563,7 +562,7 @@ function triggerStatusStyle(status: TriggerPreviewStatus): {
   }
 }
 
-function stepStatusStyle(status: StepStatus): {
+function stepStatusStyle(status: TriggerStatus): {
   variant: "success" | "destructive" | "warning" | "secondary"
   label: string
 } {

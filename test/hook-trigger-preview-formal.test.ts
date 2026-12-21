@@ -13,29 +13,33 @@ import {
   HOOK_TRIGGER_DISCLAIMER,
   classifyClaudeToolMatcher,
   evaluateClaudeHookTrigger,
-  type ClaudeToolEvent,
   type HookTriggerInput,
 } from "../src/hook-trigger-preview.ts";
-import { scanHooks, toggleHook } from "../src/hooks.ts";
+import { loadStashedHooks, scanHooks, toggleHook } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { addPack } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
+import { DEEPEST } from "../src/yaml-block.ts";
 
 // Formal Rules (derived from PACK-451, PACK-442, and Claude Code hooks reference):
 // Rule 1: Only Claude Code hooks whose recorded event is exactly PreToolUse, PostToolUse,
-// or PostToolUseFailure and that carry no unsupported conditions (including non-string or
-// >512-char matchers, `if`, `once`, or unknown fields) are evaluated; unsupported dialects,
-// non-canonical or non-tool events, regex/special-char matchers, ambiguous empty list entries,
-// and PreToolUse Bash+Monitor return "not-evaluated" without executing regex or hook code.
+// or PostToolUseFailure are evaluated; unsupported dialects and non-canonical or non-tool
+// events return "not-evaluated". Non-narrowing unsupported conditions (non-string or >512-char
+// matcher, unknown handler/group fields, non-standard handler types) return "not-evaluated".
+// Narrowing conditions (if, once) still allow "no-match" when the event differs or the matcher
+// definitely fails, and return "not-evaluated" when nothing failed. Regex/ambiguous matchers
+// and PreToolUse Bash+Monitor return "not-evaluated" unless the recorded event already differs
+// (with only narrowing conditions).
 // Rule 2: For an evaluable Claude Code tool hook and a non-empty trimmed sample tool name,
 // the preview returns "match" iff the sample event equals the recorded event AND either
 // the matcher is wildcard ("" or "*") or a trimmed segment of an ASCII [A-Za-z0-9_\- ,|]
 // literal/list equals the sample tool name (case-sensitive); otherwise it returns "no-match".
-test("bounded check: Claude Code trigger preview rules hold across 77,760 combinations", () => {
+test("bounded check: Claude Code trigger preview rules hold across 144,000 combinations", () => {
   const dialects: Array<{ name: string; rootId: string; sourceKind: "installed" | "library" | "policy"; harnesses: string[]; supported: boolean }> = [
     { name: "claude", rootId: "claude", sourceKind: "installed", harnesses: ["claude"], supported: true },
     { name: "claude+grok", rootId: "claude", sourceKind: "installed", harnesses: ["claude", "grok"], supported: true },
     { name: "library-claude", rootId: "library:pack", sourceKind: "library", harnesses: ["claude", "codex"], supported: true },
+    { name: "agents-shared", rootId: "agents", sourceKind: "installed", harnesses: ["claude", "codex", "antigravity"], supported: false },
     { name: "grok", rootId: "grok", sourceKind: "installed", harnesses: ["grok"], supported: false },
     { name: "grok-policy", rootId: "grok-system", sourceKind: "policy", harnesses: ["grok"], supported: false },
     { name: "antigravity", rootId: "gemini", sourceKind: "installed", harnesses: ["antigravity"], supported: false },
@@ -77,7 +81,13 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
   ];
 
   const tools = ["", "   ", "Edit", "Write", "write", "Read", "Bash", "Monitor", "Edit Write", "mcp__memory__get"];
-  const conditionSets: string[][] = [[], ["if: Bash(rm *)"], ["non-string matcher"]];
+  const conditionSets: Array<{ list: string[]; onlyNarrowing: boolean }> = [
+    { list: [], onlyNarrowing: true },
+    { list: ["if: Bash(rm *)"], onlyNarrowing: true },
+    { list: ["once condition"], onlyNarrowing: true },
+    { list: ["non-string matcher"], onlyNarrowing: false },
+    { list: ['group field "extraGate"'], onlyNarrowing: false },
+  ];
 
   let cases = 0;
   for (const dialect of dialects) {
@@ -85,7 +95,7 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
       for (const sampleEvent of CLAUDE_TOOL_EVENTS) {
         for (const matcher of matchers) {
           for (const tool of tools) {
-            for (const unsupportedConditions of conditionSets) {
+            for (const cond of conditionSets) {
               cases += 1;
               const hook: HookTriggerInput = {
                 rootId: dialect.rootId,
@@ -94,7 +104,7 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
                 event: rawEvent,
                 rawEvent,
                 matcher: matcher.value,
-                ...(unsupportedConditions.length ? { unsupportedConditions } : {}),
+                ...(cond.list.length ? { unsupportedConditions: cond.list } : {}),
               };
               const res = evaluateClaudeHookTrigger(hook, sampleEvent, tool);
               assert.equal(res.disclaimer, HOOK_TRIGGER_DISCLAIMER, `case #${cases}: disclaimer always present`);
@@ -102,13 +112,23 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
               const toolTrimmed = tool.trim();
               const eventSupported = (CLAUDE_TOOL_EVENTS as readonly string[]).includes(rawEvent);
 
-              if (!dialect.supported || !eventSupported) {
-                assert.equal(res.status, "not-evaluated", `case #${cases}: unsupported dialect/event must be not-evaluated`);
+              if (!dialect.supported) {
+                assert.equal(res.status, "not-evaluated", `case #${cases}: unsupported dialect must be not-evaluated`);
+                assert.equal(res.conditionsCheck, null, `case #${cases}: unsupported dialect must not show Claude conditionsCheck`);
+                if (dialect.rootId === "agents") {
+                  assert.doesNotMatch(res.summary, /^claude hooks are not evaluated/i, `case #${cases}: agents root must not say claude`);
+                }
+                continue;
+              }
+              if (!eventSupported) {
+                assert.equal(res.status, "not-evaluated", `case #${cases}: unsupported event must be not-evaluated`);
                 continue;
               }
 
+              const eventMatches = rawEvent === sampleEvent;
+              const hasNonString = cond.list.includes("non-string matcher");
               const matcherNotEvaluated =
-                unsupportedConditions.includes("non-string matcher") ||
+                hasNonString ||
                 matcher.expectedKind === "regex" ||
                 matcher.expectedKind === "ambiguous" ||
                 matcher.expectedKind === "unsupported";
@@ -116,32 +136,39 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
                 rawEvent === "PreToolUse" &&
                 sampleEvent === "PreToolUse" &&
                 toolTrimmed === "Monitor" &&
+                !hasNonString &&
                 matcher.tokens.includes("Bash") &&
                 !matcher.tokens.includes("Monitor");
+              const matcherEvaluable = !matcherNotEvaluated && !monitorUnderBash;
+              const matcherFails =
+                matcherEvaluable &&
+                toolTrimmed !== "" &&
+                matcher.expectedKind !== "wildcard" &&
+                !matcher.tokens.includes(toolTrimmed);
 
-              if (unsupportedConditions.length > 0 || matcherNotEvaluated || monitorUnderBash) {
-                assert.equal(res.status, "not-evaluated", `case #${cases}: conditions/regex/ambiguous/monitor must be not-evaluated`);
-                continue;
+              const definiteEventMismatch = !eventMatches && cond.onlyNarrowing && (toolTrimmed !== "" || matcherNotEvaluated);
+              const definiteMatcherMismatch = matcherFails && cond.onlyNarrowing;
+
+              let expected: "match" | "no-match" | "not-evaluated" | "incomplete";
+              if (definiteEventMismatch || definiteMatcherMismatch) {
+                expected = "no-match";
+              } else if (cond.list.length > 0 || matcherNotEvaluated || monitorUnderBash) {
+                expected = "not-evaluated";
+              } else if (toolTrimmed === "") {
+                expected = "incomplete";
+              } else {
+                const toolMatches = matcher.expectedKind === "wildcard" || matcher.tokens.includes(toolTrimmed);
+                expected = eventMatches && toolMatches ? "match" : "no-match";
               }
 
-              if (toolTrimmed === "") {
-                assert.equal(res.status, "incomplete", `case #${cases}: empty tool input must be incomplete`);
-                continue;
-              }
-
-              const eventMatches = rawEvent === sampleEvent;
-              const toolMatches =
-                matcher.expectedKind === "wildcard" ||
-                matcher.tokens.includes(toolTrimmed);
-              const expected = eventMatches && toolMatches ? "match" : "no-match";
               assert.equal(
                 res.status,
                 expected,
-                `case #${cases}: (${dialect.name}, ${rawEvent} vs ${sampleEvent}, matcher=${JSON.stringify(matcher.value.slice(0, 20))}, tool=${JSON.stringify(tool)})`,
+                `case #${cases}: (${dialect.name}, ${rawEvent} vs ${sampleEvent}, matcher=${JSON.stringify(matcher.value.slice(0, 20))}, tool=${JSON.stringify(tool)}, cond=${JSON.stringify(cond.list)})`,
               );
               if (res.status === "no-match") {
                 if (!eventMatches) assert.equal(res.eventCheck.status, "no-match");
-                if (!toolMatches) assert.equal(res.matcherCheck.status, "no-match");
+                if (matcherFails) assert.equal(res.matcherCheck.status, "no-match");
               }
             }
           }
@@ -149,7 +176,7 @@ test("bounded check: Claude Code trigger preview rules hold across 77,760 combin
       }
     }
   }
-  assert.ok(cases >= 16_000, `expected exhaustive grid, ran ${cases} cases`);
+  assert.equal(cases, 144_000);
 });
 
 test("classifyClaudeToolMatcher separates wildcard, literal, list, regex, ambiguous, and oversized matchers", () => {
@@ -176,7 +203,8 @@ function makeDisposableHomes(t: test.TestContext): { root: string; home: string;
   const codex = path.join(root, "codex");
   const gemini = path.join(root, "gemini");
   const grok = path.join(root, "grok");
-  for (const dir of [home, claude, codex, gemini, grok]) fs.mkdirSync(dir, { recursive: true });
+  const agents = path.join(root, "agents");
+  for (const dir of [home, claude, codex, gemini, grok, agents]) fs.mkdirSync(dir, { recursive: true });
   return {
     root,
     home,
@@ -188,13 +216,14 @@ function makeDisposableHomes(t: test.TestContext): { root: string; home: string;
         PACKDECK_CODEX_HOME: codex,
         PACKDECK_GEMINI_HOME: gemini,
         PACKDECK_GROK_HOME: grok,
+        PACKDECK_AGENTS_HOME: agents,
       },
       root,
     ),
   };
 }
 
-test("PostToolUse Edit|Write real-shaped fixture matches Write, rejects PostToolUseFailure and Read, and never executes scripts or writes files", (t) => {
+test("PostToolUse Edit|Write fixture, documented fields, dialect isolation, and stash round-trip without side effects", (t) => {
   const { root, home, homes } = makeDisposableHomes(t);
   const marker = path.join(root, "hook-ran.marker");
   const script = path.join(homes.claude, "hooks", "format.mjs");
@@ -205,10 +234,11 @@ test("PostToolUse Edit|Write real-shaped fixture matches Write, rejects PostTool
   const settingsJson = JSON.stringify({
     hooks: {
       PostToolUse: [
-        { matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}`, timeout: 15 }] },
+        { matcher: "Edit|Write", hooks: [{ type: "command", onFailure: "block", command: `node ${JSON.stringify(script)}`, timeout: 15 }] },
         { matcher: "mcp__memory__.*", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] },
         { matcher: ["Edit", "Write"], hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] },
         { matcher: "a".repeat(HOOK_MATCHER_MAX + 1), hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] },
+        { matcher: "Bash", hooks: [{ type: "agent", prompt: "Inspect command safety." }] },
       ],
       PreToolUse: [
         { matcher: "*", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] },
@@ -225,17 +255,20 @@ test("PostToolUse Edit|Write real-shaped fixture matches Write, rejects PostTool
   fs.writeFileSync(path.join(homes.gemini, "hooks.json"), JSON.stringify({
     hooks: { PreToolUse: [{ name: "agy-guard", enabled: true, matcher: "run_command", hooks: [{ type: "command", command: "echo ok" }] }] },
   }));
+  fs.writeFileSync(path.join(root, "agents", "hooks.json"), JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: "Bash", customField: true, hooks: [{ type: "command", command: "echo shared" }] }] },
+  }));
 
   const hooks = scanHooks(homes, home);
   const editWrite = hooks.find((h) => h.rootId === "claude" && h.rawEvent === "PostToolUse" && h.matcher === "Edit|Write")!;
-  assert.ok(editWrite, "found PostToolUse Edit|Write hook");
+  assert.ok(editWrite, "found PostToolUse Edit|Write hook with onFailure: block");
+  assert.equal(editWrite.unsupportedConditions, undefined, "documented onFailure field must not flag hook");
 
   // Success Write -> match
   const okWrite = evaluateClaudeHookTrigger(editWrite, "PostToolUse", "Write");
   assert.equal(okWrite.status, "match");
   assert.equal(okWrite.matcherKind, "list");
   assert.deepEqual(okWrite.matcherTokens, ["Edit", "Write"]);
-  assert.equal(okWrite.matchedToken, "Write");
   assert.match(okWrite.disclaimer, /does not prove/i);
   assert.ok(okWrite.notes.some((n) => /Grok Build/.test(n)), "notes shared Claude/Grok settings file");
 
@@ -259,42 +292,53 @@ test("PostToolUse Edit|Write real-shaped fixture matches Write, rejects PostTool
   assert.equal(lowerRes.status, "no-match");
   assert.ok(lowerRes.notes.some((n) => /case-sensitive/i.test(n)));
 
+  // Documented type: "agent" and settings-file `once: true` evaluate normally
+  const agentHook = hooks.find((h) => h.rootId === "claude" && h.rawEvent === "PostToolUse" && h.matcher === "Bash")!;
+  assert.ok(agentHook, "found agent hook");
+  assert.equal(agentHook.unsupportedConditions, undefined, 'documented type "agent" must not flag hook');
+  assert.equal(evaluateClaudeHookTrigger(agentHook, "PostToolUse", "Bash").status, "match");
+
+  const onceInSettings = hooks.find((h) => h.rootId === "claude" && h.rawEvent === "PreToolUse" && h.matcher === "Edit")!;
+  assert.ok(onceInSettings);
+  assert.equal(onceInSettings.unsupportedConditions, undefined, "once in settings.json is ignored by Claude Code");
+  assert.equal(evaluateClaudeHookTrigger(onceInSettings, "PreToolUse", "Edit").status, "match");
+
   // Wildcard
   const star = hooks.find((h) => h.rootId === "claude" && h.rawEvent === "PreToolUse" && h.matcher === "*")!;
   assert.equal(evaluateClaudeHookTrigger(star, "PreToolUse", "AnyTool").status, "match");
   assert.equal(evaluateClaudeHookTrigger(star, "PostToolUse", "AnyTool").status, "no-match");
 
-  // Regex
+  // Regex: not-evaluated when event matches, no-match when event differs
   const regexHook = hooks.find((h) => h.rootId === "claude" && h.matcher === "mcp__memory__.*")!;
-  const regexRes = evaluateClaudeHookTrigger(regexHook, "PostToolUse", "mcp__memory__get");
-  assert.equal(regexRes.status, "not-evaluated");
-  assert.equal(regexRes.matcherKind, "regex");
+  const regexMatchEvent = evaluateClaudeHookTrigger(regexHook, "PostToolUse", "mcp__memory__get");
+  assert.equal(regexMatchEvent.status, "not-evaluated");
+  assert.equal(regexMatchEvent.matcherKind, "regex");
+  const regexDiffEvent = evaluateClaudeHookTrigger(regexHook, "PostToolUseFailure", "mcp__memory__get");
+  assert.equal(regexDiffEvent.status, "no-match");
+  assert.equal(regexDiffEvent.matcherCheck.status, "not-evaluated");
 
   // Non-string matcher must NOT fall back to wildcard match
   const nonString = hooks.find((h) => h.rootId === "claude" && h.unsupportedConditions?.includes("non-string matcher"))!;
   assert.ok(nonString, "scanHooks flagged non-string matcher");
-  const nonStringRes = evaluateClaudeHookTrigger(nonString, "PostToolUse", "Write");
-  assert.equal(nonStringRes.status, "not-evaluated");
-  assert.equal(nonStringRes.matcherDisplay, "(non-string matcher)");
+  assert.equal(evaluateClaudeHookTrigger(nonString, "PostToolUse", "Write").status, "not-evaluated");
+  assert.equal(evaluateClaudeHookTrigger(nonString, "PostToolUse", "Write").matcherDisplay, "(non-string matcher)");
 
   // Oversized matcher (>512)
   const longMatcher = hooks.find((h) => h.rootId === "claude" && h.unsupportedConditions?.includes(`matcher exceeds ${HOOK_MATCHER_MAX} characters`))!;
   assert.ok(longMatcher, "scanHooks flagged oversized matcher");
   assert.equal(evaluateClaudeHookTrigger(longMatcher, "PostToolUse", "a").status, "not-evaluated");
 
-  // `if`, `once`, and unknown group field
+  // `if` narrows: not-evaluated when event+matcher match, no-match when matcher fails
   const ifHook = hooks.find((h) => h.rootId === "claude" && h.unsupportedConditions?.some((c) => c.startsWith("if:")))!;
   assert.ok(ifHook, "scanHooks flagged if condition");
   assert.equal(evaluateClaudeHookTrigger(ifHook, "PreToolUse", "Bash").status, "not-evaluated");
+  assert.equal(evaluateClaudeHookTrigger(ifHook, "PreToolUse", "Read").status, "no-match");
   assert.ok(ifHook.unsupportedConditions!.some((c) => c.includes("Bash(rm *)")));
 
-  const onceHook = hooks.find((h) => h.rootId === "claude" && h.unsupportedConditions?.includes("once condition"))!;
-  assert.ok(onceHook, "scanHooks flagged once condition");
-  assert.equal(evaluateClaudeHookTrigger(onceHook, "PreToolUse", "Edit").status, "not-evaluated");
-
+  // Unknown group field -> not-evaluated even when event differs
   const extraGroup = hooks.find((h) => h.rootId === "claude" && h.unsupportedConditions?.includes('group field "extraGate"'))!;
   assert.ok(extraGroup, "scanHooks flagged unknown group field");
-  assert.equal(evaluateClaudeHookTrigger(extraGroup, "PreToolUse", "Write").status, "not-evaluated");
+  assert.equal(evaluateClaudeHookTrigger(extraGroup, "PostToolUse", "Write").status, "not-evaluated");
 
   // Non-canonical rawEvent casing/spelling
   const badEvent = hooks.find((h) => h.rootId === "claude" && h.rawEvent === "post_tool_use")!;
@@ -303,29 +347,48 @@ test("PostToolUse Edit|Write real-shaped fixture matches Write, rejects PostTool
   assert.equal(badEventRes.status, "not-evaluated");
   assert.match(badEventRes.eventCheck.detail, /case-sensitive/);
 
-  // Unsupported dialect (Antigravity)
+  // Unsupported dialects (Antigravity and shared ~/.agents) must not collect Claude conditions or contradict themselves
   const agy = hooks.find((h) => h.rootId === "gemini")!;
   assert.ok(agy);
-  assert.equal(evaluateClaudeHookTrigger(agy, "PreToolUse", "run_command").status, "not-evaluated");
+  assert.equal(agy.unsupportedConditions, undefined, "non-Claude hooks must not collect Claude field conditions");
+  const agyRes = evaluateClaudeHookTrigger(agy, "PreToolUse", "run_command");
+  assert.equal(agyRes.status, "not-evaluated");
+  assert.equal(agyRes.conditionsCheck, null);
 
-  // Stashed hook preserves unsupportedConditions and notes stashed state
+  const sharedAgents = hooks.find((h) => h.rootId === "agents")!;
+  assert.ok(sharedAgents);
+  assert.equal(sharedAgents.unsupportedConditions, undefined, "shared ~/.agents hooks must not collect Claude field conditions");
+  const sharedRes = evaluateClaudeHookTrigger(sharedAgents, "PreToolUse", "Bash");
+  assert.equal(sharedRes.status, "not-evaluated");
+  assert.equal(sharedRes.conditionsCheck, null);
+  assert.match(sharedRes.dialect.label, /Shared agents/);
+  assert.doesNotMatch(sharedRes.summary, /^claude hooks/i);
+
+  // Stash persists only group-level facts (groupConditions), never derived handler conditions
   const toggled = toggleHook(home, { homes, allowRoots: [root] }, ifHook.id, false, "claude");
   assert.equal(toggled.changed, true);
+  const stashEntry = loadStashedHooks(home).find((item) => item.id === ifHook.id)!;
+  assert.equal(stashEntry.hookSnapshot.groupConditions, undefined, "handler-only `if` must not be persisted as derived condition");
   const afterStash = scanHooks(homes, home).find((h) => h.id === ifHook.id)!;
   assert.equal(afterStash.stashed, true);
-  assert.ok(afterStash.unsupportedConditions?.some((c) => c.startsWith("if:")));
-  const stashedRes = evaluateClaudeHookTrigger(afterStash, "PreToolUse", "Bash");
-  assert.equal(stashedRes.status, "not-evaluated");
-  assert.ok(stashedRes.notes.some((n) => /stashed/i.test(n)));
+  assert.ok(afterStash.unsupportedConditions?.some((c) => c.startsWith("if:")), "if condition re-derived from entryJson");
+  assert.equal(evaluateClaudeHookTrigger(afterStash, "PreToolUse", "Bash").status, "not-evaluated");
+  assert.ok(evaluateClaudeHookTrigger(afterStash, "PreToolUse", "Bash").notes.some((n) => /stashed/i.test(n)));
   toggleHook(home, { homes, allowRoots: [root] }, ifHook.id, true, "claude");
 
-  // Restore leaves settings.json equal, no marker file, no approvals.json created
+  toggleHook(home, { homes, allowRoots: [root] }, extraGroup.id, false, "claude");
+  const groupStash = loadStashedHooks(home).find((item) => item.id === extraGroup.id)!;
+  assert.deepEqual(groupStash.hookSnapshot.groupConditions, ['group field "extraGate"']);
+  const groupAfterStash = scanHooks(homes, home).find((h) => h.id === extraGroup.id)!;
+  assert.ok(groupAfterStash.unsupportedConditions?.includes('group field "extraGate"'));
+  toggleHook(home, { homes, allowRoots: [root] }, extraGroup.id, true, "claude");
+
   assert.equal(fs.existsSync(marker), false, "preview never ran the hook script");
   assert.equal(fs.existsSync(path.join(home, "approvals.json")), false, "preview never created approvals.json");
   assert.equal(fs.readFileSync(settingsPath, "utf8"), settingsJson, "settings.json unchanged after preview & stash round-trip");
 });
 
-test("library hook with refused non-string matcher or if field is flagged not-evaluated instead of wildcard", (t) => {
+test("library hook matcherIssue catches non-string matcher even when nested too deep, plus if and once conditions", (t) => {
   const { root, home, homes } = makeDisposableHomes(t);
   const packDir = path.join(root, "sample-pack");
   fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
@@ -333,13 +396,16 @@ test("library hook with refused non-string matcher or if field is flagged not-ev
   fs.mkdirSync(path.join(packDir, "scripts"), { recursive: true });
   fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "sample-pack", version: "1.0.0" }));
   fs.writeFileSync(path.join(packDir, "scripts", "check.mjs"), "process.stdout.write('{}');\n");
+  let deep: unknown = "leaf";
+  for (let i = 0; i < DEEPEST + 2; i += 1) deep = { child: deep };
   fs.writeFileSync(
     path.join(packDir, "hooks", "hooks.json"),
     JSON.stringify({
       hooks: {
         PostToolUse: [
-          { matcher: ["Edit", "Write"], hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] },
+          { matcher: ["Edit", "Write"], hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"', deep }] },
           { matcher: "Write", hooks: [{ type: "command", if: "Write(src/**)", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] },
+          { matcher: "Write", hooks: [{ type: "command", once: true, command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] },
           { matcher: "Edit|Write", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] },
         ],
       },
@@ -348,15 +414,22 @@ test("library hook with refused non-string matcher or if field is flagged not-ev
 
   addPack(home, packDir, []);
   const libHooks = scanHooks(homes, home).filter((h) => h.sourceKind === "library");
-  assert.equal(libHooks.length, 3);
+  assert.equal(libHooks.length, 4);
 
-  const badMatcher = libHooks.find((h) => h.unsupportedConditions?.includes("non-string matcher"))!;
-  assert.ok(badMatcher, "library hook non-string matcher detected");
-  assert.equal(evaluateClaudeHookTrigger(badMatcher, "PostToolUse", "Write").status, "not-evaluated");
+  const nestedBadMatcher = libHooks.find((h) => h.refused?.includes("nests lists or maps"))!;
+  assert.ok(nestedBadMatcher, "nested library hook found");
+  assert.ok(nestedBadMatcher.unsupportedConditions?.includes("non-string matcher"), "matcherIssue preserved despite nested refusal");
+  assert.equal(evaluateClaudeHookTrigger(nestedBadMatcher, "PostToolUse", "Write").status, "not-evaluated");
 
   const withIf = libHooks.find((h) => h.unsupportedConditions?.some((c) => c.startsWith("if:")))!;
   assert.ok(withIf, "library hook if field detected");
   assert.equal(evaluateClaudeHookTrigger(withIf, "PostToolUse", "Write").status, "not-evaluated");
+  assert.equal(evaluateClaudeHookTrigger(withIf, "PostToolUse", "Read").status, "no-match");
+
+  const withOnce = libHooks.find((h) => h.unsupportedConditions?.includes("once condition"))!;
+  assert.ok(withOnce, "library hook once field detected");
+  assert.equal(evaluateClaudeHookTrigger(withOnce, "PostToolUse", "Write").status, "not-evaluated");
+  assert.equal(evaluateClaudeHookTrigger(withOnce, "PostToolUse", "Read").status, "no-match");
 
   const clean = libHooks.find((h) => h.matcher === "Edit|Write" && !h.unsupportedConditions?.length)!;
   assert.ok(clean);

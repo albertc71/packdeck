@@ -1,12 +1,13 @@
 // Pure, side-effect-free Claude Code hook trigger preview evaluator.
 // Kept separate from hook-runner.ts so previewing trigger fields never executes
 // hooks, reads session transcripts, touches settings, or calls dynamic regex code.
+import { HARNESSES } from "./harness-registry.ts";
 import type { HookRecord } from "./types.ts";
 
 export const CLAUDE_TOOL_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"] as const;
 export type ClaudeToolEvent = (typeof CLAUDE_TOOL_EVENTS)[number];
 
-// Matches MATCHER_MAX in src/plugin-parts.ts so preview and approval refuse the same oversized matchers.
+// Single source of truth shared with src/plugin-parts.ts so preview and approval refuse the same oversized matchers.
 export const HOOK_MATCHER_MAX = 512;
 
 export const HOOK_TRIGGER_DISCLAIMER =
@@ -18,13 +19,11 @@ export const HOOK_EVENT_MEANINGS: Record<ClaudeToolEvent, string> = {
   PostToolUseFailure: "after a tool call fails",
 };
 
-export type TriggerPreviewStatus = "match" | "no-match" | "not-evaluated" | "incomplete";
-export type StepStatus = "match" | "no-match" | "not-evaluated" | "incomplete";
+export type TriggerStatus = "match" | "no-match" | "not-evaluated" | "incomplete";
 export type MatcherKind = "wildcard" | "literal" | "list" | "regex" | "ambiguous" | "unsupported";
 
 export interface TriggerStepCheck {
-  status: StepStatus;
-  label: string;
+  status: TriggerStatus;
   detail: string;
 }
 
@@ -44,17 +43,13 @@ export type HookTriggerInput = Pick<
 >;
 
 export interface HookTriggerPreviewResult {
-  status: TriggerPreviewStatus;
+  status: TriggerStatus;
   summary: string;
   dialect: { supported: boolean; label: string; detail: string };
-  recordedEvent: string;
-  sampleEvent: ClaudeToolEvent;
-  sampleTool: string;
   eventCheck: TriggerStepCheck;
   matcherKind: MatcherKind;
   matcherDisplay: string;
   matcherTokens: string[];
-  matchedToken: string | null;
   matcherCheck: TriggerStepCheck;
   conditionsCheck: TriggerStepCheck | null;
   notes: string[];
@@ -67,6 +62,10 @@ const EXACT_OR_LIST_MATCHER_RE = /^[A-Za-z0-9_\- ,|]+$/;
 
 export function isClaudeHookRecord(hook: Pick<HookRecord, "rootId" | "sourceKind" | "harnesses">): boolean {
   return hook.rootId === "claude" || (hook.sourceKind === "library" && hook.harnesses.includes("claude"));
+}
+
+function isNarrowingCondition(condition: string): boolean {
+  return condition === "if condition" || condition.startsWith("if: ") || condition === "once condition";
 }
 
 export type ClassifiedMatcher =
@@ -127,15 +126,14 @@ function isClaudeToolEvent(value: string): value is ClaudeToolEvent {
 function dialectLabel(hook: HookTriggerInput): string {
   if (hook.rootId === "claude") return "Claude Code";
   if (hook.sourceKind === "library" && hook.harnesses.includes("claude")) return "Library (Claude Code rules)";
-  if (hook.rootId === "grok" || hook.rootId === "grok-system") return "Grok Build";
-  if (hook.rootId === "gemini") return "Antigravity";
-  if (hook.rootId === "codex") return "Codex";
-  if (hook.rootId === "copilot") return "GitHub Copilot CLI";
-  if (hook.rootId === "kimi" || hook.rootId === "kimi-code") return "Kimi";
-  if (hook.rootId === "pi") return "Pi";
-  if (hook.rootId === "opencode") return "OpenCode";
-  if (hook.rootId === "cursor") return "Cursor";
-  return hook.harnesses[0] ?? hook.rootId;
+  if (hook.rootId === "agents") return "Shared agents (~/.agents)";
+  if (hook.rootId === "grok-system") return "Grok Build policy";
+  const byRoot = HARNESSES.find((spec) => spec.id === hook.rootId || spec.own.includes(hook.rootId));
+  if (byRoot) return byRoot.display;
+  // Never fall back to "claude" for an unsupported root whose harnesses array happens to include it first.
+  const otherHarness = hook.harnesses.find((id) => id !== "claude");
+  const byHarness = otherHarness ? HARNESSES.find((spec) => spec.id === otherHarness) : undefined;
+  return byHarness?.display ?? otherHarness ?? hook.rootId;
 }
 
 function matcherDisplayFor(matcher: string, conditions: readonly string[]): string {
@@ -151,7 +149,15 @@ function formatTokenList(tokens: readonly string[]): string {
   return tokens.join(", ");
 }
 
-function buildNotes(hook: HookTriggerInput, recordedEvent: string, sampleEvent: ClaudeToolEvent, rawToolName: string, sampleTool: string, matcherTokens: readonly string[], matcherStatus: StepStatus): string[] {
+function buildNotes(
+  hook: HookTriggerInput,
+  recordedEvent: string,
+  sampleEvent: ClaudeToolEvent,
+  rawToolName: string,
+  sampleTool: string,
+  matcherTokens: readonly string[],
+  matcherStatus: TriggerStatus,
+): string[] {
   const notes: string[] = [];
   if (hook.rootId === "claude" && hook.harnesses.includes("grok")) {
     notes.push("This Claude Code settings file is also shared with Grok Build; only Claude Code rules are previewed.");
@@ -189,6 +195,30 @@ function buildNotes(hook: HookTriggerInput, recordedEvent: string, sampleEvent: 
   return notes;
 }
 
+function notEvaluatedResult(params: {
+  summary: string;
+  dialect: { supported: boolean; label: string; detail: string };
+  eventDetail: string;
+  matcherDisplay: string;
+  matcherDetail: string;
+  conditionsCheck: TriggerStepCheck | null;
+  notes: string[];
+}): HookTriggerPreviewResult {
+  return {
+    status: "not-evaluated",
+    summary: params.summary,
+    dialect: params.dialect,
+    eventCheck: { status: "not-evaluated", detail: params.eventDetail },
+    matcherKind: "unsupported",
+    matcherDisplay: params.matcherDisplay,
+    matcherTokens: [],
+    matcherCheck: { status: "not-evaluated", detail: params.matcherDetail },
+    conditionsCheck: params.conditionsCheck,
+    notes: params.notes,
+    disclaimer: HOOK_TRIGGER_DISCLAIMER,
+  };
+}
+
 export function evaluateClaudeHookTrigger(
   hook: HookTriggerInput,
   sampleEvent: ClaudeToolEvent,
@@ -202,37 +232,15 @@ export function evaluateClaudeHookTrigger(
 
   if (!isClaudeHookRecord(hook)) {
     const detail = `${label} hooks are not evaluated here. This preview supports only Claude Code PreToolUse, PostToolUse, and PostToolUseFailure triggers.`;
-    return {
-      status: "not-evaluated",
+    return notEvaluatedResult({
       summary: detail,
       dialect: { supported: false, label, detail },
-      recordedEvent,
-      sampleEvent,
-      sampleTool,
-      eventCheck: {
-        status: "not-evaluated",
-        label: "Event not evaluated",
-        detail: "Skipped because the hook dialect is not Claude Code.",
-      },
-      matcherKind: "unsupported",
+      eventDetail: "Skipped because the hook dialect is not Claude Code.",
       matcherDisplay,
-      matcherTokens: [],
-      matchedToken: null,
-      matcherCheck: {
-        status: "not-evaluated",
-        label: "Matcher not evaluated",
-        detail: "Skipped because the hook dialect is not Claude Code.",
-      },
-      conditionsCheck: conditions.length
-        ? {
-            status: "not-evaluated",
-            label: "Other conditions not evaluated",
-            detail: `Unassessed conditions recorded: ${conditions.join(", ")}.`,
-          }
-        : null,
+      matcherDetail: "Skipped because the hook dialect is not Claude Code.",
+      conditionsCheck: null,
       notes: buildNotes(hook, recordedEvent, sampleEvent, rawToolName, sampleTool, [], "not-evaluated"),
-      disclaimer: HOOK_TRIGGER_DISCLAIMER,
-    };
+    });
   }
 
   const dialect = {
@@ -244,103 +252,69 @@ export function evaluateClaudeHookTrigger(
         : "Claude Code hook.",
   };
 
+  const conditionsCheck: TriggerStepCheck | null = conditions.length
+    ? {
+        status: "not-evaluated",
+        detail: `Not evaluated: ${conditions.join(", ")}.`,
+      }
+    : null;
+
   if (!isClaudeToolEvent(recordedEvent)) {
     const caseMatches = CLAUDE_TOOL_EVENTS.find((ev) => ev.toLowerCase() === recordedEvent.replace(/[_-]/g, "").toLowerCase());
     const eventDetail = caseMatches
       ? `Recorded event "${recordedEvent}" does not match exact case-sensitive Claude Code event name "${caseMatches}".`
       : `Recorded event "${recordedEvent || "(empty)"}" is not one of PreToolUse, PostToolUse, or PostToolUseFailure, so tool-name preview is not evaluated.`;
-    return {
-      status: "not-evaluated",
+    return notEvaluatedResult({
       summary: eventDetail,
       dialect,
-      recordedEvent,
-      sampleEvent,
-      sampleTool,
-      eventCheck: {
-        status: "not-evaluated",
-        label: "Event not evaluated",
-        detail: eventDetail,
-      },
-      matcherKind: "unsupported",
+      eventDetail,
       matcherDisplay,
-      matcherTokens: [],
-      matchedToken: null,
-      matcherCheck: {
-        status: "not-evaluated",
-        label: "Matcher not evaluated",
-        detail: "Tool-name matcher evaluation applies only to PreToolUse, PostToolUse, and PostToolUseFailure.",
-      },
-      conditionsCheck: conditions.length
-        ? {
-            status: "not-evaluated",
-            label: "Other conditions not evaluated",
-            detail: `Unassessed conditions recorded: ${conditions.join(", ")}.`,
-          }
-        : null,
+      matcherDetail: "Tool-name matcher evaluation applies only to PreToolUse, PostToolUse, and PostToolUseFailure.",
+      conditionsCheck,
       notes: buildNotes(hook, recordedEvent, sampleEvent, rawToolName, sampleTool, [], "not-evaluated"),
-      disclaimer: HOOK_TRIGGER_DISCLAIMER,
-    };
+    });
   }
 
   const eventMatched = recordedEvent === sampleEvent;
   const eventCheck: TriggerStepCheck = eventMatched
     ? {
         status: "match",
-        label: "Event matches",
         detail: `Recorded ${recordedEvent} (${HOOK_EVENT_MEANINGS[recordedEvent]}) matches sample ${sampleEvent}.`,
       }
     : {
         status: "no-match",
-        label: "Event does not match",
         detail: `Recorded ${recordedEvent} (${HOOK_EVENT_MEANINGS[recordedEvent]}) does not match sample ${sampleEvent} (${HOOK_EVENT_MEANINGS[sampleEvent]}).`,
       };
 
   const hasNonStringMatcher = conditions.includes("non-string matcher");
   const hasOversizedMatcher = conditions.includes(`matcher exceeds ${HOOK_MATCHER_MAX} characters`);
-  const conditionsCheck: TriggerStepCheck | null = conditions.length
-    ? {
-        status: "not-evaluated",
-        label: "Other conditions not evaluated",
-        detail: `Not evaluated: ${conditions.join(", ")}.`,
-      }
-    : null;
+  const onlyNarrowingConditions = conditions.every(isNarrowingCondition);
 
   let matcherKind: MatcherKind;
   let matcherTokens: string[] = [];
-  let matchedToken: string | null = null;
   let matcherCheck: TriggerStepCheck;
 
   if (hasNonStringMatcher) {
     matcherKind = "unsupported";
     matcherCheck = {
       status: "not-evaluated",
-      label: "Matcher not evaluated",
       detail: "Matcher is not a text string, so exact matching cannot be evaluated.",
     };
   } else if (hasOversizedMatcher) {
     matcherKind = "unsupported";
     matcherCheck = {
       status: "not-evaluated",
-      label: "Matcher not evaluated",
       detail: `Matcher exceeds ${HOOK_MATCHER_MAX} characters and is not evaluated.`,
     };
   } else {
     const classified = classifyClaudeToolMatcher(hook.matcher);
     matcherKind = classified.kind;
     if (classified.kind === "regex" || classified.kind === "ambiguous" || classified.kind === "unsupported") {
-      matcherCheck = {
-        status: "not-evaluated",
-        label:
-          classified.kind === "regex"
-            ? "Regex matcher not evaluated"
-            : "Matcher not evaluated",
-        detail: classified.reason,
-      };
+      matcherCheck = { status: "not-evaluated", detail: classified.reason };
     } else if (sampleTool === "") {
       matcherTokens = [...classified.tokens];
       matcherCheck = {
         status: "incomplete",
-        label: "Enter a tool name",
         detail:
           classified.kind === "wildcard"
             ? `Wildcard matcher (${matcherDisplay}) matches any tool name once entered.`
@@ -351,7 +325,6 @@ export function evaluateClaudeHookTrigger(
     } else if (classified.kind === "wildcard") {
       matcherCheck = {
         status: "match",
-        label: "Wildcard matches",
         detail:
           classified.mode === "empty"
             ? `Omitted or empty matcher matches every tool name, including "${sampleTool}".`
@@ -367,51 +340,57 @@ export function evaluateClaudeHookTrigger(
       matcherTokens = [...classified.tokens];
       matcherCheck = {
         status: "not-evaluated",
-        label: "Monitor under Bash matcher not evaluated",
         detail:
           "On PreToolUse, Claude Code v2.1.314+ also runs a Bash matcher for Monitor shell commands, but not for WebSocket watches. Because that depends on runtime Monitor arguments, this case is not evaluated.",
       };
     } else if (classified.kind === "literal") {
       matcherTokens = [...classified.tokens];
       const exact = classified.tokens[0];
-      if (sampleTool === exact) {
-        matchedToken = exact;
-        matcherCheck = {
-          status: "match",
-          label: "Literal matches",
-          detail: `Sample tool "${sampleTool}" matches exact literal "${exact}".`,
-        };
-      } else {
-        matcherCheck = {
-          status: "no-match",
-          label: "Literal does not match",
-          detail: `Sample tool "${sampleTool}" does not match exact literal "${exact}".`,
-        };
-      }
+      matcherCheck = sampleTool === exact
+        ? { status: "match", detail: `Sample tool "${sampleTool}" matches exact literal "${exact}".` }
+        : { status: "no-match", detail: `Sample tool "${sampleTool}" does not match exact literal "${exact}".` };
     } else {
       matcherTokens = [...classified.tokens];
       const hit = classified.tokens.find((token) => token === sampleTool) ?? null;
-      if (hit !== null) {
-        matchedToken = hit;
-        matcherCheck = {
-          status: "match",
-          label: "List matches",
-          detail: `Sample tool "${sampleTool}" matches "${hit}" in exact list [${formatTokenList(classified.tokens)}].`,
-        };
-      } else {
-        matcherCheck = {
-          status: "no-match",
-          label: "List does not match",
-          detail: `Sample tool "${sampleTool}" is not in exact list [${formatTokenList(classified.tokens)}].`,
-        };
-      }
+      matcherCheck = hit !== null
+        ? {
+            status: "match",
+            detail: `Sample tool "${sampleTool}" matches "${hit}" in exact list [${formatTokenList(classified.tokens)}].`,
+          }
+        : {
+            status: "no-match",
+            detail: `Sample tool "${sampleTool}" is not in exact list [${formatTokenList(classified.tokens)}].`,
+          };
     }
   }
 
-  let status: TriggerPreviewStatus;
+  let status: TriggerStatus;
   let summary: string;
 
-  if (conditionsCheck !== null || matcherCheck.status === "not-evaluated") {
+  // A definite event mismatch or matcher failure still rules out the hook when any extra conditions only narrow (if, once).
+  if (!eventMatched && onlyNarrowingConditions && (sampleTool !== "" || matcherCheck.status !== "incomplete")) {
+    status = "no-match";
+    const caveats: string[] = [];
+    if (matcherCheck.status === "no-match") {
+      caveats.push(`and tool "${sampleTool}" does not match ${matcherDisplay}`);
+    }
+    const unassessed: string[] = [];
+    if (matcherCheck.status === "not-evaluated") {
+      unassessed.push(matcherKind === "regex" ? "regular expression matcher" : "matcher rules");
+    }
+    if (conditionsCheck !== null) unassessed.push(conditions.join(", "));
+    const tail = unassessed.length ? ` Note: ${unassessed.join(" and ")} not evaluated.` : "";
+    summary = caveats.length
+      ? `Does not match: event ${recordedEvent} differs from ${sampleEvent}, ${caveats.join(" ")}.${tail}`
+      : `Does not match because recorded event is ${recordedEvent} (${HOOK_EVENT_MEANINGS[recordedEvent]}), not ${sampleEvent} (${HOOK_EVENT_MEANINGS[sampleEvent]}).${tail}`;
+  } else if (sampleTool !== "" && matcherCheck.status === "no-match" && onlyNarrowingConditions) {
+    status = "no-match";
+    const tail = conditionsCheck !== null ? ` Note: ${conditions.join(", ")} not evaluated.` : "";
+    summary =
+      matcherKind === "literal"
+        ? `Does not match because tool "${sampleTool}" differs from exact matcher "${matcherTokens[0]}".${tail}`
+        : `Does not match because tool "${sampleTool}" is not in exact matcher list [${formatTokenList(matcherTokens)}].${tail}`;
+  } else if (conditionsCheck !== null || matcherCheck.status === "not-evaluated") {
     status = "not-evaluated";
     const parts: string[] = [];
     if (conditionsCheck !== null) parts.push(`unassessed conditions (${conditions.join(", ")})`);
@@ -423,35 +402,19 @@ export function evaluateClaudeHookTrigger(
   } else if (sampleTool === "") {
     status = "incomplete";
     summary = "Enter a tool name to preview this trigger.";
-  } else if (eventMatched && matcherCheck.status === "match") {
+  } else {
     status = "match";
     summary = `Matches recorded ${recordedEvent} trigger fields for tool "${sampleTool}".`;
-  } else if (!eventMatched && matcherCheck.status === "match") {
-    status = "no-match";
-    summary = `Does not match because recorded event is ${recordedEvent} (${HOOK_EVENT_MEANINGS[recordedEvent]}), not ${sampleEvent} (${HOOK_EVENT_MEANINGS[sampleEvent]}).`;
-  } else if (eventMatched && matcherCheck.status === "no-match") {
-    status = "no-match";
-    summary =
-      matcherKind === "literal"
-        ? `Does not match because tool "${sampleTool}" differs from exact matcher "${matcherTokens[0]}".`
-        : `Does not match because tool "${sampleTool}" is not in exact matcher list [${formatTokenList(matcherTokens)}].`;
-  } else {
-    status = "no-match";
-    summary = `Does not match: event ${recordedEvent} differs from ${sampleEvent}, and tool "${sampleTool}" does not match ${matcherDisplay}.`;
   }
 
   return {
     status,
     summary,
     dialect,
-    recordedEvent,
-    sampleEvent,
-    sampleTool,
     eventCheck,
     matcherKind,
     matcherDisplay,
     matcherTokens,
-    matchedToken,
     matcherCheck,
     conditionsCheck,
     notes: buildNotes(hook, recordedEvent, sampleEvent, rawToolName, sampleTool, matcherTokens, matcherCheck.status),
