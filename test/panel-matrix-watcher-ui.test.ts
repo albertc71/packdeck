@@ -81,9 +81,13 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   requests["packdeck.scan"]();
 
   const calls: string[] = [];
+  let holdNextSnapshot: (() => void) | null = null;
+  let snapshotGate: Promise<void> | null = null;
   mount(async (name, input) => {
     calls.push(name);
-    return requests[name](input);
+    const result = requests[name](input);
+    if (name === "packdeck.snapshot" && snapshotGate) await snapshotGate;
+    return result;
   });
 
   const doc = dom.window.document;
@@ -150,6 +154,40 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   assert.ok(calls.length > callsBefore);
   assert.equal(doc.querySelector<HTMLInputElement>("#skills-search")!.value, "watch-");
   assert.match(doc.querySelector("#messages")?.textContent ?? "", /Watch limit warning/);
+
+  // Clear search so after-hold and the subagent row are visible during the overlapping inspector + watch refresh check.
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+  searchInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await tick();
+
+  // A watch refresh arriving while a skill inspector's open-time refresh is in flight must not strand readerRefreshing/aria-busy.
+  snapshotGate = new Promise<void>((resolve) => { holdNextSnapshot = resolve; });
+  doc.querySelector<HTMLButtonElement>('[data-matrix-row="installed:claude:watch-added"] button')!.click();
+  await waitForDom(doc, "inspector opens while snapshot is held", () => doc.querySelector(".inspector-drawer") && doc.querySelector('#app[aria-busy="true"]'));
+  watchListener!({ paths: [path.join(claudeSkills, "after-hold")], at: Date.now() });
+  writeSkill(path.join(claudeSkills, "after-hold"), "after-hold", "Added while inspector refreshed", "Body");
+  requests["packdeck.scan"]();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  snapshotGate = null;
+  holdNextSnapshot!();
+  await waitForDom(doc, "inspector open-time refresh finishes and clears aria-busy", () =>
+    doc.querySelector('#app[aria-busy="false"]') &&
+    doc.querySelector('[data-matrix-row="installed:claude:after-hold"]'),
+  );
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
+  await waitForDom(doc, "inspector closes", () => !doc.querySelector(".inspector-drawer"));
+
+  // Open agent inspector stays consistent after an outside edit triggers a watch refresh.
+  const agentRowBtn = doc.querySelector<HTMLButtonElement>('[data-matrix-row-kind="agent"] button')!;
+  agentRowBtn.click();
+  await waitForDom(doc, "agent inspector opens", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("Check diffs."));
+  fs.writeFileSync(path.join(claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Review helper\n---\nUpdated outside.\n");
+  watchListener!({ paths: [path.join(claude, "agents", "reviewer.md")], at: Date.now() });
+  await waitForDom(doc, "open agent inspector picks up outside edit", () =>
+    doc.querySelector(".inspector-drawer")?.textContent?.includes("Updated outside."),
+  );
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
+  await waitForDom(doc, "agent inspector closes", () => !doc.querySelector(".inspector-drawer"));
 
   dom.window.dispatchEvent(new dom.window.Event("beforeunload"));
   assert.equal(unsubscribed, true);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { readFrontMatter, frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
 import { readRawInstalledMcpEntries, type RawMcpEntry } from "./mcp.ts";
 import { installedCommandRoots, resolveHarnessHomes } from "./paths.ts";
-import type { HarnessId, Homes, McpDriftRecord, McpServerRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
+import type { HarnessId, Homes, McpDriftRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
 
 export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "unreadable" | "limit";
 export type DoctorSeverity = "error" | "warning" | "info";
@@ -268,7 +268,7 @@ function secretFindings(homes: Homes, entries: RawMcpEntry[]): DoctorFinding[] {
   return findings;
 }
 
-function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
+function computeMcpDriftRecords(entries: readonly RawMcpEntry[]): McpDriftRecord[] {
   const byName = new Map<string, Map<HarnessId, Normal>>();
   for (const item of entries) {
     if (item.project) continue;
@@ -277,42 +277,6 @@ function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
       if (!perHarness.has(harness)) perHarness.set(harness, normalize(item.entry));
     }
     byName.set(item.name, perHarness);
-  }
-  const findings: DoctorFinding[] = [];
-  for (const [name, perHarness] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
-    if (perHarness.size < 2) continue;
-    const fields = differingFields([...perHarness.values()]);
-    if (fields.length === 0) continue;
-    const harnesses = [...perHarness.keys()].sort();
-    findings.push({
-      kind: "drift",
-      severity: "warning",
-      message: `MCP server ${shownName(name)} is defined differently in ${harnesses.join(", ")}: ${fields.join(", ")} differ`,
-      harnesses,
-      server: shownName(name),
-      field: fields.join(", "),
-    });
-  }
-  return findings;
-}
-
-// Reuses the already-redacted snapshot records so building the matrix never reads MCP files twice or touches raw secrets.
-export function computeMcpRecordDrift(records: readonly McpServerRecord[]): McpDriftRecord[] {
-  const byName = new Map<string, Map<HarnessId, Normal>>();
-  for (const rec of records) {
-    if (rec.sourceKind !== "installed") continue;
-    const normalized: Normal = {
-      ...(rec.command !== undefined ? { command: rec.command } : {}),
-      args: rec.args ?? [],
-      ...(rec.url !== undefined ? { url: stripAddress(rec.url) } : {}),
-      envKeys: [...new Set(rec.envKeys ?? [])].sort(),
-      headerKeys: [...new Set((rec.headerKeys ?? []).map((name) => name.toLowerCase()))].sort(),
-    };
-    const perHarness = byName.get(rec.name) ?? new Map<HarnessId, Normal>();
-    for (const harness of rec.harnesses) {
-      if (!perHarness.has(harness)) perHarness.set(harness, normalized);
-    }
-    byName.set(rec.name, perHarness);
   }
   const out: McpDriftRecord[] = [];
   for (const [name, perHarness] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
@@ -326,6 +290,17 @@ export function computeMcpRecordDrift(records: readonly McpServerRecord[]): McpD
     });
   }
   return out;
+}
+
+function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
+  return computeMcpDriftRecords(entries).map((drift) => ({
+    kind: "drift",
+    severity: "warning",
+    message: `MCP server ${drift.server} is defined differently in ${drift.harnesses.join(", ")}: ${drift.fields.join(", ")} differ`,
+    harnesses: drift.harnesses,
+    server: drift.server,
+    field: drift.fields.join(", "),
+  }));
 }
 
 // Hashes SKILL.md only when two or more installed copies share a name across distinct roots, keeping unique-skill snapshots read-free.
@@ -370,12 +345,13 @@ export function computeInstalledSkillDrift(
   return out;
 }
 
+// Uses doctor's own raw MCP entry comparison so the matrix and packdeck doctor share one drift definition.
 export function computeSnapshotDrift(
+  homes: Homes,
   installed: readonly { name: string; rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean; quarantined?: boolean }[],
-  mcpServers: readonly McpServerRecord[],
 ): SnapshotDrift {
   return {
-    mcp: computeMcpRecordDrift(mcpServers),
+    mcp: computeMcpDriftRecords(readRawInstalledMcpEntries(homes).entries),
     skills: computeInstalledSkillDrift(installed),
   };
 }

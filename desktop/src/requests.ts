@@ -140,10 +140,6 @@ export function createRequests(options: {
       }
       return answer;
     },
-    // Stopping the engine mid-request could leave an agent's settings half changed, so a quit waits for
-    // requests already sent or waiting for PATH. It asks the engine to stop its AI work first, since a sign-in waits
-    // in the engine between the panel's requests, and waits for that answer, which comes once each Send and
-    // sign-in has finished its own cleanup. Answers whether the quit must wait.
     setWatching(enabled: boolean): void {
       if (quitting && enabled) return;
       if (watching === enabled) return;
@@ -156,6 +152,10 @@ export function createRequests(options: {
       }
       worker.process.postMessage({ watch: enabled });
     },
+    // Stopping the engine mid-request could leave an agent's settings half changed, so a quit waits for
+    // requests already sent or waiting for PATH. It asks the engine to stop its AI work first, since a sign-in waits
+    // in the engine between the panel's requests, and waits for that answer, which comes once each Send and
+    // sign-in has finished its own cleanup. Answers whether the quit must wait.
     beginQuit(): boolean {
       if (!quitting) {
         if (watching) {

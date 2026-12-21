@@ -23,6 +23,7 @@ import {
   toBindingView,
   type BindingView,
 } from "./bindings.ts";
+import { computeSnapshotDrift } from "./doctor.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
@@ -2856,6 +2857,9 @@ export function openEngine(options: EngineOptions) {
     mcpSnapshot() {
       const ctx = createMcpAuditContext(options.homes, options.home);
       return scanMcpAndPartSummaries(options.homes, options.home, ctx);
+    },
+    snapshotDrift(installed: InstalledSkillView[]) {
+      return computeSnapshotDrift(registry().homes, installed);
     },
     mcpServers(filters?: { harness?: HarnessId; sourceKind?: McpServerRecord["sourceKind"]; transport?: McpServerRecord["transport"] }): McpServerRecord[] {
       const all = scanMcpServers(options.homes, options.home);
