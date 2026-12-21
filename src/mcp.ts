@@ -11,7 +11,7 @@ import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
-import { findAssignments, formatTomlKey, parseTomlMcpServers, tomlMcpServerDefinition } from "./toml-edit.ts";
+import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -1223,12 +1223,12 @@ export interface RawMcpEntry {
 export function readRawInstalledMcpEntries(homes: Homes): { entries: RawMcpEntry[]; unreadable: string[] } {
   const entries: RawMcpEntry[] = [];
   const unreadable: string[] = [];
-  // null when the file is missing; undefined when it is there but cannot be read as text.
+  // null when the file is missing; undefined when it is there, or cannot be looked at, but cannot be read as text.
   const read = (file: string): string | null | undefined => {
     try {
       fs.lstatSync(file);
-    } catch {
-      return null;
+    } catch (error) {
+      return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ? null : undefined;
     }
     try {
       const stat = fs.statSync(file);
@@ -1264,22 +1264,19 @@ export function readRawInstalledMcpEntries(homes: Homes): { entries: RawMcpEntry
     const file = path.join(home, "config.toml");
     const raw = read(file);
     if (raw === null) continue;
-    const servers = raw === undefined ? null : tomlServersOrNull(raw);
+    let servers: ReturnType<typeof readTomlMcpServerTrees> = null;
+    try {
+      servers = raw === undefined ? null : readTomlMcpServerTrees(raw);
+    } catch {
+      // A header key with a bad escape throws while being read; the file is named as unread below.
+    }
     if (!servers) {
       unreadable.push(file);
       continue;
     }
-    for (const server of servers) entries.push({ harnesses: [harness], file, name: server.name, entry: server.rawValues });
+    for (const server of servers) entries.push({ harnesses: [harness], file, name: server.name, entry: server.values });
   }
   return { entries, unreadable };
-}
-
-function tomlServersOrNull(raw: string): ReturnType<typeof parseTomlMcpServers> | null {
-  try {
-    return parseTomlMcpServers(raw);
-  } catch {
-    return null;
-  }
 }
 
 export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext): McpServerRecord[] {

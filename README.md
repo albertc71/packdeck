@@ -390,12 +390,12 @@ The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/set
 
 `packdeck doctor` audits the agents on this computer in one read-only pass and changes nothing, not even by creating the Packdeck folder. It reports:
 
-- **Plaintext credentials** anywhere in an MCP server's settings, such as `env`, `headers`, OAuth settings, a password or key in an address, or a key after `--api-key` in the arguments. Each is named by its field only: no value, and no part of one, is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
-- **Broken links** in skill, agent, command and hook folders: a link to something that is gone, or a link loop.
+- **Plaintext credentials** anywhere in an MCP server's settings, such as `env`, `headers`, OAuth settings, a password or key in an address, or a key in the arguments, such as after `--api-key` or in `--env=NAME=value`. Each is named by its field only: no value, and no part of one, is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
+- **Broken links** at any depth in skill, agent, command, prompt and hook folders, and a whole folder that is a broken link: a link to something that is gone, or a link loop.
 - **Drift**: an MCP server defined differently in several agents (command, arguments, address, variable or header names), and a skill whose copies in different folders have different `SKILL.md` text.
 - **Overlapping skill descriptions**: pairs whose descriptions share most of their rarer words, which can make an agent pick the wrong skill. This is a note, not a warning; `--threshold` (default 0.6) sets how close a pair must be.
 
-A settings file it cannot read or parse is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
+A settings file, skill or folder it cannot read or parse is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 
