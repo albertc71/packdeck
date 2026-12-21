@@ -491,6 +491,43 @@ export function pluginSlug(profileName: string): string {
 // Whether a plugin name is one pluginSlug gives a profile's generated plugin.
 export const isPluginSlug = (name: string): boolean => /^pd-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
 
+// Node's lstatSync(..., { throwIfNoEntry: false }) only suppresses ENOENT; when a plain file sits where an ancestor
+// folder belongs, POSIX lstat throws ENOTDIR. Treat both as no entry at target.
+export function lstatOrAbsent(target: string): fs.Stats | undefined;
+export function lstatOrAbsent(target: string, options: { bigint: true }): fs.BigIntStats | undefined;
+export function lstatOrAbsent(target: string, options?: { bigint?: boolean }): fs.Stats | fs.BigIntStats | undefined {
+  try {
+    return options?.bigint ? fs.lstatSync(target, { bigint: true }) : fs.lstatSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+export function isDirectory(dir: string): boolean {
+  try {
+    return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+// True when dir itself, or an ancestor on the way to it, is a plain file rather than a folder.
+// Links return false so broken or redirected symlink checks still refuse them.
+export function blockedByPlainFile(dir: string): boolean {
+  for (let current = path.resolve(dir); ; current = path.dirname(current)) {
+    try {
+      return fs.lstatSync(current).isFile();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "ENOENT" && code !== "ENOTDIR") || path.dirname(current) === current) return false;
+    }
+  }
+}
+
 export function insideRoot(target: string, roots: string[]): boolean {
   const resolved = path.resolve(target);
   return roots.some((root) => {
