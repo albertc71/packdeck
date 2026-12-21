@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
-import { homesFromEnv } from "./paths.ts";
-import { PackdeckError } from "./store.ts";
+import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
+import { PackdeckError, loadSettings } from "./store.ts";
+import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
 import { blindSpotsFromEnv, engineFromEnv } from "./engine.ts";
 import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
@@ -47,6 +49,30 @@ async function main(): Promise<void> {
     const audit = blindSpotsFromEnv(parseBlindSpotsArgs(rest));
     if (asJson) emit(audit);
     else console.log(visible(formatBlindSpotsText(audit)));
+    return;
+  }
+  // Read-only, so it runs before the engine opens: opening the engine creates the Packdeck folder.
+  if (command === "doctor") {
+    const given = flag(rest, "--threshold");
+    for (const [index, word] of rest.entries()) {
+      if (word === "--check" || word === "--threshold" || (index > 0 && rest[index - 1] === "--threshold")) continue;
+      throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`);
+    }
+    const threshold = rest.includes("--threshold") ? Number(given) : undefined;
+    if (threshold !== undefined && !(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError("--threshold needs a number above 0 and at most 1");
+    const base = homesFromEnv(process.env);
+    let homes = base;
+    const unreadable: string[] = [];
+    try {
+      homes = withCustomSkillRoots(base, loadSettings(base.packdeck).customSkillRoots ?? []);
+    } catch {
+      // The added skill folders are named in these settings, so they go unchecked and the report says so.
+      unreadable.push(path.join(base.packdeck, "settings.json"));
+    }
+    const report = runDoctor(homes, { ...(threshold === undefined ? {} : { threshold }), unreadable });
+    if (rest.includes("--check") && report.summary.error + report.summary.warning > 0) process.exitCode = 2;
+    if (asJson) emit(report);
+    else console.log(visible(formatDoctorText(report)));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
