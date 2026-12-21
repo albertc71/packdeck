@@ -218,9 +218,12 @@ export function normalizeHookEvent(event: string): string {
 
 // Splits a POSIX-style command line into words while joining adjacent quoted/unquoted segments
 // (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
-export function splitShellWords(command: string): string[] {
+// Pass posixBlanks: true to split unquoted words on ASCII space, tab, CR, and LF rather than /\s/.
+export function splitShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
   const words: string[] = [];
-  const wordRe = /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
+  const wordRe = options?.posixBlanks
+    ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g
+    : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
   for (const match of command.matchAll(wordRe)) {
     words.push(match[0].replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? ""));
   }
@@ -315,7 +318,7 @@ export function needsShellExecution(rawCommand: string, platform: NodeJS.Platfor
     }
   }
   if (inSingle || inDouble) return true;
-  const words = splitShellWords(rawCommand);
+  const words = splitShellWords(rawCommand, { posixBlanks: platform !== "win32" });
   if (words.length === 0) return true;
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return true;
   if (SHELL_KEYWORDS.has(words[0])) return true;
