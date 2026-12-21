@@ -3150,8 +3150,7 @@ if (payload.includes("rm -rf")) {
       { matcher: "mcp__memory__.*", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(triggerScript)}`, timeout: 15 }] },
     ],
   };
-  const claudeSettingsBefore = JSON.stringify(claudeSettings, null, 2);
-  fs.writeFileSync(claudeSettingsPath, claudeSettingsBefore);
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
   fs.writeFileSync(
     path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json"),
     JSON.stringify({ hooks: { PreToolUse: [{ name: "agy-lint", enabled: true, matcher: "run_command", hooks: [{ type: "command", command: "echo ok" }] }] } }),
@@ -3245,6 +3244,10 @@ if (payload.includes("rm -rf")) {
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
   await page.locator('[data-focus-key="close-inspector"]').click();
 
+  // Snapshot after Approve/Deny (which registers Packdeck's marketplace) so we prove Check trigger itself writes nothing.
+  const claudeSettingsBeforePreview = fs.readFileSync(claudeSettingsPath, "utf8");
+  const approvalsBeforePreview = fs.readFileSync(approvalsPath, "utf8");
+
   // Check trigger preview: PostToolUse Edit|Write against success Write, failure Write, Read, wildcard, regex, if condition, and Antigravity dialect
   await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "Edit|Write" }).first().click();
   await page.locator('[data-testid="hook-check-trigger"]').waitFor();
@@ -3269,6 +3272,8 @@ if (payload.includes("rm -rf")) {
   await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "mcp__memory__.*" }).first().click();
   await page.locator("#hook-trigger-tool").fill("mcp__memory__get");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
+  await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
   await page.locator('[data-focus-key="close-inspector"]').click();
 
   await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "format-on-save.mjs" }).filter({ hasText: "PreToolUse:Bash:" }).first().click();
@@ -3276,6 +3281,8 @@ if (payload.includes("rm -rf")) {
   await page.locator("#hook-trigger-tool").fill("Bash");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
   assert.match(await page.locator('[data-testid="hook-trigger-conditions-check"]').innerText(), /Bash\(rm \*\)/);
+  await page.locator("#hook-trigger-tool").fill("Read");
+  assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
   await page.locator('[data-focus-key="close-inspector"]').click();
 
   await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:run_command:" }).first().click();
@@ -3283,8 +3290,8 @@ if (payload.includes("rm -rf")) {
   await page.locator('[data-focus-key="close-inspector"]').click();
 
   assert.equal(fs.existsSync(triggerMarker), false, "Check trigger never executes the hook script");
-  assert.equal(fs.readFileSync(claudeSettingsPath, "utf8"), claudeSettingsBefore, "Check trigger never edits settings.json");
-  assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText), "Check trigger never edits approvals.json");
+  assert.equal(fs.readFileSync(claudeSettingsPath, "utf8"), claudeSettingsBeforePreview, "Check trigger never edits settings.json");
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBeforePreview, "Check trigger never edits approvals.json");
 
   await page.locator(".hook-card", { hasText: "guard.mjs" }).locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
   await page.locator('[data-testid="hook-preview-hash"]').waitFor();
