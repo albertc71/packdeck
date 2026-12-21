@@ -8,11 +8,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
+import { SKILL_MD_BYTES } from "../src/front-matter.ts";
 import type { Homes } from "../src/types.ts";
 
-// Intent source: the task goal "a read-only audit showing skill folders each harness silently skips, descriptions
-// it clips, MCP-bundled skills and competing same-category MCP servers".
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
+const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 
 function writeFile(file: string, content: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -91,6 +91,30 @@ test("a paused agent is not reported as skipping a folder", (t) => {
   assert.deepEqual(computeBlindSpots(homes, homes.packdeck).skippedFolders, []);
 });
 
+test("a skill quarantined, or switched off in every detected agent that reads its folder, is not reported as skipped", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  // Antigravity reads ~/.agents/skills and switches a skill there off by moving its folder into quarantine.
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  writeSkill(path.join(homes.agents, "skills", "parked"), "parked", "Set aside until the next release");
+  writeSkill(path.join(homes.claude, "skills", "claude-off"), "claude-off", "Switched off in Claude Code");
+  writeSkill(path.join(homes.claude, "skills", "claude-on"), "claude-on", "Still on in Claude Code");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
+  engine.scan();
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "parked", harness: "antigravity", enabled: false });
+  engine.skillSwitch("claude-off", false, "installed:claude", { harness: "claude" });
+  assert.equal(fs.existsSync(path.join(homes.agents, "skills", "parked")), false, "parked is quarantined");
+
+  const audit = computeBlindSpots(homes, homes.packdeck);
+
+  assert.deepEqual(
+    audit.skippedFolders.map(({ display, folder, skills, readBy }) => ({ display, folder, skills, readBy })),
+    [
+      { display: "Antigravity", folder: path.join(homes.claude, "skills"), skills: ["claude-on"], readBy: ["Claude Code"] },
+      { display: "Codex", folder: path.join(homes.claude, "skills"), skills: ["claude-on"], readBy: ["Claude Code"] },
+    ],
+  );
+});
+
 test("a workspace skills folder one detected agent does not read is reported with the folder name", (t) => {
   const { homes, tmp } = makeFixture(t);
   const workspace = path.join(tmp, "repo");
@@ -104,8 +128,10 @@ test("a workspace skills folder one detected agent does not read is reported wit
   );
 });
 
-test("descriptions are reported only past each agent's own cap", (t) => {
+test("descriptions are reported only past each agent's own cap, and an agent with no documented cap reports none", (t) => {
   const { homes } = makeFixture(t);
+  // Grok Build reads both folders below but documents no description cap.
+  fs.mkdirSync(homes.grok, { recursive: true });
   const listed = "Review a pull request for regressions, missing tests, and accessibility issues. ".repeat(25);
   const description = (chars: number) => `${listed.slice(0, chars - 1)}.`;
   for (const chars of [1535, 1536, 1537]) writeSkill(path.join(homes.claude, "skills", `review-${chars}`), `review-${chars}`, description(chars));
@@ -122,6 +148,23 @@ test("descriptions are reported only past each agent's own cap", (t) => {
       { display: "Claude Code", skill: "review-1537", chars: 1537, capChars: 1536 },
       { display: "Codex", skill: "review-1025", chars: 1025, capChars: 1024 },
     ],
+  );
+});
+
+test("a SKILL.md longer than the read limit is still measured by its front matter", (t) => {
+  const { homes } = makeFixture(t);
+  const listed = "Look up an endpoint in the bundled API reference before calling it. ".repeat(25);
+  const description = `${listed.slice(0, 1599)}.`;
+  const row = "| GET | /v1/items/{id} | Read one item |\n";
+  const reference = row.repeat(Math.ceil(SKILL_MD_BYTES / row.length) + 1);
+  writeFile(path.join(homes.claude, "skills", "api-reference", "SKILL.md"), `---\nname: api-reference\ndescription: ${JSON.stringify(description)}\n---\n\n${reference}`);
+  assert.ok(fs.statSync(path.join(homes.claude, "skills", "api-reference", "SKILL.md")).size > SKILL_MD_BYTES);
+
+  const audit = computeBlindSpots(homes, homes.packdeck);
+
+  assert.deepEqual(
+    audit.clippedDescriptions.map(({ display, skill, chars }) => ({ display, skill, chars })),
+    [{ display: "Claude Code", skill: "api-reference", chars: 1600 }],
   );
 });
 
@@ -145,23 +188,32 @@ test("the estimated skill list budget follows the stated context window", (t) =>
   assert.equal(computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 100_000 }).listingBudgets[0]?.budgetChars, 4000);
 });
 
-test("a server's plugin folder with skills beside it lists them, and one without lists none", (t) => {
+test("each plugin's servers list the skills of their own plugin wherever it sits in the pack, and a plugin without skills lists none", (t) => {
   const { homes, tmp } = makeFixture(t);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
-  const withSkills = path.join(tmp, "plugin-with-skills");
-  writeFile(path.join(withSkills, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "plugin-with-skills", version: "1.0.0" }));
-  writeFile(path.join(withSkills, ".mcp.json"), JSON.stringify({ mcpServers: { bundled: { type: "http", url: "https://bundled.example.test/mcp" } } }));
-  writeSkill(path.join(withSkills, "skills", "second"), "second-skill", "Second");
-  writeSkill(path.join(withSkills, "skills", "first"), "first-skill", "First");
+  const suite = path.join(tmp, "suite");
+  fs.cpSync(toolkit, path.join(suite, "plugins", "toolkit"), { recursive: true });
+  const browserKit = path.join(suite, "plugins", "browser-kit");
+  writeFile(path.join(browserKit, ".cursor-plugin", "plugin.json"), JSON.stringify({ name: "browser-kit", version: "0.3.0" }));
+  writeFile(path.join(browserKit, ".mcp.json"), JSON.stringify({ mcpServers: { browser: { type: "http", url: "https://browser.example.test/mcp" } } }));
+  writeSkill(path.join(browserKit, "skills", "testing", "visual-check"), "visual-check", "Compare a page screenshot before and after a change");
   const bare = path.join(tmp, "plugin-bare");
   writeFile(path.join(bare, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "plugin-bare", version: "1.0.0" }));
   writeFile(path.join(bare, ".mcp.json"), JSON.stringify({ mcpServers: { lonely: { type: "http", url: "https://lonely.example.test/mcp" } } }));
-  engine.add(withSkills, []);
+  const pack = engine.add(suite, []);
   engine.add(bare, []);
 
   const audit = computeBlindSpots(homes, homes.packdeck);
 
-  assert.deepEqual(audit.bundledSkills.map(({ server, skills }) => ({ server, skills })), [{ server: "bundled", skills: ["first-skill", "second-skill"] }]);
+  const toolkitConfig = `${pack.id}/plugins/toolkit/.mcp.json`;
+  assert.deepEqual(audit.bundledSkills.map(({ server, config, skills }) => ({ server, config, skills })), [
+    { server: "browser", config: `${pack.id}/plugins/browser-kit/.mcp.json`, skills: ["visual-check"] },
+    { server: "docs", config: toolkitConfig, skills: ["review-pr"] },
+    { server: "github", config: toolkitConfig, skills: ["review-pr"] },
+    { server: "linter", config: toolkitConfig, skills: ["review-pr"] },
+    { server: "notes", config: toolkitConfig, skills: ["review-pr"] },
+  ]);
+  assert.ok(audit.notes.some((note) => /live skill list .* is unknown: this audit never connects to or starts a server/.test(note)));
 });
 
 test("two active servers of one capability in one agent compete; one per agent, or different capabilities, do not", (t) => {
@@ -181,6 +233,53 @@ test("two active servers of one capability in one agent compete; one per agent, 
   assert.deepEqual(
     audit.competingServers.map(({ display, group, servers }) => ({ display, group, names: servers.map((s) => s.name) })),
     [{ display: "Claude Code", group: "browser", names: ["devtools", "web"] }],
+  );
+});
+
+test("a project server is classed by the package it starts and replaces the user server of the same name", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  writeFile(path.join(tmp, ".claude.json"), JSON.stringify({
+    mcpServers: {
+      devtools: { command: "npx", args: ["-y", "chrome-devtools-mcp@latest"] },
+      web: { command: "npx", args: ["-y", "tavily-mcp"] },
+      brave: { command: "npx", args: ["-y", "@modelcontextprotocol/server-brave-search"] },
+    },
+  }));
+  const workspace = path.join(tmp, "repo");
+  writeFile(path.join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { web: { command: "npx", args: ["-y", "@playwright/mcp@latest"] } } }));
+
+  const audit = computeBlindSpots(homes, homes.packdeck, { workspaceDir: workspace });
+
+  assert.deepEqual(
+    audit.competingServers.map(({ display, group, servers }) => ({ display, group, servers })),
+    [{ display: "Claude Code", group: "browser", servers: [{ name: "devtools", source: path.join(tmp, ".claude.json") }, { name: "web", source: ".mcp.json" }] }],
+  );
+});
+
+test("servers added to a switched-on profile one at a time compete like any other active server", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
+  const kit = path.join(tmp, "browser-kit");
+  writeFile(path.join(kit, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "browser-kit", version: "1.0.0" }));
+  writeFile(path.join(kit, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      browserbase: { type: "http", url: "https://mcp.browserbase.example.test/mcp" },
+      playwright: { type: "http", url: "https://playwright.example.test/mcp" },
+    },
+  }));
+  const pack = engine.add(kit, []);
+  engine.createProfile("Browse");
+  for (const server of engine.mcpServers().filter((item) => item.packId === pack.id)) {
+    engine.allowPart(server.id, server.approvalHash!);
+    engine.addToProfile("Browse", pack.id, undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
+  }
+  engine.on("Browse");
+
+  const audit = computeBlindSpots(homes, homes.packdeck);
+
+  assert.deepEqual(
+    audit.competingServers.filter((item) => item.display === "Claude Code").map(({ group, servers }) => ({ group, names: servers.map((server) => server.name) })),
+    [{ group: "browser", names: ["browserbase", "playwright"] }],
   );
 });
 
@@ -247,5 +346,24 @@ test("a missing or invalid window does not run the audit", (t) => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /needs a positive whole number of tokens/);
     assert.equal(result.stdout, "");
+  }
+});
+
+test("the audit refuses an option it does not know or a value given the wrong way", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  const cases: Array<[string[], RegExp]> = [
+    [["--verbose"], /unknown option for blind-spots: --verbose/],
+    [["repo"], /blind-spots takes no "repo"; pass a folder with --workspace/],
+    [["--context-window=100000"], /--context-window takes its value as the next argument, after a space/],
+    [["--workspace=repo"], /--workspace takes its value as the next argument, after a space/],
+    [["--workspace", "  "], /--workspace needs a folder/],
+    [["--workspace", tmp, "--workspace", tmp], /--workspace is given more than once/],
+    [["--context-window", "100000", "--context-window", "200000"], /--context-window is given more than once/],
+  ];
+  for (const [args, message] of cases) {
+    const result = spawnSync(process.execPath, [bin, "blind-spots", ...args], { env: fixtureEnv(homes, tmp), encoding: "utf8" });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, message);
+    assert.equal(result.stdout, "", args.join(" "));
   }
 });
