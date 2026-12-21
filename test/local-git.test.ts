@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { stopBackend } from "./local-git.ts";
 
 const WAIT_TIMEOUT_MS = 5000;
@@ -89,19 +88,6 @@ function waitUntilZombieState(pid: number, timeoutMs = WAIT_TIMEOUT_MS): boolean
   return false;
 }
 
-async function waitUntilGone(pid: number, timeoutMs = WAIT_TIMEOUT_MS): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-    }
-    await delay(10);
-  }
-  return false;
-}
-
 // On macOS, signaling an unreaped zombie http-backend process group returns EPERM, which
 // previously caused uncaught errors in local-git tests and left the fixture HTTPS server open.
 test("stopBackend handles macOS zombie group EPERM without masking real permission errors or leaking live descendants", async (t) => {
@@ -128,37 +114,39 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
     }
 
     // 2. Unreaped zombie leader with a live grandchild in the same process group: stopBackend must
-    // still kill the grandchild through the process group.
+    // still kill the grandchild through the process group. The grandchild inherits stdin and stderr
+    // from leader so stderr stays open until the grandchild exits, and fallback teardown closes the
+    // owned stdin pipe instead of signaling a bare grandchild PID.
     {
-      const script = [
+      const grandchildScript = 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); process.stderr.write("ready\\n");';
+      const leaderScript = [
         'const { spawn } = require("node:child_process");',
-        'const g = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], { stdio: "ignore" });',
+        `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: [0, "ignore", 2] });`,
         'process.on("SIGUSR1", () => process.exit(0));',
-        'process.stdout.write(g.pid + "\\n");',
         'setInterval(() => {}, 60000);',
       ].join(" ");
-      const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      const leader = spawn(process.execPath, ["-e", leaderScript], { detached: true, stdio: ["pipe", "ignore", "pipe"] });
+      leader.stdin.on("error", () => {});
       const closed = once(leader, "close");
       closed.catch(() => {});
+      const grandchildClosed = once(leader.stderr, "end");
+      grandchildClosed.catch(() => {});
       armGroupCleanup(t, leader);
-      const line = await readLine(leader.stdout);
-      const grandchildPid = Number(line.trim());
-      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1, `unexpected grandchild pid: ${line}`);
-      let grandchildOwned = true;
-      t.after(() => {
-        if (!grandchildOwned) return;
-        try { process.kill(grandchildPid, "SIGKILL"); } catch {}
+      t.after(async () => {
+        leader.stderr.resume();
+        leader.stdin.end();
+        await withDeadline(grandchildClosed, "grandchild pipe cleanup").catch(() => {});
       });
-      process.kill(grandchildPid, 0);
+      assert.equal(await readLine(leader.stderr), "ready");
+      leader.stderr.resume();
       process.kill(leader.pid!, "SIGUSR1");
       assert.equal(waitUntilZombieState(leader.pid!), true, "expected leader to reach zombie state before reap");
       assert.equal(leader.exitCode, null);
       stopBackend(leader);
+      await withDeadline(grandchildClosed, "grandchild stderr close");
+      leader.stdin.end();
       await withDeadline(closed, "zombie leader close");
       assert.equal(leader.exitCode, 0);
-      const gone = await waitUntilGone(grandchildPid);
-      if (gone) grandchildOwned = false;
-      assert.equal(gone, true, "expected live grandchild in detached process group to be killed");
     }
 
     // 3. Double-stop before reap (mirrors response close followed by server.close teardown).
