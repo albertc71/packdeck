@@ -5,7 +5,7 @@ import type { Compatibility, PartKind } from "./compatibility.ts";
 import { readFrontMatter, SKILL_MD_BYTES, type FrontMatterField } from "./front-matter.ts";
 import { getPrompt, type PromptCopies } from "./prompts.ts";
 import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
-import { frontmatter, frontmatterBlock } from "./skills.ts";
+import { frontmatter } from "./skills.ts";
 import type { HookRecord, McpServerRecord } from "./types.ts";
 import { PackdeckError } from "./store.ts";
 
@@ -709,12 +709,23 @@ const GITHUB_DOWNLOAD = /\b(?:raw\.githubusercontent\.com\/[^/\s]+\/[^/\s]+\/|gi
 const DOWNLOAD = /\b(?:curl|wget|Invoke-WebRequest)\b[^\r\n]*https?:\/\//i;
 const DIGEST = /\b(?:sha(?:256|512)(?:sum)?|Get-FileHash)\b/i;
 const LATEST_TAG = /@latest\b/i;
-const NPX_INLINE = /\b(?:npx|bunx|pnpm\s+dlx)\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*(@?[\w.-]+(?:\/[\w.-]+)?(?:@[\w.^~*<>=-]+)?)(?=\s|$|[`"')])/i;
+// The opt-in runners and the package each names; a uvx --from or pipx run --spec value is read as that package.
+const RUNNER_INLINE = /\b(npx|bunx|pnpm\s+dlx|uvx|pipx\s+run)\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*(@?[\w.-]+(?:\/[\w.-]+)?(?:(?:@|==)[\w.^~*<>=!+-]+)?)(?=\s|$|[`"')])/i;
 const PIP_INLINE = /\bpip3?\s+install\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*([A-Za-z0-9][\w.-]*(?:\[[\w,.-]+\])?(?:[=<>~!]=?[^\s`"')]*)?)(?=\s|$|[`"')])/i;
 const GIT_CLONE = /\bgit\s+clone\b/i;
 const COMMIT_REF = /^[0-9a-f]{40}(?:\.(?:zip|tar\.gz))?$/i;
 // Words that follow "npx" or "pip install" in a sentence rather than naming a package.
 const PROSE = new Set(["to", "and", "or", "is", "the", "for", "a", "an", "with", "on", "in", "it", "you", "if", "then", "when", "as", "can"]);
+
+// The names of the variables and headers a server config passes on, under each agent's spelling as src/mcp.ts reads them.
+function passedNames(server: Record<string, unknown>): string[] {
+  return ["env", "environment", "headers", "http_headers"].flatMap((field) => objectKeys(server[field]));
+}
+
+function pinnedRunnerSpec(runner: string, spec: string): boolean {
+  const name = runner.toLowerCase().replace(/\s+/g, " ");
+  return name === "uvx" ? isPinnedUvxSpec(spec) : name === "pipx run" ? isPinnedPythonSpec(spec) : isPinnedNpmSpec(spec);
+}
 
 function objectKeys(value: unknown): string[] {
   return value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value) : [];
@@ -740,7 +751,8 @@ class ReachFacts {
     this.events.add(event);
   }
 
-  text(file: string, line: number | null, source: string, examinePackages = true): void {
+  // A server's own launch is judged by launchOf and checkOptInRunner, so its command line is read without runners.
+  text(file: string, line: number | null, source: string, examineRunners = true): void {
     const text = source.slice(0, REACH_LINE_CHARS);
     for (const [pattern, what] of PRIVATE_DATA) if (pattern.test(text)) this.add("privateData", what, file, line);
     for (const [pattern, what] of UNTRUSTED_CONTENT) if (pattern.test(text)) this.add("untrustedContent", what, file, line);
@@ -750,16 +762,16 @@ class ReachFacts {
     }
     if (/\b(?:Bash|PowerShell|subprocess|child_process|shell command)\b/i.test(text)) this.add("shell", "can invoke a shell or another program", file, line);
     if (/\b(?:Read|Write|Edit)\s*\(|\b(?:readFile|writeFile|readFileSync|writeFileSync|openSync)\b|\b(?:reads?|writes?)\s+(?:local |project )?files\b/i.test(text)) this.add("files", "names file reads or writes", file, line);
-    if (!examinePackages) return;
-    const npx = NPX_INLINE.exec(text);
+    const runner = examineRunners ? RUNNER_INLINE.exec(text) : null;
+    const runs = runner && !PROSE.has(runner[2].toLowerCase()) ? runner : null;
     const pip = PIP_INLINE.exec(text);
-    if (npx && !PROSE.has(npx[1].toLowerCase())) this.add("network", "can fetch packages to run", file, line);
+    if (runs) this.add("network", "can fetch packages to run", file, line);
     if (pip && !PROSE.has(pip[1].toLowerCase())) this.add("network", "can fetch packages to install", file, line);
     if (NETWORK.test(text) && pipedToShell(text)) this.add("unpinned", "runs a downloaded script without checking its version", file, line);
     if ([...text.matchAll(GITHUB_DOWNLOAD)].some(([, ref]) => !COMMIT_REF.test(ref))) this.add("unpinned", "references a GitHub download without an exact commit", file, line);
     if (DOWNLOAD.test(text) && !DIGEST.test(text) && ![...text.matchAll(GITHUB_DOWNLOAD)].some(([, ref]) => COMMIT_REF.test(ref))) this.add("unpinned", "downloads from a URL without a visible version or checksum check on that line", file, line);
     if (LATEST_TAG.test(text)) this.add("unpinned", "uses a package tagged latest", file, line);
-    if (npx && !PROSE.has(npx[1].toLowerCase()) && !LATEST_TAG.test(npx[1]) && !isPinnedNpmSpec(npx[1])) this.add("unpinned", "uses a package runner without an exact version", file, line);
+    if (runs && !LATEST_TAG.test(runs[2]) && !pinnedRunnerSpec(runs[1], runs[2])) this.add("unpinned", "uses a package runner without an exact version", file, line);
     if (pip && !PROSE.has(pip[1].toLowerCase()) && !isPinnedPythonSpec(pip[1])) this.add("unpinned", "installs a Python package without an exact version", file, line);
     if (GIT_CLONE.test(text)) this.add("unpinned", "clones a repository; check that a later step uses an exact commit", file, line);
   }
@@ -827,10 +839,12 @@ function describeReach(card: ReachCard): string[] {
   return lines;
 }
 
-export function hookReach(hook: Pick<HookRecord, "relativePath" | "event" | "command" | "url">, script?: string): ReachCard {
+// code is the hook's own program: the script a declaration's command names, or the file itself for a standalone
+// script or an extension.
+export function hookReach(hook: Pick<HookRecord, "relativePath" | "event" | "command" | "url">, code?: { file: string; text: string }): ReachCard {
   const facts = new ReachFacts();
   facts.hook(hook.relativePath, hook.event, hook.command, hook.url);
-  script?.split(/\r?\n/).forEach((line, index) => facts.text(hook.relativePath, index + 1, line));
+  code?.text.split(/\r?\n/).forEach((line, index) => facts.text(code.file, index + 1, line));
   return facts.card();
 }
 
@@ -846,9 +860,19 @@ export function skillDetails(text: string, file: string) {
   return { reach: facts.card(), context: frontmatter(text, "context"), agent: frontmatter(text, "agent") };
 }
 
+// Fields where a skill or subagent names the tools it may use, such as Bash or WebFetch.
+const TOOL_FIELDS = ["allowed-tools", "allowed_tools", "tools"];
+
 function addReachText(facts: ReachFacts, file: string, text: string, markdown: boolean, step?: () => void): void {
-  const front = markdown ? frontmatterBlock(text) : null;
-  const firstLine = front === null ? 0 : front.split(/\r?\n/).length + 1;
+  // Front matter is read the way the scanner reads it; of its fields, only the declared tools say what the part reaches.
+  const front = markdown ? readFrontMatter(text) : null;
+  if (front?.present) {
+    for (const key of TOOL_FIELDS) {
+      const field = front.fields.get(key);
+      if (field) facts.text(file, field.line, field.list?.join(", ") ?? field.value);
+    }
+  }
+  const firstLine = front?.present ? front.end : 0;
   const lines = text.split(/\r?\n/);
   for (let index = firstLine; index < lines.length; index++) {
     if (index % 128 === 0) step?.();
@@ -1431,7 +1455,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const optedIn = optIn?.allowed === true;
         const restricted = optedIn ? false : Boolean(launch.runner) || launch.unverified;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), record.command, args, undefined, objectKeys(record.env));
+        if (!ignoredThere) out.reach.server(label(relative), record.command, args, undefined, passedNames(record));
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
           rule: "tool-server",
@@ -1462,7 +1486,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         if (!field) continue;
         const url = record[field] as string;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), undefined, [], url, [...objectKeys(record.env), ...objectKeys(record.headers)]);
+        if (!ignoredThere) out.reach.server(label(relative), undefined, [], url, passedNames(record));
         emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
       }
     }
