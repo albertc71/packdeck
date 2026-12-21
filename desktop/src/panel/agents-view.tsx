@@ -24,7 +24,7 @@ import {
 import { count, tagBadgeClass, type AgentRecord, type HarnessId } from "./model"
 import { usePanel, type AgentSourceFilter, type AgentStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
-import { ClearFilters, FilterSelect } from "./skill-filters"
+import { ClearFilters, FilterSelect, FiltersPopover } from "./skill-filters"
 
 function tagOptionValue(tag: string) {
   const id = tag.toLowerCase()
@@ -106,7 +106,8 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
     return { harnessCounts, sourceCounts, tagOptions, untagged }
   }, [subagents, tags, agentTag])
 
-  const active = Boolean(search || agentHarness !== "all" || agentSource !== "all" || agentStatus !== "all" || agentTag !== "all")
+  const activeFilters = [agentHarness, agentSource, agentStatus, agentTag].filter((value) => value !== "all").length
+  const active = Boolean(search || activeFilters > 0)
   const clear = () => {
     setSearch("")
     set({ agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all" })
@@ -119,9 +120,9 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
           <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
             <BotIcon />
           </EmptyMedia>
-          <EmptyTitle className="text-[15px] font-semibold">No agents or personas discovered</EmptyTitle>
+          <EmptyTitle className="text-[15px] font-semibold">No subagents or personas discovered</EmptyTitle>
           <EmptyDescription>
-            Packdeck discovers subagents and personas across your coding harnesses and library packs. Add a pack or click Refresh after adding agent files.
+            Packdeck discovers subagents and personas across your coding agents and library packs. Add a pack or click Refresh after adding subagent files.
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="flex-row flex-wrap justify-center">
@@ -134,13 +135,13 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
   return (
     <>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
-        <div role="group" aria-label="Agent filters" className="filters grid min-w-0 max-w-[580px] flex-1 grid-cols-4 gap-1.5 max-[710px]:grid-cols-2 [&>div]:w-full">
+        <FiltersPopover label="Subagent filters" activeCount={activeFilters}>
           <FilterSelect
-            label="Filter agents by harness"
+            label="Filter subagents by coding agent"
             focusKey="agents-harness"
             value={agentHarness}
             options={[
-              ["all", "All harnesses"],
+              ["all", "All agents"],
               ...Object.entries(labels)
                 .filter(([id]) => harnessCounts.has(id) || id === agentHarness)
                 .map(([id, name]): [string, string, number] => [id, name, harnessCounts.get(id) ?? 0]),
@@ -178,11 +179,11 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
             options={[["all", "All tags"], ["__untagged__", "Untagged", untagged], ...tagOptions]}
             onChange={(next) => set({ agentTag: next })}
           />
-        </div>
+        </FiltersPopover>
         <div className="ml-auto flex items-center gap-2 max-[710px]:flex-col">
           {active && filtered.length > 0 ? <ClearFilters onClear={clear} /> : null}
           <span role="status" className="text-xs text-muted-foreground tabular-nums">
-            {active ? `${filtered.length} of ` : ""}{count(subagents.length, "agent")}
+            {active ? `${filtered.length} of ` : ""}{count(subagents.length, "subagent")}
           </span>
         </div>
       </div>
@@ -192,7 +193,7 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
       <div className="agent-results min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3.5">
         {!filtered.length ? (
           <div className="flex flex-col items-center justify-center gap-2 py-8">
-            <span className="font-medium">No agents match your search or filters.</span>
+            <span className="font-medium">No subagents match your search or filters.</span>
             <ClearFilters onClear={clear} />
           </div>
         ) : grid ? (

@@ -353,6 +353,7 @@ export interface Checked {
   note?: string;
   // True when the set changes what an agent reads: it switches a profile or changes the members of one that is on.
   touchesSettings: boolean;
+  destinations: Array<{ n: number; agents: string[]; files: string[] }>;
   // Names exactly what was checked, so Apply can refuse when that is no longer what would happen.
   digest: string;
 }
@@ -736,7 +737,7 @@ function inspectChangeSet(
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
   const seen = { destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
-  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
+  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
 
 // Which placeholders sit inside a data block and which outside, or null when the block marks do not pair up.

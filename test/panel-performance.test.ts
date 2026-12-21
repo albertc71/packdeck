@@ -539,10 +539,10 @@ test("seeded browsing and sorting send each switch request for the displayed ski
       switch (op) {
         case "search": await search(query = pick(["audit-0", "tdd", "second-copy", "audit-012", "absent-query", ""])); break;
         case "clear": await clear(); break;
-        case "agent": chooseFilter(doc, "Filter by agent", agent = pick(["codex", "claude", "all"])); break;
-        case "source": chooseFilter(doc, "Filter by source", source = pick(["local", "installed", "github", "all"])); break;
-        case "status": chooseFilter(doc, "Filter by status", status = pick(["off", "on", "external-off", "quarantined", "all"])); break;
-        case "tag": chooseFilter(doc, "Filter by tag", tag = pick(["review", "__untagged__", "all"])); break;
+        case "agent": await chooseFilter(doc, "Filter by agent", agent = pick(["codex", "claude", "all"])); break;
+        case "source": await chooseFilter(doc, "Filter by source", source = pick(["local", "installed", "github", "all"])); break;
+        case "status": await chooseFilter(doc, "Filter by status", status = pick(["off", "on", "external-off", "quarantined", "all"])); break;
+        case "tag": await chooseFilter(doc, "Filter by tag", tag = pick(["review", "__untagged__", "all"])); break;
         case "layout": button(grid ? "Compact List" : "Card Grid").click(); grid = !grid; break;
         case "scroll": await scroll(1 + random(Math.ceil(expected().length / (grid ? 2 : 1)))); break;
         default: {
@@ -605,11 +605,11 @@ test("both layouts mount a window, expose visual row numbers and reach every ski
     assert.equal(results().scrollTop, 0);
     await search("");
     await scroll(count);
-    chooseFilter(doc, "Filter by source", "local");
+    await chooseFilter(doc, "Filter by source", "local");
     assert.deepEqual(rows().map((row) => row.dataset.skillKey), [
       "matt:skills/grill-with-docs", "matt:skills/tdd", "pstack:skills/blast-radius", "pstack:skills/tdd",
     ]);
-    chooseFilter(doc, "Filter by source", "all");
+    await chooseFilter(doc, "Filter by source", "all");
   }
 });
 
@@ -702,7 +702,7 @@ test("narrow cards and compact cells wrap all tags and reserve their full height
     assert.ok(badges[0].parentElement!.classList.contains("flex-wrap"));
     const height = grid ? rows()[0].closest<HTMLElement>('[role="row"]')!.style.height
       : table()!.style.getPropertyValue("--skill-height");
-    assert.equal(parseFloat(height), grid ? 159 + 6 + wrapped : 18 + 20 + 6 + wrapped + 18);
+    assert.equal(parseFloat(height), grid ? 159 + 6 + wrapped : 18 + 20 + 6 + 16 + 6 + wrapped + 18);
   }
 });
 
@@ -1147,7 +1147,7 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
 });
 
 // approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
-test("a seven-agent folder reserves space for every switch and the shared warning in both layouts", async (t) => {
+test("a seven-agent folder reserves space for every switch in both layouts", async (t) => {
   const { doc, nav, button } = await setup(t, undefined, (dir) => {
     const root = path.join(dir, "shared");
     writeSkill(path.join(root, "check-api"), "check-api");
@@ -1174,16 +1174,22 @@ test("a seven-agent folder reserves space for every switch and the shared warnin
     assert.deepEqual([...shared.querySelectorAll("button[aria-pressed]")].map((node) => node.querySelector(".truncate")?.textContent), [
       "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
     ]);
-    assert.match(shared.textContent!, /Disabling marked agents moves a shared folder\./);
+    assert.doesNotMatch(shared.textContent!, /Disabling marked agents moves a shared folder\./);
+    for (const label of ["Antigravity", "Copilot", "Kimi", "OpenCode"]) {
+      const chip = [...shared.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")].find((node) => node.querySelector(".truncate")?.textContent === label)!;
+      assert.equal(chip.getAttribute("title"), null);
+      assert.match(chip.getAttribute("aria-label") ?? "", /Disabling marked agents moves a shared folder\./);
+    }
     const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
       : results.querySelector("table")!.style.getPropertyValue("--skill-height");
     const before = height();
-    // A warning icon widens four of the seven switches, so the list's 177px agent column needs six 24px lines of them
-    // with 4px between, inside the row's 18px of padding.
-    assert.ok(parseFloat(before) >= (grid ? 200 : 6 * 24 + 5 * 4 + 18));
-    chooseFilter(doc, "Filter by source", "local");
+    // A warning icon widens four of the seven switches, so the list's agent column needs five 24px lines of them
+    // with 4px between, inside the row's 18px of padding, while the grid card reserves two 24px agent lines
+    // without the removed per-card warning line (187px at 520px container width).
+    assert.ok(parseFloat(before) >= (grid ? 185 : 5 * 24 + 4 * 4 + 18));
+    await chooseFilter(doc, "Filter by source", "local");
     assert.ok(!shared.isConnected);
     assert.equal(height(), before);
-    chooseFilter(doc, "Filter by source", "all");
+    await chooseFilter(doc, "Filter by source", "all");
   }
 });

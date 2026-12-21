@@ -193,7 +193,8 @@ async function run() {
     await page.locator('.command-palette').waitFor();
     await page.keyboard.press('Escape');
     await toggle.click();
-    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: '1 on' }).waitFor();
+    await page.getByRole('button', { name: 'Confirm switch', exact: true }).click();
+    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: '1 profile on' }).waitFor();
     assert.equal(JSON.parse(fs.readFileSync(settings)).enabledPlugins['pd-daily@packdeck'], true);
     assert.notEqual(fs.readFileSync(codex, 'utf8'), before);
     record('enabled');
@@ -207,7 +208,7 @@ async function run() {
     record('reopened');
     await nav.getByRole('button', { name: /^Settings/ }).click();
     for (const name of ['Restore settings', 'Confirm restore']) await page.getByRole('button', { name, exact: true }).click();
-    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: 'All off' }).waitFor();
+    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: 'No profiles on' }).waitFor();
     restore(settings, original);
     if (!win) assert.equal(fs.statSync(settings).mode & 0o077, 0);
     record('restored');

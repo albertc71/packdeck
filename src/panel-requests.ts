@@ -322,6 +322,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),
     "packdeck.plugins.history": () => engine.plugins.history(),
+    "packdeck.switch.receipts": () => engine.switchReceipts(),
     "packdeck.plugins.undo": ({ id }: { id?: string } = {}) => engine.plugins.undo(id),
     "packdeck.plugins.prompt": ({ id }: { id: string }) => engine.prompts(id),
     // Sets a coding agent staged with packdeck plugins stage. Only this Apply, the person's in the app, applies one.
@@ -342,6 +343,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
     "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
+    "packdeck.profile.rename": ({ name, nextName }: { name: string; nextName: string }) => engine.renameProfile(name, nextName),
+    "packdeck.profile.duplicate": ({ name, nextName }: { name: string; nextName: string }) => engine.duplicateProfile(name, nextName),
+    "packdeck.profile.delete": ({ name }: { name: string }) => engine.deleteProfile(name),
+    "packdeck.profile.capture.preview": () => engine.previewCurrentStateProfile(),
+    "packdeck.profile.capture.save": ({ name, digest }: { name: string; digest?: string }) => engine.saveCurrentStateProfile(name, digest as string),
     "packdeck.profile.export": ({ profiles }: { profiles?: string[] } = {}) => engine.exportProfiles({ ...(profiles ? { profiles } : {}) }),
     "packdeck.profile.import.preview": ({ json, mode }: { json: string; mode?: "merge" | "replace" }) => {
       if (typeof json !== "string") throw new PackdeckError("packdeck.profile.import.preview needs JSON text");

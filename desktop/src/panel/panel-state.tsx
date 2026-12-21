@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
+import { buildCatalogSkills, count, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -104,6 +104,9 @@ export type State = {
   partsError: string
   selectedKeys: string[]
   paletteOpen: boolean
+  addOpen: boolean
+  addThread: string
+  captureProfileOpen: boolean
   customRootInput: string
   loadoutWorkspace: string
   create: boolean
@@ -116,6 +119,7 @@ export type State = {
   readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
+  profileImpact: { name: string; enabled: boolean } | null
   confirmRestore: boolean
   focusConnections: boolean
   fingerprints: unknown
@@ -174,7 +178,7 @@ export type ChangeOperation =
   | { op: "remove-member"; profile: string; pack: string; skill?: string }
 export type ChangeSet = { title?: string; operations: ChangeOperation[] }
 // What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
-export type Checked = { ok: boolean; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; digest: string }
+export type Checked = { ok: boolean; prepared?: ChangeSet; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; destinations?: Array<{ n: number; agents: string[]; files: string[] }>; digest: string }
 export type PlanRecord = {
   set: ChangeSet
   checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }
@@ -210,9 +214,9 @@ const initial: State = {
   commandHarness: "all", commandSource: "all", commandStatus: "all", commandTag: "all",
   parts: [],
   partsError: "",
-  selectedKeys: [], paletteOpen: false, customRootInput: "", loadoutWorkspace: "",
+  selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmRestore: false, focusConnections: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false,
   fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
@@ -227,6 +231,33 @@ type DescriptionRequest = { pack: string; studioKey?: string; skill: string; rel
 // Installed skills can share a name within a pack. Keep the cache and listeners scoped to the file.
 function descriptionKey({ pack, skill, relativePath, studioKey }: DescriptionRequest) {
   return JSON.stringify([pack, skill, relativePath, studioKey])
+}
+
+export function profileImpactScopeKey(profile: Profile | undefined): string {
+  if (!profile) return ""
+  return JSON.stringify(profile.members.map((m) => [m.kind ?? "skill", m.packId, m.skillName ?? "", m.relativePath ?? "", m.memberId ?? ""]).sort())
+}
+
+export function markProfileImpactSeen(name: string, profile: Profile | undefined) {
+  try {
+    localStorage.setItem("packdeck-profile-impact-seen", "yes")
+    const raw = localStorage.getItem("packdeck-profile-impact-scopes")
+    const scopes = raw ? (JSON.parse(raw) as Record<string, string>) : {}
+    scopes[name] = profileImpactScopeKey(profile)
+    localStorage.setItem("packdeck-profile-impact-scopes", JSON.stringify(scopes))
+  } catch { /* Without persistent storage, keep showing the preview. */ }
+}
+
+function hasConfirmedProfileScope(name: string, profile: Profile | undefined): boolean {
+  try {
+    if (localStorage.getItem("packdeck-profile-impact-seen") !== "yes") return false
+    const raw = localStorage.getItem("packdeck-profile-impact-scopes")
+    if (!raw) return false
+    const scopes = JSON.parse(raw) as Record<string, string>
+    return scopes[name] === profileImpactScopeKey(profile)
+  } catch {
+    return false
+  }
 }
 
 function profileSwitchLabel(name: string, nextEnabled: boolean, data: Snapshot | null) {
@@ -612,8 +643,8 @@ function usePanelState() {
   const dedupe = state.data?.dedupe
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew)
-  }, [packs, installed, enabled, tags, labels, crew])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
+  }, [packs, installed, enabled, tags, labels, crew, profiles])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, DuplicateStatus> | undefined
     return () => {
@@ -644,10 +675,21 @@ function usePanelState() {
       }))
     },
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
-    toggleProfile: (name: string, nextEnabled: boolean) => void run(
-      () => request("packdeck.profile.switch", { name, enabled: nextEnabled }),
-      profileSwitchLabel(name, nextEnabled, state.data),
-    ),
+    toggleProfile: (name: string, nextEnabled: boolean) => {
+      const profile = profileFor(name)
+      const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
+      const hasExecParts = Boolean(
+        profile?.members.some((member) => member.kind === "hook" || member.kind === "mcp") ||
+        parts.some((part) => part.packId && wholePacks.has(part.packId)),
+      )
+      const risky = Boolean(
+        clashes.some((clash) => clash.profiles.includes(name)) ||
+        hasExecParts ||
+        state.data?.singleSkillSwitch === "on",
+      )
+      if (!hasConfirmedProfileScope(name, profile) || risky) set({ profileImpact: { name, enabled: nextEnabled } })
+      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
+    },
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       const p = packFor(pack)
@@ -1247,13 +1289,13 @@ function usePanelState() {
       if (!session) return
       void request("packdeck.account.connect.paste", { session, address: address.trim() }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
     },
-    // The new profile field takes focus as it appears (autoFocus); Add link or folder opens AI Studio's Review composer.
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     cancelCreate: () => {
       set({ create: false, name: "", ...(state.error === "Enter a profile name." ? { error: "" } : {}) })
       document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')?.focus()
     },
-    startAdd: () => set({ view: "studio", thread: "", compose: "review", reader: null }),
+    startAdd: () => set({ addOpen: true, addThread: "", reader: null }),
+    startCaptureProfile: () => set({ view: "profiles", captureProfileOpen: true, create: false, reader: null }),
     scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", hubTab: "skills", selectedKeys: [], reader: null }); return result }, "Scanning agent skill folders"),
     refresh: () => void run(async () => { forgetDescriptions(); return await request("packdeck.scan") }, "Refreshing and scanning agent skill folders"),
     restore: () => void run(() => request("packdeck.restore"), "Restoring settings"),

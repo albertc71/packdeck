@@ -3,6 +3,7 @@ import * as React from "react"
 import { createRoot } from "react-dom/client"
 
 import { SearchIcon } from "@/components/icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
@@ -11,14 +12,15 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
 import type { PaletteResultsProps } from "./command-palette"
-import { request } from "./model"
+import { count, isWholePackMember, request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
+import { markProfileImpactSeen, PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
 import { Profiles } from "./profiles"
 import { Live } from "./live-reply"
 import { PanelSidebar, TopBar } from "./shell"
 import { Skills } from "./skills"
+import { useFreshCheck } from "./set-checks"
 
 declare const INLINE_PANEL: boolean
 
@@ -58,6 +60,7 @@ function ReaderPending() {
 }
 
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
+const AddPackReview = onFirstOpen(() => import("./ai-studio").then((m) => m.AddPackReview), { addOpen: false })
 const Loadout = onFirstOpen(() => import("./loadout").then((m) => m.Loadout))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
 const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
@@ -102,7 +105,7 @@ function PaletteDialog() {
             aria-controls={resultsId}
             aria-activedescendant={active}
             aria-label="Command palette search"
-            placeholder="Search skills, hooks, agents, MCP servers, commands, packs, profiles or actions…"
+            placeholder="Search skills, hooks, subagents, MCP servers, commands, packs, profiles or actions…"
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
             value={query}
             onChange={(e) => { setQuery(e.target.value); select(0) }}
@@ -201,6 +204,46 @@ function ZoomHud() {
   )
 }
 
+function ProfileImpact() {
+  const { state, set, run, memberSkills, clashes, parts } = usePanel()
+  const impact = state.profileImpact!
+  const profile = state.data?.profiles.find((item) => item.name === impact.name)
+  const change = { operations: [{ op: "switch", id: `profile:${impact.name}`, enabled: impact.enabled }] }
+  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change })
+  const profileClashes = clashes.filter((clash) => clash.profiles.includes(impact.name))
+  const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
+  const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
+  const needApproval = profileParts.filter((part) => part.status === "needs-yes" || part.status === "changed").length
+  const refusedParts = profileParts.filter((part) => part.status === "refused").length
+  const cancel = () => set({ profileImpact: null })
+  return <Dialog open onOpenChange={(open) => { if (!open && !state.busy) cancel() }}>
+    <DialogContent>
+      <DialogHeader>
+        <DialogTitle>{impact.enabled ? "Turn on" : "Turn off"} {impact.name}?</DialogTitle>
+        <DialogDescription>Read-only preview. Nothing is written until you press Confirm switch.</DialogDescription>
+      </DialogHeader>
+      <div className="space-y-2 text-sm">
+        <p>{profile ? `${count(memberSkills(profile).length, "skill")} and ${count(profile.members.filter((member) => member.kind && member.kind !== "skill").length, "other item")} in this profile.` : "This profile is no longer available."}</p>
+        {profileClashes.length ? <p className="text-warning-foreground">{`${count(profileClashes.length, "active clash")} with another turned-on profile: ${profileClashes.map((c) => c.name).join(", ")}.`}</p> : null}
+        {needApproval || refusedParts ? <p className="text-warning-foreground">{[needApproval ? `${count(needApproval, "executable part")} still need exact-byte approval` : "", refusedParts ? `${count(refusedParts, "part")} refused` : ""].filter(Boolean).join(" · ")}.</p> : null}
+        <p>Detected agents may need a new session. Existing approvals remain subject to their exact-byte checks, and Undo or Restore agent settings can reverse this change.</p>
+        {fresh?.destinations?.flatMap((destination) => destination.agents).length ? <p>Agents: {[...new Set(fresh.destinations.flatMap((destination) => destination.agents))].map((id) => state.data?.agents?.find((agent) => agent.id === id)?.display ?? id).join(", ")}</p> : null}
+        {fresh?.destinations?.flatMap((destination) => destination.files).length ? <details><summary>Settings files checked</summary><ul className="list-disc break-all pl-5">{[...new Set(fresh.destinations.flatMap((destination) => destination.files))].map((file) => <li key={file}>{file}</li>)}</ul></details> : null}
+        {checking ? <p role="status">Checking impact…</p> : checkError ? <p role="alert">{checkError}</p> : fresh?.refusals.length ? <p role="alert">{fresh.refusals.map((refusal) => refusal.text).join("; ")}</p> : <ul className="list-disc pl-5">{fresh?.steps.map((step, index) => <li key={index}>{step.text}</li>)}</ul>}
+      </div>
+      <DialogFooter>
+        <Button variant="outline" onClick={cancel}>Cancel</Button>
+        <Button variant="brand" disabled={!profile || state.busy || checking || !fresh?.ok || !fresh.digest} onClick={() => void run(async () => {
+          const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest })
+          markProfileImpactSeen(impact.name, profile)
+          set({ profileImpact: null })
+          return result
+        }, `Switching ${impact.name}`)}>Confirm switch</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
+}
+
 // All entry points, including command palette actions, confirm the same library-wide scope.
 function ConfirmOff() {
   const { state, set, run } = usePanel()
@@ -234,7 +277,7 @@ function ConfirmOff() {
 }
 
 function Panel() {
-  const { state } = usePanel()
+  const { state, set } = usePanel()
   const narrow = useNarrow()
   const shown = shownView(state)
   useAskShortcut()
@@ -259,7 +302,15 @@ function Panel() {
         {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
         {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
+        {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !state.busy) set({ addOpen: false, addThread: "" }) }}>
+          <DialogContent className="flex max-h-[90vh] max-w-[760px] flex-col overflow-auto">
+            <DialogHeader><DialogTitle>Add pack</DialogTitle><DialogDescription>Review a link or folder before saving it to your library.</DialogDescription></DialogHeader>
+            {state.error ? <Alert variant="destructive"><AlertDescription>{state.error}</AlertDescription></Alert> : null}
+            <AddPackReview />
+          </DialogContent>
+        </Dialog> : null}
         {state.confirmOff ? <ConfirmOff /> : null}
+        {state.profileImpact ? <ProfileImpact /> : null}
         <ZoomHud />
       </div>
     </SidebarProvider>
