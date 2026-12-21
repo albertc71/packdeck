@@ -6,8 +6,9 @@ import { BUILTIN_SOURCE } from "./builtin-packs.ts";
 import { confirmImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
+import { packParts } from "./plugin-parts.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
-import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, loadPack, loadPacks, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
+import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
 import type { PackRecord } from "./types.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
@@ -68,22 +69,49 @@ async function fetchCopy(scratch: string, old: ReturnType<typeof current>, netwo
 
 // Before refresh records, direct Git additions kept the whole checkout. Rebuild its recorded revision
 // independently: the saved repository's own index and ignore rules cannot vouch for local edits.
-async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, network?: NetworkOptions) {
+async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, network?: NetworkOptions): Promise<PackRecord | undefined> {
   const { pack, source, target } = old;
-  if (!pack.commit || !/^[a-f0-9]{40}$/.test(pack.commit)) return false;
+  if (!pack.commit || !/^[a-f0-9]{40}$/.test(pack.commit)) return;
   const pinned = path.join(scratch, "pinned");
   if (old.staged) {
     const match = /^(?:https:\/\/github\.com\/)?([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/.*)?$/.exec(source);
-    if (!match || !pack.id.startsWith(match[1] + "/") && pack.id !== match[1]) return false;
+    if (!match || !pack.id.startsWith(match[1] + "/") && pack.id !== match[1]) return;
     const link = `https://github.com/${match[1]}/tree/${pack.commit}${pack.sourceSubpath ? `/${pack.sourceSubpath}` : ""}`;
-    await fetchCopy(pinned, { ...old, source: link }, network);
-    return writeDigest(path.join(target, "files")) === writeDigest(path.join(packDir(pinned, pack.id), "files"));
+    const baseline = await fetchCopy(pinned, { ...old, source: link }, network);
+    if (writeDigest(path.join(target, "files")) === writeDigest(packFilesRoot(pinned, pack.id))) return baseline;
+    return;
   }
   const git = parseSource(source).git;
-  if (!git) return false;
-  addPack(pinned, source, [], { git, commit: true, branch: pack.commit, subpath: null, id: pack.id });
+  if (!git) return;
+  const baseline = addPack(pinned, source, [], { git, commit: true, branch: pack.commit, subpath: null, id: pack.id });
   const contents = (root: string) => fs.readdirSync(root).filter((name) => name !== ".git").sort().map((name) => [name, writeDigest(path.join(root, name))]);
-  return JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(path.join(packDir(pinned, pack.id), "files")));
+  if (JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(packFilesRoot(pinned, pack.id)))) return baseline;
+}
+
+// A direct checkout can use plugin files from outside its selected skill folders. Compare the files
+// the engine reads for those parts, not the rest of the checkout.
+function pluginFiles(root: string, pack: PackRecord) {
+  const files = new Set<string>();
+  for (const group of packParts(root, pack, undefined, { allowPackageRunners: true })) {
+    for (const file of group.declarations) files.add(path.join(group.root, file));
+    for (const part of [...group.hooks, ...group.servers]) {
+      for (const file of part.support.keys()) files.add(path.join(group.root, file));
+    }
+  }
+  return JSON.stringify([...files].sort().map((file) => [path.relative(root, file), writeDigest(file)]));
+}
+
+function gitContentsChanged(old: ReturnType<typeof current>, beforeRoot: string, baseline: PackRecord, afterRoot: string, next: PackRecord, copiedBytesChanged: boolean): boolean {
+  const before = baseline.refresh?.gitTrees ?? (old.staged ? [] : gitSkillTrees(beforeRoot, baseline) ?? []);
+  const after = next.refresh?.gitTrees ?? [];
+  const previous = new Map(before.map((tree) => [tree.folder, tree]));
+  const treeChanged = after.some((tree) => {
+    const prior = previous.get(tree.folder);
+    return prior ? !prior.filtered && !tree.filtered && prior.sha !== tree.sha : !old.staged;
+  });
+  // The selected copy includes retained plugin files and the license, and excludes unselected nested skills.
+  if (old.staged) return treeChanged || copiedBytesChanged;
+  return treeChanged || pluginFiles(path.join(old.target, "files"), old.pack) !== pluginFiles(afterRoot, next);
 }
 
 export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions) {
@@ -106,11 +134,16 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
     }
     const fresh = writeDigest(packFilesRoot(scratch, id));
     if (next.refresh?.digest !== fresh) throw new PackdeckError("The fetched copy changed before it could be saved");
-    if (!pack.refresh && fresh !== digest && !await checkLegacyGit(old, scratch, network)) throw new PackdeckError(`Cannot verify the old files of ${id}; keep your edits and import it again`);
+    const legacy = !pack.refresh && fresh !== digest ? await checkLegacyGit(old, scratch, network) : undefined;
+    if (!pack.refresh && fresh !== digest && !legacy) throw new PackdeckError(`Cannot verify the old files of ${id}; keep your edits and import it again`);
     const before = pack.commit ?? digest.slice(2);
     const after = next.commit ?? fresh.slice(2);
-    const changed = before !== after;
-    const result = { id, before, after, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${after.slice(0, 12)}.`] };
+    const beforeRoot = legacy ? packFilesRoot(path.join(scratch, "pinned"), id) : path.join(target, "files");
+    const changed = !old.local && pack.commit && next.commit
+      ? gitContentsChanged(old, beforeRoot, legacy ?? pack, packFilesRoot(scratch, id), next, fresh !== digest)
+      : before !== after;
+    const saved = changed || !pack.refresh ? after : before;
+    const result = { id, before, after: saved, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${saved.slice(0, 12)}.`] };
     const replacement = { ...next, skills: next.skills.map((skill) => ({ ...skill, directory: path.join(target, path.relative(from, skill.directory)) })) };
     savePack(scratch, replacement);
     const prepared = writeDigest(from);
