@@ -704,7 +704,7 @@ test("parts allow records nothing from an answer longer than the line it reads",
   assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
   const part = byLabel("tool server notes");
   const typed = await runInTerminal(cli("parts", "allow", part.id), { env, prompt: "Type yes to switch it on", answer: `yes${" ".repeat(80)}` });
-  assert.notEqual(typed.status, 0, typed.text);
+  assert.equal(typed.status, 1, typed.text);
   assert.match(typed.text, /nothing was switched on/);
   assert.deepEqual(loadApprovals(env.PACKDECK_HOME), []);
 });
