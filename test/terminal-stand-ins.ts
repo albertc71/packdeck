@@ -7,6 +7,7 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 export const windows = process.platform === "win32";
+export const macos = process.platform === "darwin";
 
 // A folder for what a stand-in terminal launch touches: the programs on its PATH, the folder it starts in and its log.
 // On Windows the program a launch ran and the folder it started in can stay in use for a moment after the launch ends,

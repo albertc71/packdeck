@@ -43,21 +43,36 @@ def main():
     parser.add_argument('--upgrade-from-sha256',
                         help='expected lowercase SHA-256 digest of --upgrade-from')
     parser.add_argument('--root-failures-fd', type=int)
-    parser.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
+    guests = parser.add_mutually_exclusive_group()
+    guests.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
+    guests.add_argument('--unisolated-mac-host', action='store_true',
+                        help='explicitly run unisolated scratch-folder checks directly on this macOS arm64 host')
+    parser.add_argument('--node', type=Path, metavar='NODE',
+                        help='official Node 24 executable for --unisolated-mac-host')
     parser.add_argument('--attempts-fd', type=int,
                         help="write a Windows round's unexpected network attempts, one JSON line each, to this inherited file")
     options = parser.parse_args()
-    if sys.platform != 'linux':
-        parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
-    if platform.machine() != 'x86_64':
-        parser.error('Expected Linux x64')
+    if options.node and not options.unisolated_mac_host:
+        parser.error('--node is only for --unisolated-mac-host')
+    if options.unisolated_mac_host:
+        if sys.platform != 'darwin' or platform.machine() != 'arm64':
+            parser.error('The unisolated macOS host runner runs only on a macOS arm64 computer')
+        if options.attempts_fd is not None:
+            parser.error('An unisolated macOS host round traces no network attempts')
+    else:
+        if sys.platform != 'linux':
+            parser.error('Blocked: no supported private desktop and loopback adapter on this platform')
+        if platform.machine() != 'x86_64':
+            parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
     if options.windows_guest and options.mode == 'unpacked':
         parser.error('unpacked is not supported by the Windows guest')
     if options.mode == 'portable' and not options.windows_guest:
         parser.error('portable requires a Windows guest')
+    if options.unisolated_mac_host and options.mode not in ('guards', 'cli', 'smoke', 'full', 'installed', 'broad'):
+        parser.error('This target runs guards, cli, smoke, full, installed and broad')
     if bool(options.upgrade_from) != bool(options.upgrade_from_sha256):
         parser.error('--upgrade-from and --upgrade-from-sha256 must be given together')
     if options.upgrade_from and not (options.windows_guest and options.mode == 'broad'):
@@ -67,19 +82,27 @@ def main():
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     with contextlib.ExitStack() as stack:
         guest = None
-        if options.windows_guest:
-            # Only this path imports the Windows adapter, so a Linux round never depends on it.
-            from windows import Guest
-            guest = stack.enter_context(Guest(options.windows_guest))
-            image = guest.os
+        arch = 'x64'
+        if options.windows_guest or options.unisolated_mac_host:
+            # Only a guest or Mac host round imports its adapter, so a Linux round never depends on one.
+            if options.windows_guest:
+                from windows import Guest
+                guest = stack.enter_context(Guest(options.windows_guest))
+            else:
+                from mac import Host
+                guest = stack.enter_context(Host(options.node))
+            image, arch = guest.os, guest.arch
         else:
             node = Path(shutil.which('node')).resolve()
             release = platform.freedesktop_os_release()
             image = release['ID'] + '-' + release.get('VERSION_ID', 'rolling')
         if not re.fullmatch('[a-zA-Z0-9_.-]+', image):
             raise ValueError('Unexpected OS identifier')
-        print('CHECK OS ' + image + ' x64')
+        print('CHECK OS ' + image + ' ' + arch)
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
+        if guest and hasattr(guest, 'cleanup'):
+            # Register after TemporaryDirectory so LIFO runs host cleanup while work still exists.
+            stack.callback(guest.cleanup, work)
         (work / 'home').mkdir(mode=0o700)
         repo = work / 'repo'
         fingerprint = hashlib.sha256()
@@ -98,21 +121,25 @@ def main():
             location.chmod(int(mode, 8) & 0o777)
             fingerprint.update(entry + b'\0')
         shutil.copytree(options.cache, work / 'cache')
+        target = guest.platform if guest else sys.platform
         kind = None
         if options.manifest:
             from candidate import stage
-            kind = stage(options.manifest, work, revision, 'win32' if guest else sys.platform)
+            kind = stage(options.manifest, work, revision, target)
         if options.upgrade_from:
             from candidate import stage_upgrade
             stage_upgrade(options.upgrade_from, options.upgrade_from_sha256, work)
-        outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
-        port = outside.getsockname()[1]
-        with socket.create_connection(('127.0.0.1', port), 2):
-            outside.accept()[0].close()
+        if options.unisolated_mac_host:
+            port = 0
+        else:
+            outside = stack.enter_context(listen(guest.listening if guest else lambda port: False))
+            port = outside.getsockname()[1]
+            with socket.create_connection(('127.0.0.1', port), 2):
+                outside.accept()[0].close()
         if not guest:
             from linux import command
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
-        print(f'tree {revision} {"win32" if guest else sys.platform} {options.mode}', flush=True)
+        print(f'tree {revision} {target} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         if guest:
             result = guest.run(work, options.mode, port, revision)

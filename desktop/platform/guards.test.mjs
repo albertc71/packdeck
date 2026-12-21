@@ -7,15 +7,21 @@ import { complete, restore, verify } from './evidence.mjs';
 import { report } from './suites.mjs';
 
 test('every required observation is necessary, including the separate packaged fuse reading', () => {
-  const keys = ['contained', 'linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit', 'matched', 'fuses'];
-  for (let mask = 0; mask < 512; mask++) {
-    const observations = Object.fromEntries(keys.flatMap((key, bit) => mask & (1 << bit) ? [[key, true]] : []));
-    for (const packaged of [false, true]) {
-      const all = packaged ? 511 : 127;
-      if ((mask & all) === all) complete(observations, packaged);
-      else assert.throws(() => complete(observations, packaged), assert.AssertionError);
+  for (const unisolatedHost of [false, true]) {
+    const keys = [unisolatedHost ? 'unisolatedHost' : 'contained', 'linked', 'enabled', 'reopened', 'restored', 'preserved', 'quit', 'matched', 'fuses'];
+    for (let mask = 0; mask < 512; mask++) {
+      const observations = Object.fromEntries(keys.flatMap((key, bit) => mask & (1 << bit) ? [[key, true]] : []));
+      for (const packaged of [false, true]) {
+        const all = packaged ? 511 : 127;
+        if ((mask & all) === all) complete(observations, packaged, unisolatedHost);
+        else assert.throws(() => complete(observations, packaged, unisolatedHost), assert.AssertionError);
+      }
     }
   }
+  const isolated = { contained: true, linked: true, enabled: true, reopened: true, restored: true, preserved: true, quit: true };
+  assert.throws(() => complete(isolated, false, true), assert.AssertionError);
+  const hostOnly = { unisolatedHost: true, linked: true, enabled: true, reopened: true, restored: true, preserved: true, quit: true };
+  assert.throws(() => complete(hostOnly, false, false), assert.AssertionError);
 });
 
 test('changed bytes fail even when the settings parse the same way', () => {
@@ -118,6 +124,46 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
   }
 });
 
+// On macOS arm64, only Windows-only, Linux-only, case-insensitive-volume and source-only tests may skip; macOS ACL
+// and subprocess privacy tests must run, and a missing worker or tool is a failure.
+test('macOS accepts only its Windows-only, Linux-only, volume-case and source-only skips, never missing tools', () => {
+  const records = {
+    root: [
+      'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
+      'ok 646 - Ask Cancel interrupts a Windows transcript publication retry without keeping the answer # SKIP Windows retries transient sharing errors',
+      'ok 512 - Ask preserves other Codex entries when the skill paths differ only in case # SKIP requires a case-sensitive skill folder',
+      'ok 720 - the Windows job launcher skips on macOS # SKIP',
+    ],
+    any: [
+      'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP runs only on Linux x64',
+      'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
+      'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
+      "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
+      'ok 40 - local view approval, explicit open and CLI withdrawal # SKIP',
+    ],
+    package: [
+      "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
+      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+    ],
+    never: [
+      'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
+      'ok 1165 - on macOS an accounts folder that inherits an allow entry is refused # SKIP macOS access entries',
+      "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
+      'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
+      'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
+    ],
+  };
+  for (const { target, suite, pass } of suites) {
+    const exe = target === 'package' ? 'Packdeck.app/Contents/MacOS/Packdeck' : undefined;
+    for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
+      const check = skip => report([pass, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'darwin');
+      if (target === allowed || allowed === 'any') assert.doesNotThrow(() => check(row), row);
+      else assert.throws(() => check(row), /unexpected skip/, row);
+      assert.throws(() => check(row.replace(/# SKIP ?/, '# SKIP unexpected reason ')), /unexpected skip/, row);
+    }
+  }
+});
+
 test('the private root report takes only failed test events, not printed lookalikes or passing neighbours', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
@@ -213,11 +259,27 @@ test('a reachable controller is not an offline boundary', async () => {
   } finally { server.close(); }
 });
 
-// The offline protocol rejects even a successful child that swallowed an external connection error.
-test('ignored denied request is visible outside the child', async () => {
+// The offline protocol rejects even a successful child that swallowed an external connection error. An explicit
+// --unisolated-mac-host run shares the host network and never claims route isolation; there we check the Chromium
+// mock-keychain and spelling-host refusal flags that keep offline tests off the login keychain and network.
+test(process.platform === 'darwin'
+  ? 'macOS offline flags keep Electron off the spelling host and login keychain'
+  : 'ignored denied request is visible outside the child', async () => {
   const { deniedRoutes, requireNoAttempts } = await import('./boundary.mjs');
   const { execFileSync } = await import('node:child_process');
   const { networkInterfaces } = await import('node:os');
+  if (process.platform === 'darwin') {
+    const offlineModule = new URL('./offline.ts', import.meta.url).href;
+    const readArgs = flag => JSON.parse(execFileSync(process.execPath, ['-e',
+      `import(${JSON.stringify(offlineModule)}).then(m => console.log(JSON.stringify(m.offlineArgs)))`],
+      { env: { ...process.env, PACKDECK_OFFLINE_CHECK: flag }, encoding: 'utf8' }));
+    const enabled = readArgs('1');
+    assert.ok(enabled.includes('--host-resolver-rules=MAP redirector.gvt1.com ~NOTFOUND'));
+    assert.ok(enabled.includes('--password-store=basic'));
+    assert.ok(enabled.includes('--use-mock-keychain'));
+    assert.deepEqual(readArgs(''), []);
+    return;
+  }
   if (process.platform === 'win32') {
     // A Windows guest's controller traces the guest as SYSTEM and fails the round unless it sees exactly this connect
     // and this lookup from the trial, and nothing else. Their absence fails the round as surely as an extra attempt.
