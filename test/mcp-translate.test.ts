@@ -3,11 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { resolveSafeMcpFile } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots, packFilesRoot } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { linearSpec, linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
 
-// PACK-393: one env-name-only spec, with an explicit reason when a harness cannot represent it.
+// Intent: one spec names environment variables only, and a harness that cannot refer to them is skipped with its reason.
 test("translation shows each supported bearer reference without reading an environment value", (t) => {
   const { homes } = translationSettings(scratchFolder(t, "packdeck-mcp-env-names-"));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -55,7 +56,20 @@ test("detected settings with an occupied name and an absent tool are not changed
     [current.claude, current.codex, current.grok, current.antigravity]);
 });
 
-// PACK-393 asked for Gemini CLI detection; Antigravity's settings live under the same ~/.gemini folder.
+// Intent: translation writes only to agents Packdeck detects; a file where an agent's folder belongs is not that agent.
+test("a file where an agent's folder belongs is skipped as not detected", (t) => {
+  const { homes } = translationSettings(scratchFolder(t, "packdeck-mcp-file-folder-"));
+  for (const folder of [homes.codex, homes.opencode!]) {
+    fs.rmSync(folder, { recursive: true });
+    fs.writeFileSync(folder, "notes\n");
+  }
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const preview = engine.previewMcpTranslation(linearSpec);
+  assert.deepEqual(preview.writes.map((write) => write.harness), ["claude", "grok", "antigravity", "gemini-cli"]);
+  assert.deepEqual(preview.skipped, [{ harness: "codex", reason: "not detected" }, { harness: "opencode", reason: "not detected" }]);
+});
+
+// Intent: Gemini CLI is detected on its own, though Antigravity's settings live under the same ~/.gemini folder.
 test("Gemini CLI is found by its own settings, not by Antigravity's folder", (t) => {
   const { homes, files } = translationSettings(scratchFolder(t, "packdeck-gemini-cli-found-"));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -72,6 +86,27 @@ test("Gemini CLI is found by its own settings, not by Antigravity's folder", (t)
   assert.equal(geminiCliTarget(), undefined);
 });
 
+// Intent: Gemini CLI's settings.json is the one file in ~/.gemini Packdeck edits, which Antigravity's settings share, so
+// it is known by its real place however its path is spelled, and never edited through a linked ~/.gemini.
+test("Gemini CLI's settings file is known by its real place, and refused through a linked folder", (t) => {
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-gemini-cli-place-"));
+  const settings = path.join(root, "home", ".gemini", "settings.json");
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  fs.writeFileSync(settings, '{\n  "general": {"preferredEditor":"vim"}\n}\n');
+  fs.mkdirSync(path.join(root, "other", "dotfiles"), { recursive: true });
+  try {
+    fs.symlinkSync(path.join(root, "home"), path.join(root, "home-alias"), "dir");
+    fs.symlinkSync(path.join(root, "other", "dotfiles"), path.join(root, "other", ".gemini"), "dir");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { t.skip("this account cannot make file links"); return; }
+    throw error;
+  }
+  const aliased = defaultHomes(path.join(root, "home-alias"));
+  assert.equal(resolveSafeMcpFile(settings, aliased, entityAllowRoots(aliased)), settings);
+  const linked = defaultHomes(path.join(root, "other"));
+  assert.throws(() => resolveSafeMcpFile(path.join(root, "other", ".gemini", "settings.json"), linked, entityAllowRoots(linked)), /missing or a symbolic link/);
+});
+
 test("unsupported shared credential forms and launchers are refused before editing settings", (t) => {
   const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-mcp-refused-"));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -82,6 +117,8 @@ test("unsupported shared credential forms and launchers are refused before editi
     [{ ...remote, url: "https://mcp.linear.app/mcp?token=replace-me" }, /secret parameters/],
     [{ ...remote, bearerTokenEnvVar: "Bearer replace-me" }, /must name an environment variable/],
     [{ ...local, command: "python3", args: ["--api-key", "replace-me"] }, /credential arguments/],
+    [{ ...local, command: "git", args: ["--repository=https://deploy:replace-me@git.example.com/app.git"] }, /credential arguments/],
+    [{ ...local, command: "mcp-server-postgres", args: ["postgresql://app:replace-me@db.internal:5432/app"] }, /credential arguments/],
     [{ ...local, command: "mcp-server-filesystem", env: { API_TOKEN: "replace-me" } }, /unsupported field/],
     [{ ...local, command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"] }, /package runner/],
     [{ ...local, command: process.execPath, args: ["server.js"] }, /not a file in the pack/],
@@ -89,7 +126,7 @@ test("unsupported shared credential forms and launchers are refused before editi
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });
 
-// PACK-393 builds on the installed MCP switch rather than leaving a second active copy after Restore.
+// Intent: Restore leaves no second active copy of a translated server that the MCP hub switched off.
 test("Restore takes a translated server back even after switching it off in the MCP hub", (t) => {
   const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-translate-switches-"));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -111,7 +148,7 @@ test("Restore leaves the translated record and the target of a replacement symbo
   const testLink = path.join(root, "probe-link");
   try { fs.symlinkSync(other, testLink, "file"); }
   catch (error) {
-    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { t.skip("Windows account cannot create file symlinks"); return; }
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { t.skip("this account cannot make file links"); return; }
     throw error;
   }
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -124,7 +161,7 @@ test("Restore leaves the translated record and the target of a replacement symbo
   assert.equal(fs.lstatSync(files.claude).isSymbolicLink(), true);
 });
 
-// PACK-393: the root Agent Plugins manifest, mcp.json, and skills/ import together without native installation.
+// Intent: an Agent Plugins folder's plugin.json, mcp.json and skills/ import together without native installation.
 test("Agent Plugins import lists the skill and servers and binds approval to the bytes of mcp.json", (t) => {
   const root = scratchFolder(t, "packdeck-agent-plugins-");
   const homes = defaultHomes(path.join(root, "home"));

@@ -5,7 +5,10 @@ import { defaultHomes } from "../src/paths.ts";
 export const linearUrl = "https://mcp.linear.app/mcp";
 export const linearSpec = Buffer.from(JSON.stringify({ name: "linear", transport: "http", url: linearUrl }) + "\n");
 
-export function translationSettings(root: string) {
+// root is made real first: a Windows temporary folder can be named by a short alias, and the translator refuses a
+// destination whose real path is spelled differently from the one it was given.
+export function translationSettings(scratch: string) {
+  const root = fs.realpathSync.native(scratch);
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
   const files = {

@@ -319,7 +319,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see installed or library MCP servers."
-                  : "Packdeck scans Claude, Codex, Grok Build, Cursor, Antigravity, OpenCode, Copilot, and Pi configs plus library packs without running any server."}
+                  : "Packdeck scans Claude, Codex, Grok Build, Cursor, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server."}
               </EmptyDescription>
             </EmptyHeader>
             {active ? <ClearFilters onClear={clear} /> : null}
