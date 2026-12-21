@@ -127,7 +127,7 @@ test("a folder added through a link keeps its source and library id", async (t) 
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
 
-// PACK-394: with the saved selection and other retained content fixed, a Git pack reports an update exactly when a chosen tree changes.
+// The approved subtree update rule holds the selection and other retained files fixed.
 test("Git updates compare each selected tree across direct adds and staged imports", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-subtree-"));
   const repo = plainRepository(root);
@@ -177,6 +177,8 @@ test("Git updates compare each selected tree across direct adds and staged impor
       for (const [engine, pack, homes] of installed) {
         const update = await engine.update(pack.id);
         assert.equal(update.changed, expectedChanged, `${homes === directHomes ? "direct" : "staged"}, changed folders ${mask.toString(2)}`);
+        assert.equal(update.after, current);
+        if (!expectedChanged) assert.deepEqual(update.effects, [`${pack.id} is up to date at ${current.slice(0, 12)}.`]);
         const saved: PackRecord = JSON.parse(fs.readFileSync(path.join(packDir(homes.packdeck, pack.id), "pack.json"), "utf8"));
         assert.equal(saved.commit, current);
         assert.deepEqual(saved.refresh?.gitTrees?.toSorted((a, b) => a.folder.localeCompare(b.folder)), trees);
@@ -198,6 +200,24 @@ test("Git updates compare each selected tree across direct adds and staged impor
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add a nested test-review skill"]);
     assert.equal((await staged.update(imported.id)).changed, false);
+    assert.equal((await direct.update(added.id)).changed, true);
+    assert.ok(direct.list().skills.some(({ name }) => name === "review-tests"));
+
+    // The update rule also preserves an existing pack's plugin parts when it contains no skills.
+    fs.rmSync(path.join(repo, "skills"), { recursive: true });
+    runGit(repo, ["commit", "-qam", "Keep the plugin without skills"]);
+    const pluginHomes = defaultHomes(path.join(root, "plugin"));
+    const plugin = openEngine({ home: pluginHomes.packdeck, homes: pluginHomes, allowRoots: [root] });
+    const noSkills = plugin.add("example/skills");
+    assert.deepEqual(noSkills.skills, []);
+    plugin.setPackUpdates(true);
+    fs.mkdirSync(path.join(repo, "commands"));
+    const command = "Check whether each public change appears in the release notes.\n";
+    fs.writeFileSync(path.join(repo, "commands", "review-release.md"), command);
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-qm", "Add the release review command"]);
+    assert.equal((await plugin.update(noSkills.id)).changed, true);
+    assert.equal(fs.readFileSync(path.join(packDir(pluginHomes.packdeck, noSkills.id), "files", "commands", "review-release.md"), "utf8"), command);
   } finally {
     await server.close();
   }
