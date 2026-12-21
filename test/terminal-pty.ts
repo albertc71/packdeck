@@ -3,9 +3,8 @@ import { spawn } from "node:child_process";
 // On macOS, Node's spawn connects stdio with Unix socketpairs, which causes BSD script(1) to fail with
 // "tcgetattr/ioctl: Operation not supported on socket" (and even behind a real pipe, BSD script(1) writes ^D on
 // stdin EOF before a child can read its confirmation line). Use Python's pty.fork() on macOS instead, which works
-// under platform/mac.py's scrubbed system PATH (/usr/bin/python3), keeps stdin EOF from injecting ^D, bounds
-// shutdown with SIGTERM+SIGCONT then SIGKILL to the child's session/process group before reaping, and exits with
-// the child's status.
+// under platform/mac.py's scrubbed system PATH (/usr/bin/python3), keeps stdin EOF from injecting ^D, stops and
+// reaps the child session on relay signal or owner process exit (ppid change), and exits with the child's status.
 const PYTHON_PTY = `
 import errno, os, pty, select, signal, sys, time
 
@@ -24,6 +23,7 @@ argv = sys.argv[1:]
 if not argv:
     sys.exit(2)
 
+owner_ppid = os.getppid()
 pid, master = pty.fork()
 if pid == 0:
     try:
@@ -68,9 +68,12 @@ eof = False
 status = None
 try:
     while True:
+        if os.getppid() != owner_ppid:
+            stop_sig = signal.SIGTERM
+            break
         rfds = [master, 0] if stdin_open else [master]
         try:
-            ready, _, _ = select.select(rfds, [], [])
+            ready, _, _ = select.select(rfds, [], [], 0.25)
         except InterruptedError:
             continue
         if master in ready:
@@ -147,13 +150,21 @@ export const terminalSkipReason: string | false =
 
 export function runInTerminal(
   argv: string[],
-  options: { env: NodeJS.ProcessEnv; prompt: string; answer: string; timeoutMs?: number },
+  options: {
+    env: NodeJS.ProcessEnv;
+    prompt: string;
+    answer: string;
+    timeoutMs?: number;
+    ready?: string;
+    startupTimeoutMs?: number;
+  },
 ): Promise<{ status: number | null; text: string }> {
   const driver = terminalDriver(argv);
   if (!driver) throw new Error(`no pseudo-terminal driver for ${process.platform}`);
   const timeoutMs = options.timeoutMs ?? 25_000;
-  // Spawn in its own process group so a fallback SIGKILL can sweep a stalled driver and non-session descendants.
-  const child = spawn(driver.command, driver.args, { env: options.env, detached: true });
+  const startupTimeoutMs = options.startupTimeoutMs ?? 25_000;
+  // Keep the relay in the caller's process group so worker cancellation reaches it directly.
+  const child = spawn(driver.command, driver.args, { env: options.env });
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   return new Promise((resolve, reject) => {
@@ -161,36 +172,40 @@ export function runInTerminal(
     let replied = false;
     let closed = false;
     let timedOut = false;
+    let readySeen = options.ready === undefined;
+    let timer: NodeJS.Timeout | undefined;
     let forceKill: NodeJS.Timeout | undefined;
-    const killDriver = (signal: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
-      try {
-        process.kill(-child.pid, signal);
-      } catch {
+    const clearTimers = () => {
+      if (timer) clearTimeout(timer);
+      if (forceKill) clearTimeout(forceKill);
+    };
+    const armTimeout = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        // Signal the relay first so macOS PYTHON_PTY runs its bounded SIGTERM+SIGCONT -> SIGKILL reap of the child
+        // session created by pty.fork() before the 3s fallback SIGKILL fires.
         try {
-          child.kill(signal);
+          child.kill("SIGTERM");
         } catch {
           // Process already exited.
         }
-      }
+        forceKill = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }, 3_000);
+      }, ms);
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      // Signal the relay first so macOS PYTHON_PTY runs its bounded SIGTERM+SIGCONT -> SIGKILL reap of the child
-      // session created by pty.fork() before the 3s fallback SIGKILL fires on the driver group.
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Process already exited.
-      }
-      forceKill = setTimeout(() => killDriver("SIGKILL"), 3_000);
-    }, timeoutMs);
-    const clearTimers = () => {
-      clearTimeout(timer);
-      if (forceKill) clearTimeout(forceKill);
-    };
+    armTimeout(readySeen ? timeoutMs : startupTimeoutMs);
     child.stdout.on("data", (chunk: string) => {
       text += chunk;
+      if (!readySeen && !timedOut && options.ready !== undefined && text.includes(options.ready)) {
+        readySeen = true;
+        armTimeout(timeoutMs);
+      }
       if (!replied && !timedOut && text.includes(options.prompt)) {
         replied = true;
         child.stdin.end(`${options.answer}\n`);
