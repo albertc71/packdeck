@@ -132,14 +132,14 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
           ) : preview ? (
             <>
               <section className="flex flex-col gap-1.5 rounded-lg border bg-card p-3" data-testid="capture-included">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Cap>Will be saved in this profile</Cap>
-                  <Badge variant={preview.included.length ? "success" : "secondary"}>
+                <div className="flex items-center justify-between gap-2">
+                  <Cap className="min-w-0">Will be saved in this profile</Cap>
+                  <Badge variant={preview.included.length ? "success" : "secondary"} className="shrink-0">
                     {preview.included.length ? includedSummary : "0 items"}
                   </Badge>
                 </div>
                 {preview.included.length ? (
-                  <ul className="flex max-h-36 flex-col gap-1 overflow-auto text-xs">
+                  <ul className="flex flex-col gap-1 text-xs">
                     {preview.included.map((item) => (
                       <li key={`${item.kind}:${item.packId}:${item.member.memberId ?? item.member.relativePath ?? item.name}`} className="flex flex-wrap items-center justify-between gap-2 rounded px-1.5 py-0.5 odd:bg-muted/40">
                         <span className="font-medium [overflow-wrap:anywhere]">{item.name}</span>
@@ -156,14 +156,14 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
               </section>
 
               <section className="flex flex-col gap-1.5 rounded-lg border bg-card p-3" data-testid="capture-omitted">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Cap>Kept local, not saved in this profile</Cap>
-                  <Badge variant={preview.omitted.length ? "warning" : "secondary"}>
+                <div className="flex items-center justify-between gap-2">
+                  <Cap className="min-w-0">Kept local, not saved in this profile</Cap>
+                  <Badge variant={preview.omitted.length ? "warning" : "secondary"} className="shrink-0">
                     {preview.omitted.length ? count(preview.omitted.length, "item") : "None"}
                   </Badge>
                 </div>
                 {preview.omitted.length ? (
-                  <ul className="flex max-h-36 flex-col gap-1.5 overflow-auto text-xs">
+                  <ul className="flex flex-col gap-1.5 text-xs">
                     {preview.omitted.map((item, idx) => (
                       <li key={`${item.reason}:${item.name}:${idx}`} className="flex flex-col gap-0.5 rounded border border-warning-border/50 bg-warning-soft/40 px-2 py-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">

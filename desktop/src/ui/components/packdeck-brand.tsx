@@ -42,18 +42,18 @@ function PackdeckBrand({
     <div
       data-slot="packdeck-brand"
       className={cn(
-        "flex h-8 min-w-0 items-center gap-2 px-2 text-sidebar-accent-foreground group-data-[collapsible=icon]:px-[7px]",
+        "flex min-h-8 min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-2 text-sidebar-accent-foreground group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:flex-nowrap group-data-[collapsible=icon]:px-[7px]",
         className
       )}
       {...props}
     >
       <PackdeckLogo />
-      <b className="truncate text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">
+      <b className="shrink-0 text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">
         Packdeck
       </b>
       <Badge
         variant={active ? "success" : "secondary"}
-        className="ml-auto group-data-[collapsible=icon]:hidden"
+        className="shrink-0 group-data-[collapsible=icon]:hidden"
       >
         {active ? (active === 1 ? "1 profile on" : `${active} profiles on`) : "No profiles on"}
       </Badge>
