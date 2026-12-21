@@ -20,7 +20,14 @@ export interface PackRecord {
   id: string;
   // Repository-relative source selected by the import, before individual skill choices.
   sourceSubpath?: string;
-  refresh?: { kind: "add" | "import" | "parser"; digest: string; folders?: string[]; entry?: string };
+  refresh?: {
+    kind: "add" | "import" | "parser";
+    digest: string;
+    folders?: string[];
+    entry?: string;
+    // A staged copy can omit nested skills even though Git includes them in the parent's tree.
+    gitTrees?: { folder: string; sha: string; filtered?: true }[];
+  };
   source: string;
   author: string;
   commit: string | null;

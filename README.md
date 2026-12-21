@@ -462,7 +462,7 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 
 In **Settings → Pack updates**, turn on **Allow pack updates**, choose a pack and press **Update**. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Updates are off by default. Enabling them, adding a pack again and switching profiles never check for updates.
 
-Update reads the original folder or link again, following the selected branch or the source’s default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. Direct adds keep their `--skills` folders. Imports keep the chosen skills, not every new skill in the source.
+Update reads the original folder or link again, following the selected branch or the source’s default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. For a Git source, Packdeck compares the Git trees of the chosen skills. Changes to unrelated folders do not count as updates, but changes to plugin files the pack uses do. Direct adds keep their `--skills` folders and pick up new skills inside them. Staged imports keep the chosen skills and their retained files, not every new skill in the source.
 
 Turn off profiles using the pack and withdraw its hook and tool server approvals first. Update changes the library, not agent settings. Review the new files before approving parts and turning profiles back on. A missing selected skill, a local edit or a failed fetch leaves the pack alone.
 
