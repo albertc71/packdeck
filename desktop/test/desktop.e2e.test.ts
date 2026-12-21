@@ -4311,15 +4311,16 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
   // blocks listing plugins/locked while leaving WRITE_DAC intact so cleanup can remove the deny entry.
   if (windows) execFileSync(icacls, [locked, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore", windowsHide: true });
   else fs.chmodSync(locked, 0o000);
-  let testError: unknown;
-  let unlockError: unknown;
+  const failures: unknown[] = [];
   try {
     const here = await exportJson();
     const globId = (json: string) => (JSON.parse(json) as { packs: Array<{ parts: Array<{ id: string; label: string }> }> }).packs[0].parts.find((part) => part.label === "hook on PostToolUse matching Glob")!.id;
     const [bundledGlob, localGlob] = [globId(whole), globId(here)];
     assert.notEqual(bundledGlob, localGlob);
+    const exportWarnings = page.getByTestId("profile-export-warnings");
+    assert.equal(await exportWarnings.count(), 1, "Export shows a warning when a pack folder cannot be listed");
     assert.equal(
-      (await page.getByTestId("profile-export-warnings").innerText()).trim(),
+      (await exportWarnings.innerText()).trim(),
       "A plugin or part in acme/suite may be left out of this export; this computer could not list plugins/locked while looking for plugins and their parts.",
     );
     await shot(page, "after-export-warning");
@@ -4356,21 +4357,17 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     }
     await dialog.getByRole("button", { name: "Cancel" }).click();
   } catch (error) {
-    testError = error;
-  } finally {
-    // The scratch folder's cleanup cannot remove a folder it cannot list.
-    try {
-      if (windows) execFileSync(icacls, [locked, "/remove:d", "*S-1-1-0"], { stdio: "ignore", windowsHide: true });
-      else fs.chmodSync(locked, 0o755);
-    } catch (error) {
-      unlockError = error;
-    }
+    failures.push(error);
   }
-  if (testError !== undefined && unlockError !== undefined) {
-    throw new AggregateError([testError, unlockError], "the unlistable folder test failed and could not restore folder permissions");
+  // The scratch folder's cleanup cannot remove a folder it cannot list.
+  try {
+    if (windows) execFileSync(icacls, [locked, "/remove:d", "*S-1-1-0"], { stdio: "ignore", windowsHide: true });
+    else fs.chmodSync(locked, 0o755);
+  } catch (error) {
+    failures.push(error);
   }
-  if (testError !== undefined) throw testError;
-  if (unlockError !== undefined) throw unlockError;
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "the unlistable folder test failed and could not restore folder permissions");
 });
 
 // Registered with test, not journey: the parallel suite above reads journey's list where it is declared, before this line.
