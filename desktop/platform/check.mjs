@@ -95,7 +95,7 @@ async function isolate() {
     await requireDenied(port);
   }
   Object.assign(process.env, {
-    PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
+    PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'packdeck-library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
     npm_config_offline: 'true', npm_config_update_notifier: 'false', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
     electron_config_cache: path.join(cache, 'electron'), ELECTRON_BUILDER_CACHE: path.join(cache, 'builder'), CSC_IDENTITY_AUTO_DISCOVERY: 'false',
@@ -275,7 +275,7 @@ async function main() {
     if (win && input.kind === 'exe') {
       phase = 'uninstall';
       const userData = defaultUserData('Packdeck');
-      const protectedDirs = [path.join(home, 'library', 'installed')];
+      const protectedDirs = [path.join(home, 'packdeck-library', 'installed')];
       if (upgradeState) protectedDirs.push(path.join(home, 'upgrade-data'));
       const snapshots = protectedDirs.map(dir => ({ dir, exists: fs.existsSync(dir), files: fs.existsSync(dir) ? snapshotFiles(dir) : null }));
       const userDataExists = fs.existsSync(userData);
