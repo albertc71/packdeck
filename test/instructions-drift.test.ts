@@ -273,33 +273,23 @@ test("instructions CLI output matches panel IPC", (t) => {
   const ipcReport = createPanelRequests(engine)["packdeck.instructions.list"]();
   assert.equal(ipcReport.files.find((f) => f.id === "global:claude:CLAUDE.md")?.displayPath, "~/.claude/CLAUDE.md");
 
-  // Clear inherited home and harness overrides (case-insensitively for Windows)
-  // so os.homedir() and homesFromEnv() resolve strictly to this test's root.
-  const cliEnv: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(cliEnv)) {
-    if (/^(?:PACKDECK_(?:HOME|REGISTER_CLI|.*_(?:HOME|SKILLS|DIR))|CLAUDE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH)$/i.test(key)) {
-      delete cliEnv[key];
-    }
-  }
-  Object.assign(cliEnv, {
-    HOME: root,
-    USERPROFILE: root,
-    PACKDECK_REGISTER_CLI: "0",
-    PACKDECK_HOME: homes.packdeck,
-    PACKDECK_CLAUDE_HOME: homes.claude,
-    PACKDECK_CODEX_HOME: homes.codex,
-    PACKDECK_GROK_HOME: homes.grok,
-    PACKDECK_GEMINI_HOME: homes.gemini,
-    PACKDECK_COPILOT_HOME: homes.copilot,
-    PACKDECK_CURSOR_HOME: homes.cursor,
-    PACKDECK_PI_HOME: homes.pi,
-    PACKDECK_OPENCODE_HOME: homes.opencode,
-    PACKDECK_AGENTS_HOME: homes.agents,
-  });
-
   const res = spawnSync(process.execPath, ["--experimental-strip-types", bin, "instructions", "--json"], {
     encoding: "utf8",
-    env: cliEnv,
+    env: {
+      ...process.env,
+      PACKDECK_HOME: homes.packdeck,
+      PACKDECK_CLAUDE_HOME: homes.claude,
+      PACKDECK_CODEX_HOME: homes.codex,
+      PACKDECK_GROK_HOME: homes.grok,
+      PACKDECK_GEMINI_HOME: homes.gemini,
+      PACKDECK_COPILOT_HOME: homes.copilot,
+      PACKDECK_CURSOR_HOME: homes.cursor,
+      PACKDECK_PI_HOME: homes.pi,
+      PACKDECK_OPENCODE_HOME: homes.opencode,
+      PACKDECK_AGENTS_HOME: homes.agents,
+      HOME: root,
+      USERPROFILE: root,
+    },
   });
   assert.equal(res.status, 0, res.stderr);
   assert.deepEqual(JSON.parse(res.stdout), ipcReport);
