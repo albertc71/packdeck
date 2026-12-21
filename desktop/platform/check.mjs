@@ -177,7 +177,7 @@ async function main() {
   const dist = () => run('dist', npm('run', 'dist', ...(win ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
   if (mode === 'portable') {
     assert.ok(win);
-    run('portable-release', [node, '--test', 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']);
+    report(run('portable-release', [node, '--test', '--test-reporter=tap', 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']), 'portable-release');
     dist();
     phase = 'package-integrity';
     const { version } = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));

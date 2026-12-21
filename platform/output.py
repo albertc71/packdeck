@@ -26,7 +26,7 @@ def checked(line):
         return line
     if re.fullmatch(r'OS ((ubuntu|debian|fedora|arch|omarchy)-(rolling|[0-9.]{1,16})|windows-[0-9.]{1,16}) x64', event):
         return line
-    totals = re.fullmatch(r'(guards|worker|root|icons|ui|e2e) passed=([1-9]\d{0,6}) skipped=(\d{1,7}) (\{.*\})', event)
+    totals = re.fullmatch(r'(guards|worker|portable-release|root|icons|ui|e2e) passed=([1-9]\d{0,6}) skipped=(\d{1,7}) (\{.*\})', event)
     if totals:
         reasons = json.loads(totals[4])
         if (type(reasons) is dict and reasons.keys() <= REASONS

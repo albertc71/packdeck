@@ -16,7 +16,7 @@ function Confirm-SignedPackageApp([string] $Folder, [string] $AppSigning, [scrip
   Assert-SignedReleaseFile $app (Join-Path $AppSigning 'signed.exe')
   & $VerifySignature $app
   $request = Get-Content -LiteralPath (Join-Path $AppSigning 'request.json') -Raw | ConvertFrom-Json
-  $prefix = [System.IO.Path]::GetFullPath($Folder) + [System.IO.Path]::DirectorySeparatorChar
+  $prefix = [System.IO.Path]::GetFullPath($Folder).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
   foreach ($dll in @($request.dlls)) {
     if ($dll.name -cnotmatch '^owned-[0-9]{4}\.dll$' -or $dll.relative -cnotmatch '^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll$') { throw 'Invalid packaged DLL path' }
     $dllFile = [System.IO.Path]::GetFullPath((Join-Path $Folder $dll.relative))

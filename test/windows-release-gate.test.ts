@@ -29,13 +29,14 @@ test('the Windows release gate requires every protected-tag and review condition
   }
 });
 
-test('PACK-434 portable release rejects missing, changed or signature-rejected Packdeck binaries', t => {
+// Bounded check for Confirm-SignedPortableZip alone; deliverable retention belongs to verify-windows-release.ps1.
+test('Confirm-SignedPortableZip rejects missing, changed or signature-rejected Packdeck binaries and ignores unlisted DLLs', t => {
   if (process.platform !== 'win32') return t.skip('only Windows runs the release ZIP verifier');
   const powershell = path.join(process.env.SystemRoot!, 'System32/WindowsPowerShell/v1.0/powershell.exe');
   const fixture = fileURLToPath(new URL('./fixtures/windows-release/portable-archive.ps1', import.meta.url));
-  const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', fixture],
+  const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', fixture],
     { encoding: 'utf8', timeout: 120_000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), '12 byte-matching cases and 2 signature rejections passed');
+  assert.equal(result.stdout.trim(), '15 byte-matching cases and 2 signature rejections passed');
 });

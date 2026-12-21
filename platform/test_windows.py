@@ -589,6 +589,22 @@ class WindowsCandidate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 output.checked(bad)
 
+    def test_output_accepts_portable_records_only_in_shape(self):
+        digest = 'a' * 64
+        for line in ('CHECK extract-zip', 'CHECK portable-release', 'CHECK no-install-registration',
+                     'CHECK failed portable-release', 'CHECK timeout portable-release',
+                     f'CHECK candidate zip {digest}',
+                     f'CHECK artifact Packdeck Setup 0.2.0.exe {digest}',
+                     f'CHECK artifact Packdeck-0.2.0-win.zip {digest}',
+                     'CHECK portable-release passed=10 skipped=0 {}'):
+            self.assertEqual(output.checked(line), line)
+        for bad in ('CHECK portable-release passed=0 skipped=0 {}',
+                    'CHECK portable-release passed=1 skipped=0 {"unknown":1}',
+                    f'CHECK artifact Packdeck-0.2.0-portable.exe {digest}',
+                    'CHECK no-install-registration extra'):
+            with self.assertRaises(ValueError):
+                output.checked(bad)
+
 
 if __name__ == '__main__':
     unittest.main()
