@@ -1475,7 +1475,7 @@ test("the offline audit is returned when every skill is left out of the request"
 
 // Intent: a Studio copy and an Ask attachment share only the skill's own files, so which files belong to it is decided
 // from every declaration of its plugin; a folder of the plugin that refuses listing could hold one, and stops both.
-test("a Studio copy and an Ask attachment are made while every folder of the skill's plugin can be listed, and refused once one cannot", { skip: (process.platform === "win32" && "folder permissions work differently on Windows") || (process.getuid?.() === 0 && "root lists folders whatever their permissions") }, async (t) => {
+test("a Studio copy and an Ask attachment are made while every folder of the skill's plugin can be listed, and refused once one cannot", { skip: (process.platform === "win32" && "POSIX access bits to deny folder listing") || (process.getuid?.() === 0 && "root lists folders whatever their permissions") }, async (t) => {
   const { root, engine, addPack } = workspace(t);
   const plugin = path.join(root, "notes-plugin");
   fs.mkdirSync(path.join(plugin, ".claude-plugin"), { recursive: true });
