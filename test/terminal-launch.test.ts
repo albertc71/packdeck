@@ -24,7 +24,7 @@ import {
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { assertLaunch, launchFolder, makeCli, makeExecutable, standInTerminal, windowsLaunchScript } from "./terminal-stand-ins.ts";
+import { assertLaunch, launchFolder, macos, makeCli, makeExecutable, standInTerminal, windows, windowsLaunchScript } from "./terminal-stand-ins.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -440,7 +440,11 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(envInfo.harnesses.length, 8);
   assert.equal(envInfo.harnesses.find((h) => h.id === "antigravity")?.detected, true);
   assert.equal(envInfo.harnesses.find((h) => h.id === "copilot")?.detected, false);
-  assert.equal(envInfo.defaultTerminalId, process.platform === "win32" ? "windows-terminal" : "packdeck-terminal");
+  if (macos) {
+    assert.ok(envInfo.defaultTerminalId === "iterm2" || envInfo.defaultTerminalId === "apple-terminal");
+  } else {
+    assert.equal(envInfo.defaultTerminalId, windows ? "windows-terminal" : "packdeck-terminal");
+  }
 
   // Async rejection (never synchronous throw) when target does not exist
   const badPromise = engine.launchTerminalTest({ target: { kind: "agent", id: "missing:agent" }, confirmed: true, previewHash: "0".repeat(64) });
@@ -498,7 +502,9 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
     /64-character previewHash/,
   );
 
-  // Edited command with fresh previewHash launches stand-in terminal detached
+  // Edited command with fresh previewHash launches stand-in terminal detached.
+  // On macOS Packdeck invokes osascript for iTerm2 or Terminal.app (ignoring PACKDECK_TERMINAL), so stop before
+  // launching to avoid opening the host terminal with the user's login shell and real agy.
   const editedPreview = handlers["packdeck.terminal.preview"]({
     target: { kind: "skill", packId: "installed:claude", name: "ub-mode", relativePath: "ub-mode" },
     harness: "agy",
@@ -509,17 +515,19 @@ test("engine and panel IPC preview, validate hash, refuse absent CLI, handle who
   assert.equal(editedPreview.commandCustomized, true);
   assert.equal(editedPreview.canLaunch, true);
 
-  const launchResult = await handlers["packdeck.terminal.launch"]({
-    target: { kind: "skill", packId: "installed:claude", name: "ub-mode", relativePath: "ub-mode" },
-    harness: "agy",
-    cwd: workspace,
-    command: "agy -i 'Custom test prompt'",
-    previewHash: editedPreview.previewHash,
-  });
-  assert.equal(launchResult.launched, true);
-  assert.equal(launchResult.binary, "agy");
+  if (!macos) {
+    const launchResult = await handlers["packdeck.terminal.launch"]({
+      target: { kind: "skill", packId: "installed:claude", name: "ub-mode", relativePath: "ub-mode" },
+      harness: "agy",
+      cwd: workspace,
+      command: "agy -i 'Custom test prompt'",
+      previewHash: editedPreview.previewHash,
+    });
+    assert.equal(launchResult.launched, true);
+    assert.equal(launchResult.binary, "agy");
 
-  await assertLaunch(launchLog, launchResult.pid, workspace, "agy -i 'Custom test prompt'");
+    await assertLaunch(launchLog, launchResult.pid, workspace, "agy -i 'Custom test prompt'");
+  }
 });
 
 test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces hash, and launches", async (t) => {
@@ -570,26 +578,29 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
     /requires --preview-hash/,
   );
 
-  // 6. --launch with exact --preview-hash launches detached stand-in terminal
-  const launched = JSON.parse(
-    runCli([
-      "launch-cmd",
-      "--skill",
-      "ub-mode",
-      "--harness",
-      "agy",
-      "--cwd",
-      workspace,
-      "--launch",
-      "--preview-hash",
-      skillPreview.previewHash,
-      "--json",
-    ]),
-  );
-  assert.equal(launched.launched, true);
-  assert.equal(launched.binary, "agy");
+  // 6. --launch with exact --preview-hash launches detached stand-in terminal (skipped on macOS so tests never
+  // open iTerm2 or Terminal.app through osascript under the user's login shell).
+  if (!macos) {
+    const launched = JSON.parse(
+      runCli([
+        "launch-cmd",
+        "--skill",
+        "ub-mode",
+        "--harness",
+        "agy",
+        "--cwd",
+        workspace,
+        "--launch",
+        "--preview-hash",
+        skillPreview.previewHash,
+        "--json",
+      ]),
+    );
+    assert.equal(launched.launched, true);
+    assert.equal(launched.binary, "agy");
 
-  await assertLaunch(launchLog, launched.pid, workspace, skillPreview.command);
+    await assertLaunch(launchLog, launched.pid, workspace, skillPreview.command);
+  }
 
   // 7. Sanitization of control chars in defaultTestPrompt
   const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });
