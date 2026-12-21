@@ -364,7 +364,7 @@ test("bounded check: shim install and remove preserve unowned files and restore 
             const installed = await installCliShim(options);
             assert.equal(installed.state, "installed", installCase);
             assert.equal(fs.readFileSync(shimPath, "utf8"), expectedContent, installCase);
-            // Windows NTFS stores no POSIX execute bits on a regular file without a Windows executable extension.
+            // Node on Windows reports no POSIX execute bits, so the check runs only on POSIX hosts.
             if (platform !== "win32" && process.platform !== "win32") {
               assert.equal(fs.statSync(shimPath).mode & 0o111, 0o111, installCase);
             }
