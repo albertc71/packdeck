@@ -50,6 +50,25 @@ npm start
 
 The app and the command share one library, so a profile you make in one shows in the other. Open **Settings → Advanced → Command line** to install or remove a per-user `packdeck` shim backed by the desktop app's headless `--cli` mode (no Node.js or repository clone needed, with Electron's `runAsNode` fuse kept off). [desktop/README.md](desktop/README.md) says how to build its installers.
 
+### Install the app on a Mac
+
+A release with a Mac download has `Packdeck-<version>-arm64.dmg`, for Macs with Apple silicon, and its SHA-256 in `SHA256SUMS`. Releases up to 0.2.0 have none.
+
+1. Download both files from the [releases page](https://github.com/albertc71/packdeck/releases).
+2. In Terminal, in the folder that holds them, run `shasum -a 256 --check --ignore-missing SHA256SUMS`. Go on only if it prints `OK` for the disk image.
+3. Open the disk image and drag **Packdeck** to **Applications**.
+
+The app is not signed with an Apple Developer ID or notarized, so macOS blocks it the first time. To let it open:
+
+1. Open Packdeck from Applications, and close the warning without moving the app to the Trash.
+2. Choose Apple menu > **System Settings**, click **Privacy & Security** and go to **Security**.
+3. Click **Open Anyway**. The button stays for about an hour after you try to open the app.
+4. Enter your login password, then click **OK**. After that Packdeck opens like any other app.
+
+Apple explains this in [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). A Mac managed by an organisation may not allow it.
+
+Local code views stay off on macOS. [Local code plugins](docs/plugins.md#local-code-plugins) can be approved only in the Linux x64 desktop app.
+
 ## What it does
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
@@ -186,7 +205,7 @@ If an earlier Packdeck version recorded Grok plugin paths in `config.toml`, rest
 
 ## Windows code signing policy
 
-Windows release signing is planned through SignPath Foundation after the project is accepted. Local and pull request builds remain unsigned. Release signing requires a protected release tag, a GitHub environment approval and a separate SignPath approval. Maintainers review changes and approve signing requests for releases built from this repository. The release workflow signs only explicitly allowlisted Packdeck binaries, not third-party libraries. Signing does not guarantee a SmartScreen or Smart App Control verdict.
+Windows release signing is planned through SignPath Foundation after the project is accepted. Local and pull request builds remain unsigned. Release signing requires a protected release tag, a GitHub environment approval and a separate SignPath approval. Maintainers review changes and approve signing requests for releases built from this repository. The Windows release workflow signs only explicitly allowlisted Packdeck binaries, not third-party libraries. Signing does not guarantee a SmartScreen or Smart App Control verdict.
 
 Team roles: committers and reviewers, @albertc71; approvers, @albertc71.
 

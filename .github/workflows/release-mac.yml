@@ -1,0 +1,42 @@
+name: Mac release build
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+# Builds the disk image a release can carry. It signs with no certificate and publishes nothing.
+permissions:
+  contents: read
+
+jobs:
+  mac-dmg:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check the tag names the desktop version
+        run: node desktop/scripts/release-mac-tag.mjs
+      - run: npm ci
+      - run: npm ci
+        working-directory: desktop
+      - name: Build the disk image
+        working-directory: desktop
+        run: npm run dist
+      - name: Write the disk image's SHA-256
+        working-directory: desktop/release
+        run: shasum -a 256 *.dmg > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-release
+          path: |
+            desktop/release/*.dmg
+            desktop/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
