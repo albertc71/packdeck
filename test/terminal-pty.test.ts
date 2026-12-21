@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runInTerminal, terminalDriver, terminalSkipReason } from "./terminal-pty.ts";
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
+// Verify the PID still belongs to this fixture (via its unique pidFile path in argv) before asserting or signalling it.
+function fixtureProcessAlive(pid: number, marker: string): boolean {
+  const ps = spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" });
+  return ps.status === 0 && ps.stdout.includes(marker);
+}
+
+function readPids(pidFile: string): number[] {
+  if (!fs.existsSync(pidFile)) return [];
+  return fs.readFileSync(pidFile, "utf8").trim().split(/\s+/).filter(Boolean).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0);
 }
 
 // Intent: select Python pty.fork() on macOS, util-linux script(1) with single-quote escaping on Linux, and no driver on Windows.
@@ -33,16 +35,21 @@ test("terminalDriver picks python3 on macOS, script on Linux, and none on Window
 // once its adverse state is armed and leave no surviving process.
 test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", { skip: terminalSkipReason }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pty-timeout-"));
-  const recordedPids: number[] = [];
+  const pidFiles: string[] = [];
   t.after(() => {
-    for (const pid of recordedPids) {
-      try { process.kill(pid, "SIGKILL"); } catch {}
+    for (const pidFile of pidFiles) {
+      for (const pid of readPids(pidFile)) {
+        if (fixtureProcessAlive(pid, pidFile)) {
+          try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+      }
     }
     fs.rmSync(root, { recursive: true, force: true });
   });
   const env = { PATH: process.env.PATH, HOME: root };
-  // Each fixture arms its adverse state and writes its PID(s) before printing ARMED so startup time comes out of
-  // startupTimeoutMs rather than the short post-ready timeout.
+  // Each fixture arms its adverse state and records its PID(s) before printing ARMED so startup time comes out of
+  // startupTimeoutMs rather than the short post-ready timeout. Every fixture process carries pidFile in argv so
+  // teardown can verify process identity before signalling.
   const cases = process.platform === "darwin"
     ? [
         {
@@ -63,7 +70,7 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
             'const { spawn, execFileSync } = require("node:child_process");',
             'process.on("SIGTERM", () => {});',
             'process.on("SIGHUP", () => {});',
-            'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], { stdio: "ignore" });',
+            'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)", process.argv[1]], { stdio: "ignore" });',
             'fs.writeFileSync(process.argv[1], `${process.pid} ${child.pid}`);',
             'process.kill(child.pid, "SIGSTOP");',
             'while (!/T/.test(execFileSync("/bin/ps", ["-o", "state=", "-p", String(child.pid)], { encoding: "utf8" }))) {}',
@@ -85,7 +92,7 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
       ];
   for (const item of cases) {
     const pidFile = path.join(root, `${item.name}.pid`);
-    const started = Date.now();
+    pidFiles.push(pidFile);
     const result = await runInTerminal([process.execPath, "-e", item.code, pidFile], {
       env,
       prompt: "NEVER_PRINTED",
@@ -94,17 +101,14 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
       startupTimeoutMs: 25_000,
       timeoutMs: 300,
     });
-    const elapsedMs = Date.now() - started;
     assert.equal(result.status, null, `${item.name}: expected timeout status null, got ${result.status}`);
     assert.ok(result.text.includes("ARMED"), `${item.name}: child did not arm before timeout`);
-    assert.ok(elapsedMs < 15_000, `${item.name}: cleanup took ${elapsedMs}ms`);
-    assert.ok(fs.existsSync(pidFile), `${item.name}: pid file missing`);
-    const pids = fs.readFileSync(pidFile, "utf8").trim().split(/\s+/).map(Number);
-    assert.ok(pids.length >= 1 && pids.every((pid) => Number.isInteger(pid) && pid > 0), `${item.name}: invalid pids ${pids}`);
-    recordedPids.push(...pids);
+    assert.ok(result.afterReadyMs !== undefined && result.afterReadyMs < 15_000, `${item.name}: post-ready cleanup took ${result.afterReadyMs}ms`);
+    const pids = readPids(pidFile);
+    assert.ok(pids.length >= 1, `${item.name}: pid file missing or empty`);
     if (process.platform === "darwin") {
       for (const pid of pids) {
-        assert.equal(alive(pid), false, `${item.name}: child ${pid} survived timeout cleanup`);
+        assert.equal(fixtureProcessAlive(pid, pidFile), false, `${item.name}: child ${pid} survived timeout cleanup`);
       }
     }
   }
