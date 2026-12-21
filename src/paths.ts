@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harnesses.ts";
+import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harness-registry.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -490,6 +490,79 @@ export function pluginSlug(profileName: string): string {
 
 // Whether a plugin name is one pluginSlug gives a profile's generated plugin.
 export const isPluginSlug = (name: string): boolean => /^pd-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
+
+// Node's lstatSync(..., { throwIfNoEntry: false }) only suppresses ENOENT; when a confirmed plain file sits where
+// an ancestor folder belongs, POSIX lstat throws ENOTDIR. Treat only that plain-file blocker as no entry so
+// ENOTDIR reached through a symbolic link still surfaces.
+export function lstatOrAbsent(target: string, within?: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || (code === "ENOTDIR" && blockedByPlainFile(path.dirname(target), within))) return undefined;
+    throw error;
+  }
+}
+
+export function isDirectory(dir: string): boolean {
+  try {
+    return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+// Stable macOS root aliases (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc) that an explicitly
+// configured home outside the login home may sit below, without relaxing checks on redirected agent paths.
+function systemAliasPrefix(full: string): string | null {
+  if (process.platform !== "darwin") return null;
+  for (const name of ["var", "tmp", "etc"]) {
+    const alias = `/${name}`;
+    if (full === alias || !insideSource(full, alias)) continue;
+    try {
+      if (fs.lstatSync(alias).isSymbolicLink() && fs.realpathSync.native(alias) === `/private${alias}` && isDirectory(alias)) {
+        return alias;
+      }
+    } catch {
+      // Unreadable root entry is not a confirmed system alias.
+    }
+  }
+  return null;
+}
+
+// True only when dir itself, or an ancestor down to it, is a plain regular file with no symbolic link on or above it.
+// Pass within (such as homes.userHome, or "" when no login home is set) for configured homes so an accepted home
+// directory alias or a stable macOS /var, /tmp, or /etc alias does not hide a plain blocker while links along the
+// agent route still return false. Omit within for saved canonical homes so any link from the root down returns false.
+export function blockedByPlainFile(dir: string, within?: string): boolean {
+  if (!dir) return false;
+  const full = path.resolve(dir);
+  let current = path.parse(full).root;
+  if (within !== undefined) {
+    const base = within ? path.resolve(within) : "";
+    if (base && full !== base && insideSource(full, base) && isDirectory(base)) {
+      current = base;
+    } else {
+      current = systemAliasPrefix(full) ?? current;
+    }
+  }
+  const rest = full.slice(current.length).split(path.sep).filter(Boolean);
+  for (const step of rest) {
+    current = path.join(current, step);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (stat.isSymbolicLink()) return false;
+    if (stat.isFile()) return true;
+    if (!stat.isDirectory()) return false;
+  }
+  return false;
+}
 
 export function insideRoot(target: string, roots: string[]): boolean {
   const resolved = path.resolve(target);

@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
-import { isPluginSlug, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
+import { isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
@@ -759,7 +759,7 @@ function lstatIf(target: string): fs.Stats | undefined {
   }
 }
 
-function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]): string {
+function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], _within?: string): string {
   const lstat = lstatIf(grokConfigPath);
   if (!lstat) return "";
   try {
@@ -781,8 +781,8 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[]):
   }
 }
 
-export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[]): GrokCompatState {
-  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings));
+export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): GrokCompatState {
+  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings, within));
 }
 
 // A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
@@ -1138,8 +1138,8 @@ function isInterpreterName(token: string): boolean {
   return HOOK_INTERPRETERS.has(base);
 }
 
-function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId): Record<string, unknown> | null {
-  const lstat = lstatIf(filePath);
+function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
+  const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!lstat) return null;
   if (lstat.isSymbolicLink()) {
     try {
@@ -1242,8 +1242,9 @@ function scanAgentDirectory(
   items: DedupeItem[],
   warnings: DedupeWarning[],
   harness?: HarnessId,
+  within?: string,
 ): void {
-  const dirLstat = lstatIf(dir);
+  const dirLstat = within !== undefined ? lstatIf(dir) : fs.lstatSync(dir, { throwIfNoEntry: false });
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
     try {
@@ -1306,7 +1307,7 @@ function readAgentName(filePath: string, fallback: string): string {
   }
 }
 
-function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId): void {
+function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId, _within?: string): void {
   const rootLstat = lstatIf(rootPath);
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
@@ -1352,11 +1353,11 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
-export function readGrokDisabledHookNames(grokHome: string): Set<string> {
+export function readGrokDisabledHookNames(grokHome: string, within?: string): Set<string> {
   const file = path.join(grokHome, "disabled-hooks");
   const out = new Set<string>();
   try {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    const stat = lstatOrAbsent(file, within);
     if (!stat || !stat.isFile()) return out;
     for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
       const trimmed = raw.trim();
@@ -1375,8 +1376,8 @@ export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookNam
   return false;
 }
 
-export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[]): Record<string, boolean> {
-  const text = readGrokConfigText(grokConfigPath, warnings);
+export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): Record<string, boolean> {
+  const text = readGrokConfigText(grokConfigPath, warnings, within);
   return text ? readTomlTableBooleans(text, ["subagents", "toggle"]) : {};
 }
 
@@ -1450,8 +1451,9 @@ export function scanRootItems(
 ): { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState } {
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
+  const homeScope = homes.userHome ?? "";
   const grokConfig = path.join(homes.grok, "config.toml");
-  const diskCompat = readGrokCompatState(grokConfig, warnings);
+  const diskCompat = readGrokCompatState(grokConfig, warnings, homeScope);
   const grokCompat = grokCompatOverride ?? diskCompat;
   if (grokCompat.dottedConflict) {
     warnings.push({
@@ -1464,7 +1466,7 @@ export function scanRootItems(
 
   // 1. Skills across all configured user roots (respecting per-harness disabled/quarantined state).
   const discoveredSkills = homes.skillRoots.flatMap((root) => {
-    scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0]);
+    scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0], homeScope);
     if (!fs.existsSync(root.path)) return [];
     return discoverSkills(root.path, `installed:${root.id}`, root.id, true, undefined, {
       rootId: root.id,
@@ -1522,8 +1524,8 @@ export function scanRootItems(
   }
 
   const resolvedHomes = resolveHarnessHomes(homes);
-  const grokDisabledHooks = readGrokDisabledHookNames(homes.grok);
-  const grokSubagentToggles = readGrokSubagentTogglesFromFile(grokConfig, warnings);
+  const grokDisabledHooks = readGrokDisabledHookNames(homes.grok, homeScope);
+  const grokSubagentToggles = readGrokSubagentTogglesFromFile(grokConfig, warnings, homeScope);
 
   // 2. User-root hooks across supported harnesses.
   const grokHooksDir = path.join(homes.grok, "hooks");
@@ -1571,23 +1573,23 @@ export function scanRootItems(
       warnings.push({ code: "unreadable-path", harness: "grok", path: grokHooksDir, message: `${grokHooksDir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
   }
-  const grokConfigText = readGrokConfigText(grokConfig);
+  const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
   if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, grokDisabledHooks, "config.toml");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
-    const parsed = readJsonSafe(file, warnings, "claude");
+    const parsed = readJsonSafe(file, warnings, "claude", homeScope);
     if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
-  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor");
+  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
   if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks));
 
   const codexHooks = path.join(homes.codex, "hooks.json");
-  const codexParsed = readJsonSafe(codexHooks, warnings, "codex");
+  const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
   if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
-  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity");
+  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
   if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
 
   for (const [rootId, dir, harness] of [
@@ -1627,18 +1629,18 @@ export function scanRootItems(
 
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
-  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok");
-  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok");
-  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude");
-  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex");
-  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity");
-  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor");
-  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot");
-  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi");
-  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi");
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode");
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode");
-  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi");
+  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok", homeScope);
+  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok", homeScope);
+  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude", homeScope);
+  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex", homeScope);
+  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode", homeScope);
+  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi", homeScope);
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
   for (let i = agentsStart; i < items.length; i += 1) {
@@ -1943,9 +1945,10 @@ export function evaluateGrokFallbacks(
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
 ): GrokFallbackStatus[] {
+  const homeScope = homes.userHome ?? "";
   if (!isFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
   const grokConfig = path.join(homes.grok, "config.toml");
-  const text = readGrokConfigText(grokConfig, warnings);
+  const text = readGrokConfigText(grokConfig, warnings, homeScope);
   const safeArray = (table: string, key: string): Set<string> => {
     try {
       return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
