@@ -44,7 +44,7 @@ On macOS and Linux the tests also check that a request already sent finishes bef
 2. Open the disk image and drag **Packdeck** to **Applications**.
 3. While the app is unsigned, macOS blocks the first open. Try to open Packdeck and close the warning without moving the app to the Trash.
 4. Choose Apple menu > **System Settings** > **Privacy & Security**, go to **Security** and click **Open Anyway**. The button stays for about an hour after that try.
-5. Enter your login password, then click **OK**.
+5. If macOS warns you again, confirm that you want to open the app. Then enter your login password and click **OK**.
 
 Local code views stay off on macOS.
 

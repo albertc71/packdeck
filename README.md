@@ -63,7 +63,7 @@ The app is not signed with an Apple Developer ID or notarized, so macOS blocks i
 1. Open Packdeck from Applications, and close the warning without moving the app to the Trash.
 2. Choose Apple menu > **System Settings**, click **Privacy & Security** and go to **Security**.
 3. Click **Open Anyway**. The button stays for about an hour after you try to open the app.
-4. Enter your login password, then click **OK**. After that Packdeck opens like any other app.
+4. If macOS warns you again, confirm that you want to open the app. Then enter your login password and click **OK**. After that Packdeck opens like any other app.
 
 Apple explains this in [Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). A Mac managed by an organisation may not allow it.
 
