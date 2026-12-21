@@ -208,9 +208,15 @@ function ProfileImpact() {
   const { state, set, run, memberSkills, clashes, parts } = usePanel()
   const impact = state.profileImpact!
   const profile = state.data?.profiles.find((item) => item.name === impact.name)
-  const change = { operations: [{ op: "switch", id: `profile:${impact.name}`, enabled: impact.enabled }] }
+  const others = impact.exclusive ? (state.data?.profiles ?? []).filter((item) => item.name !== impact.name && item.on) : []
+  const change = {
+    operations: [
+      ...others.map((item) => ({ op: "switch" as const, id: `profile:${item.name}`, enabled: false })),
+      { op: "switch" as const, id: `profile:${impact.name}`, enabled: impact.enabled },
+    ],
+  }
   const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change })
-  const profileClashes = clashes.filter((clash) => clash.profiles.includes(impact.name))
+  const profileClashes = impact.exclusive ? [] : clashes.filter((clash) => clash.profiles.includes(impact.name))
   const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
   const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
   const needApproval = profileParts.filter((part) => part.status === "needs-yes" || part.status === "changed").length
@@ -219,8 +225,8 @@ function ProfileImpact() {
   return <Dialog open onOpenChange={(open) => { if (!open && !state.busy) cancel() }}>
     <DialogContent>
       <DialogHeader>
-        <DialogTitle>{impact.enabled ? "Turn on" : "Turn off"} {impact.name}?</DialogTitle>
-        <DialogDescription>Read-only preview. Nothing is written until you press Confirm switch.</DialogDescription>
+        <DialogTitle>{impact.exclusive && others.length ? `Switch to ${impact.name} only?` : `${impact.enabled ? "Turn on" : "Turn off"} ${impact.name}?`}</DialogTitle>
+        <DialogDescription>{impact.exclusive && others.length ? `Turns off ${others.map((item) => item.name).join(", ")} and turns on ${impact.name}. Read-only preview. Nothing is written until you press Confirm switch.` : "Read-only preview. Nothing is written until you press Confirm switch."}</DialogDescription>
       </DialogHeader>
       <div className="space-y-2 text-sm">
         <p>{profile ? `${count(memberSkills(profile).length, "skill")} and ${count(profile.members.filter((member) => member.kind && member.kind !== "skill").length, "other item")} in this profile.` : "This profile is no longer available."}</p>
