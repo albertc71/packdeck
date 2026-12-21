@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { HIDDEN_VALUE, redactMcpMap } from "../src/mcp.ts";
+import { defaultHomes } from "../src/paths.ts";
 import { parseTomlMcpServers, parseTomlTableEntries } from "../src/toml-edit.ts";
 
 // Intent (PACK-458): parseTomlMcpServers and parseTomlTableEntries read a key named __proto__
-// as an own key and never write to Object.prototype.
+// as an own key and never write to Object.prototype, and redacted MCP maps keep that own key.
 
 function snapshotObjectPrototype(): Map<string | symbol, PropertyDescriptor> {
   const snap = new Map<string | symbol, PropertyDescriptor>();
@@ -14,148 +20,148 @@ function snapshotObjectPrototype(): Map<string | symbol, PropertyDescriptor> {
   return snap;
 }
 
-function assertObjectPrototypeUnchanged(
-  before: Map<string | symbol, PropertyDescriptor>,
-  context: string,
-): void {
-  const afterKeys = Reflect.ownKeys(Object.prototype);
-  const added: Array<string | symbol> = [];
-  const changed: Array<string | symbol> = [];
-  for (const key of afterKeys) {
-    const prev = before.get(key);
-    const next = Object.getOwnPropertyDescriptor(Object.prototype, key);
-    if (!prev) {
-      added.push(key);
-    } else if (
-      prev.value !== next?.value
-      || prev.writable !== next?.writable
-      || prev.enumerable !== next?.enumerable
-      || prev.configurable !== next?.configurable
-      || prev.get !== next?.get
-      || prev.set !== next?.set
-    ) {
-      changed.push(key);
+function descriptorsEqual(a: PropertyDescriptor, b: PropertyDescriptor | undefined): boolean {
+  return Boolean(
+    b
+    && a.value === b.value
+    && a.writable === b.writable
+    && a.enumerable === b.enumerable
+    && a.configurable === b.configurable
+    && a.get === b.get
+    && a.set === b.set,
+  );
+}
+
+// Compare and restore added, modified, and removed descriptors in finally so a throwing or failing
+// parse cannot contaminate later cases in the same process.
+function withUnchangedObjectPrototype<T>(context: string, fn: () => T): T {
+  const before = snapshotObjectPrototype();
+  let result!: T;
+  let thrown: unknown;
+  let didThrow = false;
+  try {
+    result = fn();
+  } catch (err) {
+    thrown = err;
+    didThrow = true;
+  } finally {
+    const added: Array<string | symbol> = [];
+    const changed: Array<string | symbol> = [];
+    const removed: Array<string | symbol> = [];
+    for (const key of Reflect.ownKeys(Object.prototype)) {
+      const prev = before.get(key);
+      const next = Object.getOwnPropertyDescriptor(Object.prototype, key);
+      if (!prev) {
+        added.push(key);
+      } else if (!descriptorsEqual(prev, next)) {
+        changed.push(key);
+      }
+    }
+    for (const key of before.keys()) {
+      if (!Object.hasOwn(Object.prototype, key)) removed.push(key);
+    }
+    for (const key of added) Reflect.deleteProperty(Object.prototype, key);
+    for (const key of [...changed, ...removed]) {
+      const prev = before.get(key);
+      if (prev) Object.defineProperty(Object.prototype, key, prev);
+    }
+    if (!didThrow) {
+      assert.deepEqual(added, [], `${context}: added own properties to Object.prototype`);
+      assert.deepEqual(changed, [], `${context}: modified own properties on Object.prototype`);
+      assert.deepEqual(removed, [], `${context}: removed own properties from Object.prototype`);
     }
   }
-  const removed = [...before.keys()].filter((key) => !Object.hasOwn(Object.prototype, key));
-  // Restore leaked mutations before asserting so a failing check cannot corrupt the test runner.
-  for (const key of added) {
-    Reflect.deleteProperty(Object.prototype, key);
-  }
-  for (const key of changed) {
-    const prev = before.get(key);
-    if (prev) Object.defineProperty(Object.prototype, key, prev);
-  }
-  assert.deepEqual(added, [], `${context}: added own properties to Object.prototype`);
-  assert.deepEqual(changed, [], `${context}: modified own properties on Object.prototype`);
-  assert.deepEqual(removed, [], `${context}: removed own properties from Object.prototype`);
+  if (didThrow) throw thrown;
+  return result;
 }
 
-function asRecord(value: unknown, label: string): Record<string, unknown> {
-  assert.ok(value && typeof value === "object" && !Array.isArray(value), `${label}: expected object`);
-  return value as Record<string, unknown>;
+function assertOwnPathValue(
+  root: Record<string, unknown>,
+  keyPath: readonly string[],
+  expected: unknown,
+  context: string,
+): void {
+  let cursor: unknown = root;
+  for (let i = 0; i < keyPath.length; i++) {
+    const seg = keyPath[i];
+    assert.ok(cursor && typeof cursor === "object" && !Array.isArray(cursor), `${context}: missing object before ${seg}`);
+    assert.equal(Object.hasOwn(cursor, seg), true, `${context}: key ${seg} is not an own property at ${keyPath.slice(0, i + 1).join(".")}`);
+    cursor = (cursor as Record<string, unknown>)[seg];
+  }
+  assert.deepEqual(cursor, expected, `${context}: value mismatch at ${keyPath.join(".")}`);
 }
 
-test("parseTomlTableEntries keeps bare, quoted, escaped and dotted __proto__ keys as own properties", () => {
-  const before = snapshotObjectPrototype();
-  const cases: Array<{ name: string; body: string; check: (entries: Record<string, unknown>) => void }> = [
-    {
-      name: "bare scalar __proto__",
-      body: `__proto__ = "direct"\nkeep = "ok"\n`,
-      check: (entries) => {
-        assert.equal(Object.getPrototypeOf(entries), null);
-        assert.equal(Object.hasOwn(entries, "__proto__"), true);
-        assert.equal(entries["__proto__"], "direct");
-        assert.equal(entries.keep, "ok");
-      },
-    },
-    {
-      name: "double-quoted, single-quoted and Unicode-escaped __proto__",
-      body: [
-        `"__proto__".a = "double"`,
-        `'__proto__'.b = "single"`,
-        `"\\u005f_proto__".c = "u4"`,
-        `"\\U0000005f_proto__".d = "u8"`,
-      ].join("\n") + "\n",
-      check: (entries) => {
-        assert.equal(Object.hasOwn(entries, "__proto__"), true);
-        const nested = asRecord(entries["__proto__"], "nested __proto__");
-        assert.equal(Object.getPrototypeOf(nested), null);
-        assert.equal(nested.a, "double");
-        assert.equal(nested.b, "single");
-        assert.equal(nested.c, "u4");
-        assert.equal(nested.d, "u8");
-      },
-    },
-    {
-      name: "dotted __proto__ at root, middle and leaf positions",
-      body: [
-        `__proto__.probe_key = "1"`,
-        `env.__proto__.mid_probe = "2"`,
-        `deep.a.__proto__ = "leaf"`,
-        `__proto__.__proto__.double_proto = "3"`,
-      ].join("\n") + "\n",
-      check: (entries) => {
-        const rootProto = asRecord(entries["__proto__"], "root __proto__");
-        assert.equal(rootProto.probe_key, "1");
-        const doubleProto = asRecord(rootProto["__proto__"], "nested __proto__.__proto__");
-        assert.equal(doubleProto.double_proto, "3");
+test("parseTomlTableEntries keeps bare, quoted, escaped, dotted and inline-table __proto__ keys as own properties", () => {
+  const bare = withUnchangedObjectPrototype("bare scalar __proto__", () =>
+    parseTomlTableEntries(`__proto__ = "direct"\nkeep = "ok"\n`),
+  );
+  assertOwnPathValue(bare, ["__proto__"], "direct", "bare scalar");
+  assertOwnPathValue(bare, ["keep"], "ok", "bare scalar");
 
-        const env = asRecord(entries.env, "env");
-        assert.equal(Object.hasOwn(env, "__proto__"), true);
-        assert.equal(asRecord(env["__proto__"], "env.__proto__").mid_probe, "2");
+  const quoted = withUnchangedObjectPrototype("quoted and escaped __proto__", () =>
+    parseTomlTableEntries([
+      `"__proto__".a = "double"`,
+      `'__proto__'.b = "single"`,
+      `"\\u005f_proto__".c = "u4"`,
+      `"\\U0000005f_proto__".d = "u8"`,
+    ].join("\n") + "\n"),
+  );
+  assertOwnPathValue(quoted, ["__proto__", "a"], "double", "quoted");
+  assertOwnPathValue(quoted, ["__proto__", "b"], "single", "quoted");
+  assertOwnPathValue(quoted, ["__proto__", "c"], "u4", "quoted");
+  assertOwnPathValue(quoted, ["__proto__", "d"], "u8", "quoted");
 
-        const deepA = asRecord(asRecord(entries.deep, "deep").a, "deep.a");
-        assert.equal(Object.hasOwn(deepA, "__proto__"), true);
-        assert.equal(deepA["__proto__"], "leaf");
-      },
-    },
-    {
-      name: "inline table followed by dotted __proto__ write and scalar overwrite",
-      body: [
-        `env = { KEEP = "ok", __proto__ = { first = "1" } }`,
-        `env.__proto__.second = "2"`,
-        `other = { A = "1" }`,
-        `other.__proto__.probe = "3"`,
-        `__proto__ = "scalar"`,
-        `__proto__.after_scalar = "4"`,
-        `items = [{ __proto__ = { in_array = "5" } }]`,
-      ].join("\n") + "\n",
-      check: (entries) => {
-        const env = asRecord(entries.env, "env");
-        assert.equal(env.KEEP, "ok");
-        assert.equal(Object.hasOwn(env, "__proto__"), true);
-        const envProto = asRecord(env["__proto__"], "env.__proto__");
-        assert.equal(envProto.first, "1");
-        assert.equal(envProto.second, "2");
+  const dotted = withUnchangedObjectPrototype("dotted __proto__ paths", () =>
+    parseTomlTableEntries([
+      `__proto__.probe_key = "1"`,
+      `env.__proto__.mid_probe = "2"`,
+      `deep.a.__proto__ = "leaf"`,
+      `__proto__.__proto__.double_proto = "3"`,
+    ].join("\n") + "\n"),
+  );
+  assertOwnPathValue(dotted, ["__proto__", "probe_key"], "1", "dotted");
+  assertOwnPathValue(dotted, ["__proto__", "__proto__", "double_proto"], "3", "dotted");
+  assertOwnPathValue(dotted, ["env", "__proto__", "mid_probe"], "2", "dotted");
+  assertOwnPathValue(dotted, ["deep", "a", "__proto__"], "leaf", "dotted");
 
-        const other = asRecord(entries.other, "other");
-        assert.equal(other.A, "1");
-        assert.equal(Object.hasOwn(other, "__proto__"), true);
-        assert.equal(asRecord(other["__proto__"], "other.__proto__").probe, "3");
-
-        assert.equal(Object.hasOwn(entries, "__proto__"), true);
-        assert.equal(asRecord(entries["__proto__"], "overwritten __proto__").after_scalar, "4");
-
-        assert.ok(Array.isArray(entries.items));
-        const item0 = asRecord(entries.items[0], "items[0]");
-        assert.equal(Object.getPrototypeOf(item0), null);
-        assert.equal(Object.hasOwn(item0, "__proto__"), true);
-        assert.equal(asRecord(item0["__proto__"], "items[0].__proto__").in_array, "5");
-      },
-    },
-  ];
-
-  for (const item of cases) {
-    const entries = parseTomlTableEntries(item.body);
-    assertObjectPrototypeUnchanged(before, item.name);
-    item.check(entries);
-  }
+  const inlineAndOverwrite = withUnchangedObjectPrototype("inline dotted and overwrite __proto__", () =>
+    parseTomlTableEntries([
+      `env = { KEEP = "ok", __proto__ = { first = "1" } }`,
+      `env.__proto__.second = "2"`,
+      `inline_dotted = { __proto__.probe_key = "5", __proto__.extra = "6", safe = "yes" }`,
+      `other = { A = "1" }`,
+      `other.__proto__.probe = "3"`,
+      `__proto__ = "scalar"`,
+      `__proto__.after_scalar = "4"`,
+      `items = [{ __proto__.in_array = "7" }]`,
+    ].join("\n") + "\n"),
+  );
+  assertOwnPathValue(inlineAndOverwrite, ["env", "KEEP"], "ok", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["env", "__proto__", "first"], "1", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["env", "__proto__", "second"], "2", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["inline_dotted", "__proto__", "probe_key"], "5", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["inline_dotted", "__proto__", "extra"], "6", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["inline_dotted", "safe"], "yes", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["other", "A"], "1", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["other", "__proto__", "probe"], "3", "inlineAndOverwrite");
+  assertOwnPathValue(inlineAndOverwrite, ["__proto__", "after_scalar"], "4", "inlineAndOverwrite");
+  assert.ok(Array.isArray(inlineAndOverwrite.items));
+  assertOwnPathValue(inlineAndOverwrite.items[0] as Record<string, unknown>, ["__proto__", "in_array"], "7", "items[0]");
 });
 
-test("parseTomlMcpServers keeps __proto__ as an own key in Codex/Grok tables, sub-tables and server names", () => {
-  const before = snapshotObjectPrototype();
+test("parseTomlMcpServers keeps __proto__ as an own key in tables, sub-tables, inline tables and deeper dotted paths", () => {
   const toml = [
+    `mcp_servers.inline_srv = { command = "echo", __proto__.inline_probe = "1", env = { __proto__.nested = "secret", SAFE = "ok" }, http_headers = { __proto__ = "hdr" } }`,
+    `mcp_servers.__proto__ = { command = "node", __proto__ = "self" }`,
+    `mcp_servers.dotted_srv.command = "echo"`,
+    `mcp_servers.dotted_srv.__proto__.probe_key = "9"`,
+    `mcp_servers.dotted_srv.env.__proto__.env_probe = "10"`,
+    `mcp_servers.dotted_srv.http_headers.__proto__.hdr_probe = "11"`,
+    ``,
+    `[mcp_servers]`,
+    `under_table.command = "node"`,
+    `under_table.env.__proto__.tbl_probe = "12"`,
+    ``,
     `[mcp_servers.x]`,
     `command = "echo"`,
     `args = ["hello"]`,
@@ -173,130 +179,202 @@ test("parseTomlMcpServers keeps __proto__ as an own key in Codex/Grok tables, su
     `[mcp_servers.x.oauth]`,
     `__proto__.unmapped_probe = "3"`,
     ``,
-    `[mcp_servers.__proto__]`,
-    `command = "node"`,
-    `__proto__.self_probe = "4"`,
-    ``,
-    `[mcp_servers.__proto__.env]`,
-    `__proto__.nested_env_probe = "5"`,
-    ``,
-    `[mcp_servers.__proto__.headers]`,
-    `__proto__.nested_hdr_probe = "6"`,
-    ``,
-  ].join("\n");
-
-  const servers = parseTomlMcpServers(toml);
-  assertObjectPrototypeUnchanged(before, "parseTomlMcpServers tables");
-
-  const x = servers.find((s) => s.name === "x");
-  assert.ok(x, "server x must be parsed");
-  assert.equal(x.command, "echo");
-  assert.deepEqual(x.args, ["hello"]);
-  assert.equal(x.enabled, true);
-  assert.deepEqual(x.envKeys, ["__proto__", "API_KEY"]);
-  assert.deepEqual(x.headerKeys, ["__proto__", "X-Team"]);
-
-  assert.equal(Object.getPrototypeOf(x.rawValues), null);
-  assert.equal(Object.hasOwn(x.rawValues, "__proto__"), true);
-  assert.equal(asRecord(x.rawValues["__proto__"], "x.rawValues.__proto__").top_probe, "top");
-
-  const xEnv = asRecord(x.rawValues.env, "x.rawValues.env");
-  assert.equal(Object.getPrototypeOf(xEnv), null);
-  assert.equal(Object.hasOwn(xEnv, "__proto__"), true);
-  assert.equal(asRecord(xEnv["__proto__"], "x.env.__proto__").probe_key, "1");
-  assert.equal(xEnv.API_KEY, "real-key");
-
-  const xHeaders = asRecord(x.rawValues.http_headers, "x.rawValues.http_headers");
-  assert.equal(Object.getPrototypeOf(xHeaders), null);
-  assert.equal(Object.hasOwn(xHeaders, "__proto__"), true);
-  assert.equal(asRecord(xHeaders["__proto__"], "x.http_headers.__proto__").hdr_probe, "2");
-  assert.equal(xHeaders["X-Team"], "core");
-
-  const protoSrv = servers.find((s) => s.name === "__proto__");
-  assert.ok(protoSrv, "server __proto__ must be parsed");
-  assert.equal(protoSrv.command, "node");
-  assert.deepEqual(protoSrv.envKeys, ["__proto__"]);
-  assert.deepEqual(protoSrv.headerKeys, ["__proto__"]);
-  assert.equal(Object.hasOwn(protoSrv.rawValues, "__proto__"), true);
-  assert.equal(asRecord(protoSrv.rawValues["__proto__"], "protoSrv.__proto__").self_probe, "4");
-  assert.equal(
-    asRecord(asRecord(protoSrv.rawValues.env, "protoSrv.env")["__proto__"], "protoSrv.env.__proto__").nested_env_probe,
-    "5",
-  );
-  assert.equal(
-    asRecord(asRecord(protoSrv.rawValues.http_headers, "protoSrv.http_headers")["__proto__"], "protoSrv.http_headers.__proto__").nested_hdr_probe,
-    "6",
-  );
-});
-
-test("parseTomlMcpServers keeps __proto__ as an own key for inline server definitions and sub-table merges", () => {
-  const before = snapshotObjectPrototype();
-  const toml = [
-    `mcp_servers.inline_srv = { command = "echo", __proto__ = { inline_probe = "1" }, env = { __proto__ = "secret", SAFE = "ok" }, http_headers = { __proto__ = "hdr" } }`,
-    `mcp_servers.__proto__ = { command = "node", __proto__ = "self" }`,
-    `mcp_servers.dotted_deep.__proto__.probe_key = "9"`,
-    ``,
     `[mcp_servers.merged]`,
     `command = "echo"`,
     `env = { KEEP = "1" }`,
     ``,
     `[mcp_servers.merged.env]`,
-    `__proto__.merged_probe = "2"`,
+    `__proto__.merged_probe = "4"`,
     ``,
     `[mcp_servers.reverse.env]`,
-    `__proto__.rev_probe = "3"`,
+    `__proto__.rev_probe = "5"`,
     ``,
     `[mcp_servers.reverse]`,
     `command = "echo"`,
     ``,
   ].join("\n");
 
-  const servers = parseTomlMcpServers(toml);
-  assertObjectPrototypeUnchanged(before, "parseTomlMcpServers inline and merged");
+  const servers = withUnchangedObjectPrototype("parseTomlMcpServers", () => parseTomlMcpServers(toml));
+
+  const x = servers.find((s) => s.name === "x");
+  assert.ok(x, "server x must be parsed");
+  assert.equal(x.command, "echo");
+  assert.deepEqual(x.args, ["hello"]);
+  assert.equal(x.enabled, true);
+  assert.equal(x.canEditEnabled, false);
+  assert.deepEqual(x.envKeys, ["__proto__", "API_KEY"]);
+  assert.deepEqual(x.headerKeys, ["__proto__", "X-Team"]);
+  assertOwnPathValue(x.rawValues, ["__proto__", "top_probe"], "top", "x");
+  assertOwnPathValue(x.rawValues, ["env", "__proto__", "probe_key"], "1", "x.env");
+  assertOwnPathValue(x.rawValues, ["env", "API_KEY"], "real-key", "x.env");
+  assertOwnPathValue(x.rawValues, ["http_headers", "__proto__", "hdr_probe"], "2", "x.http_headers");
+  assertOwnPathValue(x.rawValues, ["http_headers", "X-Team"], "core", "x.http_headers");
 
   const inlineSrv = servers.find((s) => s.name === "inline_srv");
   assert.ok(inlineSrv);
   assert.equal(inlineSrv.canEditEnabled, false);
-  assert.equal(Object.getPrototypeOf(inlineSrv.rawValues), null);
-  assert.equal(Object.hasOwn(inlineSrv.rawValues, "__proto__"), true);
-  assert.equal(asRecord(inlineSrv.rawValues["__proto__"], "inlineSrv.__proto__").inline_probe, "1");
   assert.deepEqual(inlineSrv.envKeys, ["__proto__", "SAFE"]);
   assert.deepEqual(inlineSrv.headerKeys, ["__proto__"]);
-  assert.equal(asRecord(inlineSrv.rawValues.env, "inlineSrv.env")["__proto__"], "secret");
-  assert.equal(asRecord(inlineSrv.rawValues.http_headers, "inlineSrv.http_headers")["__proto__"], "hdr");
+  assertOwnPathValue(inlineSrv.rawValues, ["__proto__", "inline_probe"], "1", "inline_srv");
+  assertOwnPathValue(inlineSrv.rawValues, ["env", "__proto__", "nested"], "secret", "inline_srv.env");
+  assertOwnPathValue(inlineSrv.rawValues, ["http_headers", "__proto__"], "hdr", "inline_srv.http_headers");
 
-  const inlineProto = servers.find((s) => s.name === "__proto__");
-  assert.ok(inlineProto);
-  assert.equal(Object.hasOwn(inlineProto.rawValues, "__proto__"), true);
-  assert.equal(inlineProto.rawValues["__proto__"], "self");
+  const protoSrv = servers.find((s) => s.name === "__proto__");
+  assert.ok(protoSrv);
+  assert.equal(protoSrv.canEditEnabled, false);
+  assertOwnPathValue(protoSrv.rawValues, ["__proto__"], "self", "__proto__");
+
+  const dottedSrv = servers.find((s) => s.name === "dotted_srv");
+  assert.ok(dottedSrv);
+  assert.equal(dottedSrv.canEditEnabled, false);
+  assert.equal(dottedSrv.command, "echo");
+  assert.deepEqual(dottedSrv.envKeys, ["__proto__"]);
+  assert.deepEqual(dottedSrv.headerKeys, ["__proto__"]);
+  assertOwnPathValue(dottedSrv.rawValues, ["__proto__", "probe_key"], "9", "dotted_srv");
+  assertOwnPathValue(dottedSrv.rawValues, ["env", "__proto__", "env_probe"], "10", "dotted_srv.env");
+  assertOwnPathValue(dottedSrv.rawValues, ["http_headers", "__proto__", "hdr_probe"], "11", "dotted_srv.http_headers");
+
+  const underTable = servers.find((s) => s.name === "under_table");
+  assert.ok(underTable);
+  assert.equal(underTable.canEditEnabled, false);
+  assert.equal(underTable.command, "node");
+  assert.deepEqual(underTable.envKeys, ["__proto__"]);
+  assertOwnPathValue(underTable.rawValues, ["env", "__proto__", "tbl_probe"], "12", "under_table.env");
 
   const merged = servers.find((s) => s.name === "merged");
   assert.ok(merged);
   assert.deepEqual(merged.envKeys, ["KEEP", "__proto__"]);
-  const mergedEnv = asRecord(merged.rawValues.env, "merged.env");
-  assert.equal(mergedEnv.KEEP, "1");
-  assert.equal(Object.hasOwn(mergedEnv, "__proto__"), true);
-  assert.equal(asRecord(mergedEnv["__proto__"], "merged.env.__proto__").merged_probe, "2");
+  assertOwnPathValue(merged.rawValues, ["env", "KEEP"], "1", "merged.env");
+  assertOwnPathValue(merged.rawValues, ["env", "__proto__", "merged_probe"], "4", "merged.env");
 
   const reverse = servers.find((s) => s.name === "reverse");
   assert.ok(reverse);
   assert.deepEqual(reverse.envKeys, ["__proto__"]);
-  const revEnv = asRecord(reverse.rawValues.env, "reverse.env");
-  assert.equal(Object.hasOwn(revEnv, "__proto__"), true);
-  assert.equal(asRecord(revEnv["__proto__"], "reverse.env.__proto__").rev_probe, "3");
+  assertOwnPathValue(reverse.rawValues, ["env", "__proto__", "rev_probe"], "5", "reverse.env");
+});
 
-  const dottedDeep = servers.find((s) => s.name === "dotted_deep");
-  assert.ok(dottedDeep);
-  assert.equal(dottedDeep.canEditEnabled, false);
+test("redactMcpMap and engine MCP list, read and toggle preserve __proto__ as an own masked entry", (t) => {
+  const sample = Object.defineProperty({ API_KEY: "secret" }, "__proto__", {
+    value: { probe_key: "1" },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  const mapped = withUnchangedObjectPrototype("redactMcpMap", () => redactMcpMap(sample));
+  assert.deepEqual(mapped.keys, ["API_KEY", "__proto__"]);
+  assert.equal(Object.hasOwn(mapped.redacted, "__proto__"), true);
+  assert.equal(mapped.redacted["__proto__"], HIDDEN_VALUE);
+  assert.equal(mapped.redacted.API_KEY, HIDDEN_VALUE);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-proto-mcp-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
+  const codexToml = path.join(homes.codex, "config.toml");
+  const originalToml = [
+    `# keep comment`,
+    `model = "gpt-5"`,
+    `mcp_servers.dotted_srv.command = "echo"`,
+    `mcp_servers.dotted_srv.env.__proto__.env_probe = "10"`,
+    `mcp_servers.dotted_srv.http_headers.__proto__.hdr_probe = "11"`,
+    ``,
+    `[mcp_servers.x]`,
+    `command = "echo"`,
+    `args = ["hi"]`,
+    ``,
+    `[mcp_servers.x.env]`,
+    `__proto__.probe_key = "1"`,
+    `API_KEY = "top-secret-value"`,
+    ``,
+    `[mcp_servers.x.http_headers]`,
+    `__proto__.hdr_probe = "2"`,
+    `X-Team = "core"`,
+    ``,
+    `[mcp_servers.editable]`,
+    `command = "echo"`,
+    `args = ["toggle"]`,
+    ``,
+    `[mcp_servers.editable.env]`,
+    `__proto__ = "direct-secret"`,
+    `API_KEY = "other-secret"`,
+    ``,
+    `[mcp_servers.editable.http_headers]`,
+    `__proto__ = "direct-header"`,
+    `X-Team = "core"`,
+    ``,
+    `[mcp_servers.__proto__]`,
+    `command = "node"`,
+    ``,
+    `[mcp_servers.__proto__.env]`,
+    `__proto__.self_probe = "3"`,
+    ``,
+  ].join("\n");
+  fs.writeFileSync(codexToml, originalToml, "utf8");
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+
+  const assertRedactedProto = (rec: { envKeys?: string[]; env?: Record<string, string>; headerKeys?: string[]; headers?: Record<string, string> }, label: string) => {
+    assert.deepEqual(rec.envKeys, ["API_KEY", "__proto__"], `${label}: envKeys`);
+    assert.ok(rec.env, `${label}: env map`);
+    assert.equal(Object.hasOwn(rec.env, "__proto__"), true, `${label}: own env.__proto__`);
+    assert.equal(rec.env["__proto__"], HIDDEN_VALUE, `${label}: masked env.__proto__`);
+    assert.equal(rec.env.API_KEY, HIDDEN_VALUE, `${label}: masked env.API_KEY`);
+    assert.deepEqual(rec.headerKeys, ["X-Team", "__proto__"], `${label}: headerKeys`);
+    assert.ok(rec.headers, `${label}: headers map`);
+    assert.equal(Object.hasOwn(rec.headers, "__proto__"), true, `${label}: own headers.__proto__`);
+    assert.equal(rec.headers["__proto__"], HIDDEN_VALUE, `${label}: masked headers.__proto__`);
+    assert.equal(rec.headers["X-Team"], HIDDEN_VALUE, `${label}: masked headers.X-Team`);
+  };
+
+  const listed = withUnchangedObjectPrototype("engine.mcpServers", () => engine.mcpServers({ harness: "codex" }));
+  const listedX = listed.find((item) => item.id === "codex:mcp:x");
+  assert.ok(listedX, "listed server x");
+  assertRedactedProto(listedX, "list x");
+  const listedEditable = listed.find((item) => item.id === "codex:mcp:editable");
+  assert.ok(listedEditable, "listed server editable");
+  assertRedactedProto(listedEditable, "list editable");
+  const listedProto = listed.find((item) => item.id === "codex:mcp:__proto__");
+  assert.ok(listedProto, "listed server __proto__");
+  assert.equal(Object.hasOwn(listedProto.env ?? {}, "__proto__"), true);
+  assert.equal(listedProto.env?.["__proto__"], HIDDEN_VALUE);
+  const listedDotted = listed.find((item) => item.id === "codex:mcp:dotted_srv");
+  assert.ok(listedDotted, "listed dotted_srv");
+  assert.ok(listedDotted.readOnlyReason, "dotted_srv stays read-only");
+  assert.deepEqual(listedDotted.envKeys, ["__proto__"]);
+  assert.equal(Object.hasOwn(listedDotted.env ?? {}, "__proto__"), true);
+  assert.equal(listedDotted.env?.["__proto__"], HIDDEN_VALUE);
+  assert.deepEqual(listedDotted.headerKeys, ["__proto__"]);
+  assert.equal(Object.hasOwn(listedDotted.headers ?? {}, "__proto__"), true);
+  assert.equal(listedDotted.headers?.["__proto__"], HIDDEN_VALUE);
+
+  const readX = withUnchangedObjectPrototype("engine.readMcpServer(x)", () => engine.readMcpServer("codex:mcp:x"));
+  assertRedactedProto(readX.mcp, "read x");
+  const readDotted = withUnchangedObjectPrototype("engine.readMcpServer(dotted_srv)", () => engine.readMcpServer("codex:mcp:dotted_srv"));
+  assert.equal(Object.hasOwn(readDotted.mcp.env ?? {}, "__proto__"), true);
+  assert.equal(readDotted.mcp.env?.["__proto__"], HIDDEN_VALUE);
+  assert.equal(Object.hasOwn(readDotted.mcp.headers ?? {}, "__proto__"), true);
+  assert.equal(readDotted.mcp.headers?.["__proto__"], HIDDEN_VALUE);
+  const readEditable = withUnchangedObjectPrototype("engine.readMcpServer(editable)", () => engine.readMcpServer("codex:mcp:editable"));
+  assertRedactedProto(readEditable.mcp, "read editable");
+
+  const offRes = withUnchangedObjectPrototype("engine.toggleMcpServer(off)", () => engine.toggleMcpServer("codex:mcp:editable", false));
+  assert.equal(offRes.changed, true);
+  assert.equal(offRes.mcp.enabled, false);
+  assertRedactedProto(offRes.mcp, "toggle off");
+
+  const onRes = withUnchangedObjectPrototype("engine.toggleMcpServer(on)", () => engine.toggleMcpServer("codex:mcp:editable", true));
+  assert.equal(onRes.changed, true);
+  assert.equal(onRes.mcp.enabled, true);
+  assertRedactedProto(onRes.mcp, "toggle on");
+  assert.equal(fs.readFileSync(codexToml, "utf8"), originalToml);
 });
 
 // Formal verification property test:
 // Rule: For every TOML table body or Codex/Grok MCP server configuration containing keys named __proto__
-// (bare, quoted, Unicode-escaped, dotted at any depth, in .env/.http_headers/.headers sub-tables, or in
-// inline tables), parseTomlTableEntries and parseTomlMcpServers store each __proto__ key as an own property
-// with its written value and leave Object.prototype's own properties and descriptors unchanged.
-type OracleValue = string | number | boolean | OracleValue[] | Map<string, OracleValue>;
-
+// (bare, quoted, Unicode-escaped, dotted at any depth, in .env/.http_headers/.headers sub-tables, in
+// inline tables, or in deeper dotted mcp_servers paths), parseTomlTableEntries and parseTomlMcpServers
+// store each __proto__ key as an own property with its written value and leave Object.prototype's own
+// properties and descriptors unchanged.
 function makeRng(seed: number) {
   let state = seed >>> 0;
   return {
@@ -326,296 +404,238 @@ function spellKey(key: string, rng: ReturnType<typeof makeRng>): string {
   return JSON.stringify(key);
 }
 
-function formatTomlOracleValue(val: OracleValue, rng: ReturnType<typeof makeRng>): string {
-  if (typeof val === "string") {
-    return rng.int(2) === 0 ? `'${val}'` : JSON.stringify(val);
-  }
-  if (typeof val === "number" || typeof val === "boolean") {
-    return String(val);
-  }
-  if (Array.isArray(val)) {
-    return `[${val.map((item) => formatTomlOracleValue(item, rng)).join(", ")}]`;
-  }
-  const parts: string[] = [];
-  for (const [k, v] of val.entries()) {
-    parts.push(`${spellKey(k, rng)} = ${formatTomlOracleValue(v, rng)}`);
-  }
-  return `{ ${parts.join(", ")} }`;
+function formatScalar(val: string | number | boolean | string[], rng: ReturnType<typeof makeRng>): string {
+  if (typeof val === "string") return rng.int(2) === 0 ? `'${val}'` : JSON.stringify(val);
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  return `[${val.map((s) => formatScalar(s, rng)).join(", ")}]`;
 }
 
-function setOraclePath(root: Map<string, OracleValue>, path: string[], value: OracleValue): void {
-  let cursor = root;
-  for (let i = 0; i < path.length - 1; i++) {
-    const seg = path[i];
-    const next = cursor.get(seg);
-    if (next instanceof Map) {
-      cursor = next;
-    } else {
-      const child = new Map<string, OracleValue>();
-      cursor.set(seg, child);
-      cursor = child;
-    }
-  }
-  cursor.set(path[path.length - 1], value);
-}
-
-function assertMatchesOracle(actual: unknown, expected: OracleValue, context: string): void {
-  if (expected instanceof Map) {
-    const obj = asRecord(actual, context);
-    assert.equal(Object.getPrototypeOf(obj), null, `${context}: expected null-prototype table`);
-    assert.deepEqual(
-      Object.keys(obj).sort(),
-      [...expected.keys()].sort(),
-      `${context}: own keys mismatch`,
-    );
-    for (const [key, expVal] of expected.entries()) {
-      assert.equal(Object.hasOwn(obj, key), true, `${context}: missing own key ${key}`);
-      assertMatchesOracle(obj[key], expVal, `${context}.${key}`);
-    }
-    return;
-  }
-  if (Array.isArray(expected)) {
-    assert.ok(Array.isArray(actual), `${context}: expected array`);
-    assert.equal(actual.length, expected.length, `${context}: array length mismatch`);
-    for (let i = 0; i < expected.length; i++) {
-      assertMatchesOracle(actual[i], expected[i], `${context}[${i}]`);
-    }
-    return;
-  }
-  assert.equal(actual, expected, `${context}: scalar mismatch`);
-}
-
-function generateValue(rng: ReturnType<typeof makeRng>, depth: number): OracleValue {
-  const kind = rng.int(depth > 0 ? 6 : 4);
-  if (kind === 0) return `v_${rng.int(1000)}`;
-  if (kind === 1) return rng.int(50) - 10;
+function randomLeaf(rng: ReturnType<typeof makeRng>, tag: number): string | number | boolean | string[] {
+  const kind = rng.int(4);
+  if (kind === 0) return `val_${tag}_${rng.int(1000)}`;
+  if (kind === 1) return rng.int(200) - 50;
   if (kind === 2) return rng.int(2) === 0;
-  if (kind === 3) {
-    const len = rng.int(3);
-    return Array.from({ length: len }, (_, i) => `item_${i}_${rng.int(20)}`);
-  }
-  if (kind === 5) {
-    return [new Map<string, OracleValue>([["__proto__", generateValue(rng, depth - 1)]])];
-  }
-  const map = new Map<string, OracleValue>();
-  const keyPool = ["__proto__", "constructor", "toString", "alpha", "probe_k", "nested"];
-  const count = 1 + rng.int(3);
-  for (let i = 0; i < count; i++) {
-    const k = i === 0 && rng.int(2) === 0 ? "__proto__" : rng.pick(keyPool);
-    map.set(k, generateValue(rng, depth - 1));
-  }
-  return map;
+  return [`a_${tag}`, `b_${rng.int(50)}`];
 }
 
-function generateTableBody(
+function buildDisjointTableBody(
   rng: ReturnType<typeof makeRng>,
-  allowSubKeys: readonly string[],
-  forceProto: boolean,
-): { body: string; expected: Map<string, OracleValue> } {
-  const expected = new Map<string, OracleValue>();
+  prefix: string,
+): { body: string; expectedPaths: Array<{ path: string[]; value: unknown }>; topKeys: string[] } {
   const lines: string[] = [];
-  const count = 1 + rng.int(5);
-  const segPool = ["__proto__", "constructor", "prototype", "toString", ...allowSubKeys];
+  const expectedPaths: Array<{ path: string[]; value: unknown }> = [];
+  const topKeys: string[] = [];
+  const count = 2 + rng.int(4);
 
+  // Each slot owns a distinct leaf key (or distinct root) so expectations follow directly from the
+  // chosen paths without re-implementing parser overwrite or merge logic.
   for (let i = 0; i < count; i++) {
-    const len = 1 + rng.int(3);
-    const path = Array.from({ length: len }, () => rng.pick(segPool));
-    if (forceProto && i === 0) {
-      path[rng.int(len)] = "__proto__";
-    }
-    const val = generateValue(rng, 1);
-    setOraclePath(expected, path, val);
-    lines.push(`${path.map((seg) => spellKey(seg, rng)).join(".")} = ${formatTomlOracleValue(val, rng)}`);
+    const val = randomLeaf(rng, i);
+    const leaf = `${prefix}_${i}`;
+    const shape = i === 0 ? rng.int(3) : rng.int(5);
 
-    // Exercise dotted write into a just-created inline table or scalar key.
-    if (rng.int(3) === 0) {
-      const followPath = [...path, "__proto__", `p_${rng.int(20)}`];
-      const followVal = `after_${rng.int(100)}`;
-      setOraclePath(expected, followPath, followVal);
-      lines.push(`${followPath.map((seg) => spellKey(seg, rng)).join(".")} = ${formatTomlOracleValue(followVal, rng)}`);
+    if (shape === 0) {
+      // Dotted path starting with __proto__ (and optional middle __proto__ / constructor / toString).
+      const pathSegs = rng.int(2) === 0
+        ? ["__proto__", leaf]
+        : ["__proto__", rng.pick(["__proto__", "constructor", "toString"]), leaf];
+      lines.push(`${pathSegs.map((seg) => spellKey(seg, rng)).join(".")} = ${formatScalar(val, rng)}`);
+      expectedPaths.push({ path: pathSegs, value: val });
+      if (!topKeys.includes("__proto__")) topKeys.push("__proto__");
+    } else if (shape === 1) {
+      // Distinct root with middle __proto__ segment.
+      const rootKey = `r_${prefix}_${i}`;
+      const pathSegs = rng.int(2) === 0
+        ? [rootKey, "__proto__", leaf]
+        : [rootKey, "__proto__"];
+      lines.push(`${pathSegs.map((seg) => spellKey(seg, rng)).join(".")} = ${formatScalar(val, rng)}`);
+      expectedPaths.push({ path: pathSegs, value: val });
+      topKeys.push(rootKey);
+    } else if (shape === 2) {
+      // Inline table with dotted __proto__ member and a follow-up sibling dotted __proto__ write.
+      const rootKey = `inl_${prefix}_${i}`;
+      const extraVal = randomLeaf(rng, i + 50);
+      const baseVal = `base_${i}`;
+      lines.push(
+        `${spellKey(rootKey, rng)} = { ${spellKey("base", rng)} = ${formatScalar(baseVal, rng)}, ${spellKey("__proto__", rng)}.${spellKey(leaf, rng)} = ${formatScalar(val, rng)} }`,
+      );
+      lines.push(
+        `${spellKey(rootKey, rng)}.${spellKey("__proto__", rng)}.${spellKey(`after_${i}`, rng)} = ${formatScalar(extraVal, rng)}`,
+      );
+      expectedPaths.push({ path: [rootKey, "base"], value: baseVal });
+      expectedPaths.push({ path: [rootKey, "__proto__", leaf], value: val });
+      expectedPaths.push({ path: [rootKey, "__proto__", `after_${i}`], value: extraVal });
+      topKeys.push(rootKey);
+    } else if (shape === 3) {
+      // Inline table holding nested __proto__ = { ... } under a distinct root.
+      const rootKey = `obj_${prefix}_${i}`;
+      lines.push(
+        `${spellKey(rootKey, rng)} = { ${spellKey("__proto__", rng)} = { ${spellKey(leaf, rng)} = ${formatScalar(val, rng)} } }`,
+      );
+      expectedPaths.push({ path: [rootKey, "__proto__", leaf], value: val });
+      topKeys.push(rootKey);
+    } else {
+      // Ordinary sibling key to verify normal keys remain intact beside __proto__.
+      const rootKey = `plain_${prefix}_${i}`;
+      lines.push(`${spellKey(rootKey, rng)} = ${formatScalar(val, rng)}`);
+      expectedPaths.push({ path: [rootKey], value: val });
+      topKeys.push(rootKey);
     }
   }
-  return { body: lines.join("\n") + "\n", expected };
+
+  return { body: lines.join("\n") + "\n", expectedPaths, topKeys };
 }
 
 test("seeded property: parseTomlTableEntries and parseTomlMcpServers keep __proto__ own and leave Object.prototype unchanged (seed 0x50720701, 300 cases)", () => {
-  const cases = Math.max(1, Number(process.env.PACKDECK_PROTO_PROP_CASES ?? "300"));
+  const CASES = 300;
   const rng = makeRng(0x5072_0701);
-  const before = snapshotObjectPrototype();
 
-  for (let c = 0; c < cases; c++) {
-    const direct = generateTableBody(rng, ["env", "a", "b", "probe_key", "other"], true);
-    const parsedDirect = parseTomlTableEntries(direct.body);
-    assertObjectPrototypeUnchanged(before, `case ${c} parseTomlTableEntries`);
-    assertMatchesOracle(parsedDirect, direct.expected, `case ${c} direct`);
+  for (let c = 0; c < CASES; c++) {
+    const direct = buildDisjointTableBody(rng, `d${c}`);
+    const parsedDirect = withUnchangedObjectPrototype(`case ${c} parseTomlTableEntries`, () =>
+      parseTomlTableEntries(direct.body),
+    );
+    for (const item of direct.expectedPaths) {
+      assertOwnPathValue(parsedDirect, item.path, item.value, `case ${c} direct`);
+    }
 
-    const serverNames = ["__proto__", "alpha", "billing", "constructor", "my.srv"];
+    const serverPool = ["__proto__", "alpha", "billing", "constructor", "my.srv"];
     const serverCount = 1 + rng.int(3);
     const chosenNames: string[] = [];
     while (chosenNames.length < serverCount) {
-      const candidate = chosenNames.length === 0 && rng.int(2) === 0 ? "__proto__" : rng.pick(serverNames);
+      const candidate = chosenNames.length === 0 && rng.int(2) === 0 ? "__proto__" : rng.pick(serverPool);
       if (!chosenNames.includes(candidate)) chosenNames.push(candidate);
     }
 
-    const topLevelInline: string[] = [];
-    const mcpTableInline: string[] = [];
-    const tableParts: string[] = [];
-    const expectedServers = new Map<
-      string,
-      {
-        rawValues: Map<string, OracleValue>;
-        envKeys: Set<string>;
-        headerKeys: Set<string>;
-        command?: string;
-        enabled?: boolean;
-      }
-    >();
+    const topLevelLines: string[] = [];
+    const mcpTableLines: string[] = [];
+    const tableBlocksText: string[] = [];
+    const expectations: Array<{
+      name: string;
+      command: string;
+      enabled?: boolean;
+      canEditEnabled?: boolean;
+      envKeys: string[];
+      headerKeys: string[];
+      paths: Array<{ path: string[]; value: unknown }>;
+    }> = [];
 
-    for (const name of chosenNames) {
-      const rawValues = new Map<string, OracleValue>();
-      const envKeys = new Set<string>();
-      const headerKeys = new Set<string>();
-      const inlineForm = rng.int(4) === 0;
-      const cmd = `cmd_${rng.int(100)}`;
-      const enabled = rng.int(2) === 0;
+    for (let si = 0; si < chosenNames.length; si++) {
+      const name = chosenNames[si];
+      const cmd = `cmd_${c}_${si}`;
+      const form = rng.int(4); // 0: tables, 1: top-level inline, 2: [mcp_servers] inline, 3: deeper dotted
+      const paths: Array<{ path: string[]; value: unknown }> = [];
+      const envKeys: string[] = [];
+      const headerKeys: string[] = [];
 
-      if (inlineForm) {
-        const obj = new Map<string, OracleValue>();
-        obj.set("command", cmd);
-        obj.set("enabled", enabled);
-        obj.set("__proto__", generateValue(rng, 1));
-        const envMap = new Map<string, OracleValue>([
-          ["__proto__", `env_${rng.int(100)}`],
-          ["API_KEY", `k_${rng.int(100)}`],
-        ]);
-        const hdrMap = new Map<string, OracleValue>([
-          ["__proto__", `hdr_${rng.int(100)}`],
-          ["X-Token", `t_${rng.int(100)}`],
-        ]);
-        obj.set("env", envMap);
-        obj.set("http_headers", hdrMap);
-        for (const [k, v] of obj.entries()) rawValues.set(k, v);
-        for (const k of envMap.keys()) envKeys.add(k);
-        for (const k of hdrMap.keys()) headerKeys.add(k);
-
-        const keySpelling = spellKey(name, rng);
-        if (rng.int(2) === 0) {
-          topLevelInline.push(`mcp_servers.${keySpelling} = ${formatTomlOracleValue(obj, rng)}`);
+      if (form === 1 || form === 2) {
+        const enabled = rng.int(2) === 0;
+        const pVal = randomLeaf(rng, si);
+        const envVal = `env_${c}_${si}`;
+        const hdrVal = `hdr_${c}_${si}`;
+        const dottedInInline = rng.int(2) === 0;
+        const inlineText = dottedInInline
+          ? `{ command = ${JSON.stringify(cmd)}, enabled = ${enabled}, ${spellKey("__proto__", rng)}.probe = ${formatScalar(pVal, rng)}, env.${spellKey("__proto__", rng)}.e = ${JSON.stringify(envVal)}, http_headers.${spellKey("__proto__", rng)} = ${JSON.stringify(hdrVal)} }`
+          : `{ command = ${JSON.stringify(cmd)}, enabled = ${enabled}, ${spellKey("__proto__", rng)} = ${formatScalar(pVal, rng)}, env = { ${spellKey("__proto__", rng)} = ${JSON.stringify(envVal)}, KEEP = "1" }, http_headers = { ${spellKey("__proto__", rng)} = ${JSON.stringify(hdrVal)} } }`;
+        if (form === 1) {
+          topLevelLines.push(`mcp_servers.${spellKey(name, rng)} = ${inlineText}`);
         } else {
-          mcpTableInline.push(`${keySpelling} = ${formatTomlOracleValue(obj, rng)}`);
+          mcpTableLines.push(`${spellKey(name, rng)} = ${inlineText}`);
         }
-        expectedServers.set(name, { rawValues, envKeys, headerKeys, command: cmd, enabled });
+        paths.push({ path: dottedInInline ? ["__proto__", "probe"] : ["__proto__"], value: pVal });
+        paths.push({ path: dottedInInline ? ["env", "__proto__", "e"] : ["env", "__proto__"], value: envVal });
+        paths.push({ path: ["http_headers", "__proto__"], value: hdrVal });
+        envKeys.push("__proto__");
+        if (!dottedInInline) envKeys.push("KEEP");
+        headerKeys.push("__proto__");
+        expectations.push({ name, command: cmd, enabled, canEditEnabled: false, envKeys, headerKeys, paths });
         continue;
       }
 
-      const mainBlock = generateTableBody(rng, ["note", "probe_key", "extra"], true);
-      const inlineEnvInMain = rng.int(3) === 0
-        ? new Map<string, OracleValue>([
-            ["MAIN_KEEP", `m_${rng.int(100)}`],
-            ["__proto__", `mp_${rng.int(100)}`],
-          ])
-        : null;
-      const inlineHdrInMain = rng.int(3) === 0
-        ? new Map<string, OracleValue>([
-            ["X-Main", `h_${rng.int(100)}`],
-            ["__proto__", `hp_${rng.int(100)}`],
-          ])
-        : null;
-      let mainExtra = "";
-      if (inlineEnvInMain) {
-        mainBlock.expected.set("env", inlineEnvInMain);
-        mainExtra += `env = ${formatTomlOracleValue(inlineEnvInMain, rng)}\n`;
-      }
-      if (inlineHdrInMain) {
-        mainBlock.expected.set("http_headers", inlineHdrInMain);
-        mainExtra += `http_headers = ${formatTomlOracleValue(inlineHdrInMain, rng)}\n`;
-      }
-      mainBlock.expected.set("command", cmd);
-      mainBlock.expected.set("enabled", enabled);
-      const mainText = `[mcp_servers.${spellKey(name, rng)}]\n${mainBlock.body}${mainExtra}command = ${JSON.stringify(cmd)}\nenabled = ${enabled}\n`;
-
-      const hasEnv = rng.int(3) !== 0;
-      const hasHeaders = rng.int(2) === 0;
-      const headerSub = rng.int(2) === 0 ? "http_headers" : "headers";
-      const envBlock = hasEnv ? generateTableBody(rng, ["API_KEY", "probe_key", "TOKEN"], true) : null;
-      const hdrBlock = hasHeaders ? generateTableBody(rng, ["Authorization", "hdr_probe"], true) : null;
-      const unmappedBlock = rng.int(2) === 0 ? generateTableBody(rng, ["probe_key"], true) : null;
-
-      const blocksToEmit: string[] = [];
-      const reverseOrder = rng.int(3) === 0;
-      if (!reverseOrder) blocksToEmit.push(mainText);
-      if (envBlock) {
-        blocksToEmit.push(`[mcp_servers.${spellKey(name, rng)}.env]\n${envBlock.body}`);
-      }
-      if (hdrBlock) {
-        blocksToEmit.push(`[mcp_servers.${spellKey(name, rng)}.${headerSub}]\n${hdrBlock.body}`);
-      }
-      if (unmappedBlock) {
-        const subName = rng.pick(["oauth", "__proto__"]);
-        blocksToEmit.push(`[mcp_servers.${spellKey(name, rng)}.${spellKey(subName, rng)}]\n${unmappedBlock.body}`);
-      }
-      if (reverseOrder) blocksToEmit.push(mainText);
-
-      // Compute expected rawValues in emission order (matching table block order).
-      const applyMain = () => {
-        for (const [k, v] of mainBlock.expected.entries()) rawValues.set(k, v);
-        if (inlineEnvInMain) for (const k of inlineEnvInMain.keys()) envKeys.add(k);
-        if (inlineHdrInMain) for (const k of inlineHdrInMain.keys()) headerKeys.add(k);
-      };
-      const applyEnv = () => {
-        if (!envBlock) return;
-        const merged = new Map<string, OracleValue>();
-        const prev = rawValues.get("env");
-        if (prev instanceof Map) for (const [k, v] of prev.entries()) merged.set(k, v);
-        for (const [k, v] of envBlock.expected.entries()) {
-          merged.set(k, v);
-          envKeys.add(k);
-        }
-        rawValues.set("env", merged);
-      };
-      const applyHeaders = () => {
-        if (!hdrBlock) return;
-        const merged = new Map<string, OracleValue>();
-        const prev = rawValues.get("http_headers");
-        if (prev instanceof Map) for (const [k, v] of prev.entries()) merged.set(k, v);
-        for (const [k, v] of hdrBlock.expected.entries()) {
-          merged.set(k, v);
-          headerKeys.add(k);
-        }
-        rawValues.set("http_headers", merged);
-      };
-
-      if (!reverseOrder) {
-        applyMain();
-        applyEnv();
-        applyHeaders();
-      } else {
-        applyEnv();
-        applyHeaders();
-        applyMain();
+      if (form === 3) {
+        const pVal = randomLeaf(rng, si);
+        const envVal = `denv_${c}_${si}`;
+        const hdrVal = `dhdr_${c}_${si}`;
+        const prefix = `mcp_servers.${spellKey(name, rng)}`;
+        topLevelLines.push(`${prefix}.command = ${JSON.stringify(cmd)}`);
+        topLevelLines.push(`${prefix}.${spellKey("__proto__", rng)}.probe = ${formatScalar(pVal, rng)}`);
+        topLevelLines.push(`${prefix}.env.${spellKey("__proto__", rng)}.k = ${JSON.stringify(envVal)}`);
+        topLevelLines.push(`${prefix}.http_headers.${spellKey("__proto__", rng)}.h = ${JSON.stringify(hdrVal)}`);
+        paths.push({ path: ["__proto__", "probe"], value: pVal });
+        paths.push({ path: ["env", "__proto__", "k"], value: envVal });
+        paths.push({ path: ["http_headers", "__proto__", "h"], value: hdrVal });
+        envKeys.push("__proto__");
+        headerKeys.push("__proto__");
+        expectations.push({ name, command: cmd, canEditEnabled: false, envKeys, headerKeys, paths });
+        continue;
       }
 
-      tableParts.push(blocksToEmit.join("\n"));
-      expectedServers.set(name, { rawValues, envKeys, headerKeys, command: cmd, enabled });
+      // Standard table block form with disjoint main, .env, .http_headers/.headers, and optional unmapped sub-table.
+      const enabled = rng.int(2) === 0;
+      const mainBody = buildDisjointTableBody(rng, `m${si}`);
+      const envBody = buildDisjointTableBody(rng, `e${si}`);
+      const hdrSub = rng.int(2) === 0 ? "http_headers" : "headers";
+      const hdrBody = buildDisjointTableBody(rng, `h${si}`);
+      const mainInlineEnvKey = `MAIN_ENV_${si}`;
+      const mainInlineEnvVal = `mev_${c}_${si}`;
+      const includeMainInlineEnv = rng.int(2) === 0;
+
+      const mainText = [
+        `[mcp_servers.${spellKey(name, rng)}]`,
+        `command = ${JSON.stringify(cmd)}`,
+        `enabled = ${enabled}`,
+        ...(includeMainInlineEnv ? [`env = { ${mainInlineEnvKey} = ${JSON.stringify(mainInlineEnvVal)} }`] : []),
+        mainBody.body,
+      ].join("\n");
+      const envText = `[mcp_servers.${spellKey(name, rng)}.env]\n${envBody.body}`;
+      const hdrText = `[mcp_servers.${spellKey(name, rng)}.${hdrSub}]\n${hdrBody.body}`;
+      const unmappedText = rng.int(2) === 0
+        ? `[mcp_servers.${spellKey(name, rng)}.${spellKey(rng.pick(["oauth", "__proto__"]), rng)}]\n${spellKey("__proto__", rng)}.ignored = "1"\n`
+        : "";
+
+      const reverseOrder = !includeMainInlineEnv && rng.int(3) === 0;
+      const ordered = reverseOrder
+        ? [envText, hdrText, unmappedText, mainText]
+        : [mainText, envText, hdrText, unmappedText];
+      tableBlocksText.push(ordered.filter(Boolean).join("\n"));
+
+      for (const item of mainBody.expectedPaths) paths.push(item);
+      if (includeMainInlineEnv) {
+        paths.push({ path: ["env", mainInlineEnvKey], value: mainInlineEnvVal });
+        envKeys.push(mainInlineEnvKey);
+      }
+      for (const item of envBody.expectedPaths) paths.push({ path: ["env", ...item.path], value: item.value });
+      for (const k of envBody.topKeys) if (!envKeys.includes(k)) envKeys.push(k);
+      for (const item of hdrBody.expectedPaths) paths.push({ path: ["http_headers", ...item.path], value: item.value });
+      for (const k of hdrBody.topKeys) if (!headerKeys.includes(k)) headerKeys.push(k);
+
+      expectations.push({ name, command: cmd, enabled, envKeys, headerKeys, paths });
     }
 
     const sections: string[] = [];
-    if (topLevelInline.length > 0) sections.push(topLevelInline.join("\n") + "\n");
-    if (mcpTableInline.length > 0) sections.push(`[mcp_servers]\n${mcpTableInline.join("\n")}\n`);
-    if (tableParts.length > 0) sections.push(tableParts.join("\n"));
+    if (topLevelLines.length > 0) sections.push(topLevelLines.join("\n") + "\n");
+    if (mcpTableLines.length > 0) sections.push(`[mcp_servers]\n${mcpTableLines.join("\n")}\n`);
+    if (tableBlocksText.length > 0) sections.push(tableBlocksText.join("\n"));
     const toml = sections.join("\n");
-    const parsed = parseTomlMcpServers(toml);
-    assertObjectPrototypeUnchanged(before, `case ${c} parseTomlMcpServers`);
-    assert.equal(parsed.length, expectedServers.size, `case ${c}: server count mismatch`);
 
-    for (const [name, exp] of expectedServers.entries()) {
-      const srv = parsed.find((item) => item.name === name);
-      assert.ok(srv, `case ${c}: missing server ${name}`);
-      assert.equal(srv.command, exp.command, `case ${c}: command mismatch for ${name}`);
-      assert.equal(srv.enabled, exp.enabled, `case ${c}: enabled mismatch for ${name}`);
-      assert.deepEqual([...srv.envKeys].sort(), [...exp.envKeys].sort(), `case ${c}: envKeys mismatch for ${name}`);
-      assert.deepEqual([...srv.headerKeys].sort(), [...exp.headerKeys].sort(), `case ${c}: headerKeys mismatch for ${name}`);
-      assertMatchesOracle(srv.rawValues, exp.rawValues, `case ${c} server ${name}`);
+    const parsed = withUnchangedObjectPrototype(`case ${c} parseTomlMcpServers`, () => parseTomlMcpServers(toml));
+    assert.equal(parsed.length, expectations.length, `case ${c}: server count mismatch`);
+
+    for (const exp of expectations) {
+      const srv = parsed.find((item) => item.name === exp.name);
+      assert.ok(srv, `case ${c}: missing server ${exp.name}`);
+      assert.equal(srv.command, exp.command, `case ${c}: command mismatch for ${exp.name}`);
+      if (exp.enabled !== undefined) {
+        assert.equal(srv.enabled, exp.enabled, `case ${c}: enabled mismatch for ${exp.name}`);
+      }
+      if (exp.canEditEnabled !== undefined) {
+        assert.equal(srv.canEditEnabled, exp.canEditEnabled, `case ${c}: canEditEnabled mismatch for ${exp.name}`);
+      }
+      assert.deepEqual([...srv.envKeys].sort(), [...exp.envKeys].sort(), `case ${c}: envKeys mismatch for ${exp.name}`);
+      assert.deepEqual([...srv.headerKeys].sort(), [...exp.headerKeys].sort(), `case ${c}: headerKeys mismatch for ${exp.name}`);
+      for (const item of exp.paths) {
+        assertOwnPathValue(srv.rawValues, item.path, item.value, `case ${c} server ${exp.name}`);
+      }
     }
   }
 });

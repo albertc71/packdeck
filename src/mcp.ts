@@ -245,10 +245,8 @@ export function redactMcpUrl(raw: string): { url: string; host: string | null } 
 export function redactMcpMap(value: unknown): { keys: string[]; redacted: Record<string, string> } {
   if (!isRecord(value)) return { keys: [], redacted: {} };
   const keys = Object.keys(value).sort();
-  const redacted: Record<string, string> = {};
-  for (const key of keys) {
-    redacted[key] = HIDDEN_VALUE;
-  }
+  // Object.fromEntries defines __proto__ as an own masked entry instead of invoking Object.prototype's setter.
+  const redacted = Object.fromEntries(keys.map((key) => [key, HIDDEN_VALUE]));
   return { keys, redacted };
 }
 
