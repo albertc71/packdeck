@@ -1,12 +1,13 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 // On macOS, Node's spawn connects stdio with Unix socketpairs, which causes BSD script(1) to fail with
 // "tcgetattr/ioctl: Operation not supported on socket" (and even behind a real pipe, BSD script(1) writes ^D on
 // stdin EOF before a child can read its confirmation line). Use Python's pty.fork() on macOS instead, which works
-// under platform/mac.py's scrubbed system PATH (/usr/bin/python3), keeps stdin EOF from injecting ^D, forwards
-// termination signals to the child process group, and exits with the child's status.
+// under platform/mac.py's scrubbed system PATH (/usr/bin/python3), keeps stdin EOF from injecting ^D, bounds
+// shutdown with SIGTERM+SIGCONT then SIGKILL to the child's session/process group before reaping, and exits with
+// the child's status.
 const PYTHON_PTY = `
-import errno, os, pty, select, signal, sys
+import errno, os, pty, select, signal, sys, time
 
 def write_all(fd, data):
     view = memoryview(data)
@@ -32,16 +33,39 @@ if pid == 0:
         os._exit(127)
 
 def signal_group(signum):
-    try:
-        os.killpg(pid, signum)
-    except (ProcessLookupError, PermissionError):
-        pass
+    for target in (-pid, pid):
+        try:
+            os.kill(target, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+def wait_bounded(seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        if wpid == pid:
+            return st
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.02)
+
+class StopSignal(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+
+def on_signal(signum, _frame):
+    raise StopSignal(signum)
 
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(sig, lambda signum, _frame: signal_group(signum))
+    signal.signal(sig, on_signal)
 
 stdin_open = True
+stop_sig = None
 eof = False
+status = None
 try:
     while True:
         rfds = [master, 0] if stdin_open else [master]
@@ -78,18 +102,30 @@ try:
                     write_all(master, chunk)
                 except OSError:
                     stdin_open = False
+except StopSignal as stop:
+    stop_sig = stop.signum
 finally:
-    if not eof:
-        signal_group(signal.SIGTERM)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
     try:
         os.close(master)
     except OSError:
         pass
-    _, status = os.waitpid(pid, 0)
+    if eof:
+        status = wait_bounded(2.0)
+    if status is None:
+        signal_group(stop_sig or signal.SIGTERM)
+        signal_group(signal.SIGCONT)
+        status = wait_bounded(0.5)
+    if status is None:
+        signal_group(signal.SIGKILL)
+        status = wait_bounded(2.0)
 
-if os.WIFEXITED(status):
+if stop_sig is not None:
+    sys.exit(128 + stop_sig)
+if status is not None and os.WIFEXITED(status):
     sys.exit(os.WEXITSTATUS(status))
-if os.WIFSIGNALED(status):
+if status is not None and os.WIFSIGNALED(status):
     sys.exit(128 + os.WTERMSIG(status))
 sys.exit(1)
 `;
@@ -105,18 +141,9 @@ export function terminalDriver(argv: string[], platform: NodeJS.Platform = proce
   return undefined;
 }
 
+// Skip only on Windows, which lacks a POSIX pseudo-terminal; supported POSIX hosts fail loudly if python3 or script(1) is missing.
 export const terminalSkipReason: string | false =
-  process.platform === "win32"
-    ? "Windows has no POSIX pseudo-terminal"
-    : process.platform === "darwin"
-      ? spawnSync("python3", ["-I", "-B", "-c", "import pty"], { encoding: "utf8" }).status === 0
-        ? false
-        : "needs python3 pty for a terminal"
-      : process.platform === "linux"
-        ? spawnSync("sh", ["-c", "command -v script"], { encoding: "utf8" }).status === 0
-          ? false
-          : "needs script(1) for a terminal"
-        : "needs macOS or Linux for a pseudo-terminal";
+  process.platform === "win32" ? "Windows has no POSIX pseudo-terminal" : false;
 
 export function runInTerminal(
   argv: string[],
@@ -124,29 +151,68 @@ export function runInTerminal(
 ): Promise<{ status: number | null; text: string }> {
   const driver = terminalDriver(argv);
   if (!driver) throw new Error(`no pseudo-terminal driver for ${process.platform}`);
-  const child = spawn(driver.command, driver.args, { env: options.env, timeout: options.timeoutMs ?? 25_000 });
+  const timeoutMs = options.timeoutMs ?? 25_000;
+  // Spawn in its own process group so a fallback SIGKILL can sweep a stalled driver and non-session descendants.
+  const child = spawn(driver.command, driver.args, { env: options.env, detached: true });
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   return new Promise((resolve, reject) => {
     let text = "";
     let replied = false;
     let closed = false;
+    let timedOut = false;
+    let forceKill: NodeJS.Timeout | undefined;
+    const killDriver = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // Process already exited.
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      // Signal the relay first so macOS PYTHON_PTY runs its bounded SIGTERM+SIGCONT -> SIGKILL reap of the child
+      // session created by pty.fork() before the 3s fallback SIGKILL fires on the driver group.
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already exited.
+      }
+      forceKill = setTimeout(() => killDriver("SIGKILL"), 3_000);
+    }, timeoutMs);
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (forceKill) clearTimeout(forceKill);
+    };
     child.stdout.on("data", (chunk: string) => {
       text += chunk;
-      if (!replied && text.includes(options.prompt)) {
+      if (!replied && !timedOut && text.includes(options.prompt)) {
         replied = true;
         child.stdin.end(`${options.answer}\n`);
       }
     });
     child.stderr.on("data", (chunk: string) => { text += chunk; });
-    child.on("error", reject);
+    child.on("error", (error) => {
+      closed = true;
+      clearTimers();
+      reject(error);
+    });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (replied && (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED")) return;
-      if (!closed) reject(error);
+      if ((replied || timedOut) && (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED")) return;
+      if (!closed) {
+        clearTimers();
+        reject(error);
+      }
     });
     child.on("close", (status) => {
       closed = true;
-      resolve({ status, text });
+      clearTimers();
+      resolve({ status: timedOut ? null : status, text });
     });
   });
 }

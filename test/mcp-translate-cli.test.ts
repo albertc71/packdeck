@@ -55,6 +55,7 @@ test("terminal preview, decline, exact-byte yes, installed inventory and Restore
   const { sha256 } = JSON.parse(shown.stdout);
   const settings = () => Object.values(files).map((file) => fs.readFileSync(file, "utf8"));
   const no = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "no");
+  assert.equal(no.status, 1, no.text);
   assert.match(no.text, /nothing was written/);
   assert.deepEqual(settings(), Object.values(current));
   const yes = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "yes");
