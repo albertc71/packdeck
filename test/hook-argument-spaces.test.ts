@@ -59,7 +59,7 @@ function writeClaudeCommandHook(homes: Homes, command: string): void {
 }
 
 // Regression intent: preserve a pasted U+00A0 inside an unquoted POSIX Test Hook argument
-// while keeping direct execution, ASCII space/tab separators, Hook Source parity, and installed hook identity.
+// while keeping direct execution, Hook Source parity, and installed hook identity.
 test("POSIX Test Hook keeps unquoted non-breaking spaces inside one argument at preview, runner, and read boundaries", async (t) => {
   if (process.platform === "win32") {
     t.skip("needs macOS or Linux");
@@ -147,6 +147,39 @@ test("POSIX Test Hook keeps unquoted non-breaking spaces inside one argument at 
   const scriptResult = await engine.runHookTest(scriptHook.id, { confirmed: true, previewHash: scriptPreview.previewHash });
   assert.equal(scriptResult.exitCode, 0);
   assert.deepEqual(JSON.parse(scriptResult.stdout), ["--ok"]);
+
+  // A symlinked hook config with a relative NBSP script must resolve beside the configured path in both Test Hook and readHook.
+  const realConfigDir = path.join(homes.claude, "real-config");
+  fs.mkdirSync(realConfigDir, { recursive: true });
+  const targetDecoy = path.join(realConfigDir, "rel\u00a0hook.mjs");
+  fs.writeFileSync(targetDecoy, "process.stdout.write(JSON.stringify(['wrong-target-dir']));\n");
+  const configuredScript = path.join(homes.claude, "rel\u00a0hook.mjs");
+  const configuredSource = "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n";
+  fs.writeFileSync(configuredScript, configuredSource);
+  const realSettings = path.join(realConfigDir, "settings.json");
+  fs.writeFileSync(
+    realSettings,
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" ./rel\u00a0hook.mjs --sym` }] }],
+      },
+    }),
+  );
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  fs.rmSync(claudeSettings, { force: true });
+  fs.symlinkSync(realSettings, claudeSettings);
+
+  const [symHook] = engine.hooks({ harness: "claude" });
+  assert.ok(symHook);
+  const symPreview = engine.previewHookTest(symHook.id);
+  assert.equal(symPreview.useShell, false);
+  assert.equal(symPreview.scriptPath, configuredScript);
+  const symRead = engine.readHook(symHook.id);
+  assert.equal(symRead.scriptPath, fs.realpathSync(configuredScript));
+  assert.equal(symRead.scriptContent, configuredSource);
+  const symResult = await engine.runHookTest(symHook.id, { confirmed: true, previewHash: symPreview.previewHash });
+  assert.equal(symResult.exitCode, 0);
+  assert.deepEqual(JSON.parse(symResult.stdout), ["--sym"]);
 });
 
 // Formal verification (Bounded check):
@@ -201,7 +234,6 @@ test("formal bounded check: all 9 space, tab, and U+00A0 combinations across two
   assert.equal(checked, 9);
 });
 
-// Regression intent: POSIX shell-keyword detection splits only on blanks while keeping conservative # routing and win32 rules.
 test("needsShellExecution uses POSIX blanks for keywords and retains conservative # and Windows rules", () => {
   assert.equal(needsShellExecution("node /tmp/hook.mjs report\u00a0#tag", "linux"), true);
   assert.equal(needsShellExecution("node /tmp/hook.mjs report #comment", "linux"), true);
