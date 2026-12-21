@@ -361,6 +361,23 @@ function windowsComparisonWords(target: string): string | null {
   return JSON.stringify([(resolved ?? first).replaceAll("\\", "/"), ...rest]);
 }
 
+// The words of a POSIX hook command when the shell passes every word literally without expansion,
+// preserving argument boundaries and non-blank spaces such as U+00A0 for emission deduplication.
+function posixComparisonWords(target: string): string | null {
+  if (needsShellExecution(target, "linux")) return null;
+  const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+/g);
+  if (!written) return null;
+  for (const word of written) {
+    if (word.startsWith("~")) return null;
+    for (const [, double] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
+      if (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double)) return null;
+    }
+  }
+  const [first, ...rest] = splitShellWords(target, { posixBlanks: true });
+  const resolved = !first.includes("/") && !first.includes("\\") ? installedAt(first) : null;
+  return JSON.stringify([resolved ?? first, ...rest]);
+}
+
 // A hook's identity as written. Installed hook ids are built from it and key saved tags and CLI references, so its
 // spelling of a program path never changes.
 export function canonicalHookIdentity(
@@ -375,9 +392,18 @@ export function canonicalHookIdentity(
   return hookIdentity(false, event, matcher, hookType, target, realPath, scriptBytes, scriptArgs);
 }
 
-// The identity deduplication compares hooks by, which reads a Windows program path in one spelling of its separators.
-export function comparableHookIdentity(...args: Parameters<typeof canonicalHookIdentity>): CanonicalIdentity {
-  return hookIdentity(true, ...args);
+// The identity deduplication compares hooks by, preserving Windows separator equivalence and POSIX argument boundaries.
+export function comparableHookIdentity(
+  event: string,
+  matcher: string,
+  hookType: string,
+  target: string,
+  realPath: string | null = null,
+  scriptBytes?: Buffer | null,
+  scriptArgs = "",
+  scriptArgv?: readonly string[] | null,
+): CanonicalIdentity {
+  return hookIdentity(true, event, matcher, hookType, target, realPath, scriptBytes, scriptArgs, scriptArgv);
 }
 
 function hookIdentity(
@@ -389,12 +415,18 @@ function hookIdentity(
   realPath: string | null = null,
   scriptBytes?: Buffer | null,
   scriptArgs = "",
+  scriptArgv?: readonly string[] | null,
 ): CanonicalIdentity {
   const normEvent = normalizeHookEvent(event);
   const normMatcher = matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
   const normTarget = normalizeHookTarget(normType, target);
-  const words = comparable && process.platform === "win32" && normType === "command" ? windowsComparisonWords(target) : null;
+  const words =
+    comparable && normType === "command"
+      ? process.platform === "win32"
+        ? windowsComparisonWords(target)
+        : posixComparisonWords(target)
+      : null;
   const hash = createHash("sha256");
   hashText(hash, "packdeck-hook-v1");
   hashText(hash, normEvent);
@@ -403,7 +435,12 @@ function hookIdentity(
   if (scriptBytes) {
     hashText(hash, "script-bytes");
     hashField(hash, scriptBytes);
-    hashText(hash, scriptArgs.trim().replace(/\s+/g, " "));
+    if (comparable && scriptArgv) {
+      hashText(hash, "argv");
+      hashText(hash, JSON.stringify(scriptArgv));
+    } else {
+      hashText(hash, scriptArgs.trim().replace(/\s+/g, " "));
+    }
   } else if (words) {
     hashText(hash, "words");
     hashText(hash, words);
@@ -1188,8 +1225,8 @@ function extractHooksFromObject(
           .replaceAll("${PLUGIN_ROOT}", pluginRoot)
           .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
       : rawTarget;
-    const script = hookType === "command" ? resolveLocalScriptBytes(expandedTarget, baseDir) : null;
-    const identity = comparableHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const script = hookType === "command" ? resolveLocalScriptBytes(expandedTarget, baseDir, { posixBlanks: process.platform !== "win32" }) : null;
+    const identity = comparableHookIdentity(event, matcher, hookType, expandedTarget, null, script?.bytes ?? null, script?.args ?? "", script?.argv ?? null);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
@@ -1221,9 +1258,13 @@ function extractHooksFromObject(
 
 // When a hook command directly invokes a readable script file (e.g. "sh /path/to/hook.sh" or "/path/to/hook.sh"),
 // read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
-export function resolveLocalScriptBytes(command: string, baseDir: string): { bytes: Buffer; args: string } | null {
+export function resolveLocalScriptBytes(
+  command: string,
+  baseDir: string,
+  options?: { posixBlanks?: boolean },
+): { bytes: Buffer; args: string; argv: string[] } | null {
   const trimmed = command.trim();
-  const tokens = splitShellWords(trimmed);
+  const tokens = splitShellWords(trimmed, options);
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
@@ -1233,7 +1274,8 @@ export function resolveLocalScriptBytes(command: string, baseDir: string): { byt
   try {
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
-    return { bytes: fs.readFileSync(resolved), args: tokens.slice(scriptIndex + 1).join(" ") };
+    const argv = tokens.slice(scriptIndex + 1);
+    return { bytes: fs.readFileSync(resolved), args: argv.join(" "), argv };
   } catch {
     return null;
   }
@@ -1430,8 +1472,8 @@ function extractTomlHooks(
       ? (parsed.args?.length ? `${parsed.command} ${parsed.args.join(" ")}` : parsed.command)
       : (parsed.url ?? "");
     if (!rawTarget) continue;
-    const script = parsed.type === "command" ? resolveLocalScriptBytes(rawTarget, baseDir) : null;
-    const identity = comparableHookIdentity(parsed.event, parsed.matcher, parsed.type, rawTarget, null, script?.bytes ?? null, script?.args ?? "");
+    const script = parsed.type === "command" ? resolveLocalScriptBytes(rawTarget, baseDir, { posixBlanks: process.platform !== "win32" }) : null;
+    const identity = comparableHookIdentity(parsed.event, parsed.matcher, parsed.type, rawTarget, null, script?.bytes ?? null, script?.args ?? "", script?.argv ?? null);
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -1763,16 +1805,19 @@ export function buildProfileItems(
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
           let scriptArgs = "";
+          let scriptArgv: string[] | null = null;
           if (hook.entryPoints.length === 1) {
             scriptBytes = hook.support.get(hook.entryPoints[0]) ?? null;
-            scriptArgs = hook.launch ? hook.launch.slice(1).join(" ") : "";
+            scriptArgv = hook.launch ? hook.launch.slice(1) : null;
+            scriptArgs = scriptArgv ? scriptArgv.join(" ") : "";
           } else if (hook.launch && hook.launch.length >= 2 && isInterpreterName(hook.launch[0]) && hook.named.length > 0) {
             const argPath = hook.launch[1].replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "").replaceAll("\\", "/");
             const matched = hook.named.find((rel) => rel === argPath) ?? hook.named[0];
             scriptBytes = hook.support.get(matched) ?? null;
-            scriptArgs = hook.launch.slice(2).join(" ");
+            scriptArgv = hook.launch.slice(2);
+            scriptArgs = scriptArgv.join(" ");
           }
-          const identity = comparableHookIdentity(hook.event ?? "", entry?.matcher ?? "", hookType, target, null, scriptBytes, scriptArgs);
+          const identity = comparableHookIdentity(hook.event ?? "", entry?.matcher ?? "", hookType, target, null, scriptBytes, scriptArgs, scriptArgv);
           const name = `${normalizeHookEvent(hook.event ?? "")}:${(entry?.matcher ?? "").trim() || "*"}:${target.trim()}`;
           items.push({
             id: `profile:${slug}:hook:${hook.id}`,
@@ -2144,8 +2189,8 @@ export function verifyGrokInspect(
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
-        const script = hookType === "command" ? resolveLocalScriptBytes(hook.target, baseDir) : null;
-        const identity = comparableHookIdentity(hook.event ?? "", hook.matcher ?? "", hookType, hook.target, null, script?.bytes ?? null, script?.args ?? "");
+        const script = hookType === "command" ? resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32" }) : null;
+        const identity = comparableHookIdentity(hook.event ?? "", hook.matcher ?? "", hookType, hook.target, null, script?.bytes ?? null, script?.args ?? "", script?.argv ?? null);
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),

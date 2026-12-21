@@ -393,7 +393,7 @@ type Dialect = "sh" | "cmd" | "pwsh";
 
 // Splits an inline shell script into commands of words, honoring quotes. Null when it uses syntax this reader
 // does not follow: expansions, subshells, groups, redirections, escapes or globs; such a launch is unverified.
-function shellCommands(script: string, dialect: Dialect, legacyWhitespace = false): string[][] | null {
+function shellCommands(script: string, dialect: Dialect, posixBlanks = false): string[][] | null {
   if (/[`$%]/.test(script)) return null;
   const unsupported = dialect === "sh" ? /[(){}<>\\*?[\]\r\n]/ : dialect === "cmd" ? /[()<>^!\r\n]/ : /[(){}<>@[\]\r\n]/;
   const commands: string[][] = [];
@@ -421,9 +421,9 @@ function shellCommands(script: string, dialect: Dialect, legacyWhitespace = fals
     else if (char === "#" && word === null && dialect !== "cmd") return null;
     // cmd chains commands only with & and |; a ; there is part of a word.
     else if ((char === ";" && dialect !== "cmd") || char === "|" || char === "&") endCommand();
-    // POSIX sh splits unquoted words only on ASCII space and tab (CR and LF are rejected above);
-    // legacyWhitespace retains prior /\s/ splitting when checking whether a hook's effective argv changed.
-    else if (dialect === "sh" && !legacyWhitespace ? char === " " || char === "\t" : /\s/.test(char)) endWord();
+    // When posixBlanks is set (hookWords), POSIX sh splits unquoted words only on ASCII space and tab
+    // (CR and LF are rejected above); other callers retain /\s/ splitting.
+    else if (dialect === "sh" && posixBlanks ? char === " " || char === "\t" : /\s/.test(char)) endWord();
     else word = (word ?? "") + char;
   }
   if (quote) return null;
@@ -550,7 +550,7 @@ export function launchOf(tokens: string[]): Launch {
 // A hook command as the words of one program, read as sh reads it, with the plugin root standing as a plain word.
 // Null when it is more than one command, sets variables first, or uses syntax this reader does not follow.
 export function hookWords(command: string, root: string, options?: { legacyWhitespace?: boolean }): string[] | null {
-  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh", options?.legacyWhitespace ?? false);
+  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh", !(options?.legacyWhitespace ?? false));
   if (!commands || commands.length !== 1) return null;
   const [only] = commands;
   return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;
