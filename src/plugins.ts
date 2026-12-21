@@ -321,7 +321,7 @@ export interface Library {
   off: Set<string>;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): string[];
+  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string }[];
   packStamp(packId: string): string;
 }
@@ -435,7 +435,16 @@ function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
-function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, restores: Map<Operation, string[]>, slots: SlotCheck, readers = new Map<Operation, Homes>(), recipients = new Set<string>(), settingsHomes = new Map<Operation, Homes>()): Checked {
+function inspectChangeSet(
+  set: ChangeSet,
+  loaded: Plugin[],
+  library: Library,
+  restores: Map<Operation, string[]>,
+  slots: SlotCheck,
+  readers = new Map<Operation, Homes>(),
+  settingsHomes = new Map<Operation, Homes>(),
+  checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
+): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
   const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
@@ -443,7 +452,7 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
   const resolved = new Map<Manifest, ReturnType<typeof resolveManifest>>();
   let current: ReturnType<typeof agentRegistry> | undefined;
   const registry = () => current ??= agentRegistry(library.homes, [...world.plugins.values()], false, resolved);
-  const destinations: { n: number; agents: string[]; files: string[] }[] = [];
+  const destinations: { n: number; agents: string[]; files: string[]; grokCopies: string[] }[] = [];
   const steps: Step[] = [];
   const refusals: Checked["refusals"] = [];
   const dependents: Checked["dependents"] = [];
@@ -462,10 +471,13 @@ function inspectChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, re
       const { homes, specs } = registry();
       const present = withPresentAgents(homes);
       const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
-      const files = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
-      destinations.push({ n, agents, files });
+      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      destinations.push({ n, agents, files: files.map(({ path: file }) => file), grokCopies });
       settingsHomes.set(op, present);
-      for (const agent of agents) recipients.add(agent);
+      for (const { path: file, agentSettings } of files) {
+        if (checkedTargets && (!checkedTargets.files.has(file) || agentSettings)) checkedTargets.files.set(file, agentSettings);
+      }
+      for (const dest of grokCopies) checkedTargets?.grokCopies.add(dest);
     }
     catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
   };
@@ -757,7 +769,7 @@ export function promptCopyTrouble(id: string, text: string): string | null {
 // What the engine does for a set. Every method runs inside the write lock the caller holds.
 export interface Host {
   // Every file and folder these operations can change, besides the plugin list itself.
-  targets(operations: Operation[], touchesSettings: boolean, recipients: Set<string>): Target[];
+  targets(operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[];
   profiles(): Profile[];
   useAgents(homes: Homes): void;
   createProfile(name: string): void;
@@ -834,9 +846,9 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const historyText = readText(path.join(home, HISTORY_FILE));
   const restores = new Map<Operation, string[]>();
   const readers = new Map<Operation, Homes>();
-  const recipients = new Set<string>();
   const settingsHomes = new Map<Operation, Homes>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, recipients, settingsHomes);
+  const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -846,7 +858,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const reports: ApplyReport[] = [];
   const keep = (report: ApplyReport | null) => { if (report) reports.push(report); };
   const pluginsPath = path.join(home, PLUGINS_FILE);
-  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, recipients)];
+  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, checkedTargets)];
   const refresh = new Set<string>();
   const switches = loadSwitches(home);
   const track = (file: string, flags: Omit<Target, "path"> = {}) => {

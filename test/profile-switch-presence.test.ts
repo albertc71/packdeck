@@ -14,6 +14,7 @@ import { defaultHomes } from "../src/paths.ts";
 // removed agent home.
 
 const packFixture = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
+const ubFixture = fileURLToPath(new URL("./fixtures/ub", import.meta.url));
 const claudeFixture = fileURLToPath(new URL("./fixtures/settings/claude-settings.json", import.meta.url));
 const claudeReload = reloadLine(HARNESSES.find((spec) => spec.id === "claude")!);
 
@@ -299,4 +300,168 @@ test("pausing Grok Build keeps its dotted compat diagnostic in dedupe", (t) => {
 
   const report = engine.dedupe();
   assert.ok(report.warnings.some((warning) => warning.code === "toml-dotted-compat"), JSON.stringify(report.warnings));
+});
+
+test("a Grok home disappearing during target collection or redirecting before write cannot bypass Undo capture", (t) => {
+  // Part 1: Grok home disappears while target collection runs and returns before capture and Apply.
+  {
+    const { root, homes, engine } = claudeOnly(t);
+    fs.mkdirSync(homes.grok, { recursive: true });
+    const grokConfig = path.join(homes.grok, "config.toml");
+    const grokInitial = "# Grok user config\n";
+    fs.writeFileSync(grokConfig, grokInitial);
+    const grokAside = path.join(root, "grok-aside");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
+    const checked = engine.plugins.check(set);
+    assert.ok(checked.ok, JSON.stringify(checked.refusals));
+
+    const manifest = path.join(homes.packdeck, "disabled", "manifest.json");
+    const origReadFile = fs.readFileSync;
+    const origMkdir = fs.mkdirSync;
+    let manifestReads = 0;
+    let bounced = false;
+    let returned = false;
+    t.mock.method(fs, "readFileSync", ((target: fs.PathOrFileDescriptor, opts?: unknown) => {
+      if (String(target) === manifest) {
+        manifestReads += 1;
+        if (manifestReads === 2 && !bounced && fs.existsSync(homes.grok)) {
+          bounced = true;
+          fs.renameSync(homes.grok, grokAside);
+        }
+      }
+      return origReadFile(target, opts as never);
+    }) as typeof fs.readFileSync);
+    t.mock.method(fs, "mkdirSync", (target: fs.PathLike, opts?: fs.MakeDirectoryOptions) => {
+      if (bounced && !returned && String(target).includes(`${path.sep}plugin-history${path.sep}`) && String(target).endsWith(`${path.sep}before`)) {
+        returned = true;
+        fs.renameSync(grokAside, homes.grok);
+      }
+      return origMkdir(target, opts as never);
+    });
+
+    engine.plugins.apply(set, checked.digest);
+    t.mock.restoreAll();
+
+    assert.equal(bounced, true, "Grok home vanished during target collection");
+    assert.equal(returned, true, "Grok home returned before Apply");
+    const grokCopy = path.join(homes.grok, "plugins", "pd-daily");
+    assert.equal(fs.existsSync(grokCopy), true, "Apply published Grok plugin");
+    assert.match(fs.readFileSync(grokConfig, "utf8"), /pd-daily/);
+
+    engine.plugins.undo();
+    assert.equal(fs.existsSync(grokCopy), false, "Undo removed the published Grok plugin");
+    assert.equal(fs.readFileSync(grokConfig, "utf8"), grokInitial, "Undo restored Grok config byte for byte");
+    assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, false);
+  }
+
+  // Part 2: Grok home link redirected after capture to an uncaptured folder refuses Apply without writing there.
+  {
+    let armed = false;
+    let homesRef: ReturnType<typeof defaultHomes>;
+    let grokA = "";
+    let grokB = "";
+    const { root, homes, engine, settings, original } = claudeOnly(t, [], {
+      beforeWrite(file) {
+        if (armed && path.basename(file) === "settings.json") {
+          armed = false;
+          fs.unlinkSync(homesRef.grok);
+          fs.symlinkSync(grokB, homesRef.grok, process.platform === "win32" ? "junction" : "dir");
+        }
+      },
+    });
+    homesRef = homes;
+    grokA = path.join(root, "grok-a");
+    grokB = path.join(root, "grok-b");
+    fs.mkdirSync(grokA, { recursive: true });
+    fs.mkdirSync(grokB, { recursive: true });
+    fs.writeFileSync(path.join(grokA, "config.toml"), "# A\n");
+    fs.writeFileSync(path.join(grokB, "config.toml"), "# B\n");
+    try {
+      fs.symlinkSync(grokA, homes.grok, process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      t.skip("symbolic links cannot be created here");
+      return;
+    }
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
+    const checked = engine.plugins.check(set);
+    assert.ok(checked.ok, JSON.stringify(checked.refusals));
+
+    armed = true;
+    assert.throws(() => engine.plugins.apply(set, checked.digest), /was not captured for this change set/);
+    assert.equal(fs.readFileSync(path.join(grokB, "config.toml"), "utf8"), "# B\n");
+    assert.equal(fs.existsSync(path.join(grokB, "plugins")), false);
+    assert.equal(fs.readFileSync(path.join(grokA, "config.toml"), "utf8"), "# A\n");
+    assert.equal(fs.existsSync(path.join(grokA, "plugins")), false);
+    assert.equal(fs.readFileSync(settings, "utf8"), original);
+    assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, false);
+  }
+});
+
+test("removing Claude Code configuration home skips Claude registration and release even when a separate Claude skills folder remains", (t) => {
+  for (const mode of ["direct", "deferred", "release"] as const) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-sep-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const homes = defaultHomes(root);
+    const separateSkills = path.join(root, "separate-claude-skills");
+    fs.mkdirSync(separateSkills, { recursive: true });
+    homes.skillRoots.find((item) => item.id === "claude")!.path = separateSkills;
+    fs.mkdirSync(homes.claude, { recursive: true });
+    fs.mkdirSync(homes.codex, { recursive: true });
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const baseSettings = JSON.parse(fs.readFileSync(claudeFixture, "utf8")) as Record<string, unknown>;
+    if (mode === "release") {
+      baseSettings.enabledPlugins = { ...(baseSettings.enabledPlugins as Record<string, boolean> | undefined), "matt@native": true };
+    }
+    fs.writeFileSync(claudeSettings, JSON.stringify(baseSettings, null, 2) + "\n");
+
+    const commands: string[] = [];
+    let removeOnCodex = false;
+    const engine = openEngine({
+      home: homes.packdeck,
+      homes,
+      allowRoots: [root],
+      registerWithCli: true,
+      runner: {
+        run(command) {
+          commands.push(command);
+          if (removeOnCodex && command === "codex" && fs.existsSync(homes.claude)) {
+            fs.rmSync(homes.claude, { recursive: true, force: true });
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    const matt = engine.add(packFixture);
+    engine.createProfile("Daily");
+    if (mode === "release") {
+      const ub = engine.add(ubFixture);
+      engine.addToProfile("Daily", matt.id);
+      engine.createProfile("Other");
+      engine.addToProfile("Other", ub.id, "ub-mode");
+      engine.on("Daily");
+      engine.on("Other");
+      commands.length = 0;
+    } else {
+      engine.addToProfile("Daily", matt.id, "tdd");
+    }
+
+    removeOnCodex = true;
+    if (mode === "direct") {
+      engine.on("Daily");
+    } else if (mode === "deferred") {
+      const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
+      const checked = engine.plugins.check(set);
+      assert.ok(checked.ok, JSON.stringify(checked.refusals));
+      engine.plugins.apply(set, checked.digest);
+    } else {
+      engine.removeFromProfile("Daily", matt.id);
+    }
+
+    assert.equal(fs.existsSync(separateSkills), true, `${mode}: separate Claude skills folder stays on disk`);
+    assert.equal(engine.harnesses().find((h) => h.id === "claude")?.folderFound, true, `${mode}: installed-agent detection stays unchanged`);
+    assert.ok(commands.includes("codex"), `${mode}: Codex registration ran`);
+    assert.equal(commands.includes("claude"), false, `${mode}: Claude registration and release skipped when config home vanished`);
+    assert.equal(fs.existsSync(homes.claude), false, `${mode}: vanished Claude config home was not recreated`);
+  }
 });

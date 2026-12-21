@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokConfigFile, grokCustodyOf, grokPluginTargets, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, profileSettingsFiles, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, settingsPlace, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -17,7 +17,7 @@ import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForI
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, harnessReports, isFolder } from "./harnesses.ts";
+import { HARNESSES, absentAgents, harnessReports } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, switchRoutes } from "./quarantine.ts";
@@ -533,10 +533,9 @@ export function openEngine(options: EngineOptions) {
       packStamp: (id) => digest(packDir(options.home, id)),
     };
   };
-  const pluginTargets = (operations: Operation[], touchesSettings: boolean, recipients: Set<string>): Target[] => {
+  const pluginTargets = (operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[] => {
     const targets = new Map<string, Target>();
     const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
-    const agentFile = (file: string, agentSettings?: Target["agentSettings"]) => add(settingsPlace(file, options.allowRoots), { agentSettings });
     const quarantine = loadQuarantine(options.home);
     for (const op of operations) {
       if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) add(path.join(options.home, "profiles.json"));
@@ -561,25 +560,10 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "state.json"), { journal: true });
       add(path.join(options.home, "generated"), { consent: true });
       add(path.join(options.home, "backups"), { backups: true });
-      const inactiveAgents = HARNESSES.filter(({ id }) => !recipients.has(id)).map(({ id }) => id);
-      for (const { file, agent } of profileSettingsFiles({ ...options.homes, inactiveAgents })) agentFile(file, agent);
-      // Grok Build and Pi are written by the same profile changes, so their settings and Grok's published folders are
-      // part of the set: a late refusal puts them back, and Undo restores them.
-      // A path that is not a plain file is never written by an editor: one a switch needs is refused by Check, and one it
-      // does not need is left alone rather than blocking an ordinary profile change.
-      const written = (file: string) => {
-        try {
-          const info = fs.lstatSync(file, { throwIfNoEntry: false });
-          return info === undefined || info.isFile();
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
-          throw error;
-        }
-      };
-      if (recipients.has("grok") && isFolder(options.homes.grok) && written(grokConfigFile(options))) agentFile(grokConfigFile(options));
-      if (recipients.has("pi") && options.homes.pi && written(path.join(options.homes.pi, "settings.json"))) agentFile(path.join(options.homes.pi, "settings.json"));
-      const names = [...loadProfiles(options.home).map((profile) => profile.name), ...operations.flatMap((op) => (op.op === "add" || op.op === "switch") && op.id.startsWith("profile:") ? [op.id.slice("profile:".length)] : [])];
-      if (recipients.has("grok") && isFolder(options.homes.grok)) for (const dest of grokPluginTargets(options, loadState(options.home), names)) add(dest, { grokCopy: true });
+      // Bind target capture directly to the exact resolved paths checked under the lock so a transient home disappearance
+      // or redirect between Check and Apply cannot drop Undo targets or let an uncaptured destination be written.
+      for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings } : {});
+      for (const dest of checkedTargets.grokCopies) add(dest, { grokCopy: true });
     }
     return [...targets.values()];
   };
