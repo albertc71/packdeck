@@ -13,7 +13,8 @@ import {
   resolveMatrixCell,
   type MatrixCellInput,
 } from "../desktop/src/panel/coverage-matrix.ts";
-import { computeInstalledSkillDrift, computeMcpRecordDrift } from "../src/doctor.ts";
+import { computeSnapshotDrift, runDoctor } from "../src/doctor.ts";
+import { defaultHomes } from "../src/paths.ts";
 import type { DuplicateStatus, McpServerRecord } from "../src/types.ts";
 
 function rng(seed: number) {
@@ -179,39 +180,16 @@ test("matrixColumns shows detected harnesses by default, reveals absent ones on 
   assert.deepEqual(matrixColumns(agents, rowWithCustom, false).map((c) => c.id), ["claude", "codex", "custom"]);
 });
 
-test("computeMcpRecordDrift and computeInstalledSkillDrift detect real cross-harness drift and ignore credentials/symlinks", (t) => {
+test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex auth names) and detects SKILL.md drift", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-drift-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const baseMcp = (over: Partial<McpServerRecord>): McpServerRecord => ({
-    id: "x",
-    name: "docs",
-    transport: "stdio",
-    storage: "json-mcp-servers",
-    sourceKind: "installed",
-    rootId: "claude",
-    packId: "installed:claude",
-    sourceFile: "/a",
-    relativePath: ".claude.json",
-    harnesses: ["claude"],
-    states: [],
-    sha256: "a".repeat(64),
-    duplicateStatus: { status: "unique" },
-    ...over,
-  });
-
-  const driftedMcp = computeMcpRecordDrift([
-    baseMcp({ id: "c1", name: "github", harnesses: ["claude"], command: "node", args: ["/v1.js"], headerKeys: ["Authorization"] }),
-    baseMcp({ id: "x1", name: "github", harnesses: ["codex"], command: "node", args: ["/v2.js"], headerKeys: ["authorization"] }),
-    baseMcp({ id: "c2", name: "same-url", harnesses: ["claude"], transport: "http", url: "https://example.com/mcp?token=hidden-a", headerKeys: ["X-Test"] }),
-    baseMcp({ id: "x2", name: "same-url", harnesses: ["codex"], transport: "http", url: "https://example.com/mcp?token=hidden-b", headerKeys: ["x-test"] }),
-  ]);
-  assert.deepEqual(driftedMcp, [{ server: "github", harnesses: ["claude", "codex"], fields: ["args"] }]);
-
-  const claudeSkill = path.join(dir, "claude-deploy");
-  const codexSkill = path.join(dir, "codex-deploy");
-  const sameA = path.join(dir, "same-a");
-  const sameB = path.join(dir, "same-b");
+  const claude = path.join(dir, ".claude");
+  const codex = path.join(dir, ".codex");
+  const claudeSkill = path.join(claude, "skills", "deploy");
+  const codexSkill = path.join(codex, "skills", "deploy");
+  const sameA = path.join(claude, "skills", "same");
+  const sameB = path.join(codex, "skills", "same");
   const symDir = path.join(dir, "sym-same");
   for (const [folder, body] of [
     [claudeSkill, "claude version"],
@@ -224,7 +202,39 @@ test("computeMcpRecordDrift and computeInstalledSkillDrift detect real cross-har
   }
   fs.symlinkSync(sameA, symDir, "dir");
 
-  const skillDrift = computeInstalledSkillDrift([
+  fs.writeFileSync(
+    path.join(dir, ".claude.json"),
+    JSON.stringify({
+      mcpServers: {
+        github: { command: "node", args: ["/v1.js"], headers: { Authorization: "Bearer ${GH_TOKEN}" } },
+        "codex-auth-match": { url: "https://example.com/mcp", headers: { Authorization: "Bearer ${API_TOKEN}" }, env: { TEAM: "eng" } },
+      },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(codex, "config.toml"),
+    [
+      "[mcp_servers.github]",
+      'command = "node"',
+      'args = ["/v2.js"]',
+      'bearer_token_env_var = "GH_TOKEN"',
+      "",
+      "[mcp_servers.codex-auth-match]",
+      'url = "https://example.com/mcp"',
+      'bearer_token_env_var = "API_TOKEN"',
+      'env_vars = ["TEAM"]',
+      "",
+    ].join("\n"),
+  );
+
+  const homes = {
+    ...defaultHomes(dir),
+    userHome: dir,
+    packdeck: path.join(dir, ".packdeck"),
+    claude,
+    codex,
+  };
+  const drift = computeSnapshotDrift(homes, [
     { name: "deploy", rootId: "claude", directory: claudeSkill, harnesses: ["claude"] },
     { name: "deploy", rootId: "codex", directory: codexSkill, harnesses: ["codex"] },
     { name: "same", rootId: "claude", directory: sameA, harnesses: ["claude"] },
@@ -232,7 +242,13 @@ test("computeMcpRecordDrift and computeInstalledSkillDrift detect real cross-har
     { name: "sym", rootId: "claude", directory: sameA, harnesses: ["claude"] },
     { name: "sym", rootId: "grok", directory: symDir, harnesses: ["grok"], isSymlink: true },
   ]);
-  assert.deepEqual(skillDrift, [{ skill: "deploy", harnesses: ["claude", "codex"], roots: ["claude", "codex"] }]);
+  const doctorMcpDrift = runDoctor(homes).findings
+    .filter((f) => f.kind === "drift" && f.server)
+    .map((f) => ({ server: f.server, harnesses: f.harnesses, fields: f.field }));
+
+  assert.deepEqual(drift.mcp, [{ server: "github", harnesses: ["claude", "codex"], fields: ["args"] }]);
+  assert.deepEqual(doctorMcpDrift, [{ server: "github", harnesses: ["claude", "codex"], fields: "args" }]);
+  assert.deepEqual(drift.skills, [{ skill: "deploy", harnesses: ["claude", "codex"], roots: ["claude", "codex"] }]);
 });
 
 test("buildMatrixRows flags drifted MCP cells only on participating harnesses and filterMatrixRows filters by kind, status, and search", () => {

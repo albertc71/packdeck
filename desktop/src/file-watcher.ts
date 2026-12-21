@@ -37,6 +37,8 @@ export type StatLike = {
   isDirectory(): boolean;
   isFile(): boolean;
   isSymbolicLink(): boolean;
+  dev?: bigint | number;
+  ino?: bigint | number;
 };
 
 export type LiveWatcherOptions = {
@@ -62,7 +64,7 @@ const IGNORED_NAMES = new Set([
   "lock",
 ]);
 
-const PACKDECK_IGNORED_SEGMENTS = new Set([
+const PACKDECK_IGNORED_NAMES = new Set([
   "threads",
   "conversations",
   "command-records",
@@ -70,9 +72,18 @@ const PACKDECK_IGNORED_SEGMENTS = new Set([
   ".staging",
   ".git",
   "node_modules",
+  ".write-lock",
+  ".plugin-write.json",
 ]);
 
-const HARNESS_IGNORED_SEGMENTS = new Set([
+const LIBRARY_IGNORED_NAMES = new Set([
+  ".git",
+  "node_modules",
+  ".staging",
+  ".trash",
+]);
+
+const HARNESS_IGNORED_NAMES = new Set([
   ".git",
   "node_modules",
   "cache",
@@ -91,6 +102,9 @@ const HARNESS_IGNORED_SEGMENTS = new Set([
   "backups",
 ]);
 
+const PACKDECK_TRANSACTION_RE = /^\.(?:lock|retired-lock|import|publish|builtin|update|packdeck-directory)-/;
+const LIBRARY_TEMP_RE = /^\.(?:case|packdeck-directory)-/;
+
 function isTempOrLockName(name: string): boolean {
   const lower = name.toLowerCase();
   if (IGNORED_NAMES.has(name)) return true;
@@ -100,35 +114,23 @@ function isTempOrLockName(name: string): boolean {
   return false;
 }
 
+// Filters direct child names reported by non-recursive fs.watch handles.
 export function shouldIgnoreChange(
-  watchedDir: string,
   filename: string | null | undefined,
-  homes: Pick<Homes, "packdeck">,
-  kind: "packdeck" | "library" | "harness" | "skills",
+  kind: WatchCandidate["kind"],
 ): boolean {
   if (!filename) return false;
-  const normalized = filename.replaceAll("\\", "/").replace(/^\.\//, "");
-  if (!normalized) return false;
-  const parts = normalized.split("/").filter(Boolean);
-  if (parts.length === 0) return false;
-  const leaf = parts[parts.length - 1]!;
-  if (isTempOrLockName(leaf)) return true;
-  const first = parts[0]!;
+  if (isTempOrLockName(filename)) return true;
   if (kind === "packdeck") {
-    if (PACKDECK_IGNORED_SEGMENTS.has(first)) return true;
-    return false;
+    return PACKDECK_IGNORED_NAMES.has(filename) || PACKDECK_TRANSACTION_RE.test(filename);
   }
   if (kind === "library") {
-    return first === ".git" || first === "node_modules" || first === ".staging" || first === ".trash";
+    return LIBRARY_IGNORED_NAMES.has(filename) || LIBRARY_TEMP_RE.test(filename);
   }
   if (kind === "harness") {
-    return HARNESS_IGNORED_SEGMENTS.has(first);
+    return HARNESS_IGNORED_NAMES.has(filename) || filename.startsWith(".packdeck-directory-");
   }
-  // Skill roots: skip VCS, package, and temp entries; keep all skill folders and SKILL.md changes.
-  if (parts.some((segment) => segment === ".git" || segment === "node_modules")) return true;
-  void watchedDir;
-  void homes;
-  return false;
+  return filename === ".git" || filename === "node_modules" || filename.startsWith(".packdeck-directory-");
 }
 
 export type WatchCandidate = {
@@ -210,11 +212,17 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   const debounceMs = Math.max(0, Math.floor(options.debounceMs ?? DEFAULT_DEBOUNCE_MS));
   const watchDir = options.watchDir ?? defaultWatchDir;
   const fileWatch = options.fileWatch ?? defaultFileWatch;
-  const lstat = options.lstat ?? ((target: string) => fs.lstatSync(target));
+  const lstat = options.lstat ?? ((target: string) => fs.lstatSync(target, { bigint: true }));
   const realpath = options.realpath ?? ((target: string) => fs.realpathSync(target));
   const now = options.now ?? (() => Date.now());
 
-  const active = new Map<string, { dir: string; handle: WatchHandle; kind: WatchCandidate["kind"] }>();
+  const identityOf = (stat: StatLike): string | null => {
+    if (stat.dev === undefined || stat.ino === undefined) return null;
+    if (stat.ino === 0n || stat.ino === 0) return null;
+    return `${stat.dev}:${stat.ino}`;
+  };
+
+  const active = new Map<string, { dir: string; handle: WatchHandle; kind: WatchCandidate["kind"]; identity: string | null }>();
   const pending = new Set<string>();
   let unwatchClaudeJson: (() => void) | null = null;
   let watchedClaudeJson: string | null = null;
@@ -303,7 +311,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   const reconcile = () => {
     if (disposed || !started) return;
     const homes = options.homes();
-    const desired = new Map<string, WatchCandidate>();
+    const desired = new Map<string, WatchCandidate & { identity: string | null }>();
     let droppedForCap = false;
 
     for (const candidate of collectWatchCandidates(homes)) {
@@ -325,11 +333,15 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         droppedForCap = true;
         continue;
       }
-      desired.set(real, candidate);
+      desired.set(real, { ...candidate, identity: identityOf(stat) });
     }
 
     for (const existing of [...active.keys()]) {
-      if (!desired.has(existing)) closeEntry(existing);
+      const next = desired.get(existing);
+      const current = active.get(existing);
+      if (!next || (current?.identity && next.identity && current.identity !== next.identity)) {
+        closeEntry(existing);
+      }
     }
 
     if (droppedForCap) {
@@ -358,7 +370,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
               : typeof rawName === "string"
                 ? rawName
                 : rawName.toString("utf8");
-            if (shouldIgnoreChange(candidate.dir, filename, homes, candidate.kind)) return;
+            if (shouldIgnoreChange(filename, candidate.kind)) return;
             const changed = filename ? path.join(candidate.dir, filename) : candidate.dir;
             schedule(changed);
           },
@@ -373,7 +385,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
           },
         );
         handle.unref?.();
-        active.set(real, { dir: candidate.dir, handle, kind: candidate.kind });
+        active.set(real, { dir: candidate.dir, handle, kind: candidate.kind, identity: candidate.identity });
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === "EMFILE" || code === "ENOSPC") {

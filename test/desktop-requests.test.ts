@@ -168,15 +168,20 @@ test("createWorker starts, reconciles on scan/customRoot, and disposes its watch
   const seen: FsChangeEvent[] = [];
   let handleRef: (() => void) | null = null;
   let closes = 0;
+  let claudePresent = false;
   const handle = createWorker(
-    { PACKDECK_HOME: "/tmp/pd-watch-test" },
+    { PACKDECK_HOME: "/tmp/pd-watch-test", PACKDECK_CLAUDE_HOME: "/tmp/pd-claude-test" },
     true,
     () => ({ "packdeck.scan": () => ({ ok: true }) }),
     {
       onFsChange: (event) => seen.push(event),
       watcherOptions: {
         debounceMs: 0,
-        lstat: (target) => ({ isDirectory: () => target === "/tmp/pd-watch-test", isFile: () => false, isSymbolicLink: () => false }),
+        lstat: (target) => ({
+          isDirectory: () => target === "/tmp/pd-watch-test" || (claudePresent && target === "/tmp/pd-claude-test"),
+          isFile: () => false,
+          isSymbolicLink: () => false,
+        }),
         realpath: (target) => target,
         watchDir: (_dir, listener) => {
           handleRef = () => listener("change", "switches.json");
@@ -186,11 +191,14 @@ test("createWorker starts, reconciles on scan/customRoot, and disposes its watch
     },
   );
   handle({ watch: true });
-  assert.ok(handle.watcherCount() >= 1);
+  assert.equal(handle.watcherCount(), 1);
+  claudePresent = true;
+  handle.afterRequest("packdeck.scan");
+  assert.equal(handle.watcherCount(), 2);
   handleRef!();
   handle({ watch: false });
   assert.equal(handle.watcherCount(), 0);
-  assert.ok(closes >= 1);
+  assert.equal(closes, 2);
   handle.dispose();
   assert.deepEqual(seen, []);
 });
