@@ -1253,7 +1253,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       }
       saveState(home, restored);
     }
-    if (left.length) error.message += `; Packdeck did not roll back ${left.join(", ")}`;
+    if (left.length) (error as Error).message += `; Packdeck did not roll back ${left.join(", ")}`;
     throw error;
   }
 }
