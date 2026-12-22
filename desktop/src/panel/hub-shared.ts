@@ -452,7 +452,7 @@ export function canApproveMcp(mcp: McpServerRecord, busy: boolean): boolean {
   if (mcp.sourceKind !== "library") return false
   if (mcp.refused || mcp.approvalStatus === "refused") return false
   if (!mcp.approvalHash || !/^[0-9a-f]{64}$/.test(mcp.approvalHash)) return false
-  return mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed"
+  return mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed" || mcp.approvalStatus === "still-active"
 }
 
 export function canDenyMcp(mcp: McpServerRecord, busy: boolean): boolean {

@@ -67,6 +67,7 @@ import {
 } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
+import { OldCopies } from "./old-copies"
 import { CapabilityReach } from "./reach-card"
 import { HookGuardrails } from "./hook-guardrails"
 
@@ -300,6 +301,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                       Covered files: <span className="font-mono text-foreground">{hook.files.join(", ")}</span>
                     </div>
                   ) : null}
+                  {hook.oldCopies?.length ? <OldCopies what="hook" places={hook.oldCopies} /> : null}
                 </div>
               </section>
             ) : null}
