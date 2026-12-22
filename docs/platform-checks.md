@@ -115,7 +115,7 @@ The hosted controller comes from the base revision, with a reviewed directory ha
 
 ### Tests of the launcher and adapters
 
-The `python-tests` job runs every `platform/test_*.py` file from the proposed revision, on every pull request whatever it changes, and in merge groups and changed scheduled runs. These tests import the proposed controller, so they run in a job of their own, inside Bubblewrap with no network, a cleared environment and a read-only checkout. They use stand-ins for the Windows guest and the Mac host, so a pass does not replace a round on either. Their output is public, unlike a root failure's. To run them locally in a disposable, offline Linux environment with Python 3.12+, Git and OpenSSL (older Python passes a run that finds no tests):
+The `python-tests` job runs every `platform/test_*.py` file from the proposed revision, on every pull request whatever it changes, and in merge groups and changed scheduled runs. These tests import the proposed controller, so they run in a job of their own, inside Bubblewrap with no network, a cleared environment and a read-only checkout. They use stand-ins for the Windows guest and the Mac host, so a pass does not replace a round on either. Their output is public, unlike a root failure's. The launcher has no mode for these tests, and the rule at the top of this page covers them too: never run them directly on a personal computer. To run them locally, use a disposable, offline Linux environment with Python 3.12+, Git and OpenSSL (older Python passes a run that finds no tests):
 
 ```sh
 python3 -I -B -m unittest discover -s platform
