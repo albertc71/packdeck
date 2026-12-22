@@ -4,7 +4,7 @@ import path from "node:path";
 import { readFrontMatter, frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
 import { readRawInstalledMcpEntries, type RawMcpEntry } from "./mcp.ts";
 import { installedCommandRoots, resolveHarnessHomes } from "./paths.ts";
-import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+import type { HarnessId, Homes, McpDriftRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
 
 export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "unreadable" | "limit";
 export type DoctorSeverity = "error" | "warning" | "info";
@@ -268,7 +268,7 @@ function secretFindings(homes: Homes, entries: RawMcpEntry[]): DoctorFinding[] {
   return findings;
 }
 
-function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
+function computeMcpDriftRecords(entries: readonly RawMcpEntry[]): McpDriftRecord[] {
   const byName = new Map<string, Map<HarnessId, Normal>>();
   for (const item of entries) {
     if (item.project) continue;
@@ -278,22 +278,82 @@ function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
     }
     byName.set(item.name, perHarness);
   }
-  const findings: DoctorFinding[] = [];
+  const out: McpDriftRecord[] = [];
   for (const [name, perHarness] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
     if (perHarness.size < 2) continue;
     const fields = differingFields([...perHarness.values()]);
     if (fields.length === 0) continue;
-    const harnesses = [...perHarness.keys()].sort();
-    findings.push({
-      kind: "drift",
-      severity: "warning",
-      message: `MCP server ${shownName(name)} is defined differently in ${harnesses.join(", ")}: ${fields.join(", ")} differ`,
-      harnesses,
+    out.push({
       server: shownName(name),
-      field: fields.join(", "),
+      harnesses: [...perHarness.keys()].sort(),
+      fields,
     });
   }
-  return findings;
+  return out;
+}
+
+function mcpDriftFindings(entries: RawMcpEntry[]): DoctorFinding[] {
+  return computeMcpDriftRecords(entries).map((drift) => ({
+    kind: "drift",
+    severity: "warning",
+    message: `MCP server ${drift.server} is defined differently in ${drift.harnesses.join(", ")}: ${drift.fields.join(", ")} differ`,
+    harnesses: drift.harnesses,
+    server: drift.server,
+    field: drift.fields.join(", "),
+  }));
+}
+
+// Hashes SKILL.md only when two or more installed copies share a name across distinct roots, keeping unique-skill snapshots read-free.
+export function computeInstalledSkillDrift(
+  installed: readonly { name: string; rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean; quarantined?: boolean }[],
+): SkillDriftRecord[] {
+  const byName = new Map<string, Array<{ rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean }>>();
+  for (const item of installed) {
+    if (item.quarantined) continue;
+    const list = byName.get(item.name) ?? [];
+    list.push(item);
+    byName.set(item.name, list);
+  }
+  const out: SkillDriftRecord[] = [];
+  for (const [skill, copies] of [...byName].sort(([a], [b]) => a.localeCompare(b))) {
+    const distinctRoots = [...new Set(copies.map((copy) => copy.rootId))].sort();
+    if (distinctRoots.length < 2) continue;
+    const hashes = new Set<string>();
+    const harnesses = new Set<HarnessId>();
+    const roots = new Set<string>();
+    for (const copy of copies) {
+      if (copy.isSymlink) continue;
+      const skillFile = path.join(copy.directory, "SKILL.md");
+      try {
+        const stat = fs.lstatSync(skillFile);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES) continue;
+        hashes.add(createHash("sha256").update(fs.readFileSync(skillFile)).digest("hex"));
+        roots.add(copy.rootId);
+        for (const harness of copy.harnesses) harnesses.add(harness);
+      } catch {
+        // Unreadable or removed files are skipped silently here; packdeck doctor reports them explicitly.
+      }
+    }
+    if (hashes.size > 1 && roots.size > 1) {
+      out.push({
+        skill,
+        harnesses: [...harnesses].sort(),
+        roots: [...roots].sort(),
+      });
+    }
+  }
+  return out;
+}
+
+// Uses doctor's own raw MCP entry comparison so the matrix and packdeck doctor share one drift definition.
+export function computeSnapshotDrift(
+  homes: Homes,
+  installed: readonly { name: string; rootId: string; directory: string; harnesses: HarnessId[]; isSymlink?: boolean; quarantined?: boolean }[],
+): SnapshotDrift {
+  return {
+    mcp: computeMcpDriftRecords(readRawInstalledMcpEntries(homes).entries),
+    skills: computeInstalledSkillDrift(installed),
+  };
 }
 
 interface FoundSkill {

@@ -1,0 +1,664 @@
+// Pure, side-effect-free Coverage Matrix classification and row builder.
+// Kept free of DOM, React, and path-alias imports so bounded and property checks can test it directly.
+
+import { HARNESSES } from "../../../src/harness-registry.ts"
+import type {
+  AgentRecord,
+  DuplicateStatus,
+  HarnessId,
+  HookRecord,
+  McpServerRecord,
+  SlashCommandRecord,
+  SnapshotDrift,
+} from "../../../src/types.ts"
+import type { CatalogSkill, HarnessSkillState } from "./model.ts"
+
+export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
+export type MatrixKindFilter = "all" | MatrixItemKind
+
+export type MatrixCellState =
+  | "on"
+  | "off-packdeck"
+  | "off-external"
+  | "quarantined"
+  | "stashed"
+  | "shadowed"
+  | "drifted"
+  | "needs-approval"
+  | "refused"
+  | "enforced"
+  | "read-only"
+  | "not-applicable"
+
+export type MatrixStatusFilter = "all" | Exclude<MatrixCellState, "not-applicable">
+
+export type MatrixCell = {
+  state: MatrixCellState
+  label: string
+  detail: string
+  canToggle: boolean
+  nextEnabled?: boolean
+  sharedFolder?: boolean
+  duplicateKind?: DuplicateStatus["status"]
+  inLibraryOnly?: boolean
+  activeInProfile?: boolean
+  aliasNote?: boolean
+}
+
+export type MatrixColumn = {
+  id: HarnessId
+  label: string
+  display: string
+  detected: boolean
+  sharesAgents: boolean
+}
+
+export type MatrixInspectTarget =
+  | { kind: "skill"; pack: string; skill: string; relativePath?: string; key: string; studioKey?: string }
+  | { kind: "hook"; hookId: string }
+  | { kind: "agent"; agentId: string }
+  | { kind: "mcp"; mcpId: string }
+  | { kind: "command"; commandId: string }
+
+export type MatrixToggleTarget =
+  | { kind: "installed-skill"; packId: string; relativePath: string }
+  | { kind: "hook"; id: string }
+  | { kind: "agent"; id: string }
+  | { kind: "mcp"; id: string }
+  | { kind: "command"; id: string }
+
+export type MatrixRow = {
+  id: string
+  kind: MatrixItemKind
+  name: string
+  subtitle: string
+  sourceKind: string
+  searchText: string
+  inspect: MatrixInspectTarget
+  toggle?: MatrixToggleTarget
+  cells: Record<HarnessId, MatrixCell>
+  hasIssue: boolean
+}
+
+export type MatrixCellInput = {
+  harness: HarnessId
+  rawStatus: string
+  canToggle: boolean
+  mode?: string
+  detail?: string
+  duplicateStatus?: DuplicateStatus
+  drifted?: boolean
+  driftDetail?: string
+  activeInProfile?: boolean
+  inLibrary?: boolean
+  enforced?: boolean
+  refused?: string | null
+  quarantined?: boolean
+  stashed?: boolean
+}
+
+// Higher rank wins deterministically if multiple raw entries compete for the same (item, harness) cell.
+export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
+  "not-applicable": 0,
+  "read-only": 1,
+  on: 2,
+  shadowed: 3,
+  drifted: 4,
+  "off-packdeck": 5,
+  "off-external": 6,
+  stashed: 7,
+  quarantined: 8,
+  "needs-approval": 9,
+  enforced: 10,
+  refused: 11,
+}
+
+export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable">, { short: string; label: string }> = {
+  on: { short: "On", label: "On" },
+  "off-packdeck": { short: "Off", label: "Off (Packdeck)" },
+  "off-external": { short: "Ext off", label: "External off" },
+  quarantined: { short: "Quar.", label: "Quarantined" },
+  stashed: { short: "Stash", label: "Stashed" },
+  shadowed: { short: "Shadow", label: "Shadowed" },
+  drifted: { short: "Drift", label: "Drifted" },
+  "needs-approval": { short: "Approve", label: "Needs approval" },
+  refused: { short: "Refused", label: "Refused" },
+  enforced: { short: "Policy", label: "Enforced" },
+  "read-only": { short: "Read", label: "Read-only" },
+}
+
+export function notApplicableCell(harnessName: string): MatrixCell {
+  return {
+    state: "not-applicable",
+    label: "—",
+    detail: `Not loaded by ${harnessName}`,
+    canToggle: false,
+  }
+}
+
+function appliesToHarness(dup: DuplicateStatus | undefined, harness: HarnessId): boolean {
+  if (!dup || dup.status === "unique") return false
+  if (!dup.harnesses || dup.harnesses.length === 0) return true
+  return dup.harnesses.includes(harness)
+}
+
+function isSharedFolderState(rawStatus: string, mode?: string, detail?: string): boolean {
+  if (rawStatus === "on" && mode === "quarantine" && detail?.startsWith("Moves shared folder")) return true
+  if (rawStatus === "quarantined" && Boolean(detail?.endsWith("(shared folder)"))) return true
+  return false
+}
+
+// Classifies one raw state for one (item, harness) pair. Gated, off, shadowed, and drifted states always win over plain "on".
+export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
+  const details = new Set<string>()
+  if (input.detail) details.add(input.detail)
+  if (input.refused) details.add(input.refused)
+  const dupApplies = appliesToHarness(input.duplicateStatus, input.harness)
+  if (dupApplies && input.duplicateStatus?.detail) details.add(input.duplicateStatus.detail)
+  if (input.drifted && input.driftDetail) details.add(input.driftDetail)
+
+  const sharedFolder = isSharedFolderState(input.rawStatus, input.mode, input.detail)
+  const dupKind = dupApplies ? input.duplicateStatus?.status : undefined
+  const aliasNote = dupKind === "symlink-alias"
+  const sortedDetail = [...details].sort().join(" · ")
+  const safeCanToggle =
+    input.canToggle &&
+    !input.refused &&
+    !input.enforced &&
+    input.rawStatus !== "refused" &&
+    input.rawStatus !== "enforced" &&
+    input.rawStatus !== "needs-yes" &&
+    input.rawStatus !== "changed" &&
+    input.rawStatus !== "still-active" &&
+    input.rawStatus !== "read-only"
+
+  if (input.refused || input.rawStatus === "refused") {
+    return {
+      state: "refused",
+      label: MATRIX_STATE_META.refused.short,
+      detail: sortedDetail || "Refused by safety policy",
+      canToggle: false,
+    }
+  }
+  if (input.enforced || input.rawStatus === "enforced") {
+    return {
+      state: "enforced",
+      label: MATRIX_STATE_META.enforced.short,
+      detail: sortedDetail || "Enforced by system policy",
+      canToggle: false,
+    }
+  }
+  if (input.rawStatus === "needs-yes" || input.rawStatus === "changed" || input.rawStatus === "still-active") {
+    const label = input.rawStatus === "changed" ? "Changed" : input.rawStatus === "still-active" ? "Active!" : "Approve"
+    const fallback = input.rawStatus === "changed"
+      ? "Changed since approval; review exact bytes and re-approve"
+      : input.rawStatus === "still-active"
+        ? "Still active on disk while approval is missing or withdrawn"
+        : "Needs exact-byte approval before running"
+    return {
+      state: "needs-approval",
+      label,
+      detail: sortedDetail || fallback,
+      canToggle: false,
+    }
+  }
+  if (input.quarantined || input.rawStatus === "quarantined") {
+    return {
+      state: "quarantined",
+      label: MATRIX_STATE_META.quarantined.short,
+      detail: sortedDetail || "Moved to quarantine by Packdeck",
+      canToggle: safeCanToggle,
+      ...(safeCanToggle ? { nextEnabled: true } : {}),
+      sharedFolder,
+    }
+  }
+  if (input.stashed || input.rawStatus === "stashed") {
+    return {
+      state: "stashed",
+      label: MATRIX_STATE_META.stashed.short,
+      detail: sortedDetail || "Stashed by Packdeck",
+      canToggle: safeCanToggle,
+      ...(safeCanToggle ? { nextEnabled: true } : {}),
+    }
+  }
+  if (input.rawStatus === "off-external") {
+    return {
+      state: "off-external",
+      label: MATRIX_STATE_META["off-external"].short,
+      detail: sortedDetail || "Disabled outside Packdeck",
+      canToggle: safeCanToggle,
+      ...(safeCanToggle ? { nextEnabled: true } : {}),
+    }
+  }
+  if (input.rawStatus === "off-packdeck") {
+    return {
+      state: "off-packdeck",
+      label: MATRIX_STATE_META["off-packdeck"].short,
+      detail: sortedDetail || "Turned off by Packdeck",
+      canToggle: safeCanToggle,
+      ...(safeCanToggle ? { nextEnabled: true } : {}),
+    }
+  }
+  if (input.rawStatus === "read-only") {
+    return {
+      state: "read-only",
+      label: MATRIX_STATE_META["read-only"].short,
+      detail: sortedDetail || "Read-only",
+      canToggle: false,
+    }
+  }
+
+  // Active states: surface drift and shadowing/duplicates ahead of plain "on".
+  if (input.drifted) {
+    return {
+      state: "drifted",
+      label: MATRIX_STATE_META.drifted.short,
+      detail: sortedDetail || "Differs across coding agents",
+      canToggle: input.canToggle,
+      nextEnabled: false,
+      sharedFolder,
+      duplicateKind: dupKind,
+    }
+  }
+  if (dupKind === "active-duplicate" || dupKind === "shadowed") {
+    const label = dupKind === "active-duplicate" ? "Duplicate" : MATRIX_STATE_META.shadowed.short
+    return {
+      state: "shadowed",
+      label,
+      detail: sortedDetail || (dupKind === "active-duplicate" ? "Duplicate active load in this agent" : "Shadowed by a higher-precedence root"),
+      canToggle: input.canToggle,
+      nextEnabled: false,
+      sharedFolder,
+      duplicateKind: dupKind,
+    }
+  }
+
+  const label = input.rawStatus === "custom-external"
+    ? "Custom"
+    : input.rawStatus === "allowed"
+      ? "Approved"
+      : input.inLibrary && !input.activeInProfile
+        ? "In lib"
+        : MATRIX_STATE_META.on.short
+  const fallback = input.inLibrary && !input.activeInProfile
+    ? "In library (not active in a turned-on profile)"
+    : input.inLibrary && input.activeInProfile
+      ? "Active in profile"
+      : input.rawStatus === "allowed"
+        ? "Approved for exact bytes"
+        : input.rawStatus === "custom-external"
+          ? "On (custom external setting)"
+          : "On"
+  return {
+    state: "on",
+    label,
+    detail: sortedDetail || fallback,
+    canToggle: input.canToggle,
+    nextEnabled: false,
+    sharedFolder,
+    ...(aliasNote ? { aliasNote: true, duplicateKind: dupKind } : {}),
+    ...(input.inLibrary ? { inLibraryOnly: !input.activeInProfile, activeInProfile: Boolean(input.activeInProfile) } : {}),
+  }
+}
+
+// Merges multiple raw states for the same (item, harness) pair deterministically, invariant to input order.
+export function resolveMatrixCell(inputs: readonly MatrixCellInput[], harnessName: string): MatrixCell {
+  if (inputs.length === 0) return notApplicableCell(harnessName)
+  const classified = inputs.map(classifyMatrixCell)
+  let winner = classified[0]!
+  const allDetails = new Set<string>()
+  let sharedFolder = false
+  let aliasNote = false
+  let anyBlockedToggle = false
+  for (const cell of classified) {
+    if (cell.detail) allDetails.add(cell.detail)
+    if (cell.sharedFolder) sharedFolder = true
+    if (cell.aliasNote) aliasNote = true
+    if (!cell.canToggle) anyBlockedToggle = true
+    const diff = MATRIX_STATE_RANK[cell.state] - MATRIX_STATE_RANK[winner.state]
+    if (
+      diff > 0 ||
+      (diff === 0 && (
+        cell.label.localeCompare(winner.label) < 0 ||
+        (cell.label === winner.label && (cell.duplicateKind ?? "").localeCompare(winner.duplicateKind ?? "") > 0)
+      ))
+    ) {
+      winner = cell
+    }
+  }
+  const detail = [...allDetails].sort().join(" · ")
+  const canToggle = winner.canToggle && !anyBlockedToggle
+  return {
+    ...winner,
+    canToggle,
+    ...(canToggle && winner.nextEnabled !== undefined ? { nextEnabled: winner.nextEnabled } : { nextEnabled: undefined }),
+    detail: detail || winner.detail,
+    ...(sharedFolder ? { sharedFolder: true } : {}),
+    ...(aliasNote ? { aliasNote: true } : {}),
+  }
+}
+
+type AgentLike = {
+  id: HarnessId
+  short: string
+  display: string
+  folderFound?: boolean
+  paused?: boolean
+  roots?: Array<{ id: string }>
+}
+
+const HARNESS_ORDER = new Map<string, number>(HARNESSES.map((h, i) => [h.id, i]))
+
+function harnessRank(id: HarnessId): number {
+  return HARNESS_ORDER.get(id) ?? HARNESSES.length
+}
+
+export function matrixColumns(
+  agents: readonly AgentLike[],
+  rows: readonly MatrixRow[],
+  showAllAgents: boolean,
+): MatrixColumn[] {
+  const presentInRows = new Set<HarnessId>()
+  for (const row of rows) {
+    for (const [harness, cell] of Object.entries(row.cells)) {
+      if (cell.state !== "not-applicable") presentInRows.add(harness)
+    }
+  }
+  const cols: MatrixColumn[] = []
+  const seen = new Set<HarnessId>()
+  for (const agent of agents) {
+    if (agent.paused) continue
+    if (!showAllAgents && !agent.folderFound && agent.id !== "custom") continue
+    if (agent.id === "custom" && !presentInRows.has("custom")) continue
+    seen.add(agent.id)
+    cols.push({
+      id: agent.id,
+      label: agent.short,
+      display: agent.display,
+      detected: agent.folderFound === true,
+      sharesAgents: Boolean(agent.roots?.some((r) => r.id === "agents" || r.id === "config-agents")),
+    })
+  }
+  if (presentInRows.has("custom") && !seen.has("custom")) {
+    cols.push({ id: "custom", label: "Custom", display: "Custom folders", detected: true, sharesAgents: false })
+  }
+  cols.sort((a, b) => harnessRank(a.id) - harnessRank(b.id) || a.display.localeCompare(b.display))
+  return cols
+}
+
+const ISSUE_STATES = new Set<MatrixCellState>([
+  "off-external",
+  "quarantined",
+  "stashed",
+  "shadowed",
+  "drifted",
+  "needs-approval",
+  "refused",
+])
+
+function buildDriftLookups(drift: SnapshotDrift | undefined) {
+  const mcp = new Map<string, { harnesses: Set<HarnessId>; detail: string }>()
+  const skills = new Map<string, { harnesses: Set<HarnessId>; detail: string }>()
+  for (const entry of drift?.mcp ?? []) {
+    const harnesses = [...entry.harnesses].sort()
+    const fields = [...entry.fields].sort()
+    mcp.set(entry.server, {
+      harnesses: new Set(harnesses),
+      detail: `Differs across ${harnesses.join(", ")}: ${fields.join(", ")} differ`,
+    })
+  }
+  for (const entry of drift?.skills ?? []) {
+    const harnesses = [...entry.harnesses].sort()
+    const roots = [...entry.roots].sort()
+    skills.set(entry.skill, {
+      harnesses: new Set(harnesses),
+      detail: `SKILL.md differs across roots: ${roots.join(", ")}`,
+    })
+  }
+  return { mcp, skills }
+}
+
+function buildCells(
+  perHarness: Map<HarnessId, MatrixCellInput[]>,
+  labels: Record<string, string>,
+): { cells: Record<HarnessId, MatrixCell>; hasIssue: boolean } {
+  const cells: Record<HarnessId, MatrixCell> = {}
+  let hasIssue = false
+  for (const harness of [...perHarness.keys()].sort()) {
+    const cell = resolveMatrixCell(perHarness.get(harness) ?? [], labels[harness] ?? harness)
+    cells[harness] = cell
+    if (ISSUE_STATES.has(cell.state)) hasIssue = true
+  }
+  return { cells, hasIssue }
+}
+
+function pushInput(map: Map<HarnessId, MatrixCellInput[]>, harness: HarnessId, input: MatrixCellInput) {
+  const list = map.get(harness) ?? []
+  list.push(input)
+  map.set(harness, list)
+}
+
+function skillRow(
+  item: CatalogSkill,
+  duplicate: DuplicateStatus | undefined,
+  skillDrift: Map<string, { harnesses: Set<HarnessId>; detail: string }>,
+  labels: Record<string, string>,
+): MatrixRow {
+  const driftEntry = item.installed && !item.quarantined ? skillDrift.get(item.name) : undefined
+  const perHarness = new Map<HarnessId, MatrixCellInput[]>()
+  for (const s of item.states as HarnessSkillState[]) {
+    const isDrifted = Boolean(driftEntry && driftEntry.harnesses.has(s.harness))
+    pushInput(perHarness, s.harness, {
+      harness: s.harness,
+      rawStatus: s.status,
+      canToggle: Boolean(item.installed && s.canToggle),
+      mode: s.mode,
+      detail: s.detail,
+      duplicateStatus: duplicate,
+      drifted: isDrifted,
+      driftDetail: isDrifted ? driftEntry!.detail : undefined,
+      inLibrary: !item.installed,
+      activeInProfile: item.activeInProfile,
+      quarantined: item.quarantined && s.status === "quarantined",
+    })
+  }
+  const { cells, hasIssue } = buildCells(perHarness, labels)
+  return {
+    id: item.key,
+    kind: "skill",
+    name: item.name,
+    subtitle: item.sourceLabel,
+    sourceKind: item.sourceKind,
+    searchText: `${item.searchText} skill ${item.sourceLabel} ${item.packTitle}`.toLowerCase(),
+    inspect: {
+      kind: "skill",
+      pack: item.packId,
+      skill: item.name,
+      ...(item.relativePath ? { relativePath: item.relativePath } : {}),
+      key: item.key,
+      ...(item.skill.studioKey ? { studioKey: item.skill.studioKey } : {}),
+    },
+    ...(item.installed ? { toggle: { kind: "installed-skill" as const, packId: item.packId, relativePath: item.installed.relativePath } } : {}),
+    cells,
+    hasIssue,
+  }
+}
+
+function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
+  const perHarness = new Map<HarnessId, MatrixCellInput[]>()
+  for (const s of hook.states) {
+    pushInput(perHarness, s.harness, {
+      harness: s.harness,
+      rawStatus: s.status,
+      canToggle: Boolean(hook.sourceKind === "installed" && !hook.enforced && s.canToggle),
+      mode: s.mode,
+      detail: s.detail ?? hook.policyReason,
+      duplicateStatus: hook.duplicateStatus,
+      enforced: hook.enforced,
+      refused: hook.refused,
+      quarantined: hook.quarantined && s.status === "quarantined",
+      stashed: hook.stashed && s.status === "stashed",
+    })
+  }
+  const { cells, hasIssue } = buildCells(perHarness, labels)
+  return {
+    id: hook.id,
+    kind: "hook",
+    name: hook.name,
+    subtitle: `${hook.event} · ${hook.sourceKind}`,
+    sourceKind: hook.sourceKind,
+    searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses, ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    inspect: { kind: "hook", hookId: hook.id },
+    ...(hook.sourceKind === "installed" && !hook.enforced ? { toggle: { kind: "hook" as const, id: hook.id } } : {}),
+    cells,
+    hasIssue,
+  }
+}
+
+function agentRow(agent: AgentRecord, labels: Record<string, string>): MatrixRow {
+  const perHarness = new Map<HarnessId, MatrixCellInput[]>()
+  for (const s of agent.states) {
+    pushInput(perHarness, s.harness, {
+      harness: s.harness,
+      rawStatus: s.status,
+      canToggle: Boolean(agent.sourceKind === "installed" && s.canToggle),
+      mode: s.mode,
+      detail: s.detail,
+      duplicateStatus: agent.duplicateStatus,
+      quarantined: agent.quarantined && s.status === "quarantined",
+    })
+  }
+  const { cells, hasIssue } = buildCells(perHarness, labels)
+  return {
+    id: agent.id,
+    kind: "agent",
+    name: agent.name,
+    subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"} · ${agent.sourceKind}`,
+    sourceKind: agent.sourceKind,
+    searchText: [agent.name, agent.agentKind, agent.description ?? "", agent.model ?? "", agent.packId, "subagent agent", ...agent.harnesses, ...agent.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    inspect: { kind: "agent", agentId: agent.id },
+    ...(agent.sourceKind === "installed" ? { toggle: { kind: "agent" as const, id: agent.id } } : {}),
+    cells,
+    hasIssue,
+  }
+}
+
+function mcpRow(
+  mcp: McpServerRecord,
+  mcpDrift: Map<string, { harnesses: Set<HarnessId>; detail: string }>,
+  labels: Record<string, string>,
+): MatrixRow {
+  const driftEntry = mcp.sourceKind === "installed" ? mcpDrift.get(mcp.name) : undefined
+  const perHarness = new Map<HarnessId, MatrixCellInput[]>()
+  for (const s of mcp.states) {
+    const isDrifted = Boolean(driftEntry && driftEntry.harnesses.has(s.harness))
+    pushInput(perHarness, s.harness, {
+      harness: s.harness,
+      rawStatus: s.status,
+      canToggle: Boolean(mcp.sourceKind === "installed" && !mcp.readOnlyReason && s.canToggle),
+      mode: s.mode,
+      detail: s.detail ?? mcp.readOnlyReason,
+      duplicateStatus: mcp.duplicateStatus,
+      drifted: isDrifted,
+      driftDetail: isDrifted ? driftEntry!.detail : undefined,
+      refused: mcp.refused,
+      stashed: mcp.stashed && s.status === "stashed",
+    })
+  }
+  const { cells, hasIssue } = buildCells(perHarness, labels)
+  return {
+    id: mcp.id,
+    kind: "mcp",
+    name: mcp.name,
+    subtitle: `${mcp.transport.toUpperCase()} · ${mcp.sourceKind}`,
+    sourceKind: mcp.sourceKind,
+    searchText: [mcp.name, mcp.transport, mcp.host ?? "", mcp.packId, mcp.relativePath, "mcp server", ...mcp.harnesses, ...mcp.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    inspect: { kind: "mcp", mcpId: mcp.id },
+    ...(mcp.sourceKind === "installed" && !mcp.readOnlyReason ? { toggle: { kind: "mcp" as const, id: mcp.id } } : {}),
+    cells,
+    hasIssue,
+  }
+}
+
+function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): MatrixRow {
+  const perHarness = new Map<HarnessId, MatrixCellInput[]>()
+  for (const s of cmd.states) {
+    const collisionDetail = cmd.skillCollision ? cmd.skillCollision.detail : undefined
+    pushInput(perHarness, s.harness, {
+      harness: s.harness,
+      rawStatus: s.status,
+      canToggle: Boolean(cmd.sourceKind === "installed" && s.canToggle),
+      mode: s.mode,
+      detail: [s.detail, collisionDetail].filter(Boolean).join(" · ") || undefined,
+      duplicateStatus: cmd.duplicateStatus,
+      quarantined: cmd.quarantined && s.status === "quarantined",
+    })
+  }
+  const { cells, hasIssue } = buildCells(perHarness, labels)
+  return {
+    id: cmd.id,
+    kind: "command",
+    name: cmd.slashName || cmd.name,
+    subtitle: `${cmd.sourceKind}${cmd.skillCollision ? " · collides" : ""}`,
+    sourceKind: cmd.sourceKind,
+    searchText: [cmd.name, cmd.slashName, cmd.description ?? "", cmd.packId, "command slash prompt", ...cmd.harnesses, ...cmd.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    inspect: { kind: "command", commandId: cmd.id },
+    ...(cmd.sourceKind === "installed" ? { toggle: { kind: "command" as const, id: cmd.id } } : {}),
+    cells,
+    hasIssue: hasIssue || Boolean(cmd.skillCollision),
+  }
+}
+
+const KIND_ORDER: Record<MatrixItemKind, number> = {
+  skill: 0,
+  hook: 1,
+  agent: 2,
+  mcp: 3,
+  command: 4,
+}
+
+export function buildMatrixRows(input: {
+  catalog: readonly CatalogSkill[]
+  hooks: readonly HookRecord[]
+  subagents: readonly AgentRecord[]
+  mcpServers: readonly McpServerRecord[]
+  commands: readonly SlashCommandRecord[]
+  skillDuplicates: Map<string, DuplicateStatus>
+  drift?: SnapshotDrift
+  labels: Record<string, string>
+}): MatrixRow[] {
+  const { mcp: mcpDrift, skills: skillDrift } = buildDriftLookups(input.drift)
+  const rows: MatrixRow[] = [
+    ...input.catalog.map((item) => skillRow(item, input.skillDuplicates.get(item.key), skillDrift, input.labels)),
+    ...input.hooks.map((hook) => hookRow(hook, input.labels)),
+    ...input.subagents.map((agent) => agentRow(agent, input.labels)),
+    ...input.mcpServers.map((mcp) => mcpRow(mcp, mcpDrift, input.labels)),
+    ...input.commands.map((cmd) => commandRow(cmd, input.labels)),
+  ]
+  rows.sort((a, b) =>
+    KIND_ORDER[a.kind] - KIND_ORDER[b.kind] ||
+    a.name.localeCompare(b.name) ||
+    a.subtitle.localeCompare(b.subtitle) ||
+    a.id.localeCompare(b.id),
+  )
+  return rows
+}
+
+export function filterMatrixRows(
+  rows: readonly MatrixRow[],
+  columns: readonly MatrixColumn[],
+  filters: { kind: MatrixKindFilter; status: MatrixStatusFilter; search: string },
+): MatrixRow[] {
+  const query = filters.search.trim().toLowerCase()
+  const colIds = columns.map((c) => c.id)
+  return rows.filter((row) => {
+    if (filters.kind !== "all" && row.kind !== filters.kind) return false
+    if (query && !row.searchText.includes(query)) return false
+    if (filters.status !== "all") {
+      const match = colIds.some((id) => row.cells[id]?.state === filters.status)
+        || (colIds.length === 0 && Object.values(row.cells).some((cell) => cell.state === filters.status))
+      if (!match) return false
+    }
+    return true
+  })
+}

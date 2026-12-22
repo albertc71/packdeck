@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { createWorker } from "../desktop/src/engine-worker.ts";
-import { createRequests, shellLimit, type Answer, type EngineRequest } from "../desktop/src/requests.ts";
+import { createRequests, shellLimit, type Answer, type EngineRequest, type FsChangeEvent } from "../desktop/src/requests.ts";
 
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
@@ -25,6 +25,7 @@ class Engine extends EventEmitter {
   answer(id: number, answer: Answer): void { this.emit("message", { ...answer, id }); }
   // As the engine process says, whenever it changes, whether a program its AI work started may still run.
   report(programs: boolean): void { this.emit("message", { programs }); }
+  fsChanged(event: FsChangeEvent): void { this.emit("message", { fsChanged: event }); }
 }
 
 function setup() {
@@ -119,6 +120,87 @@ test("an early exit fails only sent requests, and quit still waits for settings 
   await setting;
   assert.equal(quits(), 1);
   assert.deepEqual(shown, []);
+});
+
+// Intent source: PACK-414 live watcher dispatch and window-close disposal.
+test("setWatching forwards fsChanged events, re-arms after worker restart, and stops watching on quit", async () => {
+  let resolveEnv!: (env: NodeJS.ProcessEnv) => void;
+  const env = new Promise<NodeJS.ProcessEnv>((resolve) => { resolveEnv = resolve; });
+  const engines: Engine[] = [];
+  const fsEvents: FsChangeEvent[] = [];
+  const requests = createRequests({
+    env,
+    fork: () => {
+      const engine = new Engine();
+      engines.push(engine);
+      return engine;
+    },
+    quit: () => undefined,
+    stopFailed: () => undefined,
+    onFsChange: (event) => fsEvents.push(event),
+  });
+  resolveEnv({ PATH: "/ready" });
+  await tick();
+  requests.setWatching(true);
+  assert.deepEqual(engines[0].messages, [{ watch: true }]);
+  engines[0].fsChanged({ paths: ["/home/.packdeck/switches.json"], at: 123 });
+  assert.deepEqual(fsEvents, [{ paths: ["/home/.packdeck/switches.json"], at: 123 }]);
+
+  engines[0].emit("exit", 1);
+  const pending = requests.request("packdeck.snapshot", {});
+  await tick();
+  assert.deepEqual(engines[1].messages, [
+    { watch: true },
+    { id: 1, name: "packdeck.snapshot", input: {} },
+  ]);
+  engines[1].answer(1, { ok: true, value: {} });
+  await pending;
+
+  requests.setWatching(false);
+  assert.deepEqual(engines[1].messages.at(-1), { watch: false });
+
+  requests.setWatching(true);
+  requests.beginQuit();
+  assert.deepEqual(engines[1].messages.slice(-2).map((m) => ("watch" in m ? `watch:${m.watch}` : "name" in m ? m.name : "path")), ["watch:false", "packdeck.stop-ai"]);
+});
+
+test("createWorker starts, reconciles on scan/customRoot, and disposes its watcher cleanly", () => {
+  const seen: FsChangeEvent[] = [];
+  let handleRef: (() => void) | null = null;
+  let closes = 0;
+  let claudePresent = false;
+  const handle = createWorker(
+    { PACKDECK_HOME: "/tmp/pd-watch-test", PACKDECK_CLAUDE_HOME: "/tmp/pd-claude-test" },
+    true,
+    () => ({ "packdeck.scan": () => ({ ok: true }) }),
+    {
+      onFsChange: (event) => seen.push(event),
+      watcherOptions: {
+        debounceMs: 0,
+        lstat: (target) => ({
+          isDirectory: () => target === "/tmp/pd-watch-test" || (claudePresent && target === "/tmp/pd-claude-test"),
+          isFile: () => false,
+          isSymbolicLink: () => false,
+        }),
+        realpath: (target) => target,
+        watchDir: (_dir, listener) => {
+          handleRef = () => listener("change", "switches.json");
+          return { close: () => { closes++; }, unref: () => undefined };
+        },
+      },
+    },
+  );
+  handle({ watch: true });
+  assert.equal(handle.watcherCount(), 1);
+  claudePresent = true;
+  handle.afterRequest("packdeck.scan");
+  assert.equal(handle.watcherCount(), 2);
+  handleRef!();
+  handle({ watch: false });
+  assert.equal(handle.watcherCount(), 0);
+  assert.equal(closes, 2);
+  handle.dispose();
+  assert.deepEqual(seen, []);
 });
 
 test("the worker refuses commands before PATH and rebuilds handlers that captured the inherited PATH", () => {
