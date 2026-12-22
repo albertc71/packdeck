@@ -349,6 +349,10 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
       if (signal.aborted) throw stopReason(signal);
       throw new PackdeckError(`could not download ${url.host}: ${(error as Error).message}`);
     }
+    if (signal.aborted) {
+      response.close();
+      throw stopReason(signal);
+    }
     if (response.status >= 300 && response.status < 400 && response.headers.location) {
       response.close();
       if (hop >= MAX_REDIRECTS) throw new PackdeckError("too many redirects");
@@ -377,17 +381,28 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
     }
     const chunks: Buffer[] = [];
     let size = 0;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      response.close();
+    };
+    signal.addEventListener("abort", close, { once: true });
     try {
       for await (const chunk of response.body) {
+        if (signal.aborted) throw stopReason(signal);
         size += chunk.length;
         if (size > maxBytes) throw new PackdeckError("download is too large");
         chunks.push(chunk);
       }
+      if (signal.aborted) throw stopReason(signal);
     } catch (error) {
-      response.close();
+      close();
       if (error instanceof PackdeckError) throw error;
       if (signal.aborted) throw stopReason(signal);
       throw new PackdeckError(`download from ${url.host} failed`);
+    } finally {
+      signal.removeEventListener("abort", close);
     }
     return { url, bytes: Buffer.concat(chunks) };
   }
