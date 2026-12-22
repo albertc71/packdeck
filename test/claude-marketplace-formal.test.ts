@@ -7,12 +7,14 @@ import { openEngine } from "../src/engine.ts";
 import type { Homes } from "../src/types.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// Intent: after Restore, Claude Code's own marketplace list has no entry that points to this library's folder, or
-// Restore names the entry and how to remove it. VISION.md: Packdeck changes only what it can match to its own record,
-// and names what it leaves.
+// Intent: after Restore, Claude Code's own marketplace list has no entry that points to this library's folder and gets
+// none from its settings, or Restore names the entry and how to remove it. VISION.md: Packdeck changes only what it can
+// match to its own record, and names what it leaves.
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 const settings = '{\n  "theme": "dark"\n}\n';
+// The settings a library leaves when it is deleted without a Restore, as Packdeck writes them.
+const declaring = (folder: string) => `{\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${JSON.stringify(folder)}}}},\n  "theme": "dark"\n}\n`;
 const command = "claude plugin marketplace remove packdeck";
 
 function library(t: TestContext) {
@@ -42,18 +44,18 @@ function library(t: TestContext) {
 // The entry Claude Code 2.1.354 writes for a folder marketplace.
 const folderEntry = (folder: string) => ({ source: { source: "directory", path: folder }, installLocation: folder, lastUpdated: "2026-12-22T22:11:38.375Z" });
 const githubEntry = (repo: string) => ({ source: { source: "github", repo }, installLocation: `/home/me/.claude/plugins/marketplaces/${path.posix.basename(repo)}`, lastUpdated: "2026-12-20T09:14:02.118Z" });
-const aboutList = (notices: string[]) => notices.filter((line) => line.includes("known_marketplaces.json"));
+const aboutList = (notices: string[]) => notices.filter((line) => line.includes("marketplace list"));
 
-test("restore takes out only the entry for this library's folder, whatever else the list holds", (t) => {
+test("restore takes out only the entry for this library's folder, and names one that stays or would come back", (t) => {
   const { root, homes, files, engine, marketplace } = library(t);
   const alias = path.join(root, "alias");
   fs.symlinkSync(homes.packdeck, alias, "junction");
   const kept = path.join(root, "other", "generated", "marketplace");
   fs.mkdirSync(kept, { recursive: true });
   const gone = path.join(root, "gone", "generated", "marketplace");
-  const entries: Array<{ name: string; entry?: object; out?: true; names?: string }> = [
-    { name: "this library's folder", entry: folderEntry(marketplace), out: true },
-    { name: "this library's folder through a link", entry: folderEntry(path.join(alias, "generated", "marketplace")), out: true },
+  const entries: Array<{ name: string; entry?: object; own?: true; names?: string }> = [
+    { name: "this library's folder", entry: folderEntry(marketplace), own: true },
+    { name: "this library's folder through a link", entry: folderEntry(path.join(alias, "generated", "marketplace")), own: true },
     { name: "another folder", entry: folderEntry(kept), names: kept },
     { name: "another folder that is gone", entry: folderEntry(gone), names: gone },
     { name: "a GitHub marketplace", entry: githubEntry("me/packdeck") },
@@ -67,30 +69,41 @@ test("restore takes out only the entry for this library's folder, whatever else 
     ["on one line", (list) => JSON.stringify(list)],
     ["with tabs and Windows line endings", (list) => `${JSON.stringify(list, null, "\t")}\n`.replaceAll("\n", "\r\n")],
   ];
+  const held: Array<[string, string, boolean]> = [
+    ["plain settings", settings, false],
+    ["settings that already name this library's folder", declaring(marketplace), true],
+    ["settings that name another folder", declaring(kept), false],
+  ];
   let cases = 0;
-  for (const { name, entry, out, names } of entries) {
-    for (const { first, last } of neighbours) {
-      for (const [layout, write] of layouts) {
-        for (const switched of [true, false]) {
-          const what = `${name}, ${Object.keys({ ...first, ...last }).length} other entries, ${layout}, ${switched ? "after a switch" : "with nothing on record"}`;
-          const text = write({ ...first, ...(entry ? { packdeck: entry } : {}), ...last });
-          fs.writeFileSync(files.list, text);
-          if (switched) engine.skillSwitch("tdd", false, "matt");
-          const notices = aboutList(engine.restore());
-          const now = fs.readFileSync(files.list, "utf8");
-          const rest = { ...first, ...last };
-          if (!out) assert.equal(now, text, what);
-          else if (Object.keys(rest).length) assert.equal(now, write(rest), what);
-          else assert.deepEqual(JSON.parse(now), {}, what);
-          assert.equal(notices.length, names ? 1 : 0, `${what}: ${notices.join("; ")}`);
-          for (const part of names ? [files.list, names, command] : []) assert.ok(notices[0].includes(part), `${what}: ${notices[0]}`);
-          assert.equal(fs.readFileSync(files.settings, "utf8"), settings, what);
-          cases += 1;
+  for (const [holding, original, declared] of held) {
+    for (const { name, entry, own, names } of entries) {
+      for (const { first, last } of neighbours) {
+        for (const [layout, write] of layouts) {
+          for (const switched of [true, false]) {
+            const what = `${name}, ${Object.keys({ ...first, ...last }).length} other entries, ${layout}, ${holding}, ${switched ? "after a switch" : "with nothing on record"}`;
+            const text = write({ ...first, ...(entry ? { packdeck: entry } : {}), ...last });
+            fs.writeFileSync(files.settings, original);
+            fs.writeFileSync(files.list, text);
+            if (switched) engine.skillSwitch("tdd", false, "matt");
+            const notices = aboutList(engine.restore());
+            const now = fs.readFileSync(files.list, "utf8");
+            const rest = { ...first, ...last };
+            if (!own || declared) assert.equal(now, text, what);
+            else if (Object.keys(rest).length) assert.equal(now, write(rest), what);
+            else assert.deepEqual(JSON.parse(now), {}, what);
+            assert.equal(notices.length, names || declared ? 1 : 0, `${what}: ${notices.join("; ")}`);
+            // Claude Code's command clears its list and its settings, but refuses a marketplace the list does not hold.
+            const parts = names ? [files.list, names, command] : !declared ? [] : own ? [files.list, files.settings, command] : [files.settings, "take packdeck out of extraKnownMarketplaces"];
+            for (const part of parts) assert.ok(notices[0].includes(part), `${what}: ${notices[0]}`);
+            if (declared && !own && !names) assert.ok(!notices[0].includes(command), `${what}: ${notices[0]}`);
+            assert.equal(fs.readFileSync(files.settings, "utf8"), original, what);
+            cases += 1;
+          }
         }
       }
     }
   }
-  assert.equal(cases, 144);
+  assert.equal(cases, 432);
 });
 
 test("restore names a list it cannot change and still puts the settings back", (t) => {
@@ -111,7 +124,15 @@ test("restore names a list it cannot change and still puts the settings back", (
   assert.match(damaged, /could not read .*known_marketplaces\.json.* repair that file, then run packdeck restore again/);
   assert.ok(!damaged.includes(command));
 
+  // Settings nobody can read may name the folder still, so the entry is not taken out as if they did not.
   fs.writeFileSync(files.list, own);
+  fs.writeFileSync(files.settings, settings.slice(0, -3));
+  const unread = aboutList(engine.restore());
+  assert.equal(unread.length, 1, unread.join("; "));
+  assert.ok(unread[0].includes(`could not read ${files.settings}`), unread[0]);
+  assert.equal(fs.readFileSync(files.list, "utf8"), own);
+  fs.writeFileSync(files.settings, settings);
+
   const newer = JSON.stringify({ packdeck: folderEntry(marketplace), notes: folderEntry(path.join(root, "notes")) }, null, 2);
   const beforeWrite = (file: string) => { if (file === files.list) fs.writeFileSync(file, newer); };
   assert.ok(restored(newer, { beforeWrite }).includes(command));
