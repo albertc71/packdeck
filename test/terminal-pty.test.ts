@@ -81,6 +81,7 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
     ? [
         {
           name: "sigterm-and-sighup-ignoring",
+          expectedPids: 1,
           code: [
             'const fs = require("node:fs");',
             'process.on("SIGTERM", () => {});',
@@ -92,6 +93,7 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
         },
         {
           name: "stopped",
+          expectedPids: 2,
           code: [
             'const fs = require("node:fs");',
             'const { spawn, execFileSync } = require("node:child_process");',
@@ -105,10 +107,32 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
             'setInterval(() => {}, 60_000);',
           ].join("\n"),
         },
+        {
+          name: "leader-exits-before-signal-ignoring-descendant",
+          expectedPids: 2,
+          code: [
+            'const fs = require("node:fs");',
+            'const { spawn } = require("node:child_process");',
+            'process.on("SIGTERM", () => process.exit(0));',
+            'process.on("SIGHUP", () => process.exit(0));',
+            'fs.writeFileSync(process.argv[1], String(process.pid));',
+            'const childCode = [',
+            '  "const fs = require(\\"node:fs\\");",',
+            '  "process.on(\\"SIGTERM\\", () => {});",',
+            '  "process.on(\\"SIGHUP\\", () => {});",',
+            '  "fs.appendFileSync(process.argv[1], \\" \\" + process.pid);",',
+            '  "console.log(\\"ARMED\\");",',
+            '  "setInterval(() => {}, 60_000);",',
+            '].join("\\n");',
+            'spawn(process.execPath, ["-e", childCode, process.argv[1]], { stdio: ["ignore", "inherit", "ignore"] });',
+            'setInterval(() => {}, 60_000);',
+          ].join("\n"),
+        },
       ]
     : [
         {
           name: "stalled",
+          expectedPids: 1,
           code: [
             'const fs = require("node:fs");',
             'fs.writeFileSync(process.argv[1], String(process.pid));',
@@ -132,7 +156,7 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
     assert.ok(result.text.includes("ARMED"), `${item.name}: child did not arm before timeout`);
     assert.ok(result.afterReadyMs !== undefined && result.afterReadyMs < 15_000, `${item.name}: post-ready cleanup took ${result.afterReadyMs}ms`);
     const pids = readPids(pidFile);
-    assert.ok(pids.length >= 1, `${item.name}: pid file missing or empty`);
+    assert.equal(pids.length, item.expectedPids, `${item.name}: expected ${item.expectedPids} recorded PID(s), got ${pids.length}`);
     if (process.platform === "darwin") {
       for (const pid of pids) {
         assert.equal(fixtureProcessAlive(pid, pidFile), false, `${item.name}: child ${pid} survived timeout cleanup`);
