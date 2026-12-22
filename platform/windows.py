@@ -72,6 +72,14 @@ class WorkerRemained(RuntimeError):
     """A trial process was still running after the check ended."""
 
 
+class WaitFailed(RuntimeError):
+    """The round lost sight of the check. What the check had written by then is in written, with no exit code."""
+
+    def __init__(self, stdout, stderr):
+        super().__init__('The wait for the check failed')
+        self.written = subprocess.CompletedProcess([], None, stdout, stderr)
+
+
 class Channel:
     """A line channel on a local socket."""
 
@@ -544,15 +552,32 @@ $registered = [datetime]::Parse((Get-Date).ToString('s'))
 Register-ScheduledTask -TaskName $in.task -Action $action -Principal $principal -Settings $settings | Out-Null
 Start-ScheduledTask -TaskName $in.task
 $deadline = (Get-Date).AddSeconds($in.seconds)
-# Just after the start the task can still read Ready with no run yet (267011) or a run under way (267009).
+# GetTask opens this one task. Get-ScheduledTask by name once failed with "cannot find the file" though no step removes the task.
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$folder = $service.GetFolder('\')
+# State 3 is Ready. Just after the start the task can still read Ready with no run yet (267011) or a run under way (267009).
+# A failed look says nothing about the check, so look again. After 30 in a row, about a minute, the task is out of sight.
+$failed = 0
 do {
   Start-Sleep 2
-  $state = (Get-ScheduledTask -TaskName $in.task).State
-  $info = Get-ScheduledTaskInfo -TaskName $in.task
-  $done = $state -eq 'Ready' -and $info.LastRunTime -ge $registered -and $info.LastTaskResult -notin 267009, 267011
+  try {
+    $task = $folder.GetTask($in.task)
+    $done = $task.State -eq 3 -and $task.LastRunTime -ge $registered -and ($result = $task.LastTaskResult) -notin 267009, 267011
+    $failed = 0
+  } catch {
+    $done = $false
+    $failed++
+    if ($failed -ge 30) { throw "Looking at the check's task failed $failed times in a row, last with: $_" }
+  }
 } while (-not $done -and (Get-Date) -lt $deadline)
-if (-not $done) { Stop-ScheduledTask -TaskName $in.task; throw 'The check did not finish in time' }
-$info.LastTaskResult
+if (-not $done) { $task.Stop(0); throw 'The check did not finish in time' }
+$result
+"""
+
+# The guest agent cannot open a file that a running check still holds open for writing. Copy-Item can, and leaves a copy to read.
+COPY_OUTPUT = r"""
+foreach ($name in 'stdout', 'stderr') { Copy-Item "$($in.control)\out\$name" "$($in.control)\$name" }
 """
 
 TRACE_STOP = r"""
@@ -674,11 +699,24 @@ class Guest:
                      f'{concurrency if re.fullmatch(r"[1-9][0-9]*", concurrency) else "-"} {ROUND_SECONDS}')
         if not re.fullmatch(r'[a-z]+', mode) or not re.fullmatch(r'[0-9a-f]{40}', revision):
             raise ValueError('Unexpected round arguments')
-        code = int(self.agent.powershell(RUN_TASK, timeout=ROUND_SECONDS + 300, node=NODE, arguments=arguments,
-                                         trial=TRIAL, account=self.guest['account'], task=TASK, seconds=ROUND_SECONDS).strip())
+        try:
+            code = int(self.agent.powershell(RUN_TASK, timeout=ROUND_SECONDS + 300, node=NODE, arguments=arguments,
+                                             trial=TRIAL, account=self.guest['account'], task=TASK, seconds=ROUND_SECONDS).strip())
+        except Exception as error:
+            # Reverting the guest deletes what the check wrote, so read it before the round ends.
+            raise WaitFailed(*self._written()) from error
         stdout = self.agent.read(CONTROL + '\\out\\stdout')
         stderr = self.agent.read(CONTROL + '\\out\\stderr')
         return subprocess.CompletedProcess([], code, stdout, stderr)
+
+    def _written(self):
+        """What a check that may still be running has written to stdout and stderr."""
+        # The wait may have failed because the agent's channel did, so use a new one.
+        self.agent.close()
+        self.agent = Agent(self.run_dir / 'qga.sock', time.monotonic() + 60)
+        self._stack.callback(self.agent.close)
+        self.agent.powershell(COPY_OUTPUT, timeout=120, control=CONTROL)
+        return [self.agent.read(f'{CONTROL}\\{name}') for name in ('stdout', 'stderr')]
 
     def contained(self, attempts=None):
         """Judge the round's trace; raise unless it holds exactly the canary and every trial process ended."""

@@ -501,7 +501,12 @@ class Lock(unittest.TestCase):
 
 class GuestAgent:
     """The guest's end of the agent channel: the recorded trace, other answers in a Windows 11 guest's shape, and a
-    record of what a round sent."""
+    record of what a round sent.
+
+    With lost, the wait for the check ends with that error while the check still runs, holding its output files open
+    for writing. The agent shares a file it opens for reading only (qmp_guest_file_open in QEMU's
+    qga/commands-win32.c), so Windows refuses it those files. A channel that closed answers nothing until a new one.
+    """
 
     REPLIES = {
         windows.PREPARE: json.dumps({'account': 'WIN11-TEST\\tester', 'sid': 'S-1-5-21-1004336348-1177238915-682003330-1001',
@@ -518,27 +523,51 @@ class GuestAgent:
         'C:\\TrialControl\\etw\\events.jsonl': '\n'.join(RECORDED).encode(),
     }
 
-    def __init__(self):
+    def __init__(self, lost=None, stdout=None):
+        self.files = {**self.FILES, **({} if stdout is None else {'C:\\TrialControl\\out\\stdout': stdout})}
         self.written = {}
         self.arguments = None
+        self.lost = lost
+        self.running = False
+        self.connected = False
+
+    def connect(self, path, deadline):
+        self.connected = True
+        return self
 
     def call(self, command):
         return {'guest-get-osinfo': {'id': 'mswindows', 'machine': 'x86_64', 'kernel-version': '10.0', 'kernel-release': '26300',
                                      'pretty-name': 'Windows 11 Pro', 'version-id': '11', 'variant-id': 'client'}}[command]
 
     def powershell(self, script, timeout=None, **values):
+        self._answer()
         if script == windows.RUN_TASK:
             self.arguments = values['arguments']
+            if self.lost is not None:
+                self.running = True
+                self.connected = not isinstance(self.lost, EOFError)
+                raise self.lost
+        if script == windows.COPY_OUTPUT:
+            for name in ('stdout', 'stderr'):
+                self.files[f'C:\\TrialControl\\{name}'] = self.files[f'C:\\TrialControl\\out\\{name}']
+            return ''
         return self.REPLIES[script]
+
+    def _answer(self):
+        if not self.connected:
+            raise EOFError('The guest agent closed its channel')
 
     def write(self, path, stream):
         self.written[path] = stream.read()
 
     def read(self, path, limit=None):
-        return self.FILES[path]
+        self._answer()
+        if self.running and '\\out\\' in path:
+            raise Unsupported('The guest agent refused guest-file-open')
+        return self.files[path]
 
     def close(self):
-        pass
+        self.connected = False
 
 
 class GuestRounds(unittest.TestCase):
@@ -546,28 +575,48 @@ class GuestRounds(unittest.TestCase):
     together here because neither one's own tests notice a value the launcher reads and the adapter lacks.
     Rule: in every one of those modes, check.py finds each value it reads from the Windows adapter, hands the guest the
     committed tree and any candidate, starts that mode, and reports the round complete.
+    Rule: a round whose wait for the check failed still prints every record the check had written, and never reports the
+    round complete (docs/platform-checks.md, Windows x64).
     Only the VM is a stand-in: its launcher script, its control socket and its agent. test_mac.py runs check.py with the
     Mac adapter.
     """
 
-    def test_every_guest_mode_runs_from_launch_to_verdict(self):
+    def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        root = Path(scratch.name).resolve()
-        source, cache, vm = root / 'source', root / 'cache', root / 'vm'
-        for folder in (source, cache, vm):
+        self.root = root = Path(scratch.name).resolve()
+        source, self.cache, vm = root / 'source', root / 'cache', root / 'vm'
+        for folder in (source, self.cache, vm):
             folder.mkdir()
-        (cache / 'ready').touch()
+        (self.cache / 'ready').touch()
         (source / 'committed.txt').write_text('committed')
         for args in (['init', '-q'], ['add', 'committed.txt'],
                      ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'file']):
             subprocess.run(['git', *args], cwd=source, check=True)
-        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+        self.revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(source)
-        launcher = vm / 'win11-vm'
-        launcher.write_text('#!/bin/sh\nif [ "$1" = status ]; then echo "win11-test: stopped"; fi\n')
-        launcher.chmod(0o700)
+        self.launcher = vm / 'win11-vm'
+        self.launcher.write_text('#!/bin/sh\nif [ "$1" = status ]; then echo "win11-test: stopped"; fi\n')
+        self.launcher.chmod(0o700)
+
+    def round(self, agent, mode, *extra):
+        """Run check.py on this guest. Returns the lines it printed and the error it ended with, if any."""
+        control, out, error = connected(Qemu()), StringIO(), None
+        with patch.object(check.sys, 'platform', 'linux'), \
+             patch.object(check.platform, 'machine', return_value='x86_64'), \
+             patch.object(check.sys, 'argv', ['check.py', str(self.cache), mode, '--windows-guest', str(self.launcher), *extra]), \
+             patch.object(windows, 'Control', return_value=control), \
+             patch.object(windows, 'Agent', side_effect=agent.connect), \
+             redirect_stdout(out):
+            try:
+                check.main()
+            except Exception as raised:
+                error = raised
+        return out.getvalue().splitlines(), error
+
+    def test_every_guest_mode_runs_from_launch_to_verdict(self):
+        root, revision = self.root, self.revision
         installer = root / 'Packdeck-Setup.exe'
         installer.write_bytes(b'nsis-bytes')
         digest = hashlib.sha256(b'nsis-bytes').hexdigest()
@@ -582,21 +631,32 @@ class GuestRounds(unittest.TestCase):
             ('installed', ['--manifest', str(manifest)], tree | {'candidate', 'candidate/Packdeck.exe', 'candidate/manifest.json'}),
         ]
         for mode, extra, staged in rounds:
-            agent, control, out = GuestAgent(), connected(Qemu()), StringIO()
-            with self.subTest(mode=mode, extra=extra[:1]), \
-                 patch.object(check.sys, 'platform', 'linux'), \
-                 patch.object(check.platform, 'machine', return_value='x86_64'), \
-                 patch.object(check.sys, 'argv', ['check.py', str(cache), mode, '--windows-guest', str(launcher), *extra]), \
-                 patch.object(windows, 'Control', return_value=control), \
-                 patch.object(windows, 'Agent', return_value=agent), \
-                 redirect_stdout(out):
-                check.main()
-                lines = out.getvalue().splitlines()
+            agent = GuestAgent()
+            with self.subTest(mode=mode, extra=extra[:1]):
+                lines, error = self.round(agent, mode, *extra)
+                self.assertIsNone(error)
                 self.assertEqual(lines[:2], ['CHECK OS windows-10.0.26300 x64', f'tree {revision} win32 {mode}'])
                 self.assertEqual(lines[-2:], ['CHECK workers-drained', 'CHECK complete'])
                 self.assertRegex(agent.arguments, rf'\\launch\.mjs {mode} \d+ {revision} ')
                 with tarfile.open(fileobj=BytesIO(agent.written['C:\\TrialControl\\stage.tar'])) as archive:
                     self.assertEqual(set(archive.getnames()), staged)
+
+    def test_a_failed_wait_keeps_every_record_and_never_passes(self):
+        # Every way the wait has to fail, at every line the check can have reached, its last one included.
+        whole = GuestAgent.FILES['C:\\TrialControl\\out\\stdout'].splitlines(keepends=True)
+        failures = {
+            'a guest step failed': Unsupported('A guest step failed: Get-ScheduledTask : The system cannot find the file specified.'),
+            'the guest command never ended': TimeoutError('A guest command did not finish'),
+            'the agent closed its channel': EOFError('The guest agent closed its channel'),
+        }
+        for name, lost in failures.items():
+            for count in range(len(whole) + 1):
+                with self.subTest(name, lines=count):
+                    lines, error = self.round(GuestAgent(lost, b''.join(whole[:count])), 'guards')
+                    self.assertIsInstance(error, windows.WaitFailed)
+                    self.assertIs(error.__cause__, lost)
+                    records = [line.decode().strip() for line in whole[:count]]
+                    self.assertEqual(lines[3:], [line for line in records if line != 'CHECK complete'])
 
 
 class WindowsCandidate(unittest.TestCase):
