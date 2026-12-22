@@ -35,6 +35,7 @@ import {
   mcpStatusLabel,
   mcpTagKey,
 } from "./hub-shared"
+import { useInspectorCopy } from "./inspector-copy"
 import {
   CONNECTION_NOT_CHECKED_LABEL,
   buildMcpConnectionGuidance,
@@ -54,16 +55,10 @@ const MCP_TABS: Array<[InspectorTab, string]> = [
 export function McpInspector({ mcpId }: { mcpId: string }) {
   const { state, set, mcpServers, tags, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
+  const { copiedKey, copyText } = useInspectorCopy()
   const [guidanceAgent, setGuidanceAgent] = React.useState<string | null>(
     state.mcpHarness !== "all" ? state.mcpHarness : null,
   )
-  const mounted = React.useRef(true)
-  const copyTimer = React.useRef<number | null>(null)
-  React.useEffect(() => () => {
-    mounted.current = false
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
 
   const mcp = state.data ? (mcpServers.find((item) => item.id === mcpId) ?? null) : (state.mcpRead?.mcp ?? null)
   const tab: InspectorTab = MCP_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
@@ -74,21 +69,6 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
     [tab, tags],
   )
   const busy = state.busy
-
-  const copyText = async (which: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value)
-      if (!mounted.current) return
-      setCopiedKey(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current) setCopiedKey(null)
-      }, 1500)
-    } catch {
-      if (mounted.current) set({ error: "Could not copy to clipboard." })
-    }
-  }
 
   if (!mcp) {
     return (
