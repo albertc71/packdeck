@@ -154,11 +154,18 @@ def main():
             result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
                                     timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
-        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and (lost or result.returncode):
+        if options.root_failures_fd is not None and options.root_failures_fd > 2 and (lost or result.returncode):
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
                 for line in result.stderr.splitlines():
                     if line.startswith(b'ROOT '):
                         failures.write(line[5:] + b'\n')
+        # A hosted controller passes that file, and its computer is not the owner's, so only a local round keeps the output.
+        kept = [line[4:] + b'\n' for line in result.stderr.splitlines() if line.startswith(b'OUT ')]
+        if kept and options.root_failures_fd is None:
+            fd, path = tempfile.mkstemp(prefix='packdeck-failed-')
+            with os.fdopen(fd, 'wb') as output:
+                output.writelines(kept)
+            print('Private output of the failed stage:', path, file=sys.stderr)
         for line in result.stdout.splitlines():
             # In a guest, drained workers and completion are this controller's to report, once its own trace agrees.
             if line.startswith(b'CHECK ') and not (guest and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):

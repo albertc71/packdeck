@@ -8,6 +8,10 @@ const STAGE_MS = 30 * 60 * 1000;
 // A controller from before the round length was passed on ends a Linux round after 5,400 seconds.
 const LEGACY_SECONDS = '5400';
 
+// The Windows controller reads at most 64 MiB of the check's error stream. At its longest this many characters of each
+// stream, marked, stay below that.
+const KEPT = 4 * 1024 * 1024;
+
 export function roundDeadline(seconds = LEGACY_SECONDS, start = Date.now()) {
   if (!/^[1-9][0-9]{0,5}$/.test(seconds)) throw Error('The round length must be whole seconds');
   return start + Number(seconds) * 1000 - RESERVE_MS;
@@ -32,4 +36,12 @@ export function runStage(cap, file, args, options, deadline) {
   const result = spawnSync(file, args, { ...options, timeout });
   const timedOut = result.error?.code === 'ETIMEDOUT';
   return { ...result, timedOut, failed: timedOut || result.status !== 0 };
+}
+
+// The controller moves these lines to a private file. It also ends a line at a bare carriage return, so mark what follows
+// one too, or a test's own output could pose as one of the ROOT records that name failed tests.
+export function failedOutput(label, { stdout, stderr }) {
+  return Object.entries({ stdout, stderr })
+    .flatMap(([stream, text]) => [`--- ${label} ${stream}`, ...(text || '').slice(-KEPT).split(/\r\n?|\n/)])
+    .map(line => `OUT ${line}\n`).join('');
 }
