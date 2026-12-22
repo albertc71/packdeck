@@ -15,6 +15,7 @@ import {
 } from "../src/bindings.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -100,7 +101,7 @@ test("bounded check: rebinding real path, trailing separator, and symlink alias 
   const link = path.join(root, "alias-repo");
   fs.mkdirSync(repo, { recursive: true });
   fs.writeFileSync(path.join(repo, "app.ts"), "export {};\n");
-  fs.symlinkSync(repo, link);
+  fs.symlinkSync(repo, link, "junction");
 
   const profiles = [
     { name: "Daily", members: [], on: false },
@@ -200,7 +201,7 @@ test("bounded check: profile rename/delete keep bindings consistent, active prof
     const realPackdeck = path.join(root, "real-packdeck");
     const linkedPackdeck = path.join(root, "linked-packdeck");
     fs.mkdirSync(realPackdeck, { recursive: true });
-    fs.symlinkSync(realPackdeck, linkedPackdeck);
+    fs.symlinkSync(realPackdeck, linkedPackdeck, "junction");
     const homes = {
       packdeck: linkedPackdeck,
       claude: path.join(root, ".claude"),
@@ -228,19 +229,26 @@ test("bounded check: profile rename/delete keep bindings consistent, active prof
     api["packdeck.profile.create"]({ name: "Linked" });
     const profilesFile = path.join(linkedPackdeck, "profiles.json");
     const beforeProfiles = fs.readFileSync(profilesFile, "utf8");
-    const externalBindings = path.join(root, "external-bindings.json");
-    fs.writeFileSync(externalBindings, JSON.stringify({ version: 1, bindings: [] }));
-    fs.rmSync(path.join(realPackdeck, BINDINGS_FILE), { force: true });
-    fs.symlinkSync(externalBindings, path.join(realPackdeck, BINDINGS_FILE));
-    assert.throws(
-      () => api["packdeck.profile.rename"]({ name: "Linked", nextName: "Renamed" }),
-      /must be a plain file, not a link or folder/,
-    );
-    assert.throws(
-      () => api["packdeck.profile.delete"]({ name: "Linked" }),
-      /must be a plain file, not a link or folder/,
-    );
-    assert.equal(fs.readFileSync(profilesFile, "utf8"), beforeProfiles);
+    const bindingsFile = path.join(realPackdeck, BINDINGS_FILE);
+    for (const kind of ["folder link", "file link"] as const) {
+      if (kind === "file link" && !canLinkFiles(t, root)) continue;
+      const external = path.join(root, `external ${kind}`);
+      if (kind === "folder link") fs.mkdirSync(external);
+      else fs.writeFileSync(external, JSON.stringify({ version: 1, bindings: [] }));
+      fs.rmSync(bindingsFile, { force: true });
+      fs.symlinkSync(external, bindingsFile, kind === "folder link" ? "junction" : "file");
+      assert.throws(
+        () => api["packdeck.profile.rename"]({ name: "Linked", nextName: "Renamed" }),
+        /must be a plain file, not a link or folder/,
+        kind,
+      );
+      assert.throws(
+        () => api["packdeck.profile.delete"]({ name: "Linked" }),
+        /must be a plain file, not a link or folder/,
+        kind,
+      );
+      assert.equal(fs.readFileSync(profilesFile, "utf8"), beforeProfiles, kind);
+    }
   }
 
   // Exclusive use leaves unapproved hook/MCP parts unapproved and preserves exact-byte restore and bindings.json.
