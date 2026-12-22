@@ -5,6 +5,7 @@ import test from 'node:test';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { chooseFilter, confirmProfileImpact, fixtures, setup, tick, waitForDom, waitForResults } from './panel-setup.ts';
+import { scratchFolder } from './scratch-folder.ts';
 
 // PACK-391: direct switches record receipts beside Plugins Change set history, while read-only checks write none.
 test('direct switches record receipts beside Plugins Change set history and failed switches record none', async t => {
@@ -216,8 +217,7 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
 
 // Formal bounded check: switch receipts keep newest-first order, cap at 20, and never record failed switches.
 test('bounded check: direct-switch receipts keep newest-first order, cap at keep limit, and ignore failed switches', async t => {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'packdeck-receipts-formal-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fs.realpathSync(scratchFolder(t, 'packdeck-receipts-formal-'));
   const homes = { packdeck: path.join(root, 'packdeck'), claude: path.join(root, 'claude'), codex: path.join(root, 'codex'), gemini: path.join(root, 'gemini'), grok: path.join(root, 'grok'), skillRoots: [] };
   for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -230,15 +230,16 @@ test('bounded check: direct-switch receipts keep newest-first order, cap at keep
   assert.throws(() => api['packdeck.profile.switch']({ name: 'Missing', enabled: true }));
   assert.equal(api['packdeck.switch.receipts']().receipts.length, 0);
 
-  // 25 alternating switches stay bounded to keep (20) with newest first.
+  // The last action has a name of its own, so a log that keeps old receipts and drops new ones fails in either order.
   for (let i = 0; i < 25; i++) {
     api['packdeck.profile.switch']({ name: 'Daily', enabled: i % 2 === 0 });
   }
+  api['packdeck.profile.allOff']();
   const log = api['packdeck.switch.receipts']();
   assert.equal(log.receipts.length, log.keep);
   assert.equal(log.keep, 20);
-  assert.match(log.receipts[0].action, /Switch profile Daily on/);
-  assert.match(log.receipts[1].action, /Switch profile Daily off/);
+  assert.match(log.receipts[0].action, /Turn off all profiles/);
+  assert.match(log.receipts[1].action, /Switch profile Daily on/);
 });
 
 // PACK-395 captain decision (capture=partial): first-run Save current setup previews supported items, discloses local-only omissions, and saves an off profile.
