@@ -16,6 +16,8 @@ export interface TriggerSkill {
   description: string;
   // False when the skill's own settings keep the agent from picking it, so only typing its name runs it.
   automatic: boolean;
+  // What a person types to run it, such as /name; null when its agent documents no such call or the skill refuses one.
+  call: string | null;
 }
 
 export interface TriggerMatch {
@@ -38,6 +40,8 @@ export interface TriggerAgent extends TriggerRoute {
   harness: HarnessId;
   display: string;
   considered: number;
+  // Skills or skill folders of this agent that could not be read, so its route may be another one.
+  unread: string[];
 }
 
 export interface TriggerExpectation {
@@ -79,10 +83,9 @@ function stems(text: string): Map<string, string> {
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
-// Where the request calls the skill as a command: /name, $name or /skill:name, as the agents spell it.
-function namedAt(request: string, skill: string): number {
-  const escaped = skill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return request.search(new RegExp(`(?<!\\S)(?:/(?:skill:)?|\\$)${escaped}(?![\\p{L}\\p{N}_:/-])`, "iu"));
+function calledAt(request: string, call: string | null): number {
+  if (call === null) return -1;
+  return request.search(new RegExp(`(?<!\\S)${call.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_:/-])`, "iu"));
 }
 
 // The result does not depend on the order skills are given in: equal scores are a tie, never first come.
@@ -107,7 +110,7 @@ export function routeRequest(request: string, skills: readonly TriggerSkill[]): 
   const ranked = [...best.values()].sort((a, b) => b.score - a.score || cmp(a.skill, b.skill));
   const closest = ranked.slice(0, CLOSEST);
 
-  const called = skills.map((skill) => ({ name: skill.name, at: namedAt(request, skill.name) })).filter(({ at }) => at >= 0).sort((a, b) => a.at - b.at || cmp(a.name, b.name));
+  const called = skills.map((skill) => ({ name: skill.name, at: calledAt(request, skill.call) })).filter(({ at }) => at >= 0).sort((a, b) => a.at - b.at || cmp(a.name, b.name));
   if (called.length > 0) return { outcome: "routed", skills: [called[0].name], named: true, closest };
   if (ranked.length === 0) return { outcome: "none", skills: [], named: false, closest };
   const top = ranked.filter((match) => match.score === ranked[0].score).map((match) => match.skill);
@@ -120,15 +123,24 @@ export interface ExpectationInput {
   route: Pick<TriggerRoute, "outcome" | "skills">;
   // Null when the agent has no skill of that name; otherwise whether it can pick it, and why not.
   has: { loaded: boolean; automatic: boolean; detail?: string } | null;
+  // Skills or skill folders this agent reads that could not be read, so what it would pick is not known.
+  unread: string[];
 }
 
 // Passes when at least one agent loads the skill and every agent that loads it routes the request to it alone. An agent
-// without the skill cannot route to it, so it neither passes nor fails the check.
+// without the skill cannot route to it, so it neither passes nor fails the check. One whose skills could not all be read
+// fails it, since the skill, or a better match, may be among the unread ones.
 export function judgeExpectation(skill: string, agents: readonly ExpectationInput[]): TriggerExpectation {
   const reasons: string[] = [];
   let loaded = 0;
   let missed = 0;
-  for (const { display, route, has } of agents) {
+  let unreadable = 0;
+  for (const { display, route, has, unread } of agents) {
+    if (unread.length > 0) {
+      unreadable++;
+      reasons.push(`${display} could not be checked, because ${unread.join(", ")} could not be read`);
+      continue;
+    }
     if (!has) continue;
     if (!has.loaded) {
       reasons.push(`${display} does not load ${skill}${has.detail ? ` (${has.detail})` : ""}`);
@@ -142,27 +154,55 @@ export function judgeExpectation(skill: string, agents: readonly ExpectationInpu
     else reasons.push(`${display} ${route.outcome === "tied" ? "cannot tell apart" : "picks"} ${route.skills.join(", ")}`);
   }
   if (loaded === 0 && reasons.length === 0) reasons.push(`no agent checked has a skill named ${skill}`);
-  return { skill, passed: loaded > 0 && missed === 0, reasons };
+  return { skill, passed: loaded > 0 && missed === 0 && unreadable === 0, reasons };
 }
 
-// Agents that document disable-model-invocation, read 2026-12-22. Codex reads its own key from agents/openai.yaml.
-const HONORS_DISABLE = new Set<string>(["claude", "cursor", "grok", "pi", "copilot", "opencode"]);
+interface SkillRules {
+  // What goes before the name to call the skill; null where the agent documents no such call.
+  call: string | null;
+  // Front matter that keeps the agent from picking the skill by itself.
+  typedOnly: [key: string, value: string][];
+  // Front matter that refuses a typed call.
+  uncallable: [key: string, value: string][];
+}
+
+const DISABLED: [string, string] = ["disable-model-invocation", "true"];
+const NOT_INVOCABLE: [string, string] = ["user-invocable", "false"];
+// From each agent's skill documentation, read 2026-12-22. Codex and OpenCode have a further key, read in readSkill.
+const RULES: Partial<Record<HarnessId, SkillRules>> = {
+  claude: { call: "/", typedOnly: [DISABLED], uncallable: [NOT_INVOCABLE] },
+  codex: { call: "$", typedOnly: [], uncallable: [] },
+  antigravity: { call: "/", typedOnly: [], uncallable: [["disable-slash-command", "true"]] },
+  // Grok Build hides a skill that is not user-invocable from its model too.
+  grok: { call: "/", typedOnly: [DISABLED, NOT_INVOCABLE], uncallable: [NOT_INVOCABLE] },
+  pi: { call: "/skill:", typedOnly: [DISABLED], uncallable: [] },
+  copilot: { call: "/", typedOnly: [DISABLED], uncallable: [NOT_INVOCABLE] },
+  kimi: { call: "/skill:", typedOnly: [DISABLED, ["disableModelInvocation", "true"], ["disable_model_invocation", "true"], ["type", "flow"]], uncallable: [] },
+  opencode: { call: null, typedOnly: [DISABLED], uncallable: [] },
+  cursor: { call: "/", typedOnly: [DISABLED], uncallable: [] },
+};
 
 function readSkill(harness: HarnessId, folder: string, name: string, override: unknown): (TriggerSkill & { undescribed: boolean }) | null {
   const text = readHead(path.join(folder, "SKILL.md"), SKILL_MD_BYTES);
   if (text === null) return null;
   const matter = readFrontMatter(text);
+  const rules = RULES[harness] ?? { call: null, typedOnly: [], uncallable: [] };
+  const has = ([key, value]: [string, string]): boolean => matter.fields.get(key)?.value.toLowerCase() === value;
+  let typedOnly = rules.typedOnly.some(has);
+  if (harness === "codex") typedOnly = /^\s+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(readHead(path.join(folder, "agents", "openai.yaml"), SKILL_MD_BYTES) ?? "");
+  if (harness === "opencode") {
+    // A key inside metadata, which wins over disable-model-invocation.
+    const own = /^\s+["']?opencode\/autoinvoke["']?:\s*["']?(true|false)\b/m.exec(text.split(/\r?\n/).slice(0, matter.end).join("\n"))?.[1];
+    if (own) typedOnly = own === "false";
+  }
   const described = [frontMatterText(matter, "description"), harness === "claude" ? frontMatterText(matter, "when_to_use") : null];
-  const disabled = matter.fields.get("disable-model-invocation");
-  const off = HONORS_DISABLE.has(harness)
-    ? Boolean(disabled && !disabled.text && disabled.value.toLowerCase() === "true")
-    : harness === "codex" && /^\s+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(readHead(path.join(folder, "agents", "openai.yaml"), SKILL_MD_BYTES) ?? "");
   // Claude Code hides a user-invocable-only skill from the model and lists a name-only one without its description.
   const nameOnly = override === "name-only";
   return {
     name,
     description: nameOnly ? "" : described.filter(Boolean).join(" "),
-    automatic: !off && override !== "user-invocable-only",
+    automatic: !typedOnly && override !== "user-invocable-only",
+    call: rules.call === null || rules.uncallable.some(has) ? null : `${rules.call}${name}`,
     undescribed: !nameOnly && described[0] === null,
   };
 }
@@ -175,32 +215,38 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`);
   }
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
-  const warnings = new Set<string>();
+  const warnings = new Set(loadout.warnings.map((warning) => warning.message));
+  const failed = (root: string): boolean => loadout.warnings.some(({ path: at }) => at !== undefined && (at === root || at.startsWith(root + path.sep)));
   const agents: TriggerAgent[] = [];
   const expectation: ExpectationInput[] = [];
   for (const agent of usable) {
     if (options.agent !== undefined && agent.harness !== options.agent) continue;
     const entries = agent.entries.filter((entry) => entry.kind === "skill");
     const skills: TriggerSkill[] = [];
+    const unread = homes.skillRoots.filter((root) => failed(root.path) && root.harnesses?.includes(agent.harness)).map((root) => `the ${root.id} skill folder`);
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
       const skill = readSkill(agent.harness, entry.sourcePath, entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
       if (skill) {
         skills.push(skill);
         if (skill.undescribed) warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${skill.description ? "its other words" : "its name"} only`);
-      } else warnings.add(`${entry.sourceLabel} could not be read, so ${entry.name} was not compared`);
+      } else {
+        unread.push(entry.sourceLabel);
+        warnings.add(`${entry.sourceLabel} could not be read, so ${entry.name} was not compared`);
+      }
     }
     const route = routeRequest(request, skills);
-    if (entries.length > 0) agents.push({ harness: agent.harness, display: agent.display, considered: skills.length, ...route });
+    if (entries.length > 0 || unread.length > 0) agents.push({ harness: agent.harness, display: agent.display, considered: skills.length, unread, ...route });
     if (options.expect === undefined) continue;
     const loaded = skills.filter((skill) => sameName(skill.name, options.expect!));
     const away = entries.find((entry) => sameName(entry.name, options.expect!));
     expectation.push({
       display: agent.display,
       route,
+      unread,
       has: loaded.length > 0
         ? { loaded: true, automatic: loaded.some((skill) => skill.automatic) }
-        : away ? { loaded: false, automatic: false, detail: away.activeOnSession ? "its SKILL.md could not be read" : away.statusDetail ?? away.resolution } : null,
+        : away ? { loaded: false, automatic: false, detail: away.statusDetail ?? away.resolution } : null,
     });
   }
   return {
@@ -227,6 +273,7 @@ export function formatTriggerText(report: TriggerReport): string {
       : `${agent.skills[0]}${why}`;
     lines.push(`${agent.display}: ${verdict}`);
     const next = agent.closest.filter((match) => !agent.skills.includes(match.skill));
+    if (agent.unread.length > 0) lines.push(`  not compared, because it could not be read: ${agent.unread.join(", ")}`);
     if (next.length > 0) lines.push(`  next closest: ${next.map((match) => `${match.skill} ${percent(match.score)}`).join(", ")}`);
   }
   if (report.expected) {
