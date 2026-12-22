@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
@@ -10,6 +11,8 @@ import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
+import { createSharedReads } from "./dedupe.ts";
+import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
@@ -218,7 +221,13 @@ function importSessions(engine: Engine, counted: Counted) {
 
 // programs hears whether a program AI work started may still run, as programCount says, before any such program
 // starts.
-export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void } = {}) {
+// What one rebuild of the library leaves for the next. A process that replaces its requests hands the same one on, so
+// the panel's next answer still carries only what changed.
+export function createSnapshotMemory() {
+  return { reads: createSharedReads(), snapshots: createSnapshotSource<object>(randomUUID()) };
+}
+
+export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void; memory?: ReturnType<typeof createSnapshotMemory> } = {}) {
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
   const programs = programCount(() => unconfirmed !== null, options.programs ?? (() => undefined));
@@ -285,9 +294,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       throw error;
     }
   };
-  return {
-    "packdeck.snapshot": () => {
-      const installed = engine.installed();
+  const { reads, snapshots } = options.memory ?? createSnapshotMemory();
+  const readSnapshot = () => {
+    // Outside the shared reads, because taking the write lock can first finish an interrupted write.
+    const installed = engine.installed();
+    return reads.during(() => {
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
@@ -296,6 +307,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let bindings: ReturnType<typeof engine.bindings> = [];
       let bindingsError = "";
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
+      // Each agent's own choice of copies is more than half of a large library's answer, and no screen shows it.
+      const { harnesses: _, ...dedupe } = engine.dedupe();
       return {
         packs,
         installed,
@@ -305,7 +318,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands: engine.commands(),
-        dedupe: engine.dedupe(),
+        dedupe,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
@@ -315,7 +328,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...engine.status(),
         grokSkillsOff: engine.grokSkillsOff(),
       };
-    },
+    });
+  };
+  return {
+    // With since, the version the caller holds or null, the answer is stamped and may carry only what changed after it.
+    "packdeck.snapshot": (input?: { since?: SnapshotStamp | null }) =>
+      input?.since === undefined ? readSnapshot() : snapshots.answer(readSnapshot(), input.since),
     // Plugins: one list, and sets of operations checked as a whole before they apply in one step.
     "packdeck.plugins.list": () => engine.plugins.list(),
     // The worker drains plugin recovery notes and lock-release warnings once, outside the request data.
@@ -341,7 +359,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.staged.undo": ({ id }: { id: string }) => engine.stagedSets.undo({ id }),
     "packdeck.plugins.staged.close": ({ id }: { id: string }) => engine.stagedSets.close({ id }),
     "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
-    "packdeck.scan": () => engine.scan(),
+    // Refresh and Scan read every skill file again, whatever its times say.
+    "packdeck.scan": () => {
+      reads.forget();
+      return engine.scan();
+    },
     "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>
       engine.toggleInstalledSkill({ packId: pack, relativePath: path, harness, enabled }),
     "packdeck.installed.toggleMany": ({ items, enabled }: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }) =>

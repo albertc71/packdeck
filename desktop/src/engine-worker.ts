@@ -1,6 +1,6 @@
 import { packagedWorker } from "../../src/code-contracts.ts";
 import { engineFromEnv } from "../../src/engine.ts";
-import { createPanelRequests } from "../../src/panel-requests.ts";
+import { createPanelRequests, createSnapshotMemory } from "../../src/panel-requests.ts";
 import { createLiveWatcher, homesForWatchEnv, type FsChangeEvent, type LiveWatcherOptions } from "./file-watcher.ts";
 import { canSkipPath, type EngineRequest } from "./requests.ts";
 
@@ -96,11 +96,13 @@ export function createWorker(
 
 const port = process.parentPort;
 if (port) {
+  // Shared by the requests before and after PATH arrives, so the first switch need not read and send everything again.
+  const memory = createSnapshotMemory();
   const handle = createWorker(
     process.env,
     process.argv.includes("--path-ready"),
     () =>
-      createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
+      createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { memory, programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
     {
       onFsChange: (event) => port.postMessage({ fsChanged: event }),
     },

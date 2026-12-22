@@ -198,7 +198,7 @@ function skillMatchesOverlapItem(
 
 // Maps each CatalogSkill.key to its highest-severity duplicate/shadow classification, invariant to overlap order.
 export function buildSkillDuplicateMap(
-  dedupe: DedupeReport | undefined,
+  dedupe: Omit<DedupeReport, "harnesses"> | undefined,
   skills: CatalogSkill[],
   profiles: Profile[] = [],
 ): Map<string, DuplicateStatus> {
@@ -260,7 +260,7 @@ export type DedupeSummaryCounts = {
   hasIssues: boolean
 }
 
-export function dedupeIssueCounts(dedupe: DedupeReport | undefined): DedupeSummaryCounts {
+export function dedupeIssueCounts(dedupe: Omit<DedupeReport, "harnesses"> | undefined): DedupeSummaryCounts {
   if (!dedupe) {
     return { activeDuplicates: 0, shadowed: 0, symlinkAliases: 0, leakedFallbacks: 0, warnings: 0, actionableTotal: 0, hasIssues: false }
   }
