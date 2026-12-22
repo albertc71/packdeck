@@ -152,7 +152,6 @@ function createWindow(): void {
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("did-finish-load", () => {
     window?.webContents.setZoomFactor(currentZoom);
-    requests.setWatching(true);
   });
   window.webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || input.alt || !(input.control || input.meta)) return;
@@ -176,7 +175,7 @@ function createWindow(): void {
     rendererReadyForTray = false;
   });
   window.on("closed", () => {
-    requests.setWatching(false);
+    requests.stopWatching();
     local.close();
     rendererReadyForTray = false;
     window = null;
@@ -328,7 +327,7 @@ else {
     if (requests.beginQuit()) event.preventDefault();
   });
   app.on("will-quit", () => {
-    requests.setWatching(false);
+    requests.stopWatching();
     tray?.destroy();
     tray = null;
     lookup?.kill("SIGKILL");

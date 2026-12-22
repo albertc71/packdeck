@@ -69,6 +69,13 @@ export function createRequests(options: {
     options.stopFailed(message);
   }
 
+  // Kept while no engine runs, so the next one starts watching before it answers anything.
+  function watch(enabled: boolean): void {
+    if (watching === enabled || (quitting && enabled)) return;
+    watching = enabled;
+    worker?.process.postMessage({ watch: enabled });
+  }
+
   function settle(id: number, answer: Answer): void {
     pending.get(id)?.(answer);
     pending.delete(id);
@@ -133,6 +140,9 @@ export function createRequests(options: {
           settle(id, { ok: false, message: "Packdeck is closing." });
           return answer;
         }
+        // Ahead of the list on the same port, so no change can fall between the list and the start of watching. Not
+        // sooner: the panel listens only once it is ready to ask for its first list, and the watcher warns once.
+        if (name === "packdeck.snapshot") watch(true);
         worker ??= start();
         send(worker, id, name, input);
       } catch (error) {
@@ -140,17 +150,9 @@ export function createRequests(options: {
       }
       return answer;
     },
-    setWatching(enabled: boolean): void {
-      if (quitting && enabled) return;
-      if (watching === enabled) return;
-      watching = enabled;
-      if (!worker) {
-        if (enabled && !quitting) {
-          try { worker = start(); } catch { /* retried on next request */ }
-        }
-        return;
-      }
-      worker.process.postMessage({ watch: enabled });
+    // Its panel has closed; the next panel's first list starts watching again.
+    stopWatching(): void {
+      watch(false);
     },
     // Stopping the engine mid-request could leave an agent's settings half changed, so a quit waits for
     // requests already sent or waiting for PATH. It asks the engine to stop its AI work first, since a sign-in waits
@@ -158,10 +160,7 @@ export function createRequests(options: {
     // sign-in has finished its own cleanup. Answers whether the quit must wait.
     beginQuit(): boolean {
       if (!quitting) {
-        if (watching) {
-          watching = false;
-          worker?.process.postMessage({ watch: false });
-        }
+        watch(false);
         const engine = worker;
         // Before PATH, the engine can only have handled the two initial reads and has no AI work to stop.
         if (engine?.used && env) {
