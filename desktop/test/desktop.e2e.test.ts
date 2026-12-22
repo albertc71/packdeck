@@ -27,6 +27,7 @@ import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
 import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
+import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 import { standInTerminal } from "../../test/terminal-stand-ins.ts";
 
@@ -657,6 +658,49 @@ journey("desktop window drives every panel action through the shared engine", { 
   await page.locator(".detail").getByRole("button", { name: "Remove pack" }).click();
   await click(page, "Confirm remove");
   assert.ok(!(await rows(page)).includes("matt"));
+});
+
+// Intent: a report that one SKILL.md without read permission left the app showing only the error, with a setting switched
+// on in Settings never taking effect on screen. The app must show everything else and name the file it could not read.
+journey("one SKILL.md the app cannot read is named and locked while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
+  fs.mkdirSync(path.dirname(notes));
+  fs.writeFileSync(notes, "---\nname: release-notes\ndescription: Drafts release notes from merged pull requests\n---\n\nList each merged pull request.\n");
+  const settings = path.join(root, "claude", "settings.json");
+  fs.writeFileSync(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
+  fs.appendFileSync(path.join(root, "codex", "config.toml"), '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+  denyRead(notes);
+
+  const { page } = await launch(root, env);
+  assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
+  await tab(page, "Installed");
+  const skills = page.locator("[data-skill-key]");
+  await skills.first().waitFor();
+  assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
+  const notice = page.getByRole("region", { name: "Skill files Packdeck could not read" });
+  assert.match(await notice.innerText(), /1 skill file could not be read/);
+  assert.ok((await notice.innerText()).includes(notes), "the notice names the file");
+  const locked = skills.filter({ hasText: "release-notes" });
+  assert.match(await locked.innerText(), /Locked[\s\S]*Unreadable/);
+  assert.equal(await locked.getByRole("switch", { name: "Toggle release-notes" }).isDisabled(), true);
+  assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
+  assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the file is not named a second time as a duplicate check's warning");
+  await shot(page, "unreadable-skill-skills");
+  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+  await page.locator("#content").getByText("npm run lint").first().waitFor();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  await page.locator("#content").getByText("docs-server").first().waitFor();
+
+  await tab(page, "Settings");
+  const loadout = page.getByRole("switch", { name: "Loadout view" });
+  await loadout.click();
+  await idle(page);
+  assert.equal(await loadout.getAttribute("aria-checked"), "true", "the setting switched on shows as on");
+  await tab(page, "Loadout");
+  await page.locator("#content").getByText("ub-mode").first().waitFor();
+  await shot(page, "unreadable-skill-loadout");
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The

@@ -62,7 +62,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -97,6 +97,7 @@ import {
   saveTags,
   saveTagsYielding,
   profileSkills,
+  recordedName,
   rootSkills,
   saveProfiles,
   saveSwitches,
@@ -192,7 +193,8 @@ export type CurrentStateOmissionReason =
   | "duplicate-skill-name"
   | "unsupported-subagent"
   | "unsupported-command"
-  | "unapproved-part";
+  | "unapproved-part"
+  | "unreadable-skill";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -1646,7 +1648,7 @@ export function openEngine(options: EngineOptions) {
       const quarantine = loadQuarantine(options.home);
       const missing = absentAgents(homes);
       // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
-      const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine));
+      const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root) }));
       const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
       const allHooks = scanHooks(homes, options.home);
       const allAgents = scanAgents(homes, options.home);
@@ -1732,6 +1734,10 @@ export function openEngine(options: EngineOptions) {
       );
       for (const item of sortedInstalled) {
         if (item.system || item.quarantined) continue;
+        if (item.unreadable) {
+          omitted.push({ reason: "unreadable-skill", kind: "skill", name: item.name, detail: `${unreadableDetail(item)}.` });
+          continue;
+        }
         const onStates = item.states.filter((s) => s.status === "on" || s.status === "custom-external");
         const offStates = item.states.filter((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
         if (onStates.length === 0) continue;
@@ -4129,7 +4135,7 @@ function refreshWithdrawnApprovals(
 
 function fileHash(skill: SkillRecord): string {
   const file = path.join(skill.directory, "SKILL.md");
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+  return !skill.unreadable && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
 }
 
 function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {

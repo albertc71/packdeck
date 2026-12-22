@@ -13,6 +13,9 @@ export interface SkillRecord {
   symlinkTarget?: string;
   system?: boolean;
   harnesses?: HarnessId[];
+  // The system's error code when an installed skill's SKILL.md could not be read. name is then the last one recorded,
+  // or the folder's.
+  unreadable?: string;
 }
 
 export interface PackRecord {

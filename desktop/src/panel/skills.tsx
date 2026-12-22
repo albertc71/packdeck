@@ -40,6 +40,7 @@ import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
 import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
+import { UnreadableSkills } from "./unreadable-skills"
 import {
   agentList,
   grokOnly,
@@ -191,6 +192,7 @@ export function Skills() {
           )
         })}
       </div>
+      {hubTab === "skills" ? <UnreadableSkills /> : null}
       <DedupeBanner />
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
@@ -671,6 +673,7 @@ function SkillSource({ item, duplicate, labels, icon }: Pick<SkillProps, "item" 
       {item.system ? <Badge variant="secondary">System</Badge> : null}
       {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
+      {item.installed?.unreadable ? <Badge variant="warning">Unreadable</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
       {duplicate && duplicate.status === "active-duplicate" ? <Badge variant="destructive" title={duplicate.detail}>Duplicate load</Badge> : null}
       {duplicate && duplicate.status === "shadowed" ? <Badge variant="warning" title={duplicate.detail}>Shadowed</Badge> : null}
