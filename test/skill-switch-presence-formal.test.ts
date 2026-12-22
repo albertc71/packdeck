@@ -7,6 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Rule (skill switches and absent agents): switching a skill already on this computer, for one named agent or for all,
 // changes settings or moves its folder only for agents whose folder Packdeck found. A switch for an agent not found, or
@@ -45,7 +46,7 @@ const routes = ["command line", "command line by names", "panel", "panel batch",
 type Request = { route: (typeof routes)[number]; harness?: HarnessId };
 
 function check(rootId: string, found: HarnessId[], request: Request) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-presence-"));
+  const root = plainFolder("packdeck-presence-");
   try {
     const homes = defaultHomes(root);
     const owned = agentHomes(homes);

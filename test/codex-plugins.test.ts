@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,11 +8,12 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { CommandStillRunning, loadState } from "../src/store.ts";
 import type { CommandResult } from "../src/types.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
 
-function withEngine(t: TestContext, codex?: (args: string[]) => CommandResult, parent = os.tmpdir()) {
-  const root = fs.mkdtempSync(path.join(parent, "packdeck-codex-"));
+function withEngine(t: TestContext, codex?: (args: string[]) => CommandResult, parent?: string) {
+  const root = plainFolder("packdeck-codex-", parent);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.codex, { recursive: true });

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,6 +17,7 @@ import { builtins, loadPlugins, parseChangeSet, PLUGINS_FILE } from "../src/plug
 import { getPrompt } from "../src/prompts.ts";
 import { quarantineSkill } from "../src/quarantine.ts";
 import { PackdeckError } from "../src/store.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, "test", "fixtures");
@@ -25,7 +25,7 @@ const fixtures = path.join(root, "test", "fixtures");
 type Engine = ReturnType<typeof openEngine>;
 
 function scratch(t: import("node:test").TestContext, options: Pick<EngineOptions, "beforeWrite"> = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugins-"));
+  const dir = plainFolder("packdeck-plugins-");
   t.after(() => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -620,7 +620,7 @@ test("Restore and taking back a yes still run while an interrupted plugin write 
 test("finishing an interrupted write later never brings back a yes that was taken back meanwhile, and only that one", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
   for (const meanwhile of ["clear-all", "deny-absent", "stopped-before-the-ledger-write"] as const) {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");
@@ -648,7 +648,7 @@ test("finishing an interrupted write later never brings back a yes that was take
     assert.deepEqual(left, meanwhile === "clear-all" ? [] : ["b"], `${meanwhile}: only the yeses not taken back are on record`);
     assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
   }
-  const unknown = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  const unknown = plainFolder("packdeck-recovery-");
   t.after(() => fs.rmSync(unknown, { recursive: true, force: true }));
   assert.equal(releasePluginRecovery(unknown, path.join(unknown, "approvals.json"), ["none"]), false);
 });
@@ -658,7 +658,7 @@ test("finishing an interrupted write later never brings back a yes that was take
 test("finishing an interrupted write takes out a yes the ledger still lists, and writes nothing it cannot verify", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
   const interrupted = (blocked: { on: boolean }) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b"), yes("c")]);
     const ledger = path.join(home, "approvals.json");
@@ -707,7 +707,7 @@ test("finishing an interrupted write takes out a yes the ledger still lists, and
 test("finishing an interrupted write's ledger survives a stop after its recovery copy is gone, and refuses a ledger edited while it ran", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
   const interrupted = () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");
@@ -1616,7 +1616,7 @@ test("a pack with a standing yes is removed only after the yes is taken back, un
 // Intent: Parts deny names one yes; an id no ledger holds withdraws nothing and leaves an interrupted write's record as it was.
 test("denying an id no ledger holds leaves an interrupted write's record untouched", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  const home = plainFolder("packdeck-recovery-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   saveApprovals(home, [yes("a")]);
   const ledger = path.join(home, "approvals.json");
@@ -1641,7 +1641,7 @@ test("denying an id no ledger holds leaves an interrupted write's record untouch
 // pending write still holds.
 test("denying a yes a pending write holds works while the live ledger is malformed", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  const home = plainFolder("packdeck-recovery-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   saveApprovals(home, [yes("a")]);
   const ledger = path.join(home, "approvals.json");
@@ -1666,7 +1666,7 @@ test("denying a yes a pending write holds works while the live ledger is malform
 for (const [name, ids, left] of [["Parts deny", ["a"], ["b"]], ["Restore", "all" as const, []]] as const) {
   test(`${name} recorded for a write that never touched the ledger is honoured by the rebuild after a restart`, (t) => {
     const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");
@@ -1702,7 +1702,7 @@ for (const [name, ids, left] of [["Parts deny", ["a"], ["b"]], ["Restore", "all"
 // were made, so a restart cannot bring one back.
 test("two Parts denials for yeses held only by a pending write are both saved", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  const home = plainFolder("packdeck-recovery-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   saveApprovals(home, [yes("a"), yes("b")]);
   const ledger = path.join(home, "approvals.json");
@@ -1726,7 +1726,7 @@ test("two Parts denials for yeses held only by a pending write are both saved", 
 // Intent: a recorded withdrawal that cannot be applied to a verified ledger stays owed and touches nothing.
 test("a recorded withdrawal stays owed and leaves a damaged ledger as it was", (t) => {
   const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+  const home = plainFolder("packdeck-recovery-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   saveApprovals(home, [yes("a")]);
   const ledger = path.join(home, "approvals.json");
@@ -1758,7 +1758,7 @@ test("a recorded withdrawal stays owed and leaves a damaged ledger as it was", (
 for (const [name, ledgerText, mode] of [["a restricted ledger keeps its access", null, 0o600], ["a list with an unreadable entry is left as it was", '{"version":1,"approvals":[{"id":"a"},7]}\n', 0o644]] as const) {
   test(`applying a recorded withdrawal: ${name}`, (t) => {
     const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");
@@ -1805,7 +1805,7 @@ for (const [name, damage, expected] of ledgerCases) {
   test(`applying a recorded withdrawal stops for ${name}`, (t) => {
     if (name.startsWith("access") && process.platform === "win32") return t.skip("POSIX access bits");
     const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-recovery-"));
+    const home = plainFolder("packdeck-recovery-");
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     saveApprovals(home, [yes("a"), yes("b")]);
     const ledger = path.join(home, "approvals.json");

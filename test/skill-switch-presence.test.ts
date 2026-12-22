@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent (skill switches and absent agents): a skill's switches and reload steps cover only agents whose folder Packdeck
 // found, so a switch never creates a missing agent's settings. The bounded check in
@@ -20,7 +20,7 @@ const claudeReload = reloadLine(HARNESSES.find((spec) => spec.id === "claude")!)
 
 // A computer with Claude Code alone: its settings file and nothing of any other agent.
 function claudeOnly(t: import("node:test").TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-presence-"));
+  const root = plainFolder("packdeck-presence-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
