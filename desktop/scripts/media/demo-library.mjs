@@ -67,7 +67,7 @@ function mitLicense(holder) {
   return `MIT License\n\nCopyright (c) 2026 ${holder}\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n`;
 }
 
-function writeSkill(folder, name, description) {
+export function writeSkill(folder, name, description) {
   fs.mkdirSync(path.join(folder, name), { recursive: true });
   fs.writeFileSync(path.join(folder, name, "SKILL.md"), skillFile(name, description));
 }
@@ -158,13 +158,14 @@ export function packdeck(env, ...args) {
 }
 
 // The library the scenes start from: two packs, each the whole of one profile, and the installed skills scanned.
-export function seedLibrary(env) {
+// run is the packdeck command to seed with; the speed check passes the command of the version it measures.
+export function seedLibrary(env, run = packdeck) {
   const log = [];
   for (const [id, profile] of [["example-team/everyday-skills", "Daily"], ["example-labs/review-kit", "Review"]]) {
-    log.push(packdeck(env, "add", `https://github.com/${id}`));
-    log.push(packdeck(env, "profile", "create", profile));
-    log.push(packdeck(env, "profile", "add", profile, "--pack", id));
+    log.push(run(env, "add", `https://github.com/${id}`));
+    log.push(run(env, "profile", "create", profile));
+    log.push(run(env, "profile", "add", profile, "--pack", id));
   }
-  log.push(packdeck(env, "scan"));
+  log.push(run(env, "scan"));
   return log.join("");
 }
