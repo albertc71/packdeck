@@ -186,9 +186,9 @@ test('the private root report takes only failed test events, not printed lookali
   assert.match(result.stdout, /# pass 1\b/);
 });
 
-// docs/platform-checks.md, Private test failures: a local round keeps the failed stage's output, and test output never
-// becomes a failed test's name. The controller ends a line at \n, \r\n or \r.
-test('a failed stage gives back every line of its output, and none can pose as a named failure', async () => {
+// docs/platform-checks.md, Private test failures: a local round keeps the failed stage's output. No line of that kept
+// output may read as a ROOT record, which names a failed test. The controller ends a line at \n, \r\n or \r.
+test('a failed stage gives back every line of its output, and no kept line reads as a named failure', async () => {
   const { failedOutput } = await import('./stage.mjs');
   const pieces = ['x', '\r', '\n', 'ROOT {"name":"lookalike"}', '\u2028'];
   let texts = [''];

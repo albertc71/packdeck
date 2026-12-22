@@ -39,7 +39,7 @@ export function runStage(cap, file, args, options, deadline) {
 }
 
 // The controller moves these lines to a private file. It also ends a line at a bare carriage return, so mark what follows
-// one too, or a test's own output could pose as one of the ROOT records that name failed tests.
+// one too, or a kept line could read as one of the ROOT records that name failed tests.
 export function failedOutput(label, { stdout, stderr }) {
   return Object.entries({ stdout, stderr })
     .flatMap(([stream, text]) => [`--- ${label} ${stream}`, ...(text || '').slice(-KEPT).split(/\r\n?|\n/)])

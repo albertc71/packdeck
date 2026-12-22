@@ -134,6 +134,7 @@ async function main() {
   const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
   const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
   report(run('guards', [node, '--test', reporter, 'desktop/platform/guards.test.mjs']), 'guards');
+  phase = 'containment';
   const routes = linux ? deniedRoutes() : 0;
   async function finish() {
     phase = 'cleanup';
@@ -269,10 +270,12 @@ async function main() {
       candidate.exe = input.unpacked;
       console.log('CHECK unpacked-only');
     }
+    phase = 'package-integrity';
     fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
     verify(candidate.file, candidate.sha256);
     journey(candidate);
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
+    phase = 'package-integrity';
     verify(candidate.file, candidate.sha256);
     if (win && input.kind === 'exe') {
       phase = 'uninstall';

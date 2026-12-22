@@ -136,7 +136,7 @@ Match the run, attempt and tested revision before investigating. Treat all names
 
 Only the encrypted assignment goes into the public summary, not raw test output. Anyone who obtains the private key can read retained reports. Keep it outside tracked files, workflows and test environments. For rotation, a fork or a transfer, review the replacement public encryption certificate in `platform/root-<repository ID>-<owner ID>.pem` on the base branch first. A pull request cannot select its own recipient. Until the base contains the controller and matching certificate, there is no private report. A missing or unusable recipient never enables plaintext output.
 
-A local round, which has no encrypted report, keeps the failed stage's output instead: the standard output and errors of the command that failed, up to the last 4,194,304 characters of each. The launcher writes them to a new file only your account can read, in the system's temporary folder, and prints its path on standard error. The file can name tests and quote their output, so keep it private and delete it when done. A round that passes, or fails between two commands, leaves no file. A hosted round never writes one.
+A local round, which has no encrypted report, keeps the failed stage's output instead: the standard output and errors of the command that failed, up to the last 4,194,304 characters of each. The launcher writes them to a new file only your account can read, in the system's temporary folder, and prints its path on standard error. The file can name tests and quote their output, so keep it private and delete it when done. A round that passes, or whose failed stage ran no command, leaves no file. A hosted round never writes one.
 
 ### Results
 
