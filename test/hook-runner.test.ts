@@ -24,6 +24,7 @@ import {
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
+import { nodeLaunchLines } from "./hook-stand-ins.ts";
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-runner-"));
@@ -453,8 +454,8 @@ if (mode === "claude-deny") {
             {
               matcher: "Bash",
               hooks: [
-                { type: "command", command: `${process.execPath} ${driverScript}`, failClosed: false },
-                { type: "command", command: `${process.execPath} ${driverScript} --strict`, failClosed: true },
+                { type: "command", command: `"${process.execPath}" "${driverScript}"`, failClosed: false },
+                { type: "command", command: `"${process.execPath}" "${driverScript}" --strict`, failClosed: true },
               ],
             },
           ],
@@ -581,7 +582,7 @@ setInterval(() => {}, 1000);
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
-          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${hangScript}`, failClosed: true }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${hangScript}"`, failClosed: true }] }],
         },
       }, null, 2),
     );
@@ -667,7 +668,7 @@ process.stderr.write("E".repeat(300_000));
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
-          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${noisyScript}` }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${noisyScript}"` }] }],
         },
       }, null, 2),
     );
@@ -829,13 +830,13 @@ test("supports CLI end-to-end options, stashed/quarantined hooks, non-runnable e
   try {
     // 1. Standalone script + inline hook + Pi extension + prompt hook
     const standalone = path.join(homes.copilot!, "hooks", "check.mjs");
-    writeExecutableScript(standalone, `#!${process.execPath}\nconsole.log(JSON.stringify({ permissionDecision: "allow" }));\n`);
+    writeExecutableScript(standalone, `${nodeLaunchLines}console.log(JSON.stringify({ permissionDecision: "allow" }));\n`);
     fs.writeFileSync(
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
           PreToolUse: [
-            { matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} -e "console.log(JSON.stringify({ decision: 'allow' }))"`, timeout: 500 }] },
+            { matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" -e "console.log(JSON.stringify({ decision: 'allow' }))"`, timeout: 500 }] },
             { matcher: "Write", hooks: [{ type: "prompt", prompt: "Check write safety" }] },
           ],
         },
@@ -1248,7 +1249,7 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
         fs.mkdirSync(dir, { recursive: true });
       }
       const symScript = path.join(symHomes.copilot!, "hooks", "sym.mjs");
-      writeExecutableScript(symScript, `#!${process.execPath}\nconsole.log(JSON.stringify({ permissionDecision: "allow" }));\n`);
+      writeExecutableScript(symScript, `${nodeLaunchLines}console.log(JSON.stringify({ permissionDecision: "allow" }));\n`);
       const symEngine = openTestEngine(symHomes, env);
       const symHook = symEngine.hooks({ harness: "copilot" })[0];
       const symPreview = symEngine.previewHookTest(symHook.id);
@@ -1282,7 +1283,7 @@ setInterval(() => {}, 1000);
       );
       fs.writeFileSync(
         path.join(homes.cursor!, "hooks.json"),
-        JSON.stringify({ hooks: { beforeShellExecution: [{ matcher: "Bash", hooks: [{ type: "command", command: `${process.execPath} ${raceScript}` }] }] } }),
+        JSON.stringify({ hooks: { beforeShellExecution: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${raceScript}"` }] }] } }),
       );
       const raceHook = engine.hooks({ harness: "cursor" })[0];
       const racePreview = engine.previewHookTest(raceHook.id, { timeoutSec: 30 });
