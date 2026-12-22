@@ -104,7 +104,7 @@ Each profile has its own switch, and several can be on at once. A profile can ho
 
 **Save current setup** (**Save my current setup** on the first screen) turns what you have on now into a new profile, which starts switched off. Before it creates the profile, it shows the active items it can include and anything that stays local, such as installed MCP servers, installed hooks, per-agent overrides or duplicate names.
 
-**Folder bindings** tie a local directory to a profile. You can also set them with `packdeck bind` and `packdeck use`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
+**Folder bindings** tie a local directory to a profile. You can also set them with `packdeck bind`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
 
 **Export** and **Import** move profiles between computers as portable JSON. The commands are `packdeck profile export` and `packdeck profile import`. The same profiles always export to the same file. It holds the pack sources with their pinned commits, the profile members and the tags. It never holds `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths or accounts.
 
@@ -195,7 +195,7 @@ Profiles stack. Each has its own on/off switch, and a profile can mix single ski
 
 A folder that several harnesses read, such as `~/.agents/skills`, is marked shared. It holds one copy that each of them loads. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
 
-When Packdeck applies a profile, it looks through the user folders you have configured. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. It warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
+When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. It warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
 
 Grok Build is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
@@ -204,10 +204,10 @@ There are two ways to stop Grok loading things twice:
 - `packdeck setting grok-dedupe smart-omission` is the default. It keeps Grok's Claude and Cursor compatibility on and leaves duplicates out of Grok's profile plugins.
 - `packdeck setting grok-dedupe disable-compat` also sets `skills`, `agents` and `hooks` to `false` under `[compat.claude]` and `[compat.cursor]` in `config.toml`. Rules and MCP are not touched, and `packdeck restore` puts the settings back byte for byte.
 
-These rules protect your Grok files:
+With Grok's files, Packdeck follows these rules:
 
 - It takes part in Grok only when Grok's home folder exists.
-- It leaves alone, names and does not enable a plugin folder it did not publish, a plugin folder that is a link, or a `plugins` folder that links outside Packdeck's folders.
+- It does not touch a plugin folder that it did not publish or that is a link, or a `plugins` folder that links outside Packdeck's folders. It names the folder and does not enable it.
 - It replaces or removes a folder it published only while that folder still matches Packdeck's record. A folder you edited by hand is left.
 - In `config.toml` it changes only the items named, in place. Layout, comments, line endings and single-quoted entries stay as they were. If the file writes `[plugins]` or `[skills]` as a dotted key or an inline table, Packdeck does not edit it and the switch stops. Restore puts a list back byte for byte if it is still as Packdeck left it. If the list was edited later, Restore undoes only Packdeck's own items.
 - It rereads `config.toml` just before it writes, but an edit that lands in that last moment can still be lost.
@@ -243,7 +243,7 @@ When Packdeck edits a settings file, it backs the file up before the first chang
 
 ### Restoring your settings
 
-`packdeck restore` undoes what Packdeck changed. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
+`packdeck restore` puts your agents' settings back. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
 
 In your settings files, it:
 
@@ -259,9 +259,9 @@ It brings back what Packdeck moved or stashed:
 - inline hooks stashed in `~/.packdeck/disabled-hooks.json`
 - installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
 
-For these entries, your unrelated edits elsewhere in the config file are kept. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
+When Restore puts back an MCP server entry, it keeps your unrelated edits elsewhere in the config file. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
 
-It also:
+Restore also:
 
 - turns saved profiles off
 - releases individual switches that changed agent settings, but keeps your local enablement choices for saved AI Studio copies
@@ -365,7 +365,7 @@ To see whether a change makes the desktop app faster or slower, run this on Linu
 npm --prefix desktop run measure
 ```
 
-It builds the commit your branch started from and this checkout with its uncommitted changes, then opens the real app at each in turns. It compares the time to start, the time to switch one skill, the memory in use and the data the window is sent. There is no time limit to pass. A difference is named only when the rounds agree on it, so use more rounds on a busy computer.
+The command builds the commit your branch started from and this checkout with its uncommitted changes, then opens the real app at each in turns. It compares the time to start, the time to switch one skill, the memory in use and the data the window is sent. There is no time limit to pass. A difference is named only when the rounds agree on it, so use more rounds on a busy computer.
 
 | Option | What it does |
 | --- | --- |
@@ -563,7 +563,7 @@ Packdeck can write to these agents when it detects them:
 - OpenCode (`opencode.jsonc` or `opencode.json`)
 - Gemini CLI (`.gemini/settings.json`, separate from Antigravity)
 
-It does not write settings for a tool you do not have, or replace an entry with the same name. It never launches a server or signs in to an agent.
+Packdeck does not write settings for a tool you do not have, or replace an entry with the same name. It never launches a server or signs in to an agent.
 
 For a local server, use `transport: "stdio"` with `command` (an installed native executable), optional `args` and optional `envVars` (an array of variable names). Packdeck refuses shell wrappers and script files, so import script-based MCP servers as a pack instead. Native package runners still need the package-runner setting and a pinned invocation. Settings keep a runner's own name, such as `bunx`, and Packdeck writes it only when that name leads to the runner's own program.
 
@@ -581,7 +581,7 @@ To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, u
 2. Preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`.
 3. Add `--launch --preview-hash <sha256>` to open it in your own terminal app, detached, in the workspace directory you chose.
 
-That is Windows Terminal or PowerShell on Windows, iTerm2 or Terminal.app on macOS, and the default terminal on Linux. On Linux you can set `PACKDECK_TERMINAL` to use another one.
+The terminal app is Windows Terminal or PowerShell on Windows, iTerm2 or Terminal.app on macOS, and the default terminal on Linux. On Linux you can set `PACKDECK_TERMINAL` to use another one.
 
 ### Checking your setup with doctor
 
@@ -641,7 +641,7 @@ An update reads the original folder or link again, following the branch you sele
 
 Before you update, turn off the profiles that use the pack and withdraw its hook and tool server approvals. An update changes the library, not agent settings. Review the new files before you approve parts and turn profiles back on. If a selected skill is missing, a file was edited locally or the fetch fails, the pack is left alone.
 
-Older copies without a saved fingerprint need a matching source or a reproducible Git revision. The first time Packdeck updates a direct Git checkout, it keeps the original in backups. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
+Older copies without a saved fingerprint need a matching source or a reproducible Git revision. If the older copy is a direct Git checkout, Packdeck keeps the original in backups the first time it updates it. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
 
 ### Importing from a link or folder
 
