@@ -60,7 +60,7 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
   const skills = packs.reduce((total, p) => total + p.skills.length, 0)
   const detected = installed.length
   const hasCurrentItems = detected > 0 || hooks.length > 0 || subagents.length > 0 || mcpServers.length > 0 || commands.length > 0
-  // The save preview takes only skills that are on, so with none on it would open empty: creating a profile leads then.
+  // Creating a profile leads while no installed skill is on, because a saved profile would then hold no skills.
   const canSaveSkills = installed.some((item) => !item.system && !item.quarantined && item.states.some((s) => s.status === "on" || s.status === "custom-external"))
   const [otherWays, setOtherWays] = React.useState(false)
   const foundAgents = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).detected).map((agent) => agent.display)
