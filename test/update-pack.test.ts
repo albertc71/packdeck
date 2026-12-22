@@ -237,10 +237,13 @@ test("Git updates compare each selected tree across direct adds and staged impor
   }
 });
 
+// The approved subtree update rule needs the Git tree of every chosen skill folder, however its path is written. The
+// next three gitSkillTrees tests come from it.
 test("gitSkillTrees looks up root and special-named trees and rejects non-tree paths", (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-trees-"));
   const repo = plainRepository(root);
-  const special = ["skills/my skill", "skills/a:b", "skills/x^{tree}"];
+  // Windows refuses a colon in a folder name.
+  const special = ["skills/my skill", "skills/x^{tree}", ...(process.platform === "win32" ? [] : ["skills/a:b"])];
   for (const folder of special) {
     fs.mkdirSync(path.join(repo, folder), { recursive: true });
     fs.writeFileSync(path.join(repo, folder, "SKILL.md"), "---\nname: sample\ndescription: Sample skill.\n---\nBody.\n");
