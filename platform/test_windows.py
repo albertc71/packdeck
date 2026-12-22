@@ -1,5 +1,6 @@
-"""Run with Python 3.11 or later on any computer. These tests read recorded and constructed Windows guest data and
-start no VM."""
+"""Run in a disposable, offline Linux environment, never directly on a personal computer: docs/platform-checks.md, Tests
+of the launcher and adapters, has the command. These tests read recorded and constructed Windows guest data and start
+no VM, but they run Git and other programs as the current user."""
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from itertools import combinations_with_replacement
