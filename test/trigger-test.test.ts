@@ -1,0 +1,320 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { computeTriggerTest, judgeExpectation, routeRequest, type ExpectationInput, type TriggerReport, type TriggerSkill } from "../src/trigger-test.ts";
+import { defaultHomes } from "../src/paths.ts";
+
+// Intent: the goal "a packdeck trigger test command showing which skill a prompt routes to", with its spec's
+// `--expect <skill>` routing checks, no model call, and "strictly read-only, modify no user settings".
+const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
+
+function scratch(t: TestContext): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-trigger-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function skill(home: string, root: string, name: string, description: string, extra = ""): void {
+  const dir = path.join(home, root, "skills", name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n${extra}---\nSteps.\n`);
+}
+
+const RELEASE_NOTES = "Draft release notes from merged pull requests";
+const CODE_REVIEW = "Review code changes for bugs, regressions and missing tests";
+const CHANGELOG = "Keep the project changelog and its release history tidy";
+
+function run(home: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawnSync(process.execPath, [bin, "trigger", ...args], {
+    env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, ...env },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+}
+
+function digest(dir: string): string[] {
+  return fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).sort().map((name) => {
+    const full = path.join(dir, name);
+    const stat = fs.lstatSync(full, { bigint: true });
+    return `${name} ${stat.mode} ${stat.mtimeNs} ${stat.isFile() ? createHash("sha256").update(fs.readFileSync(full)).digest("hex") : ""}`;
+  });
+}
+
+test("trigger test names each agent's best-matching skill with the words that matched, and none for an unrelated request", (t) => {
+  const home = scratch(t);
+  skill(home, ".claude", "release-notes", RELEASE_NOTES);
+  skill(home, ".claude", "code-review", CODE_REVIEW);
+  skill(home, ".agents", "changelog", CHANGELOG);
+  fs.mkdirSync(path.join(home, ".codex"));
+
+  const text = run(home, ["test", "please draft the release notes"]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^Claude Code: release-notes \(\d+% match on draft, release, notes\)$/m);
+  assert.match(text.stdout, /^Codex: changelog \(\d+% match on release\)$/m);
+  assert.match(text.stdout, /no model was asked/);
+
+  const json = run(home, ["test", "reviewing my code changes", "--agent", "claude", "--json"]);
+  const report = JSON.parse(json.stdout) as TriggerReport;
+  assert.deepEqual(report.agents.map(({ harness, outcome, skills, considered }) => ({ harness, outcome, skills, considered })), [
+    { harness: "claude", outcome: "routed", skills: ["code-review"], considered: 2 },
+  ]);
+
+  // Three of these words are in one skill and two in the other.
+  const both = run(home, ["test", "review the code in the draft release notes", "--agent", "claude"]);
+  assert.match(both.stdout, /^Claude Code: release-notes \(.*\)\n  next closest: code-review \d+%$/m);
+
+  const unrelated = JSON.parse(run(home, ["test", "what is the weather in Paris", "--json"]).stdout) as TriggerReport;
+  assert.deepEqual(unrelated.agents.map(({ outcome, skills }) => ({ outcome, skills })), [{ outcome: "none", skills: [] }, { outcome: "none", skills: [] }]);
+});
+
+test("--expect exits 0 only when the skill is the route, and names what was found instead", (t) => {
+  const home = scratch(t);
+  skill(home, ".claude", "release-notes", RELEASE_NOTES);
+  skill(home, ".claude", "code-review", CODE_REVIEW);
+  const request = "draft the release notes";
+
+  const right = run(home, ["test", request, "--expect", "release-notes"]);
+  assert.equal(right.status, 0, right.stderr);
+  assert.match(right.stdout, /^Expected release-notes: yes$/m);
+
+  const wrong = run(home, ["test", request, "--expect", "code-review"]);
+  assert.equal(wrong.status, 2);
+  assert.match(wrong.stdout, /^Expected code-review: no; Claude Code picks release-notes$/m);
+
+  const misspelled = run(home, ["test", request, "--expect", "release-note"]);
+  assert.equal(misspelled.status, 2);
+  assert.match(misspelled.stdout, /^Expected release-note: no; no agent checked has a skill named release-note$/m);
+});
+
+test("trigger test refuses arguments it does not know, naming the usage, and an agent that is not here", (t) => {
+  const home = scratch(t);
+  skill(home, ".claude", "release-notes", RELEASE_NOTES);
+  for (const args of [[], ["test"], ["test", "draft", "notes"], ["test", "draft notes", "--expects", "release-notes"], ["tset", "draft notes"]]) {
+    const refused = run(home, args);
+    assert.equal(refused.status, 1, args.join(" "));
+    assert.match(refused.stderr, /usage: packdeck trigger test "<request>" \[--expect <skill>\]/, args.join(" "));
+  }
+  for (const [args, reason] of [
+    [["test", "draft notes", "--expect"], /--expect needs a skill name/],
+    [["test", "draft notes", "--expect", "a", "--expect", "b"], /--expect is given more than once/],
+    [["test", "draft notes", "--agent", "codex"], /codex is not set up here, or is paused; agents to test here: claude/],
+  ] as const) {
+    const refused = run(home, [...args]);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, reason);
+  }
+});
+
+test("trigger test changes no file, and creates no Packdeck folder or compile cache", (t) => {
+  const home = scratch(t);
+  skill(home, ".claude", "release-notes", RELEASE_NOTES);
+  const request = ["test", "draft the release notes", "--expect", "release-notes"];
+  const before = digest(home);
+  assert.equal(run(home, request).status, 0);
+  assert.deepEqual(digest(home), before);
+  // An existing Packdeck home is where the other commands keep a compile cache.
+  fs.mkdirSync(path.join(home, ".packdeck"));
+  const withFolder = digest(home);
+  assert.equal(run(home, request).status, 0);
+  assert.deepEqual(digest(home), withFolder);
+});
+
+test("a copy another folder's skill replaces is never the route", (t) => {
+  const home = scratch(t);
+  // Grok Build reads its own folder before the shared one, so the shared copy never loads there.
+  skill(home, ".grok", "notes", "Summarise meetings into decisions and owners");
+  skill(home, ".agents", "notes", RELEASE_NOTES);
+  const report = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft release notes from merged pull requests", { agent: "grok" });
+  assert.deepEqual(report.agents.map(({ outcome, considered }) => ({ outcome, considered })), [{ outcome: "none", considered: 1 }]);
+});
+
+test("a skill Codex may not pick by itself is not its route, though typing its name still runs it", (t) => {
+  const home = scratch(t);
+  skill(home, ".agents", "release-notes", RELEASE_NOTES);
+  fs.mkdirSync(path.join(home, ".codex"));
+  fs.mkdirSync(path.join(home, ".agents", "skills", "release-notes", "agents"));
+  fs.writeFileSync(path.join(home, ".agents", "skills", "release-notes", "agents", "openai.yaml"), "policy:\n  allow_implicit_invocation: false\n");
+  const ask = (request: string) => computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), request, { agent: "codex", expect: "release-notes" });
+  assert.deepEqual(ask("draft the release notes").expected, { skill: "release-notes", passed: false, reasons: ["Codex may not pick release-notes by itself, only when you type $release-notes"] });
+  const typed = ask("$release-notes for this week");
+  assert.equal(typed.agents[0].named, true);
+  assert.equal(typed.expected?.passed, true);
+});
+
+test("an unreadable SKILL.md or skill folder is named, and --expect fails for the agent that reads it instead of passing on another", {
+  skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+}, (t) => {
+  for (const locked of ["release-notes/SKILL.md", "release-notes", "."]) {
+    const home = scratch(t);
+    fs.mkdirSync(path.join(home, ".codex"));
+    skill(home, ".agents", "release-notes", RELEASE_NOTES);
+    skill(home, ".claude", "release-notes", RELEASE_NOTES);
+    const target = path.join(home, ".claude", "skills", locked);
+    fs.chmodSync(target, 0);
+    const result = run(home, ["test", "draft the release notes", "--expect", "release-notes"]);
+    fs.chmodSync(target, 0o700);
+    assert.equal(result.status, 2, `${locked}: ${result.stderr}`);
+    assert.match(result.stdout, /^Codex: release-notes /m, locked);
+    assert.match(result.stdout, /^Claude Code: .*\n  not compared, because it could not be read: the claude skill folder$/m, locked);
+    assert.match(result.stdout, /^Expected release-notes: no; Claude Code could not be checked, because the claude skill folder could not be read$/m, locked);
+    assert.match(result.stdout, /^warning: Could not (?:scan|open a folder in) claude skills: EACCES/m, locked);
+  }
+});
+
+// Each row is one key from that agent's skill documentation, read 2026-12-22.
+test("each agent's own key for a typed-only skill keeps it from being that agent's route", (t) => {
+  for (const [agent, root, extra, route] of [
+    ["claude", ".claude", "disable-model-invocation: true\n", []],
+    ["kimi", ".claude", "disable-model-invocation: true\n", []],
+    ["kimi", ".kimi", "disableModelInvocation: true\n", []],
+    ["kimi", ".kimi", "type: flow\n", []],
+    ["grok", ".grok", "user-invocable: false\n", []],
+    ["grok", ".grok", "user-invocable: yes\n", []],
+    ["grok", ".grok", "user-invocable: true\n", ["release-notes"]],
+    ["claude", ".claude", "user-invocable: false\n", ["release-notes"]],
+    ["pi", ".agents", "disable-model-invocation: true\n", []],
+    ["copilot", ".agents", "disable-model-invocation: true\n", []],
+    ["cursor", ".cursor", "disable-model-invocation: true\n", []],
+    ["opencode", ".agents", "disable-model-invocation: true\n", []],
+    ["opencode", ".agents", "metadata:\n  opencode/autoinvoke: false\n", []],
+    ["opencode", ".agents", "disable-model-invocation: true\nmetadata:\n  opencode/autoinvoke: true\n", ["release-notes"]],
+    ["antigravity", ".agents", "disable-model-invocation: true\n", ["release-notes"]],
+  ] as const) {
+    const home = scratch(t);
+    for (const folder of [".pi/agent", ".copilot", ".config/opencode", ".gemini/config", ".kimi"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    skill(home, root, "release-notes", RELEASE_NOTES, extra);
+    const [tested] = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes", { agent }).agents;
+    assert.deepEqual(tested.skills, route, `${agent}: ${extra}`);
+  }
+});
+
+test("a request calls a skill only in the spelling its agent documents, and never one the agent refuses to run when typed", (t) => {
+  const called = (agent: string, root: string, request: string, extra = ""): boolean => {
+    const home = scratch(t);
+    for (const folder of [".codex", ".grok", ".kimi", ".pi/agent", ".copilot", ".config/opencode", ".gemini/config"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    skill(home, root, "release-notes", RELEASE_NOTES, extra);
+    return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), request, { agent }).agents[0].named;
+  };
+  for (const [agent, root, spelling] of [["claude", ".claude", "/"], ["grok", ".claude", "/"], ["antigravity", ".agents", "/"], ["cursor", ".cursor", "/"], ["copilot", ".agents", "/"], ["codex", ".agents", "$"], ["pi", ".agents", "/skill:"], ["kimi", ".claude", "/skill:"], ["opencode", ".agents", null]] as const) {
+    for (const prefix of ["/", "$", "/skill:"]) assert.equal(called(agent, root, `${prefix}release-notes for May`), prefix === spelling, `${agent} ${prefix}`);
+  }
+  assert.equal(called("claude", ".claude", "/release-notes for May", "user-invocable: false\n"), false);
+  assert.equal(called("antigravity", ".agents", "/release-notes for May", "disable-slash-command: true\n"), false);
+  assert.equal(called("claude", ".claude", "/release-notes-draft"), false);
+});
+
+test("--expect does not say a skill runs when typed where the agent refuses a typed call", (t) => {
+  const home = scratch(t);
+  skill(home, ".grok", "release-notes", RELEASE_NOTES, "user-invocable: false\n");
+  const report = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes", { agent: "grok", expect: "release-notes" });
+  assert.deepEqual(report.expected?.reasons, ["Grok Build may not pick release-notes by itself"]);
+});
+
+test("the extra trigger phrases each agent documents are compared, and another agent's are not", (t) => {
+  const matches = (agent: string, key: string): boolean => {
+    const home = scratch(t);
+    for (const folder of [".codex", ".grok", ".kimi"]) fs.mkdirSync(path.join(home, folder));
+    skill(home, agent === "codex" ? ".agents" : ".claude", "changelog", "Keep the project history tidy", `${key}: When someone asks to announce a new version\n`);
+    return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "announce the new version", { agent }).agents[0].outcome === "routed";
+  };
+  for (const [agent, keys] of [["claude", ["when_to_use"]], ["grok", ["when-to-use", "when_to_use"]], ["kimi", ["whenToUse", "when-to-use", "when_to_use"]], ["codex", []]] as const) {
+    for (const key of ["when_to_use", "when-to-use", "whenToUse"]) assert.equal(matches(agent, key), (keys as readonly string[]).includes(key), `${agent} ${key}`);
+  }
+});
+
+test("a skill whose description is not valid YAML is named as compared by its name only", (t) => {
+  const home = scratch(t);
+  skill(home, ".claude", "code-review", "Reviews code: bugs and regressions");
+  const report = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "find regressions");
+  assert.deepEqual(report.warnings, ["claude/code-review has no description that reads as YAML text, so code-review was compared by its name only"]);
+});
+
+// Rule: a skill that is switched off, or kept for typing only, is never the route an agent takes by itself. Bounded
+// check: every pair of these states for two skills in Claude Code, on real folders and settings. A name-only skill
+// can still be picked, by its name: "release" and "notes" are in one name, and no word of the request in the other.
+test("rule: only a skill Claude Code may pick by itself is its route, in every pair of these states", (t) => {
+  const states = {
+    on: { first: true, second: true, extra: "", override: undefined },
+    explicitlyOn: { first: true, second: true, extra: "disable-model-invocation: false\n", override: "on" },
+    nameOnly: { first: true, second: false, extra: "", override: "name-only" },
+    typedOnly: { first: false, second: false, extra: "disable-model-invocation: true\n", override: undefined },
+    hiddenBySetting: { first: false, second: false, extra: "", override: "user-invocable-only" },
+    off: { first: false, second: false, extra: "", override: "off" },
+  };
+  for (const [best, bestState] of Object.entries(states)) {
+    for (const [second, secondState] of Object.entries(states)) {
+      const home = scratch(t);
+      skill(home, ".claude", "release-notes", RELEASE_NOTES, bestState.extra);
+      skill(home, ".claude", "changelog", CHANGELOG, secondState.extra);
+      fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ skillOverrides: { "release-notes": bestState.override, changelog: secondState.override } }));
+      const [agent] = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes").agents;
+      assert.deepEqual(agent.skills, bestState.first ? ["release-notes"] : secondState.second ? ["changelog"] : [], `release-notes ${best}, changelog ${second}`);
+    }
+  }
+});
+
+function* orders<T>(items: readonly T[]): Generator<T[]> {
+  yield [];
+  for (const [at, first] of items.entries()) for (const rest of orders(items.toSpliced(at, 1))) yield [first, ...rest];
+}
+
+// Rule: the route does not depend on the order the skills are given in. Bounded check: every set of up to 6 of these
+// skills, in every order. The set holds two equal matches, a name kept twice and a typed-only skill.
+test("rule: the route is the same in whatever order the skills come", () => {
+  const pool: TriggerSkill[] = [
+    { name: "release-notes", call: "/release-notes", description: RELEASE_NOTES, automatic: true },
+    { name: "notes-release", call: "/notes-release", description: RELEASE_NOTES, automatic: true },
+    { name: "code-review", call: "/code-review", description: CODE_REVIEW, automatic: true },
+    { name: "Code-Review", call: "/Code-Review", description: "Review code for security bugs before a release", automatic: true },
+    { name: "changelog", call: "/changelog", description: CHANGELOG, automatic: true },
+    { name: "ship", call: "/ship", description: "Ship a release after code review and draft its notes", automatic: false },
+  ];
+  const seen = new Map<string, string>();
+  let checked = 0;
+  for (const order of orders(pool)) {
+    const set = pool.filter((item) => order.includes(item)).map((item) => item.name).join();
+    const result = JSON.stringify(["draft the release notes", "review code before the release", "use /ship then /changelog"].map((request) => routeRequest(request, order)));
+    assert.equal(result, seen.get(set) ?? result, `${set} given as ${order.map((item) => item.name)}`);
+    seen.set(set, result);
+    checked++;
+  }
+  assert.equal(checked, 1957);
+  const equal = routeRequest("draft the release notes", pool.slice(0, 3));
+  assert.deepEqual({ outcome: equal.outcome, skills: equal.skills }, { outcome: "tied", skills: ["notes-release", "release-notes"] });
+});
+
+// Rule: --expect passes exactly when at least one agent loads the skill and every agent that loads it routes the
+// request to it alone, with all its skills read. Bounded check: every mix of these states over one, two and three agents.
+test("rule: --expect passes only when every agent that loads the skill routes to it alone", () => {
+  const loads = { loaded: true, automatic: true, call: "/release-notes" };
+  const states: { counts: "ignored" | "right" | "wrong"; unread?: string[]; route: ExpectationInput["route"]; has: ExpectationInput["has"] }[] = [
+    { counts: "ignored", route: { outcome: "routed", skills: ["code-review"] }, has: null },
+    { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, automatic: false, call: null, detail: "Switched off in Packdeck" } },
+    { counts: "right", route: { outcome: "routed", skills: ["Release-Notes"] }, has: loads },
+    { counts: "right", route: { outcome: "routed", skills: ["release-notes"] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
+    { counts: "wrong", route: { outcome: "routed", skills: ["code-review"] }, has: loads },
+    { counts: "wrong", route: { outcome: "tied", skills: ["release-notes", "ship"] }, has: loads },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: loads },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: null, unread: ["the claude skill folder"] },
+    { counts: "wrong", route: { outcome: "routed", skills: ["release-notes"] }, has: loads, unread: ["claude/ship"] },
+  ];
+  let checked = 0;
+  const check = (agents: typeof states): void => {
+    if (agents.length > 0) {
+      const counts = agents.map((agent) => agent.counts);
+      const verdict = judgeExpectation("release-notes", agents.map(({ route, has, unread = [] }, at) => ({ display: `Agent ${at + 1}`, route, has, unread })));
+      assert.equal(verdict.passed, counts.includes("right") && !counts.includes("wrong"), JSON.stringify(agents));
+      assert.ok(verdict.passed || verdict.reasons.length > 0, "a failed check says why");
+      checked++;
+    }
+    if (agents.length < 3) for (const state of states) check([...agents, state]);
+  };
+  check([]);
+  assert.equal(checked, 10 + 100 + 1000);
+});
