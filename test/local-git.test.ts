@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import net, { type AddressInfo } from "node:net";
 import test from "node:test";
 import { stopBackend } from "./local-git.ts";
 
@@ -114,37 +115,65 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
     }
 
     // 2. Unreaped zombie leader with a live grandchild in the same process group: stopBackend must
-    // still kill the grandchild through the process group. The grandchild inherits stdin and stderr
-    // from leader so stderr stays open until the grandchild exits, and fallback teardown closes the
-    // owned stdin pipe instead of signaling a bare grandchild PID.
+    // still kill the grandchild through the process group. The grandchild connects over a loopback
+    // socket owned by this test rather than inheriting leader stdio (which Node closes on leader
+    // exit), so teardown closes the socket instead of ever signaling a bare grandchild PID.
     {
-      const grandchildScript = 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); process.stderr.write("ready\\n");';
+      const server = net.createServer();
+      let conn: net.Socket | undefined;
+      let connClosed: Promise<unknown> | undefined;
+      let connEnded = false;
+      const connected = new Promise<net.Socket>((resolve) => {
+        server.once("connection", (socket) => {
+          conn = socket;
+          socket.on("error", () => {});
+          connClosed = once(socket, "close").then(() => { connEnded = true; });
+          connClosed.catch(() => {});
+          resolve(socket);
+        });
+      });
+      await withDeadline(new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      }), "grandchild socket listen");
+      const { port } = server.address() as AddressInfo;
+      t.after(async () => {
+        if (conn && !connEnded) {
+          conn.end();
+          await withDeadline(connClosed!, "grandchild socket cleanup").catch(() => {});
+          conn.destroy();
+        }
+        await withDeadline(new Promise<void>((resolve) => server.close(() => resolve())), "grandchild server close").catch(() => {});
+      });
+
+      const grandchildScript = [
+        'const net = require("node:net");',
+        `const s = net.connect(${port}, "127.0.0.1");`,
+        's.on("connect", () => s.write("ready\\n"));',
+        's.on("end", () => process.exit(0));',
+        's.on("close", () => process.exit(0));',
+        's.on("error", () => process.exit(0));',
+      ].join(" ");
       const leaderScript = [
         'const { spawn } = require("node:child_process");',
-        `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: [0, "ignore", 2] });`,
+        `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: "ignore" });`,
         'process.on("SIGUSR1", () => process.exit(0));',
         'setInterval(() => {}, 60000);',
       ].join(" ");
-      const leader = spawn(process.execPath, ["-e", leaderScript], { detached: true, stdio: ["pipe", "ignore", "pipe"] });
-      leader.stdin.on("error", () => {});
+      const leader = spawn(process.execPath, ["-e", leaderScript], { detached: true, stdio: "ignore" });
       const closed = once(leader, "close");
       closed.catch(() => {});
-      const grandchildClosed = once(leader.stderr, "end");
-      grandchildClosed.catch(() => {});
       armGroupCleanup(t, leader);
-      t.after(async () => {
-        leader.stderr.resume();
-        leader.stdin.end();
-        await withDeadline(grandchildClosed, "grandchild pipe cleanup").catch(() => {});
-      });
-      assert.equal(await readLine(leader.stderr), "ready");
-      leader.stderr.resume();
+
+      const socket = await withDeadline(connected, "grandchild connection");
+      assert.equal(await readLine(socket), "ready");
+      socket.resume();
       process.kill(leader.pid!, "SIGUSR1");
       assert.equal(waitUntilZombieState(leader.pid!), true, "expected leader to reach zombie state before reap");
       assert.equal(leader.exitCode, null);
+      assert.equal(connEnded, false, "expected grandchild to remain alive after leader became a zombie");
       stopBackend(leader);
-      await withDeadline(grandchildClosed, "grandchild stderr close");
-      leader.stdin.end();
+      await withDeadline(connClosed!, "grandchild termination");
       await withDeadline(closed, "zombie leader close");
       assert.equal(leader.exitCode, 0);
     }
