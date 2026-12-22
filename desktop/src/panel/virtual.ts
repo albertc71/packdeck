@@ -99,7 +99,7 @@ function rowLayout(
   skillDuplicates?: Map<string, DuplicateStatus>,
 ) {
   // Cards have independent switches. The table must reserve the widest one plus the compact Test button, and both 12px cell insets.
-  const testWidth = 28 + text("Test", 12, 500) + 6
+  const testWidth = 30 + text("Test", 12, 500) + 6
   const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
   const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + testWidth), 0))
   const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width - selectionWidth - switchWidth - 16))

@@ -593,10 +593,11 @@ export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "k
   return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
 }
 
-// An empty section takes no tab, except Hooks, which VISION.md keeps visible, and the section already on screen, which
-// the command palette can open while it is empty. A null count is a section that is never counted.
-export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab) =>
-  id === "skills" || id === "hooks" || id === open || entries !== 0
+// An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
+// command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
+// count is a section that is never counted.
+export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
+  id === "skills" || id === "hooks" || id === open || failed || entries !== 0
 
 export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
   !pack.id.startsWith("installed:") &&

@@ -1877,7 +1877,6 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await quit(t, app);
 });
 
-// approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
 // User request (fewer controls on Skills): a skill shows its name, description and one switch. The tick box and Test show
 // when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its inspector.
 journey("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
@@ -1962,10 +1961,10 @@ journey("a skill shows its tick box and Test only when pointed at or reached by 
   await quit(t, app);
 });
 
+// approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
 journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-rows-");
   const env = scratch(root);
-  // The shared folder gives every row the agents that read it.
   const names = Array.from({ length: 410 }, (_, i) => `review-step-${String(i).padStart(3, "0")}`);
   for (const name of names) {
     fs.mkdirSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name), { recursive: true });

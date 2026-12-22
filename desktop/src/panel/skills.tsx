@@ -169,7 +169,7 @@ export function Skills() {
         aria-label="Catalog sections"
         className="hub-switcher flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-[18px] py-2"
       >
-        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab)).map(([id, label, Icon, n, attention]) => {
+        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, id === "mcp" && Boolean(state.data?.mcpStashError))).map(([id, label, Icon, n, attention]) => {
           const active = hubTab === id
           return (
             <Button
