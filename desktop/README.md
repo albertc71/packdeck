@@ -46,9 +46,9 @@ On macOS and Linux the tests also check that a request already sent finishes bef
 
 1. Get `Packdeck-<version>-arm64.dmg` and `SHA256SUMS` from a release that has a Mac download, and in their folder run `shasum -a 256 --check --ignore-missing SHA256SUMS`.
 2. Open the disk image and drag **Packdeck** to **Applications**.
-3. While the app is unsigned, macOS blocks the first open. Try to open Packdeck and close the warning without moving the app to the Trash.
+3. While the app is unsigned, macOS blocks the first open. Try to open Packdeck, then click **Done** on the warning, not **Move to Bin** (**Move to Trash** on some Macs). Done only closes the warning; the app does not open yet.
 4. Choose Apple menu > **System Settings** > **Privacy & Security**, go to **Security** and click **Open Anyway**. The button stays for about an hour after that try.
-5. If macOS warns you again, confirm that you want to open the app. Then enter your login password and click **OK**.
+5. If macOS warns you again, confirm that you want to open the app. Then enter your login password and click **OK**. Packdeck opens.
 
 Local code views stay off on macOS.
 
