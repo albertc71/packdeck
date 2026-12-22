@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { MessageChannel } from "node:worker_threads";
@@ -23,13 +22,14 @@ import { lineDiff, splitLines } from "../src/line-diff.ts";
 import { REVIEW_REPLY_LIMITS } from "../src/replies.ts";
 import { loadTags } from "../src/store.ts";
 import { skillsConfigValue } from "../src/toml-edit.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const standIn = path.join(here, "claude-stand-in.ts");
 const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 function workspace(t: import("node:test").TestContext, installedRoot?: "claude" | "codex" | "cursor") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-improve-"));
+  const root = plainFolder("packdeck-improve-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const claudeHome = path.join(root, "claude");
   const installed = path.join(root, installedRoot ?? "claude", "skills");
@@ -1209,7 +1209,7 @@ test("Ask Cancel interrupts a Windows transcript publication retry without keepi
 
 // The descriptor hook runs as the privacy check answers, so the fixture can change an object after its check.
 test("private files refuse an unsafe temporary file before writing, and anything changed after its check", { skip: process.platform !== "win32" && "the check is changed through Windows access lists" }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-private-"));
+  const root = plainFolder("packdeck-private-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const home = path.join(root, "accounts");
   const folder = path.join(home, "conversations");
@@ -1288,7 +1288,7 @@ test("the Organizer leaves a skill out of the audit when its folder cannot be fi
 });
 
 test("a library past one request is tagged in selectable batches while the offline audit covers every skill", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batches-"));
+  const root = plainFolder("packdeck-batches-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 305 }, (_, index) => {
     const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
@@ -1309,7 +1309,7 @@ test("a library past one request is tagged in selectable batches while the offli
 });
 
 test("the Organizer snapshot changes when a look-alike skill replaces a target, and a credential past the cut keeps the description out", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-snapshot-"));
+  const root = plainFolder("packdeck-snapshot-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const make = (folder: string, description: string) => {
     const directory = path.join(root, folder);
@@ -1377,7 +1377,7 @@ test("the Organizer snapshot changes when a look-alike skill replaces a target, 
 });
 
 test("a reply written for one batch is refused in another and every eligible skill lands in exactly one batch", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-batchid-"));
+  const root = plainFolder("packdeck-batchid-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 301 }, (_, index) => {
     const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
@@ -1409,7 +1409,7 @@ test("a reply written for one batch is refused in another and every eligible ski
 });
 
 test("rows that overflow the byte limit move to the next batch and every request stays within the limit", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-bytes-"));
+  const root = plainFolder("packdeck-bytes-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 250 }, (_, index) => {
     const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
@@ -1431,7 +1431,7 @@ test("rows that overflow the byte limit move to the next batch and every request
 
 // Intent: a request never exceeds its byte limit as shown, so a row that grows when invisible characters are written out rolls to the next batch.
 test("invisible characters that expand when shown still leave every eligible skill in a batch within the limit", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-escape-"));
+  const root = plainFolder("packdeck-escape-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const skills = Array.from({ length: 250 }, (_, index) => {
     const directory = path.join(root, `skill-${String(index).padStart(3, "0")}`);
@@ -1453,7 +1453,7 @@ test("invisible characters that expand when shown still leave every eligible ski
 
 // Intent: the captain's choice: the whole library is audited offline even when no skill can be sent.
 test("the offline audit is returned when every skill is left out of the request", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-empty-"));
+  const root = plainFolder("packdeck-empty-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const make = (folder: string) => {
     const directory = path.join(root, folder);

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
@@ -11,11 +10,12 @@ import { loadEntityQuarantine, loadProfiles, saveProfiles } from "../src/store.t
 import type { Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 installStandIns("sh");
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agents-"));
+  const root = plainFolder("packdeck-agents-");
   const base = defaultHomes(root);
   const homes: Homes = { ...base, grokSystem: path.join(root, "etc-grok") };
   for (const dir of [

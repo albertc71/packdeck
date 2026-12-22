@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { codeViews } from "../src/code-views.ts";
@@ -10,11 +9,12 @@ import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { builtins } from "../src/plugins.ts";
 import { echo, id, localPackage, manifest } from "./local-view-fixture.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const supported = { skip: process.platform !== "linux" || process.arch !== "x64" };
 const signal = () => new AbortController().signal;
 function setup(t: import("node:test").TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "code-view-"));
+  const dir = plainFolder("code-view-");
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
   const home = path.join(dir, "packdeck");
   const homes = homesFromEnv({ PACKDECK_HOME: home }, dir);

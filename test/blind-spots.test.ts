@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,6 +9,7 @@ import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { SKILL_MD_BYTES } from "../src/front-matter.ts";
 import type { Homes } from "../src/types.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -40,7 +40,7 @@ function treeDigest(base: string): string {
 
 // Only Claude Code and Codex exist on this computer; every other agent folder is absent, so its findings are none.
 function makeFixture(t: test.TestContext, inactiveAgents: Homes["inactiveAgents"] = []) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-blind-spots-"));
+  const tmp = plainFolder("packdeck-blind-spots-");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const dir = (name: string) => path.join(tmp, name);
   for (const name of ["claude", "codex", "agents"]) fs.mkdirSync(dir(name), { recursive: true });

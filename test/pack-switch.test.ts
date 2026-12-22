@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,6 +9,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fixtures = path.join(root, "test", "fixtures");
@@ -60,7 +60,7 @@ function setupEnv(dir: string) {
 
 // Pack switches must exercise settings writes without running the computer's agent programs.
 test("packSwitch toggles installed:grok via settings, protects .system skills, and works via CLI and panel-requests", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pack-switch-"));
+  const dir = plainFolder("packdeck-pack-switch-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = setupEnv(dir);
   makeSkill(path.join(dir, "skills", "grok", "g-one"), "g-one");
@@ -124,7 +124,7 @@ test("property: packSwitch toggles non-system skills atomically and protects .sy
 
   const kinds = ["installed:codex", "installed:grok", "installed:cursor", "library"] as const;
   for (let c = 0; c < 40; c += 1) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prop-"));
+    const dir = plainFolder("packdeck-prop-");
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const homes = setupEnv(dir);
     const kind = kinds[c % kinds.length];
@@ -180,7 +180,7 @@ test("property: packSwitch toggles non-system skills atomically and protects .sy
 });
 
 test("packSwitch rolls back quarantine and switches atomically when beforeWrite fails", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-rollback-"));
+  const dir = plainFolder("packdeck-rollback-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = setupEnv(dir);
   makeSkill(path.join(dir, "skills", "agents", "shared-one"), "shared-one");
@@ -212,7 +212,7 @@ test("packSwitch rolls back quarantine and switches atomically when beforeWrite 
 });
 
 test("allProfilesOff turns off all active profiles in one call", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-all-profiles-off-"));
+  const dir = plainFolder("packdeck-all-profiles-off-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = setupEnv(dir);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });

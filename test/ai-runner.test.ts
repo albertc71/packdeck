@@ -10,7 +10,6 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,13 +23,14 @@ import { FILES_REPLY_LIMITS, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "../
 import { CODEX_CLIENT_ID, connectCodex, connectGrok, freshAccount, XAI_CLIENT_ID, type SignInEvent } from "../src/sign-in.ts";
 import { deadHolder } from "./dead-holder.ts";
 import { codexAccess, codexEvents, grokPollClock, json, providerStandIn, replying, stream, token, type Answer } from "./provider-stand-in.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
 const cli = path.resolve(here, "../src/cli.ts");
 
 function scratch(t: import("node:test").TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ai-"));
+  const root = plainFolder("packdeck-ai-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   return { root, homes, accountsHome: path.join(root, "accounts") };

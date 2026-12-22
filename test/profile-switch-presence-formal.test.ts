@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Rule (profile switches and absent agents): switching a profile on or off writes settings, registers plugins and names
 // reload steps only for agents whose folder Packdeck found, and never creates a missing agent's settings folder.
@@ -40,7 +40,7 @@ function openFixture(root: string, commands: string[]) {
 }
 
 test("switching a profile acts only for agents whose folder Packdeck found, for every subset of built-in settings agents", (t) => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profile-presence-"));
+  const scratch = plainFolder("packdeck-profile-presence-");
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   let cases = 0;
 
