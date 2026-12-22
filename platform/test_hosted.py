@@ -19,7 +19,7 @@ import hosted
 from hosted import publish
 
 
-class RootReport(unittest.TestCase):
+class PrivateReport(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -64,8 +64,8 @@ class RootReport(unittest.TestCase):
                                           error='not retained', owner='not the owner')).encode() + b'\n' for name in names)
         summary = self.summary(records)
         before, pem, after = summary.split('```')
-        self.assertEqual(before, '    CHECK failed root\n\nRoot failure assigned to the repository owner.\n\n'
-                                 '<details><summary>Encrypted root test report</summary>\n\n')
+        self.assertEqual(before, '    CHECK failed root\n\nTest failure assigned to the repository owner.\n\n'
+                                 '<details><summary>Encrypted test report</summary>\n\n')
         self.assertRegex(pem, r'\A\n-----BEGIN CMS-----\n[A-Za-z0-9+/=\n]+-----END CMS-----\n\Z')
         self.assertEqual(after, '\n\n</details>\n')
         opened = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=pem.encode())
@@ -73,28 +73,62 @@ class RootReport(unittest.TestCase):
                                                   tests=[dict(name=name, file='example.test.ts', line=3) for name in names]))
         for field in ['GITHUB_REPOSITORY_OWNER_ID', 'GITHUB_REPOSITORY_ID']:
             with patch.dict(os.environ, {field: '99'}):
-                self.assertEqual(self.summary(records), '    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
+                self.assertEqual(self.summary(records), '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
                                                        'Encrypted report unavailable.\n')
 
     def test_no_guess_or_plaintext_fallback(self):
         self.assertEqual(self.summary(None, 0, 'root'), '    CHECK root\n')
-        self.assertEqual(self.summary(None, 1, 'failed icons'), '    CHECK failed icons\n')
+        self.assertEqual(self.summary(None, 1, 'failed build'), '    CHECK failed build\n')
         for records in [b'', b'not ok 3 - lookalike\n', b'{"name":[]}', b'\xff']:
-            self.assertEqual(self.summary(records), '    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
+            self.assertEqual(self.summary(records), '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
                                                     'No failed test identity available.\n')
-        self.assertEqual(self.summary(b'{"name":"sensitive"}'), '    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
-                                                                'Encrypted report unavailable.\n')
+        for suite in ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e'):
+            self.assertEqual(self.summary(b'{"name":"sensitive"}', stage='failed ' + suite),
+                             f'    CHECK failed {suite}\n\nTest failure assigned to the repository owner.\nEncrypted report unavailable.\n')
 
     def test_a_stage_that_ran_out_of_time_is_named_publicly(self):
         # One-worker root in a Windows guest once ended as an unnamed "failed root" after a fixed command limit cut it off.
         self.assertEqual(self.summary(None, 1, 'timeout root\nCHECK failed root'),
-                         '    CHECK timeout root\n    CHECK failed root\n\nRoot failure assigned to the repository owner.\n'
+                         '    CHECK timeout root\n    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
                          'No failed test identity available.\n')
-        self.assertEqual(self.summary(None, 1, 'timeout e2e\nCHECK failed e2e'), '    CHECK timeout e2e\n    CHECK failed e2e\n')
+        self.assertEqual(self.summary(None, 1, 'timeout e2e\nCHECK failed e2e'), '    CHECK timeout e2e\n    CHECK failed e2e\n\n'
+                         'Test failure assigned to the repository owner.\nNo failed test identity available.\n')
         for record in ['CHECK timeout', 'CHECK timeout unknown-stage', 'CHECK timeout root 5400']:
             result = subprocess.CompletedProcess(['check'], 1, record + '\n', '')
             with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
+
+    def test_a_failed_round_keeps_its_output_locally_and_its_test_names_for_a_hosted_controller(self):
+        # docs/platform-checks.md, Private test failures. Only the boundary's command is a stand-in.
+        (self.directory / 'staged').write_text('staged')
+        self.run_command('git', 'add', 'staged')
+        self.run_command('git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'file')
+        cache = self.directory / 'cache'
+        cache.mkdir()
+        (cache / 'ready').touch()
+        script = '''printf 'ROOT {"name":"sensitive"}\\nOUT --- e2e stdout\\nOUT not ok 1 - sensitive\\nOUT \\n' >&2
+                    echo 'CHECK failed e2e'; exit 1'''
+        self.enterContext(patch.object(check.tempfile, 'tempdir', str(self.directory)))
+        self.enterContext(patch.object(check.shutil, 'which', return_value='/usr/bin/node'))
+        self.enterContext(patch('linux.command', return_value=['/bin/sh', '-c', script]))
+        for hosted_round in (True, False):
+            with self.subTest(hosted=hosted_round), tempfile.TemporaryFile() as failures:
+                argv = ['check.py', str(cache), 'unpacked']
+                if hosted_round:
+                    argv += ['--root-failures-fd', str(os.dup(failures.fileno()))]
+                out, err = StringIO(), StringIO()
+                with patch.object(check.sys, 'argv', argv), redirect_stdout(out), redirect_stderr(err), \
+                     self.assertRaisesRegex(RuntimeError, 'failed check'):
+                    check.main()
+                self.assertIn('CHECK failed e2e\n', out.getvalue())
+                self.assertNotIn('sensitive', out.getvalue() + err.getvalue())
+                failures.seek(0)
+                self.assertEqual(failures.read(), b'{"name":"sensitive"}\n' if hosted_round else b'')
+                files = list(self.directory.glob('packdeck-failed-*'))
+                self.assertEqual(len(files), 0 if hosted_round else 1)
+        self.assertEqual(files[0].read_bytes(), b'--- e2e stdout\nnot ok 1 - sensitive\n\n')
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(err.getvalue(), f'Private output of the failed stage: {files[0]}\n')
 
 
 class MacBlocked(unittest.TestCase):

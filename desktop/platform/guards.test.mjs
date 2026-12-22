@@ -186,6 +186,24 @@ test('the private root report takes only failed test events, not printed lookali
   assert.match(result.stdout, /# pass 1\b/);
 });
 
+// docs/platform-checks.md, Private test failures: a local round keeps the failed stage's output, and test output never
+// becomes a failed test's name. The controller ends a line at \n, \r\n or \r.
+test('a failed stage gives back every line of its output, and none can pose as a named failure', async () => {
+  const { failedOutput } = await import('./stage.mjs');
+  const pieces = ['x', '\r', '\n', 'ROOT {"name":"lookalike"}', '\u2028'];
+  let texts = [''];
+  for (let length = 0; length <= 5; length++) {
+    for (const text of texts) {
+      const lines = failedOutput('e2e', { stdout: text, stderr: 'last' }).split(/\r\n|\r|\n/);
+      assert.equal(lines.pop(), '');
+      assert.ok(lines.every(line => line.startsWith('OUT ')), JSON.stringify(text));
+      const sent = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+      assert.equal(lines.map(line => line.slice(4)).join('\n'), `--- e2e stdout\n${sent}\n--- e2e stderr\nlast`);
+    }
+    texts = texts.flatMap(text => pieces.map(piece => text + piece));
+  }
+});
+
 test('the reporter names bare skips only of the Linux x64 tests, so another bare skip cannot borrow that exception', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
