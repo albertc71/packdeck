@@ -1,5 +1,6 @@
 // The goal these rules come from: start the engine at launch and let the first snapshot skip the login-shell PATH wait
-// when it runs no command, keeping quit behaviour. The engine process is a queue in front of the real worker.
+// when it runs no command, keeping quit behaviour. The rule on watching comes from the goal that an item added after a
+// list was read shows without Refresh. The engine process is a queue in front of the real worker.
 // Every order is run on the router and worker themselves: a written spec of the same few events would still need each
 // order replayed into them.
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ import test from "node:test";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createRequests, type EngineRequest } from "../desktop/src/requests.ts";
 
-const EVENTS = ["launch", "snapshot", "read", "routes", "lookup", "deadline", "deliver", "exit", "quit"] as const;
+const EVENTS = ["launch", "snapshot", "read", "routes", "lookup", "deadline", "deliver", "exit", "close", "quit"] as const;
 type Event = (typeof EVENTS)[number];
 const DEPTH = 7;
 const SHORT = "/short/bin";
@@ -28,12 +29,13 @@ async function run(order: readonly Event[]): Promise<boolean> {
   let found: string | undefined;
   let launched = false;
   let quitting = false;
+  let panelOpen = false;
   let asked = 0;
   let answered = 0;
   // A quit either goes ahead at once or is deferred; the app is gone once it goes ahead or the router asks again.
   let deferred = false;
   let resumed = 0;
-  let engine: (EventEmitter & { queue: EngineRequest[]; handle: ReturnType<typeof createWorker> }) | null = null;
+  let engine: (EventEmitter & { queue: EngineRequest[]; watching: boolean; handle: ReturnType<typeof createWorker> }) | null = null;
 
   const requests = createRequests({
     env,
@@ -42,6 +44,7 @@ async function run(order: readonly Event[]): Promise<boolean> {
       let stopped = false;
       const child = Object.assign(new EventEmitter(), {
         queue: [] as EngineRequest[],
+        watching: false,
         handle: createWorker(own, pathReady, () => {
           const path = own.PATH;
           const programs = () => { if (path !== found) broken.push("a program would run before the lookup gave its PATH"); };
@@ -71,9 +74,10 @@ async function run(order: readonly Event[]): Promise<boolean> {
     const current = engine;
     const message = current?.queue.shift();
     if (!current || !message) return false;
-    if ("path" in message) current.handle(message);
-    else {
-      current.handle(message);
+    current.handle(message);
+    if ("watch" in message) current.watching = message.watch;
+    else if ("id" in message) {
+      if (message.name === "packdeck.snapshot" && !current.watching) broken.push("a list was read before watching started");
       current.emit("message", { id: message.id, ok: true, value: null });
     }
     await tick();
@@ -109,12 +113,19 @@ async function run(order: readonly Event[]): Promise<boolean> {
       const gone = engine;
       engine = null;
       gone.emit("exit", 1);
+    } else if (event === "close") {
+      if (!panelOpen) return false;
+      panelOpen = false;
+      requests.stopWatching();
     } else if (event === "quit") {
       if (quitting) return false;
       deferred = requests.beginQuit();
       quitting = true;
       if (!deferred && answered !== asked) broken.push("the quit went ahead while a request was unanswered");
-    } else ask(`packdeck.${event}`);
+    } else {
+      if (event === "snapshot") panelOpen = true;
+      ask(`packdeck.${event}`);
+    }
     await tick();
   }
 
@@ -130,7 +141,7 @@ async function run(order: readonly Event[]): Promise<boolean> {
   return true;
 }
 
-test(`no order of up to ${DEPTH} start, request, lookup, engine and quit events runs a program before the lookup gives its PATH, starts AI work after a quit, or leaves a request unanswered`, async () => {
+test(`no order of up to ${DEPTH} start, request, lookup, engine, window and quit events runs a program before the lookup gives its PATH, reads a list before watching has started, starts AI work after a quit, or leaves a request unanswered`, async () => {
   let ran = 0;
   async function extend(order: Event[]): Promise<void> {
     for (const event of EVENTS) {
