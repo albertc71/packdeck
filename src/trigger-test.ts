@@ -14,7 +14,7 @@ import type { HarnessId, Homes } from "./types.ts";
 export interface TriggerSkill {
   name: string;
   description: string;
-  // False when the skill's own settings keep the agent from picking it, so only typing its name runs it.
+  // False when the skill's own settings keep the agent from picking it; call says whether typing its name still runs it.
   automatic: boolean;
   // What a person types to run it, such as /name; null when its agent documents no such call or the skill refuses one.
   call: string | null;
@@ -122,7 +122,7 @@ export interface ExpectationInput {
   display: string;
   route: Pick<TriggerRoute, "outcome" | "skills">;
   // Null when the agent has no skill of that name; otherwise whether it can pick it, and why not.
-  has: { loaded: boolean; automatic: boolean; detail?: string } | null;
+  has: { loaded: boolean; automatic: boolean; call: string | null; detail?: string } | null;
   // Skills or skill folders this agent reads that could not be read, so what it would pick is not known.
   unread: string[];
 }
@@ -149,7 +149,7 @@ export function judgeExpectation(skill: string, agents: readonly ExpectationInpu
     loaded++;
     if (route.outcome === "routed" && sameName(route.skills[0], skill)) continue;
     missed++;
-    if (!has.automatic) reasons.push(`${display} runs ${skill} only when you type its name`);
+    if (!has.automatic) reasons.push(`${display} may not pick ${skill} by itself${has.call ? `, only when you type ${has.call}` : ""}`);
     else if (route.outcome === "none") reasons.push(`${display} matches no skill`);
     else reasons.push(`${display} ${route.outcome === "tied" ? "cannot tell apart" : "picks"} ${route.skills.join(", ")}`);
   }
@@ -160,24 +160,27 @@ export function judgeExpectation(skill: string, agents: readonly ExpectationInpu
 interface SkillRules {
   // What goes before the name to call the skill; null where the agent documents no such call.
   call: string | null;
-  // Front matter that keeps the agent from picking the skill by itself.
-  typedOnly: [key: string, value: string][];
+  // Front matter that keeps the agent from picking the skill by itself. A null value stands for any value but true.
+  typedOnly: [key: string, value: string | null][];
   // Front matter that refuses a typed call.
-  uncallable: [key: string, value: string][];
+  uncallable: [key: string, value: string | null][];
+  // Front matter the agent shows its model beside the description.
+  phrases?: string[];
 }
 
 const DISABLED: [string, string] = ["disable-model-invocation", "true"];
 const NOT_INVOCABLE: [string, string] = ["user-invocable", "false"];
+const NOT_TRUE: [string, null] = ["user-invocable", null];
 // From each agent's skill documentation, read 2026-12-22. Codex and OpenCode have a further key, read in readSkill.
 const RULES: Partial<Record<HarnessId, SkillRules>> = {
-  claude: { call: "/", typedOnly: [DISABLED], uncallable: [NOT_INVOCABLE] },
+  claude: { call: "/", typedOnly: [DISABLED], uncallable: [NOT_INVOCABLE], phrases: ["when_to_use"] },
   codex: { call: "$", typedOnly: [], uncallable: [] },
   antigravity: { call: "/", typedOnly: [], uncallable: [["disable-slash-command", "true"]] },
-  // Grok Build hides a skill that is not user-invocable from its model too.
-  grok: { call: "/", typedOnly: [DISABLED, NOT_INVOCABLE], uncallable: [NOT_INVOCABLE] },
+  // Grok Build hides a skill that is not user-invocable from its model too, and reads any value but true as false.
+  grok: { call: "/", typedOnly: [DISABLED, NOT_TRUE], uncallable: [NOT_TRUE], phrases: ["when-to-use", "when_to_use"] },
   pi: { call: "/skill:", typedOnly: [DISABLED], uncallable: [] },
   copilot: { call: "/", typedOnly: [DISABLED], uncallable: [NOT_INVOCABLE] },
-  kimi: { call: "/skill:", typedOnly: [DISABLED, ["disableModelInvocation", "true"], ["disable_model_invocation", "true"], ["type", "flow"]], uncallable: [] },
+  kimi: { call: "/skill:", typedOnly: [DISABLED, ["disableModelInvocation", "true"], ["disable_model_invocation", "true"], ["type", "flow"]], uncallable: [], phrases: ["whenToUse", "when-to-use", "when_to_use"] },
   opencode: { call: null, typedOnly: [DISABLED], uncallable: [] },
   cursor: { call: "/", typedOnly: [DISABLED], uncallable: [] },
 };
@@ -187,7 +190,10 @@ function readSkill(harness: HarnessId, folder: string, name: string, override: u
   if (text === null) return null;
   const matter = readFrontMatter(text);
   const rules = RULES[harness] ?? { call: null, typedOnly: [], uncallable: [] };
-  const has = ([key, value]: [string, string]): boolean => matter.fields.get(key)?.value.toLowerCase() === value;
+  const has = ([key, value]: [string, string | null]): boolean => {
+    const given = matter.fields.get(key)?.value.toLowerCase();
+    return given !== undefined && (value === null ? given !== "true" : given === value);
+  };
   let typedOnly = rules.typedOnly.some(has);
   if (harness === "codex") typedOnly = /^\s+allow_implicit_invocation:\s*false\s*(?:#.*)?$/m.test(readHead(path.join(folder, "agents", "openai.yaml"), SKILL_MD_BYTES) ?? "");
   if (harness === "opencode") {
@@ -195,7 +201,7 @@ function readSkill(harness: HarnessId, folder: string, name: string, override: u
     const own = /^\s+["']?opencode\/autoinvoke["']?:\s*["']?(true|false)\b/m.exec(text.split(/\r?\n/).slice(0, matter.end).join("\n"))?.[1];
     if (own) typedOnly = own === "false";
   }
-  const described = [frontMatterText(matter, "description"), harness === "claude" ? frontMatterText(matter, "when_to_use") : null];
+  const described = ["description", ...(rules.phrases ?? [])].map((key) => frontMatterText(matter, key));
   // Claude Code hides a user-invocable-only skill from the model and lists a name-only one without its description.
   const nameOnly = override === "name-only";
   return {
@@ -245,8 +251,8 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
       route,
       unread,
       has: loaded.length > 0
-        ? { loaded: true, automatic: loaded.some((skill) => skill.automatic) }
-        : away ? { loaded: false, automatic: false, detail: away.statusDetail ?? away.resolution } : null,
+        ? { loaded: true, automatic: loaded.some((skill) => skill.automatic), call: loaded.find((skill) => skill.call)?.call ?? null }
+        : away ? { loaded: false, automatic: false, call: null, detail: away.statusDetail ?? away.resolution } : null,
     });
   }
   return {

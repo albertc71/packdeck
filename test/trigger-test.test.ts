@@ -140,7 +140,7 @@ test("a skill Codex may not pick by itself is not its route, though typing its n
   fs.mkdirSync(path.join(home, ".agents", "skills", "release-notes", "agents"));
   fs.writeFileSync(path.join(home, ".agents", "skills", "release-notes", "agents", "openai.yaml"), "policy:\n  allow_implicit_invocation: false\n");
   const ask = (request: string) => computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), request, { agent: "codex", expect: "release-notes" });
-  assert.deepEqual(ask("draft the release notes").expected, { skill: "release-notes", passed: false, reasons: ["Codex runs release-notes only when you type its name"] });
+  assert.deepEqual(ask("draft the release notes").expected, { skill: "release-notes", passed: false, reasons: ["Codex may not pick release-notes by itself, only when you type $release-notes"] });
   const typed = ask("$release-notes for this week");
   assert.equal(typed.agents[0].named, true);
   assert.equal(typed.expected?.passed, true);
@@ -174,6 +174,8 @@ test("each agent's own key for a typed-only skill keeps it from being that agent
     ["kimi", ".kimi", "disableModelInvocation: true\n", []],
     ["kimi", ".kimi", "type: flow\n", []],
     ["grok", ".grok", "user-invocable: false\n", []],
+    ["grok", ".grok", "user-invocable: yes\n", []],
+    ["grok", ".grok", "user-invocable: true\n", ["release-notes"]],
     ["claude", ".claude", "user-invocable: false\n", ["release-notes"]],
     ["pi", ".agents", "disable-model-invocation: true\n", []],
     ["copilot", ".agents", "disable-model-invocation: true\n", []],
@@ -194,16 +196,35 @@ test("each agent's own key for a typed-only skill keeps it from being that agent
 test("a request calls a skill only in the spelling its agent documents, and never one the agent refuses to run when typed", (t) => {
   const called = (agent: string, root: string, request: string, extra = ""): boolean => {
     const home = scratch(t);
-    for (const folder of [".codex", ".grok", ".kimi", ".pi/agent", ".config/opencode", ".gemini/config"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    for (const folder of [".codex", ".grok", ".kimi", ".pi/agent", ".copilot", ".config/opencode", ".gemini/config"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
     skill(home, root, "release-notes", RELEASE_NOTES, extra);
     return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), request, { agent }).agents[0].named;
   };
-  for (const [agent, root, spelling] of [["claude", ".claude", "/"], ["grok", ".claude", "/"], ["antigravity", ".agents", "/"], ["cursor", ".cursor", "/"], ["codex", ".agents", "$"], ["pi", ".agents", "/skill:"], ["kimi", ".claude", "/skill:"], ["opencode", ".agents", null]] as const) {
+  for (const [agent, root, spelling] of [["claude", ".claude", "/"], ["grok", ".claude", "/"], ["antigravity", ".agents", "/"], ["cursor", ".cursor", "/"], ["copilot", ".agents", "/"], ["codex", ".agents", "$"], ["pi", ".agents", "/skill:"], ["kimi", ".claude", "/skill:"], ["opencode", ".agents", null]] as const) {
     for (const prefix of ["/", "$", "/skill:"]) assert.equal(called(agent, root, `${prefix}release-notes for May`), prefix === spelling, `${agent} ${prefix}`);
   }
   assert.equal(called("claude", ".claude", "/release-notes for May", "user-invocable: false\n"), false);
   assert.equal(called("antigravity", ".agents", "/release-notes for May", "disable-slash-command: true\n"), false);
   assert.equal(called("claude", ".claude", "/release-notes-draft"), false);
+});
+
+test("--expect does not say a skill runs when typed where the agent refuses a typed call", (t) => {
+  const home = scratch(t);
+  skill(home, ".grok", "release-notes", RELEASE_NOTES, "user-invocable: false\n");
+  const report = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes", { agent: "grok", expect: "release-notes" });
+  assert.deepEqual(report.expected?.reasons, ["Grok Build may not pick release-notes by itself"]);
+});
+
+test("the extra trigger phrases each agent documents are compared, and another agent's are not", (t) => {
+  const matches = (agent: string, key: string): boolean => {
+    const home = scratch(t);
+    for (const folder of [".codex", ".grok", ".kimi"]) fs.mkdirSync(path.join(home, folder));
+    skill(home, agent === "codex" ? ".agents" : ".claude", "changelog", "Keep the project history tidy", `${key}: When someone asks to announce a new version\n`);
+    return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "announce the new version", { agent }).agents[0].outcome === "routed";
+  };
+  for (const [agent, keys] of [["claude", ["when_to_use"]], ["grok", ["when-to-use", "when_to_use"]], ["kimi", ["whenToUse", "when-to-use", "when_to_use"]], ["codex", []]] as const) {
+    for (const key of ["when_to_use", "when-to-use", "whenToUse"]) assert.equal(matches(agent, key), (keys as readonly string[]).includes(key), `${agent} ${key}`);
+  }
 });
 
 test("a skill whose description is not valid YAML is named as compared by its name only", (t) => {
@@ -270,16 +291,16 @@ test("rule: the route is the same in whatever order the skills come", () => {
 // Rule: --expect passes exactly when at least one agent loads the skill and every agent that loads it routes the
 // request to it alone, with all its skills read. Bounded check: every mix of these states over one, two and three agents.
 test("rule: --expect passes only when every agent that loads the skill routes to it alone", () => {
-  const loads = { loaded: true, automatic: true };
+  const loads = { loaded: true, automatic: true, call: "/release-notes" };
   const states: { counts: "ignored" | "right" | "wrong"; unread?: string[]; route: ExpectationInput["route"]; has: ExpectationInput["has"] }[] = [
     { counts: "ignored", route: { outcome: "routed", skills: ["code-review"] }, has: null },
-    { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, automatic: false, detail: "Switched off in Packdeck" } },
+    { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, automatic: false, call: null, detail: "Switched off in Packdeck" } },
     { counts: "right", route: { outcome: "routed", skills: ["Release-Notes"] }, has: loads },
-    { counts: "right", route: { outcome: "routed", skills: ["release-notes"] }, has: { loaded: true, automatic: false } },
+    { counts: "right", route: { outcome: "routed", skills: ["release-notes"] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
     { counts: "wrong", route: { outcome: "routed", skills: ["code-review"] }, has: loads },
     { counts: "wrong", route: { outcome: "tied", skills: ["release-notes", "ship"] }, has: loads },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: loads },
-    { counts: "wrong", route: { outcome: "none", skills: [] }, has: { loaded: true, automatic: false } },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: null, unread: ["the claude skill folder"] },
     { counts: "wrong", route: { outcome: "routed", skills: ["release-notes"] }, has: loads, unread: ["claude/ship"] },
   ];

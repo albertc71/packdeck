@@ -1516,7 +1516,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
-  // The hook scan also reads every skill folder, so a folder named above stops it too.
+  // The hook scan also reads every SKILL.md, so one that cannot be read, named above, stops it too.
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
     hooks = scanHooks(homes, home);
