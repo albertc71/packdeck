@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { canApproveMcp } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { CommandRunner, Homes } from "../src/types.ts";
@@ -18,6 +19,8 @@ const PARTS = [
   { label: "hook on PostToolUse matching Edit|Write", name: "hook on PostToolUse", file: "hooks/hooks.json", mark: "format.js" },
   { label: "hook on PreToolUse matching Bash", name: "hook on PreToolUse", file: "hooks/hooks.json", mark: "guard.sh" },
   { label: "tool server notes", name: "tool server notes", file: ".mcp.json", mark: "notes.js" },
+  { label: "tool server docs", name: "tool server docs", file: ".mcp.json", mark: "docs.example.com" },
+  { label: "hook on Stop in skills/review-pr/SKILL.md", name: "hook on Stop", file: "skills/review-pr/SKILL.md", mark: "guard.sh" },
 ];
 
 type Part = { id: string; label?: string; hash?: string; status?: string; refused?: string };
@@ -47,7 +50,11 @@ function setup(t: TestContext, installs = true) {
   fs.mkdirSync(homes.claude, { recursive: true });
   const open = (at: Homes = homes) => openEngine({ home: at.packdeck, homes: at, allowRoots: [root], ...(installs ? { registerWithCli: true, runner: claudeCode(at) } : {}) });
   const engine = open();
-  const pack = engine.add(toolkit);
+  const source = path.join(root, "toolkit");
+  fs.cpSync(toolkit, source, { recursive: true });
+  const skill = path.join(source, "skills", "review-pr", "SKILL.md");
+  fs.writeFileSync(skill, fs.readFileSync(skill, "utf8").replace("\n---\n", `\nhooks: ${JSON.stringify({ Stop: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" }] }] })}\n---\n`));
+  const pack = engine.add(source);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   const part = (label: string) => (engine.parts() as Part[]).find((item) => item.label === label && !item.refused)!;
@@ -58,8 +65,9 @@ function setup(t: TestContext, installs = true) {
   return { root, homes, open, engine, pack, part, allow, cache, copy, holds };
 }
 
-// The rule, in every one of its cases: a yes to each part, taken back while the profile is on, off or removed, by a deny
-// or by Restore, with and without a copy in Claude Code's cache. What the copy holds is read from the disk.
+// The rule, in 60 cases: a yes to each of five parts (two hooks of a hooks file, a local and a remote tool server, and a
+// hook a skill declares), taken back while the profile is on, off or removed, by a deny or by Restore, with and without a
+// copy in Claude Code's cache. What the copy holds is read from the disk.
 test("a hook or tool server whose yes is taken back is named wherever Claude Code's copy still holds it", (t) => {
   let named = 0;
   for (const installs of [true, false]) for (const state of ["on", "off", "removed"]) for (const way of ["deny", "restore"]) for (const taken of PARTS) {
@@ -81,7 +89,21 @@ test("a hook or tool server whose yes is taken back is named wherever Claude Cod
     // A part that kept its yes is not named beside it, while its profile still brings it.
     if (way === "deny" && state !== "removed") for (const other of PARTS) if (other !== taken) assert.ok(!says(other), `${which}: ${other.label}`);
   }
-  assert.equal(named, 18);
+  assert.equal(named, 30);
+});
+
+// Source: a review of this change found that the app refused a new yes while Claude Code's copy stayed.
+test("the app takes a new yes for a tool server while Claude Code's copy still holds it", (t) => {
+  const { engine, part, allow, holds } = setup(t);
+  const notes = PARTS[2];
+  allow(notes.label);
+  engine.on("Work");
+  engine.denyPart(part(notes.label).id);
+  assert.ok(holds(notes));
+  const server = () => engine.mcpServers().find((item) => item.sourceKind === "library" && item.name === "notes")!;
+  assert.equal(canApproveMcp(server(), false), true);
+  engine.allowPart(part(notes.label).id, server().approvalHash!);
+  assert.equal(server().approvalStatus, "allowed");
 });
 
 test("the lines about Claude Code's copy go once that copy is removed, or made again by a switch with the profile off", (t) => {
@@ -119,7 +141,7 @@ test("Claude Code's older copy is not named for a change of skills, and a part w
   assert.equal(part(notes.label).status, "allowed");
   const old = fs.readdirSync(path.join(copy, "parts"), { recursive: true, encoding: "utf8" }).find((file) => path.basename(file) === "notes.js")!;
   assert.deepEqual(engine.on("Work").effects.filter((line) => line.includes(cache)), [
-    `a file no part with a current yes brings is still in ${path.join(copy, "parts", old)}; remove that copy or reinstall the plugin there to take it out`,
+    `a file no part with a current yes brings is still in ${path.join(copy, "parts", old)}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out`,
   ]);
 });
 

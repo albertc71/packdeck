@@ -555,7 +555,7 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
@@ -2507,12 +2507,12 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] {
-  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] = [];
-  const markAntigravity = <T>(read: () => T): T => {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] {
+  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] = [];
+  const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
     const result = read();
-    for (const item of found.slice(start)) item.antigravity = true;
+    for (const item of found.slice(start)) item[agent] = true;
     return result;
   };
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
@@ -2591,7 +2591,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const profiles = written ?? loadProfiles(home);
   const state = loadState(home);
-  // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later. The
+  // Every Codex, Antigravity, Grok Build and Claude Code home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
     const kept = new Map<string, string>();
@@ -2613,11 +2613,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     return [...kept.values()];
   };
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
-  const geminiHomes = markAntigravity(() => known(homes.gemini, state.agentHomes?.gemini));
+  const geminiHomes = mark("antigravity", () => known(homes.gemini, state.agentHomes?.gemini));
   const grokHomes = known(homes.grok, state.agentHomes?.grok);
-  const claudeHomes = known(homes.claude, state.agentHomes?.claude);
+  const claudeHomes = mark("claude", () => known(homes.claude, state.agentHomes?.claude));
   const caches = [...codexHomes.map((agentHome) => ({ agentHome, claude: false })), ...claudeHomes.map((agentHome) => ({ agentHome, claude: true }))]
     .map((item) => ({ ...item, cache: path.join(item.agentHome, "plugins", "cache", "packdeck") }));
+  const cached = ({ agentHome, claude }: (typeof caches)[number], folder: string) => claude ? mark("claude", () => children(folder, agentHome)) : children(folder, agentHome);
   // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
   // form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
   const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
@@ -2626,7 +2627,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...Object.keys(state.grokPlugins ?? {}).map((copy) => path.basename(copy)),
-    ...caches.flatMap(({ agentHome, cache }) => children(cache, agentHome).map((folder) => path.basename(folder))),
+    ...caches.flatMap((item) => cached(item, item.cache).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
   const switches = loadSwitches(home);
@@ -2683,10 +2684,10 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const expectedClaude = { ...expected, routes: undefined };
     const folders: { folder: string; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
-    for (const { agentHome, claude, cache } of caches) for (const folder of children(path.join(cache, slug), agentHome)) folders.push({ folder, moved: false, claude });
+    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, moved: false, claude: item.claude });
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.
-    for (const geminiHome of geminiHomes) if (markAntigravity(() => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
+    for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
     // Grok Build loads a plugin folder of its own plugins folder and runs the hooks and tool servers in it.
     for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), moved: false, grok: true });
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
@@ -2703,11 +2704,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (there(recorded, within)) folders.push({ folder: recorded, moved: false, grok: true });
     }
     for (const { folder, moved, grok: isGrok, claude } of folders) {
+      const agent = moved ? { antigravity: true as const } : claude ? { claude: true as const } : {};
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...(moved ? { antigravity: true as const } : {}), ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;
@@ -2717,14 +2719,14 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         parts = null;
       }
       if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...(moved ? { antigravity: true as const } : {}) });
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...agent });
         continue;
       }
       for (const part of parts as { id: string; hash: string }[]) {
         // A changed part with a new yes is allowed, though Claude Code's copy still has its old bytes: those are named above
         // by file, since a row under the part's id would show the part itself as having no yes until that copy is gone.
         if (eligible.has(`${part.id}\0${part.hash}`) || (claude && agreed.has(part.id))) continue;
-        found.push({ id: part.id, where: folder, copy: folder, ...(moved ? { antigravity: true as const } : {}) });
+        found.push({ id: part.id, where: folder, copy: folder, ...agent });
       }
     }
   }
