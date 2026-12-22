@@ -221,9 +221,11 @@ function ProfileImpact() {
   const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
   const needApproval = profileParts.filter((part) => part.status === "needs-yes" || part.status === "changed").length
   const refusedParts = profileParts.filter((part) => part.status === "refused").length
+  // Not the page's error, which can be older than this preview or come from another action.
+  const [refused, setRefused] = React.useState<{ impact: typeof impact; reason: string } | null>(null)
   const cancel = () => set({ profileImpact: null })
   return <Dialog open onOpenChange={(open) => { if (!open && !state.busy) cancel() }}>
-    <DialogContent>
+    <DialogContent className="max-h-[90vh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>{impact.exclusive && others.length ? `Switch to ${impact.name} only?` : `${impact.enabled ? "Turn on" : "Turn off"} ${impact.name}?`}</DialogTitle>
         <DialogDescription>{impact.exclusive && others.length ? `Turns off ${others.map((item) => item.name).join(", ")} and turns on ${impact.name}. Read-only preview. Nothing is written until you press Confirm switch.` : "Read-only preview. Nothing is written until you press Confirm switch."}</DialogDescription>
@@ -237,10 +239,15 @@ function ProfileImpact() {
         {fresh?.destinations?.flatMap((destination) => destination.files).length ? <details><summary>Settings files checked</summary><ul className="list-disc break-all pl-5">{[...new Set(fresh.destinations.flatMap((destination) => destination.files))].map((file) => <li key={file}>{file}</li>)}</ul></details> : null}
         {checking ? <p role="status">Checking impact…</p> : checkError ? <p role="alert">{checkError}</p> : fresh?.refusals.length ? <p role="alert">{fresh.refusals.map((refusal) => refusal.text).join("; ")}</p> : <ul className="list-disc pl-5">{fresh?.steps.map((step, index) => <li key={index}>{step.text}</li>)}</ul>}
       </div>
+      {refused?.impact === impact ? <Alert variant="destructive"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{refused.reason}</AlertDescription></Alert> : null}
       <DialogFooter>
         <Button variant="outline" onClick={cancel}>Cancel</Button>
         <Button variant="brand" disabled={!profile || state.busy || checking || !fresh?.ok || !fresh.digest} onClick={() => void run(async () => {
-          const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest })
+          setRefused(null)
+          const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest }).catch((error: unknown) => {
+            setRefused({ impact, reason: (error as Error)?.message || String(error) })
+            throw error
+          })
           markProfileImpactSeen(impact.name, profile)
           set({ profileImpact: null })
           return result
