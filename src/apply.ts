@@ -618,9 +618,10 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
+      // First, since it reads no pack: a pack that cannot be read stops the rewrite of the plugins still in use.
+      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows));
       writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles }, options.homes);
       rewritten = true;
-      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows));
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
       // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
@@ -2377,7 +2378,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 // Takes away each generated plugin whose profile was deleted or renamed. Nothing writes such a plugin again, and Claude
 // Code runs the hooks it holds once a person turns it on there, whatever yeses stand. Called when a yes is taken back and
 // by Restore, never by a switch. Returns a line for each plugin removed or left. A failure is named and does not stop the
-// caller, except inside a change set, which has to roll back a removal it began.
+// caller, except inside a change set, which has to roll back a removal it began. A file added to a plugin while it is
+// checked is seen by one more look just before the plugin moves; like Restore's, that look is not a lock.
 export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null): string[] {
   const base = placeKey(home);
   const plugins = path.join(base, "generated", "marketplace", "plugins");
@@ -2405,19 +2407,39 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
   if (orphans.length === 0) return [];
   return changeForUndo(base, path.join(base, "generated"), () => orphans.map((slug) => {
     const folder = path.join(plugins, slug);
-    try {
-      const cause = orphanTrouble(base, slug, folder, (place) => {
-        const refused = route(slug, place);
-        if (refused !== null) throw new RouteChanged(slug, refused);
-      });
-      if (cause !== null) return `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
-      replacePluginPath(folder, undefined, { expected: writeDigest(folder) });
+    const left = (cause: RouteCause) => `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    const check = (place: string) => {
+      const refused = route(slug, place);
+      if (refused !== null) throw new RouteChanged(slug, refused);
+    };
+    const observed = new Map<string, string>();
+    const cause = orphanTrouble(base, slug, folder, check, observed);
+    if (cause !== null) return left(cause);
+    const confirm = () => {
+      if (!unchangedSince(observed, check)) throw new RouteChanged(slug, "foreign");
+    };
+    if (pluginWriteActive()) {
+      replacePluginPath(folder, undefined, { confirm });
       replacePluginPath(publishedRecord(base, slug));
-      return `Packdeck removed ${folder}, the plugin it generated for a profile that was deleted or renamed`;
-    } catch (error) {
-      if (pluginWriteActive()) throw error;
-      return `Packdeck could not finish removing ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
+    } else {
+      // Moved out of the marketplace in one step: a folder deleted in place and stopped part way no longer matches its
+      // record, so no later run would take the rest.
+      const aside = path.join(base, "generated", `.${slug}.removed-${randomBytes(6).toString("hex")}`);
+      try {
+        confirm();
+        fs.renameSync(folder, aside);
+      } catch (error) {
+        if (error instanceof RouteChanged) return left(error.cause);
+        return `Packdeck could not remove ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
+      }
+      try {
+        replacePluginPath(publishedRecord(base, slug));
+        removeTree(aside, true);
+      } catch (error) {
+        return `Packdeck took ${folder}, which no profile uses any more, out of its marketplace but could not delete all of it (${errorMessage(error)}); what is left is in ${aside}, where no agent looks for plugins`;
+      }
     }
+    return `Packdeck removed ${folder}, the plugin it generated for a profile that was deleted or renamed`;
   }));
 }
 
@@ -2991,8 +3013,8 @@ function publishedAsWritten(home: string, slug: string, folder: string, check: (
 // Why the folder at the plugin name of a deleted profile cannot be taken as what Packdeck published there, or null when it
 // can. Names and bytes decide, not the identities the record also lists: a change set puts a copy in place of the whole
 // generated folder, and a plugin no profile writes again keeps the copy's identities. Removing a folder that holds exactly
-// the bytes Packdeck wrote loses nothing else.
-function orphanTrouble(home: string, slug: string, folder: string, check: (place: string) => void): RouteCause | null {
+// the bytes Packdeck wrote loses nothing else. Fills observed as checkPublished does.
+function orphanTrouble(home: string, slug: string, folder: string, check: (place: string) => void, observed: Map<string, string>): RouteCause | null {
   try {
     const record = loadPublished(home, slug, check);
     if (record === null) return "foreign";
@@ -3003,7 +3025,7 @@ function orphanTrouble(home: string, slug: string, folder: string, check: (place
       files.set(name, stat === undefined ? alternatives : alternatives.filter((one) => !isWrote(one) || BigInt(one.len) === stat.size).map((one) => (isWrote(one) ? { ...one, made: madeOf(stat) } : one)));
     }
     const unknown: string[] = [];
-    checkPublished(folder, { instance: null, files, dirs: new Map([...record.dirs.keys()].map((dir) => [dir, null])) }, check, new Map(), unknown);
+    checkPublished(folder, { instance: null, files, dirs: new Map([...record.dirs.keys()].map((dir) => [dir, null])) }, check, observed, unknown);
     return unknown.length === 0 ? null : "foreign";
   } catch (error) {
     return error instanceof RouteChanged ? error.cause : error instanceof OverBudget ? "budget" : "foreign";
