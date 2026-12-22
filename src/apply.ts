@@ -995,9 +995,13 @@ function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string
 // file; one still in place but outside the agent homes Packdeck uses now needs its home given again. Either way the
 // journal is kept for a later restore.
 function restoreTrouble(file: string, roots: string[]): string | null {
+  const gone = `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
+  // Below a plain file, lstat fails with ENOTDIR on Linux and macOS but finds no entry on Windows, where the settings
+  // file would pass for one the person deleted and its journal would be dropped.
+  if (blockedByPlainFile(path.dirname(file))) return gone;
   if (placeIf(file, roots) === file) return null;
   if (placeIf(file, [file]) === file) return `${file} is not in an agent home Packdeck uses now, so Packdeck restored nothing there; run restore again with ${path.dirname(file)} set as that agent's home`;
-  return `${file} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`;
+  return gone;
 }
 
 type SettingsDestination = { file: string; agent?: "codex" | "antigravity" };

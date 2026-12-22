@@ -14,6 +14,7 @@ import {
   loadBindings,
   resolveBindingFromList,
 } from "../src/bindings.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -238,11 +239,15 @@ test("bind rejects missing directory, plain file, unknown profile, symlinked bin
   assert.throws(() => loadBindings(packdeck), /not a folder bindings file/);
 
   // Symlinked bindings.json refuses cleanly.
-  const outside = path.join(base, "outside.json");
-  fs.writeFileSync(outside, JSON.stringify({ version: 1, bindings: [] }));
-  fs.rmSync(bindingsFile);
-  fs.symlinkSync(outside, bindingsFile);
-  assert.throws(() => loadBindings(packdeck), /plain file, not a link/);
+  for (const kind of ["folder link", "file link"] as const) {
+    if (kind === "file link" && !canLinkFiles(t, base)) continue;
+    const outside = path.join(base, `outside ${kind}`);
+    if (kind === "folder link") fs.mkdirSync(outside);
+    else fs.writeFileSync(outside, JSON.stringify({ version: 1, bindings: [] }));
+    fs.rmSync(bindingsFile);
+    fs.symlinkSync(outside, bindingsFile, kind === "folder link" ? "junction" : "file");
+    assert.throws(() => loadBindings(packdeck), /plain file, not a link/, kind);
+  }
 });
 
 test("cross-platform path boundaries fold case on win32/darwin and stay strict on linux", () => {
