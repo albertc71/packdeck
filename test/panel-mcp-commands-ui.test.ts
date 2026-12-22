@@ -8,7 +8,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
-import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
+import { panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -537,4 +537,24 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   assert.equal(called.length, callsBeforeInspect);
   assert.equal(fs.existsSync(env.agyLog), false);
   assert.equal(loadApprovals(env.packdeck).length, 0);
+});
+
+// VISION.md: a file Packdeck cannot read is left alone "and says so". An empty MCP section has no tab, so the tab has to
+// stay while it holds the only notice about the record of the servers Packdeck switched off.
+test("the MCP tab stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
+  let record = "";
+  const { doc, nav, button } = await setup(t, undefined, (dir) => {
+    record = path.join(dir, "packdeck", "disabled-mcp.json");
+    return { homes: { userHome: dir, packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] } };
+  });
+  nav("skills");
+  const mcpTab = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:mcp"]');
+  assert.equal(mcpTab() === null, true, "with a readable record and no servers there is no tab");
+  writeFile(record, "{corrupt");
+  button("Refresh").click();
+  await waitForDom(doc, "the MCP tab", mcpTab);
+  assert.equal(doc.querySelector('[data-focus-key="hub-tab:commands"]') === null, true);
+  mcpTab()!.click();
+  await waitForDom(doc, "the notice", () => /MCP ownership record unreadable: .*corrupt/i.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
+  assert.equal(fs.readFileSync(record, "utf8"), "{corrupt", "the unreadable record is left alone");
 });
