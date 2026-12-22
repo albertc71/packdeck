@@ -759,21 +759,24 @@ function namedFilesReading(part: ExecPart, context: RootContext): NamedFilesRead
 // A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs
 // Packdeck found for it, which are what it writes and what runs, the files it brings and which of them run directly,
 // so an edit to another entry in the same config leaves its yes standing and a program found elsewhere asks again.
-function hashOf(context: RootContext, part: { kind: string; config: string; key: string }, declared: unknown, judged: Judged, support: { files: Map<string, Buffer>; units: string[] } | null): string {
+// When POSIX blank parsing changes a hook's effective launch words from legacy whitespace splitting, the hash also
+// binds those launch words so only affected hooks ask for a fresh yes.
+function hashOf(context: RootContext, part: { kind: string; config: string; key: string; launch: string[] | null }, declared: unknown, judged: Judged, support: { files: Map<string, Buffer>; units: string[] } | null, includeLaunch = false): string {
   const hash = createHash("sha256");
   for (const item of [context.packId, context.rootName, part.kind, part.config, part.key, canonical(declared), judged.program ?? "", judged.interpreter ?? ""]) hash.update(`${item}\0`);
+  if (includeLaunch && part.launch) hash.update(`launch\0${canonical(part.launch)}\0`);
   for (const unit of support?.units ?? []) hash.update(`${unit}\0${unitDigest(unit, support!.files, context)}\0`);
   for (const file of [...judged.entryPoints].sort()) hash.update(`x\0${file}\0`);
   return hash.digest("hex");
 }
 
 // words are the words its files are named by, when they are not just those it shows; they carry the root mark.
-function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith" | "named">, declared: unknown, judged: Judged, words?: string[]): ExecPart {
+function finish(context: RootContext, part: Omit<ExecPart, "support" | "entryPoints" | "hash" | "refused" | "program" | "runWith" | "named">, declared: unknown, judged: Judged, words?: string[], includeLaunch = false): ExecPart {
   const support = judged.refused ? null : context.keeps.declares(part.config) ? supportFiles(judged.named, context) : { files: new Map<string, Buffer>(), units: [] };
   const refused = typeof support === "string" ? support : judged.refused;
   const kept = support && typeof support !== "string" ? support : null;
   const settled: Judged = refused ? { ...judged, refused, entryPoints: [], program: null, interpreter: null, runWith: null } : judged;
-  return { ...part, program: settled.program, runWith: settled.runWith ?? null, ...(judged.packageRunner ? { packageRunner: judged.packageRunner } : {}), support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: namedUnderRoot(words ?? part.launch?.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)) ?? []), hash: hashOf(context, part, declared, settled, kept), refused };
+  return { ...part, program: settled.program, runWith: settled.runWith ?? null, ...(judged.packageRunner ? { packageRunner: judged.packageRunner } : {}), support: kept?.files ?? new Map(), entryPoints: settled.entryPoints, named: namedUnderRoot(words ?? part.launch?.map((token) => token.replaceAll(ROOT_WORD, ROOT_MARK)) ?? []), hash: hashOf(context, part, declared, settled, kept, includeLaunch), refused };
 }
 
 const refusedAs = (refused: string): Judged => ({ refused, named: [], entryPoints: [], program: null });
@@ -947,6 +950,13 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const label = `hook on ${event}${matcher ? ` matching ${matcher}` : ""}`;
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK)?.map(canonicalRoot) ?? null : null;
+        const legacyTokens =
+          tokens !== null && typeof entry.command === "string" && /[^\S \t\r\n]/.test(entry.command)
+            ? hookWords(entry.command, ROOT_MARK, { legacyWhitespace: true })?.map(canonicalRoot) ?? null
+            : tokens;
+        const launchChanged =
+          tokens !== null &&
+          (legacyTokens === null || tokens.length !== legacyTokens.length || tokens.some((token, index) => token !== legacyTokens[index]));
         const matcherIssue = oddMatcher ? ("non-string" as const) : longMatcher ? ("too-long" as const) : undefined;
         const base = { id: partId(context.packId, context.rootName, "hook", config, key), packId: context.packId, kind: "hook" as const, root: context.rootName, alias: context.alias, config, key, label, entry, event, ...(matcher !== undefined ? { matcher } : {}), ...(matcherIssue ? { matcherIssue } : {}), command, launch: tokens?.map((token) => token.replaceAll(ROOT_MARK, ROOT_WORD)) ?? null, host: null };
         let judged: Judged;
@@ -959,7 +969,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
         else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
         else judged = judgeLaunch(tokens, context);
-        parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry: nested ? NESTED : entry }, judged));
+        parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry: nested ? NESTED : entry }, judged, undefined, launchChanged));
       });
     });
   }
