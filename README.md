@@ -266,6 +266,7 @@ Restore also:
 - turns saved profiles off
 - releases individual switches that changed agent settings, but keeps your local enablement choices for saved AI Studio copies
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
+- takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If it cannot read the list, it names the file for you to repair.
 - takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
 - removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
 - takes away each Grok plugin folder Packdeck published, if it still matches what Packdeck left there, and puts `config.toml` back
