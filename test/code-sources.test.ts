@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
@@ -18,6 +17,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
 import { answer, gitArchive, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const supported = { skip: process.platform !== "linux" || process.arch !== "x64" };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -30,7 +30,7 @@ const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 type Page = { status?: number; headers?: Record<string, string>; body?: Buffer };
 
 function setup(t: import("node:test").TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "code-source-"));
+  const dir = plainFolder("code-source-");
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
   const home = path.join(dir, "packdeck");
   const zip = gitArchive(plainRepository(dir), "zip");

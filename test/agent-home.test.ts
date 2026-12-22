@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
 const agents = [
@@ -30,7 +31,7 @@ function agentCommand(program: string, args: string[], env: NodeJS.ProcessEnv | 
 
 for (const mode of ["default", "native", "override"] as const) {
   test(`profile settings, commands and installed skills agree in ${mode} agent homes`, (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agent-home-"));
+    const root = plainFolder("packdeck-agent-home-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     t.mock.method(os, "homedir", () => root);
     const env: NodeJS.ProcessEnv = { PACKDECK_GEMINI_HOME: path.join(root, "gemini") };

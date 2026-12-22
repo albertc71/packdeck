@@ -3,7 +3,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +13,7 @@ import { loadState, saveState } from "../src/store.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { compatibilityFor, PACKDECK_WRITES } from "../src/compatibility.ts";
 import { useStandInPath, watcherTools } from "./agent-env.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 test("without an installed agy the route refuses before any account is read", () => {
   let lookups = 0;
@@ -35,7 +35,7 @@ test("compatibility and consent descriptions do not claim Antigravity delivery",
 });
 
 test("a CLI Send without a terminal and a CLI sign-in refuse before creating a home or running an available agy", { skip: process.platform === "win32" ? "POSIX stand-in; Windows uses a native executable" : false }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-"));
+  const root = plainFolder("packdeck-containment-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
@@ -56,7 +56,7 @@ test("a CLI Send without a terminal and a CLI sign-in refuse before creating a h
 });
 
 test("without an installed agy the engine and panel refuse a Send and a sign-in and make no account", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-engine-"));
+  const root = plainFolder("packdeck-containment-engine-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [] };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [], accountsHome: path.join(root, "accounts"), agy: () => null });
@@ -80,7 +80,7 @@ test("a request Antigravity may not take keeps its Send off Antigravity, even wh
 });
 
 test("profile changes, approval withdrawal and Restore never launch agy", { skip: process.platform === "win32" ? "POSIX stand-ins; Windows uses native executables" : false }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-containment-plugin-"));
+  const root = plainFolder("packdeck-containment-plugin-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
@@ -118,7 +118,7 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
 });
 
 test("Restore preserves a historically owned copy and its record without starting agy", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-owned-copy-"));
+  const root = plainFolder("packdeck-owned-copy-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const sent: string[] = [];
@@ -156,7 +156,7 @@ test("the Antigravity route loads when no package is installed", () => {
     }`);
   const register = "data:text/javascript," + encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(hook)});`);
   const route = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "antigravity.ts");
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-no-agy-"));
+  const home = plainFolder("packdeck-no-agy-");
   const result = spawnSync(process.execPath, ["--import", register, "--input-type=module", "-e", `const { findAgy } = await import(${JSON.stringify(pathToFileURL(route).href)}); console.log(String(findAgy({ PATH: "", HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)}, LOCALAPPDATA: ${JSON.stringify(home)} }, process.platform)));`], { encoding: "utf8", timeout: 60_000 });
   fs.rmSync(home, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr);

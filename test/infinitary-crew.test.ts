@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { crewState, readCrewSkills } from "../src/infinitary-crew.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const skillText = "---\nname: release-notes\ndescription: Write release notes from reviewed changes.\n---\nGroup changes by what readers notice.\n";
 const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
 function homeOf(t: TestContext) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-crew-"));
+  const home = plainFolder("packdeck-crew-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   return home;
 }

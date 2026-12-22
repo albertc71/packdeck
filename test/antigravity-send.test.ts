@@ -17,6 +17,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
 import { StopNotConfirmed } from "../src/store.ts";
 import type { PermissionAsk } from "../src/types.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.join(here, "fixtures");
@@ -50,7 +51,7 @@ interface Scenario {
 }
 
 function setUp(t: import("node:test").TestContext, scenario: Scenario = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-agy-test-"));
+  const root = plainFolder("packdeck-agy-test-");
   // Helpers the stand-in started are stopped while its log still names them, before the folder goes. The folder goes
   // even when the log cannot be read: a line cut short, or setup that failed before its reader below was made.
   t.after(() => {
@@ -121,7 +122,12 @@ test("a Send runs the installed agy acp once, unchanged, in an empty scratch fol
   const messages = reads();
   assert.deepEqual(messages.map((message) => message.method), ["initialize", "session/new", "session/prompt"]);
   assert.deepEqual(messages[0].params.clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
-  assert.deepEqual(messages[1].params, { cwd: started.cwd, mcpServers: [] }, "no system prompt or option changes the agent");
+  // The two can spell one folder differently: macOS and Linux report a program's folder by its real path, Windows as it
+  // was given, short alias included. The folder is gone by now, so only its parent can still be resolved.
+  const real = (folder: string) => path.join(fs.realpathSync.native(path.dirname(folder)), path.basename(folder));
+  const { cwd, ...options } = messages[1].params;
+  assert.equal(real(cwd), real(started.cwd));
+  assert.deepEqual(options, { mcpServers: [] }, "no system prompt or option changes the agent");
   assert.deepEqual(messages[2].params, { sessionId: SESSION, prompt: [{ type: "text", text: shown.prompt!.text }, { type: "text", text: getPrompt("send-agent").text }] });
   assert.ok(entries().some((entry) => entry.inputEnded), "Packdeck ends the program's input once the reply is in");
   assert.ok(exited(), "the program has exited before the Send returns");
@@ -490,7 +496,7 @@ test("a message too long for the reply limit stops the program", async (t) => {
 });
 
 test("findAgy reads Windows variables without regard to case and takes a quoted search path entry", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-find-agy-"));
+  const root = plainFolder("packdeck-find-agy-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const installed = path.join(root, "Local", "agy", "bin");
   const listed = path.join(root, "Program Files", "agy");

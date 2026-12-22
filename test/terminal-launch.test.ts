@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
@@ -25,9 +24,10 @@ import {
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
 import { assertLaunch, launchFolder, macos, makeCli, makeExecutable, standInTerminal, windows, windowsLaunchScript } from "./terminal-stand-ins.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = plainFolder(prefix);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

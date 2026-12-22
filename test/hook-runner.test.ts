@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { startsProgram } from "../src/ai-programs.ts";
@@ -25,9 +24,10 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
 import { nodeLaunchLines } from "./hook-stand-ins.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-runner-"));
+  const root = plainFolder("packdeck-hook-runner-");
   const base = defaultHomes(root);
   const grokSystem = path.join(root, "etc-grok");
   const homes: Homes = { ...base, grokSystem };

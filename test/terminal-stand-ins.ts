@@ -6,6 +6,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { nodeLaunchLines } from "./hook-stand-ins.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 export const windows = process.platform === "win32";
 export const macos = process.platform === "darwin";
@@ -15,7 +16,7 @@ export const macos = process.platform === "darwin";
 // even when no process of the test holds them, and nothing tells the test when that ends. fs.promises.rm retries with a
 // longer wait each time, about 5.5 s in all, where fs.rmSync's retries barely wait.
 export function launchFolder(t: TestContext, prefix: string): string {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const folder = plainFolder(prefix);
   t.after(() => fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 10 }));
   return folder;
 }
