@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -13,9 +12,10 @@ import {
 import { scanHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function scratch(t: TestContext): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reach-"));
+  const root = plainFolder("packdeck-reach-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return root;
 }

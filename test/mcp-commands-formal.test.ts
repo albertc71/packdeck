@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
@@ -20,6 +19,7 @@ import { parseTomlMcpServers } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { canApproveMcp, canDenyMcp, commandStateBadgeTexts, mcpStateBadgeText, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
 import { canLinkFiles } from "./link-swap.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -32,7 +32,7 @@ function mulberry32(seed: number): () => number {
 }
 
 function makeTempHomes(): { root: string; homes: Homes; agyLog: string; canaryLog: string; binDir: string; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-mcp-formal-"));
+  const root = plainFolder("packdeck-mcp-formal-");
   const base = defaultHomes(root);
   const homes: Homes = { ...base, grokSystem: path.join(root, "grok-system") };
   const binDir = path.join(root, "bin");

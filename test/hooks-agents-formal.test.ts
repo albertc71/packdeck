@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
@@ -13,11 +12,12 @@ import type { Inventory } from "../src/plugin-parts.ts";
 import { loadPacks, loadProfiles, loadSwitches } from "../src/store.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 installStandIns("sh");
 
 function makeTempHomes(): { root: string; homes: Homes; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-formal-"));
+  const root = plainFolder("packdeck-formal-");
   const base = defaultHomes(root);
   const homes: Homes = { ...base, grokSystem: path.join(root, "etc-grok") };
   for (const dir of [

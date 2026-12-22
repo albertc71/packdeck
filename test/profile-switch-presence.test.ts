@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,6 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { canLinkFiles } from "./link-swap.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent (profile switches and absent agents): profile switches and Plugins change sets act only for agents whose
 // folder Packdeck found, ignoring plain files and file-linked routes in absent agents' folder positions, keeping
@@ -24,7 +24,7 @@ function claudeOnly(
   commands: string[] = [],
   extra?: { beforeWrite?: (file: string) => void; onRun?: (command: string, args: string[]) => void },
 ) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profile-edge-"));
+  const root = plainFolder("packdeck-profile-edge-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
@@ -392,7 +392,7 @@ test("a Grok home disappearing during target collection or redirecting before wr
 
 test("removing Claude Code configuration home skips Claude registration and release even when a separate Claude skills folder remains", (t) => {
   for (const mode of ["direct", "deferred", "release"] as const) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-sep-"));
+    const root = plainFolder("packdeck-claude-sep-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const homes = defaultHomes(root);
     const separateSkills = path.join(root, "separate-claude-skills");
