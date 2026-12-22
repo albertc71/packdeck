@@ -272,9 +272,9 @@ test('first-run Save current setup previews supported items, discloses omitted l
   requests['packdeck.pack.remove']({ pack: 'pstack' });
   button('Refresh').click();
   await until('Save current setup button appears on installed-only first run', () =>
-    [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save current setup as profile'),
+    [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save my current setup'),
   );
-  button('Save current setup as profile').click();
+  button('Save my current setup').click();
   await until('capture preview renders included and omitted lists', () =>
     doc.querySelector('[data-testid="capture-included"]')?.textContent?.includes('local-lint') &&
     doc.querySelector('[data-testid="capture-omitted"]')?.textContent?.includes('localVault'),
@@ -295,4 +295,58 @@ test('first-run Save current setup previews supported items, discloses omitted l
   assert.equal(saved.on, false);
   assert.equal(saved.members.length, 1);
   assert.equal(saved.members[0].skillName, 'local-lint');
+});
+
+// PACK-575 lesson 1: someone whose agents already have skills on starts by saving them, the other ways to start sit one
+// step behind, and someone with nothing to save still starts by creating a profile. VISION.md keeps hooks and restore visible.
+test('first screen leads with Save my current setup only while an installed skill is on, and folds the other ways to start', async t => {
+  let root = '';
+  const { doc, button, until, tick, requests } = await setup(t, undefined, home => {
+    root = path.join(home, 'claude', 'skills');
+    fs.cpSync(path.join(fixtures, 'ub', 'skills', 'ub-mode'), path.join(root, 'ub-mode'), { recursive: true });
+    return {
+      homes: {
+        packdeck: path.join(home, 'packdeck'),
+        claude: path.join(home, 'claude'),
+        codex: path.join(home, 'codex'),
+        gemini: path.join(home, 'gemini'),
+        grok: path.join(home, 'grok'),
+        skillRoots: [{ id: 'claude', path: root, harnesses: ['claude'], configHarnesses: ['claude'] }],
+      },
+    };
+  });
+  const shown = () => [...doc.querySelectorAll('#content button')].map(node => node.textContent?.trim());
+  const ways = ['Create first profile', 'Import profiles', 'Add pack'];
+  const refresh = async (what: string, ready: () => unknown) => {
+    button('Refresh').click();
+    await until(what, () => doc.querySelector('#app[aria-busy=false]') && ready());
+  };
+  const palette = async () => {
+    button('Open command palette').click();
+    await until('the palette offers New profile', () => [...doc.querySelectorAll('.command-palette button')].some(node => node.textContent?.includes('New profile')));
+    [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('New profile'))!.click();
+    await until('the form opens', () => doc.querySelector('#input-name'));
+    doc.querySelector('#input-name')!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  };
+
+  await refresh('saving leads', () => shown()[0] === 'Save my current setup');
+  assert.deepEqual(shown().filter(text => ways.includes(text!)), []);
+  assert.equal(button('Other ways to start').getAttribute('aria-expanded'), 'false');
+  assert.ok(shown().includes('Hooks & approvals') && shown().includes('Restore settings'));
+
+  // Cancelling a form the palette opened leaves focus on the fold, since the button that usually takes it is hidden.
+  await palette();
+  assert.ok(doc.activeElement === button('Other ways to start'));
+
+  button('Other ways to start').click(); await tick();
+  assert.equal(button('Other ways to start').getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(shown().filter(text => ways.includes(text!)), ways);
+  await palette();
+  assert.ok(doc.activeElement === button('Create first profile'));
+
+  const skill = requests['packdeck.snapshot']().installed.find((item: { name: string }) => item.name === 'ub-mode');
+  requests['packdeck.installed.toggle']({ pack: skill.packId, path: skill.relativePath, enabled: false });
+  await refresh('creating leads once every installed skill is off', () => shown()[0] === 'Create first profile');
+  assert.ok(!shown().includes('Other ways to start'));
+  assert.deepEqual(shown().filter(text => ways.includes(text!)), ways);
 });

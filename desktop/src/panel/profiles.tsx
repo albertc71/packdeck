@@ -3,7 +3,7 @@ import * as React from "react"
 import { Popover } from "@base-ui/react/popover"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { BotIcon, CommandIcon, FileIcon, FolderIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
+import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, FileIcon, FolderIcon, LayersIcon, LibraryIcon, LinkIcon, PlusIcon, ScanLineIcon, ServerIcon, WebhookIcon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -60,6 +60,9 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
   const skills = packs.reduce((total, p) => total + p.skills.length, 0)
   const detected = installed.length
   const hasCurrentItems = detected > 0 || hooks.length > 0 || subagents.length > 0 || mcpServers.length > 0 || commands.length > 0
+  // Creating a profile leads while no installed skill is on, because a saved profile would then hold no skills.
+  const canSaveSkills = installed.some((item) => !item.system && !item.quarantined && item.states.some((s) => s.status === "on" || s.status === "custom-external"))
+  const [otherWays, setOtherWays] = React.useState(false)
   const foundAgents = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).detected).map((agent) => agent.display)
   const agentListText = foundAgents.length > 1
     ? `${foundAgents.slice(0, -1).join(", ")} and ${foundAgents.at(-1)}`
@@ -67,7 +70,7 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
   const description = state.create
     ? "Choose skills after you create the profile. You decide when to turn it on."
     : detected
-      ? `Packdeck found ${count(detected, "installed skill")}${agentListText ? ` across ${agentListText}` : ""}. Create a profile, choose what it holds, then review its impact before switching it on.`
+      ? `Packdeck found ${count(detected, "installed skill")}${agentListText ? ` across ${agentListText}` : ""}. ${canSaveSkills ? "Save your current setup as a profile" : "Create a profile, choose what it holds"}, then review its impact before switching it on.`
       : skills
         ? `Your library has ${count(skills, "skill")}. Create a profile, choose what it holds, then review its impact before switching it on.`
         : "No skills found yet. Add a pack from a link or folder, or scan your agent skill folders, then group skills into a profile."
@@ -101,20 +104,34 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
                 </>
               ) : (
                 <>
-                  <Button variant="brand" size="lg" data-focus-key="first-profile" onClick={actions.startCreate}>
-                    <PlusIcon />Create first profile
-                  </Button>
-                  {hasCurrentItems ? (
-                    <Button variant="outline" data-focus-key="save-current-profile" onClick={actions.startCaptureProfile}>
-                      Save current setup as profile
-                    </Button>
+                  {canSaveSkills ? (
+                    <>
+                      <Button variant="brand" size="lg" data-focus-key="save-current-profile" onClick={actions.startCaptureProfile}>
+                        Save my current setup
+                      </Button>
+                      <Button variant="outline" aria-expanded={otherWays} data-focus-key="other-ways" onClick={() => setOtherWays((open) => !open)}>
+                        Other ways to start{otherWays ? <ChevronDownIcon data-icon="inline-end" /> : <ChevronRightIcon data-icon="inline-end" />}
+                      </Button>
+                    </>
                   ) : null}
-                  <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
-                    Import profiles
-                  </Button>
-                  <Button variant="outline" onClick={actions.startAdd}>
-                    <LinkIcon />Add pack
-                  </Button>
+                  {!canSaveSkills || otherWays ? (
+                    <>
+                      <Button variant={canSaveSkills ? "outline" : "brand"} size={canSaveSkills ? "default" : "lg"} data-focus-key="first-profile" onClick={actions.startCreate}>
+                        <PlusIcon />Create first profile
+                      </Button>
+                      {hasCurrentItems && !canSaveSkills ? (
+                        <Button variant="outline" data-focus-key="save-current-profile" onClick={actions.startCaptureProfile}>
+                          Save current setup as profile
+                        </Button>
+                      ) : null}
+                      <Button variant="outline" data-focus-key="profiles-import" onClick={onImport}>
+                        Import profiles
+                      </Button>
+                      <Button variant="outline" onClick={actions.startAdd}>
+                        <LinkIcon />Add pack
+                      </Button>
+                    </>
+                  ) : null}
                   {skills ? (
                     <Button variant="ghost" onClick={() => actions.go("skills", "all", "skills")}>
                       <LibraryIcon />Browse {count(skills, "skill")}
