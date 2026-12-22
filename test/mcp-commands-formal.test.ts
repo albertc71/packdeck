@@ -19,6 +19,7 @@ import { loadEntityQuarantine, saveProfiles } from "../src/store.ts";
 import { parseTomlMcpServers } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { canApproveMcp, canDenyMcp, commandStateBadgeTexts, mcpStateBadgeText, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -64,13 +65,35 @@ function makeTempHomes(): { root: string; homes: Homes; agyLog: string; canaryLo
   return { root, homes, agyLog, canaryLog, binDir, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
+function pathKeyOf(env: NodeJS.ProcessEnv = process.env): string {
+  return Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+}
+
+function prependPath(dir: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const key = pathKeyOf(env);
+  const current = env[key];
+  return { ...env, [key]: current ? `${dir}${path.delimiter}${current}` : dir };
+}
+
+function writeRunnerStandIn(dir: string, name: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  if (process.platform === "win32") {
+    // Packdeck accepts only a Windows PE executable (.exe/.com) as a direct runner, never a .cmd batch shim.
+    fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(dir, `${name}.exe`));
+  } else {
+    const file = path.join(dir, name);
+    writeFile(file, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(file, 0o755);
+  }
+}
+
 function openTestEngine(homes: Homes, binDir: string) {
   return openEngine({
     home: homes.packdeck,
     homes,
     allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
     registerWithCli: false,
-    crewEnv: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    crewEnv: prependPath(binDir),
   });
 }
 
@@ -210,13 +233,12 @@ test("formal rule 2: hash-bound approval enforces exact SHA-256 and refuses tamp
 
     // CLI mcp on --hash refuses to bypass interactive parts allow confirmation
     const cliEnv = {
-      ...process.env,
+      ...prependPath(binDir),
       HOME: path.dirname(homes.packdeck),
       PACKDECK_HOME: homes.packdeck,
       PACKDECK_CLAUDE_HOME: homes.claude,
       PACKDECK_CODEX_HOME: homes.codex,
       PACKDECK_GROK_HOME: homes.grok,
-      PATH: `${binDir}:${process.env.PATH ?? ""}`,
     };
     const bypass = spawnSync(
       process.execPath,
@@ -565,25 +587,30 @@ test("TOML and OpenCode drift/ownership refusal keeps stash on both single re-en
   }
 });
 
-test("symlinked command root and leaf are never followed or read", () => {
+test("symlinked command root and leaf are never followed or read", (t) => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
   try {
     const outsideDir = path.join(root, "outside");
     writeFile(path.join(outsideDir, "secret.md"), "TOP_SECRET_SYMLINK_FILE");
-    // Symlinked leaf inside normal commands root
+    // A standard Windows account cannot make file links; a directory junction at linked.md still exercises leaf-link refusal there.
     fs.mkdirSync(path.join(homes.claude, "commands"), { recursive: true });
-    fs.symlinkSync(path.join(outsideDir, "secret.md"), path.join(homes.claude, "commands", "linked.md"));
-    // Symlinked command root for grok
-    fs.symlinkSync(outsideDir, path.join(homes.grok, "commands"));
+    const linkedLeaf = path.join(homes.claude, "commands", "linked.md");
+    if (canLinkFiles(t, root)) {
+      fs.symlinkSync(path.join(outsideDir, "secret.md"), linkedLeaf);
+    } else {
+      fs.symlinkSync(outsideDir, linkedLeaf, "junction");
+    }
+    fs.symlinkSync(outsideDir, path.join(homes.grok, "commands"), "junction");
 
     const engine = openTestEngine(homes, binDir);
     const cmds = engine.commands();
     assert.equal(cmds.some((c) => c.sourceFile.includes("secret.md")), false);
     assert.equal(JSON.stringify(cmds).includes("TOP_SECRET_SYMLINK_FILE"), false);
     const linked = cmds.find((c) => c.id === "claude:command:linked.md");
-    if (linked) {
-      assert.throws(() => engine.readCommand(linked.id));
-    }
+    assert.ok(linked, "linked command leaf must be listed as read-only symlink metadata");
+    assert.equal(linked.isSymlink, true);
+    assert.equal(linked.states[0].canToggle, false);
+    assert.throws(() => engine.readCommand(linked.id), /linked|outside allowed/i);
     // Grok symlinked root should yield zero commands
     assert.equal(cmds.some((c) => c.packId === "installed:grok"), false);
   } finally {
@@ -954,7 +981,7 @@ test("JSONC duplicate keys at root or server object are marked read-only and com
     const outside = path.join(root, "outside-claude");
     writeFile(path.join(outside, "commands", "evil.md"), "SECRET_LINKED_HOME");
     fs.rmSync(homes.claude, { recursive: true, force: true });
-    fs.symlinkSync(outside, homes.claude);
+    fs.symlinkSync(outside, homes.claude, "junction");
     assert.equal(engine.commands().some((c) => c.packId === "installed:claude"), false);
   } finally {
     cleanup();
@@ -972,14 +999,17 @@ test("shared badge helpers match palette words", () => {
 
 test("unparseable library httpUrl fails closed and package-runner opt-in matches engine policy", () => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
-  const prevPath = process.env.PATH;
-  const npxBin = path.join(root, "npx-bin");
+  const pathKey = pathKeyOf();
+  const prevPath = process.env[pathKey];
+  const runnerBin = path.join(root, "runner-bin");
   try {
-    const fakeNpx = path.join(npxBin, "npx");
-    writeFile(fakeNpx, "#!/bin/sh\nexit 0\n");
-    fs.chmodSync(fakeNpx, 0o755);
-    // packParts resolves opt-in package runners against process.env.PATH, which lacks npx in isolated CI sandboxes.
-    process.env.PATH = `${npxBin}${path.delimiter}${prevPath ?? ""}`;
+    // Use uvx (a native .exe on Windows) for opt-in review; docs/plugin-parts.md keeps .cmd runners like npx refused on Windows.
+    writeRunnerStandIn(runnerBin, "uvx");
+    if (process.platform === "win32") {
+      writeFile(path.join(runnerBin, "npx.cmd"), "@echo off\r\nexit /b 0\r\n");
+    }
+    // packParts resolves opt-in package runners against process.env.PATH, which lacks runners in isolated CI sandboxes.
+    process.env[pathKey] = prevPath ? `${runnerBin}${path.delimiter}${prevPath}` : runnerBin;
 
     const secret = "SECRET_HTTPURL_TOKEN_99";
     const packRoot = path.join(homes.packdeck, "library", "runner-pack");
@@ -990,7 +1020,8 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
       JSON.stringify({
         mcpServers: {
           "bad-http": { type: "http", httpUrl: `not-a-valid-url ${secret}` },
-          "pinned-npx": { command: "npx", args: ["-y", "demo-mcp@1.2.3"] },
+          "pinned-runner": { command: "uvx", args: ["demo-mcp==1.2.3"] },
+          ...(process.platform === "win32" ? { "cmd-npx": { command: "npx", args: ["-y", "demo-mcp@1.2.3"] } } : {}),
         },
       }, null, 2) + "\n",
     );
@@ -1004,25 +1035,28 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
     assert.equal(badHttp.command, undefined);
     assert.equal(JSON.stringify(engine.readMcpServer(badHttp.id)).includes(secret), false);
 
-    // Default off: pinned npx is refused in MCP scan and read.
-    const pinnedOff = engine.mcpServers().find((s) => s.name === "pinned-npx")!;
+    const pinnedOff = engine.mcpServers().find((s) => s.name === "pinned-runner")!;
     assert.equal(pinnedOff.approvalStatus, "refused");
-    // Opt-in on: pinned npx becomes needs-yes (matches merged PACK-402 policy).
     engine.setPackageRunners(true);
-    const pinnedOn = engine.mcpServers().find((s) => s.name === "pinned-npx")!;
+    const pinnedOn = engine.mcpServers().find((s) => s.name === "pinned-runner")!;
     assert.equal(pinnedOn.approvalStatus, "needs-yes");
     assert.equal(engine.readMcpServer(pinnedOn.id).mcp.approvalStatus, "needs-yes");
     assert.match(pinnedOn.id, /^server-/);
+    if (process.platform === "win32") {
+      // docs/plugin-parts.md keeps .cmd batch runners such as npx refused on Windows even after opt-in.
+      const cmdNpx = engine.mcpServers().find((s) => s.name === "cmd-npx")!;
+      assert.equal(cmdNpx.approvalStatus, "refused");
+      assert.match(cmdNpx.refused ?? "", /not a Windows program Packdeck can check/);
+    }
 
     // CLI profile add/remove resolves opaque server-... library MCP IDs.
     const cliEnv = {
-      ...process.env,
+      ...prependPath(binDir),
       HOME: path.dirname(homes.packdeck),
       PACKDECK_HOME: homes.packdeck,
       PACKDECK_CLAUDE_HOME: homes.claude,
       PACKDECK_CODEX_HOME: homes.codex,
       PACKDECK_GROK_HOME: homes.grok,
-      PATH: `${binDir}:${process.env.PATH ?? ""}`,
     };
     engine.createProfile("CliIds");
     const addRes = spawnSync(
@@ -1038,8 +1072,8 @@ test("unparseable library httpUrl fails closed and package-runner opt-in matches
     );
     assert.equal(rmRes.status, 0, rmRes.stderr);
   } finally {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
+    if (prevPath === undefined) delete process.env[pathKey];
+    else process.env[pathKey] = prevPath;
     cleanup();
   }
 });
@@ -1135,19 +1169,18 @@ test("round-5: invalid stash journal entries fail closed and mark installed swit
 
 test("round-5: package-runner withdrawal refreshes an enabled profile with an individually selected MCP member", () => {
   const { root, homes, binDir, cleanup } = makeTempHomes();
-  const prevPath = process.env.PATH;
-  const npxBin = path.join(root, "npx-bin");
+  const pathKey = pathKeyOf();
+  const prevPath = process.env[pathKey];
+  const runnerBin = path.join(root, "runner-bin");
   try {
-    const fakeNpx = path.join(npxBin, "npx");
-    writeFile(fakeNpx, "#!/bin/sh\nexit 0\n");
-    fs.chmodSync(fakeNpx, 0o755);
+    writeRunnerStandIn(runnerBin, "uvx");
     // packParts resolves opt-in package runners against process.env.PATH rather than crewEnv.PATH.
-    process.env.PATH = `${npxBin}${path.delimiter}${prevPath ?? ""}`;
+    process.env[pathKey] = prevPath ? `${runnerBin}${path.delimiter}${prevPath}` : runnerBin;
 
     const packRoot = path.join(homes.packdeck, "library", "solo-mcp-pack");
     const filesRoot = path.join(packRoot, "files");
     writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "solo-mcp-pack" }));
-    writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({ mcpServers: { gh: { command: "npx", args: ["-y", "demo-mcp@1.2.3"] } } }, null, 2) + "\n");
+    writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({ mcpServers: { gh: { command: "uvx", args: ["demo-mcp==1.2.3"] } } }, null, 2) + "\n");
     writeFile(path.join(packRoot, "pack.json"), JSON.stringify({ id: "solo-mcp-pack", source: filesRoot, author: "t", commit: null, branch: null, defaultBranch: null, skills: [], installedPluginNames: [] }));
 
     const engine = openTestEngine(homes, binDir);
@@ -1167,10 +1200,11 @@ test("round-5: package-runner withdrawal refreshes an enabled profile with an in
     assert.equal(off.packageRunners, "off");
     assert.equal(Array.isArray(off.commands), true, "turning off package runners must invoke apply for individual MCP members");
     assert.equal(fs.existsSync(generatedMcp), false, "generated .mcp.json must be removed when package runners turn off");
+    assert.equal(loadApprovals(homes.packdeck).some((a) => a.id === gh.id), false, "saved approval for withdrawn package runner must be removed");
     assert.equal(engine.mcpServers().find((s) => s.id === gh.id)!.approvalStatus, "refused");
   } finally {
-    if (prevPath === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPath;
+    if (prevPath === undefined) delete process.env[pathKey];
+    else process.env[pathKey] = prevPath;
     cleanup();
   }
 });
@@ -1226,13 +1260,12 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
 
     engine.createProfile("ColonProf");
     const cliEnv = {
-      ...process.env,
+      ...prependPath(binDir),
       HOME: path.dirname(homes.packdeck),
       PACKDECK_HOME: homes.packdeck,
       PACKDECK_CLAUDE_HOME: homes.claude,
       PACKDECK_CODEX_HOME: homes.codex,
       PACKDECK_GROK_HOME: homes.grok,
-      PATH: `${binDir}:${process.env.PATH ?? ""}`,
     };
     const addRes = spawnSync(process.execPath, ["--experimental-strip-types", "src/cli.ts", "profile", "add", "ColonProf", "--mcp", "alpha:beta"], { env: cliEnv, encoding: "utf8" });
     assert.equal(addRes.status, 0, addRes.stderr);
@@ -1356,8 +1389,8 @@ test("round-6: recreated symlink conflict refuses read/toggle; identical library
     const engine = openTestEngine(homes, binDir);
 
     engine.toggleCommand("claude:command:sym.md", false);
-    // Point recreated symlink at a nonexistent target so only lstatSync (not existsSync) sees destination occupancy.
-    fs.symlinkSync(path.join(root, "does-not-exist.md"), cmdPath);
+    // Point recreated link at a nonexistent target so only lstatSync (not existsSync) sees destination occupancy.
+    fs.symlinkSync(path.join(root, "does-not-exist.md"), cmdPath, "junction");
 
     // Reading the live ID must report the conflict rather than returning the quarantined backup.
     assert.throws(() => engine.readCommand("claude:command:sym.md"), /Conflict:/);
@@ -1435,7 +1468,7 @@ test("round-7: exact stash source path, JSON delta property key, invalid TOML sc
     const ddCmd = path.join(homes.claude, "commands", "foo..bar.md");
     writeFile(ddCmd, "---\ndescription: dd\n---\nbody\n");
     engine.toggleCommand("claude:command:foo..bar.md", false);
-    fs.symlinkSync(path.join(root, "missing-target.md"), ddCmd);
+    fs.symlinkSync(path.join(root, "missing-target.md"), ddCmd, "junction");
     const ddBackup = engine.commands().find((c) => c.id === "claude:command:foo..bar.md#quarantined");
     assert.ok(ddBackup, "double-dot filename conflict backup must get #quarantined id");
     assert.equal(ddBackup.states[0].canToggle, false);
@@ -1477,7 +1510,7 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
     const aliasedFile = path.join(realCursor, "mcp.json");
     const aliasedOrig = JSON.stringify({ mcpServers: { aliased: { command: "echo", args: ["keep-me"] } } }, null, 2) + "\n";
     writeFile(aliasedFile, aliasedOrig);
-    fs.symlinkSync(realCursor, aliasCursor);
+    fs.symlinkSync(realCursor, aliasCursor, "junction");
     const aliasHomes: Homes = { ...homes, cursor: aliasCursor };
     const aliasEngine = openTestEngine(aliasHomes, binDir);
     aliasEngine.toggleMcpServer("cursor:mcp:aliased", false);
@@ -1607,7 +1640,7 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
     const commandsDir = path.join(homes.claude, "commands");
     const movedDir = path.join(root, "real-commands");
     fs.renameSync(commandsDir, movedDir);
-    fs.symlinkSync(movedDir, commandsDir);
+    fs.symlinkSync(movedDir, commandsDir, "junction");
     const unvScan = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.equal(unvScan.states[0].canToggle, false);
     assert.match(unvScan.states[0].detail ?? "", /Cannot verify restore route/i);
@@ -1640,7 +1673,7 @@ test("round-11: case-distinct allowed settings paths are refused on case-sensiti
       homes: csHomes,
       allowRoots: [...new Set([...entityAllowRoots(csHomes), lowerCursor, ...csHomes.skillRoots.map((r) => r.path)])],
       registerWithCli: false,
-      crewEnv: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      crewEnv: prependPath(binDir),
     });
     Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
     csEngine.toggleMcpServer("cursor:mcp:cs", false);
@@ -1669,7 +1702,7 @@ test("round-10: moved-and-aliased stash location refusal, JSON stash enabled fla
     const engine = openTestEngine(homes, binDir);
     engine.toggleMcpServer("cursor:mcp:mv", false);
     fs.renameSync(origCursor, movedTarget);
-    fs.symlinkSync(movedTarget, origCursor);
+    fs.symlinkSync(movedTarget, origCursor, "junction");
     assert.throws(() => engine.toggleMcpServer("cursor:mcp:mv", true), /points to .* instead of configured source/i);
     assert.equal(loadStashedMcp(homes.packdeck).length, 1);
     const mvNotices = engine.restore(false);
@@ -1748,7 +1781,7 @@ test("round-10: moved-and-aliased stash location refusal, JSON stash enabled fla
     // Retarget via a parent alias above .claude (simulating a parent directory turning into a symlink).
     const manifestPath = path.join(homes.packdeck, "disabled", "entities.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Array<{ id: string; originalPath: string }>;
-    fs.symlinkSync(realParent, aliasParent);
+    fs.symlinkSync(realParent, aliasParent, "junction");
     const aliasedHomes: Homes = { ...homes, claude: path.join(aliasParent, ".claude") };
     const aliasedOrig = path.join(aliasParent, ".claude", "commands", "above.md");
     const updatedManifest = manifest.map((m) => (m.id === "claude:command:above.md" ? { ...m, originalPath: aliasedOrig } : m));
