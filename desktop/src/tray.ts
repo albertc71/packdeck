@@ -30,7 +30,7 @@ export type TraySwitch =
   | { kind: "use"; name: string; exclusive: true };
 
 // preview asks the window to show the switch's preview even where its own memory would skip it: the engine has found
-// that the profile is unconfirmed or changed. failed carries the reason a switch without the window did not happen.
+// that the profile is unconfirmed or changed. failed carries why the switch from the tray failed.
 export type TrayCommand =
   | (TraySwitch & { preview?: true; notes?: string[] })
   | { kind: "confirmOff" }
