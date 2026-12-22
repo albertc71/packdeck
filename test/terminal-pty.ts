@@ -39,6 +39,24 @@ def signal_group(signum):
         except (ProcessLookupError, PermissionError):
             pass
 
+def group_alive():
+    # Keep pid unreaped until escalation finishes so its PGID cannot be reused; on macOS,
+    # kill(-pid, 0) succeeds while any leader or descendant is live and raises EPERM (zombie-only)
+    # or ESRCH once every member has exited.
+    try:
+        os.kill(-pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+def wait_group_empty(seconds):
+    deadline = time.monotonic() + seconds
+    while group_alive():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
 def wait_bounded(seconds):
     deadline = time.monotonic() + seconds
     while True:
@@ -110,15 +128,16 @@ finally:
         os.close(master)
     except OSError:
         pass
-    if eof:
-        status = wait_bounded(2.0)
-    if status is None:
+    if eof and stop_sig is None:
+        wait_group_empty(2.0)
+    if group_alive():
         signal_group(stop_sig or signal.SIGTERM)
         signal_group(signal.SIGCONT)
-        status = wait_bounded(0.5)
-    if status is None:
+        wait_group_empty(0.5)
+    if group_alive():
         signal_group(signal.SIGKILL)
-        status = wait_bounded(2.0)
+        wait_group_empty(2.0)
+    status = wait_bounded(2.0)
 
 if stop_sig is not None:
     sys.exit(128 + stop_sig)
