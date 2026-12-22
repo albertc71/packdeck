@@ -31,7 +31,8 @@ export function panelWindow(t: import('node:test').TestContext) {
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
     dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-'));
+  // Packdeck refuses to write through a linked folder, and macOS reaches its own temporary folder through the /var link.
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'packdeck-panel-dom-')));
   const pending = new Set<Promise<unknown>>();
   const errors: unknown[] = [];
   // React reports uncaught render failures to the window instead of rejecting the bridge call.
