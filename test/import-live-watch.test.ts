@@ -1,5 +1,5 @@
-// Rule: on a Mac, every skill added, edited or removed just before or after a link import starts or ends is reported by
-// the live watcher.
+// Rule: on a Mac, every item added, changed or removed directly in a watched folder just before or after a link import
+// starts or ends is reported by the live watcher. Changes deeper inside an item are outside it: they need Refresh.
 // Intent source: on macOS, changes made around an import were lost, because the import's own fs.watch rebuilt the event
 // stream it shares with the live watcher in the desktop app's engine process.
 import assert from "node:assert/strict";

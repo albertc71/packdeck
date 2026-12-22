@@ -9,6 +9,7 @@
 // under 8-worker concurrent load (real watcher) and silent watcher, asserting stage rejection and
 // server-side socket close; (4) real-OS concurrent load (64 DNS waits across 8 workers) and
 // cross-process cancel without mocking fs.watch; (5) direct fetchPublic abort-close behavior.
+// On macOS an import opens no watcher, so there every watcher mode tests the cancel poll alone.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -486,7 +487,8 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
     }
   };
 
-  // Real OS watcher under 8-worker concurrent HTTPS load (16 held response sockets).
+  // 8-worker concurrent HTTPS load (16 held response sockets) with nothing mocked: the OS watcher and the poll, or on
+  // macOS the poll alone.
   await runWorkerPool(16, 8, async (index) => {
     const source: CancelSource = index % 2 === 0 ? "cancelImport" : "external-marker";
     await runCase(`/skills/load-${index}/SKILL.md`, source, "real");
@@ -499,7 +501,7 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
 });
 
 test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 workers", { timeout: 60000 }, async () => {
-  // Reproduces the 8-worker fresh-TMPDIR load that intermittently missed FSEvents on macOS.
+  // 8 workers in fresh folders: a load under which macOS drops watch events, so a cancel must not depend on them.
   await runWorkerPool(64, 8, async (index) => {
     const { dir, env } = workspace();
     let releaseLookup: (() => void) | undefined;
