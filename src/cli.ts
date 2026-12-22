@@ -8,7 +8,8 @@ import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
-import { blindSpotsFromEnv, engineFromEnv } from "./engine.ts";
+import { blindSpotsFromEnv, engineFromEnv, triggerTestFromEnv } from "./engine.ts";
+import { formatTriggerText } from "./trigger-test.ts";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -149,6 +150,15 @@ async function main(): Promise<void> {
     if (rest.includes("--check") && report.summary.error + report.summary.warning > 0) process.exitCode = 2;
     if (asJson) emit(report);
     else console.log(visible(formatDoctorText(report)));
+    return;
+  }
+  // Read-only like doctor, so it also runs before the engine opens.
+  if (command === "trigger") {
+    const { request, ...given } = parseTriggerArgs(rest);
+    const report = triggerTestFromEnv(request, given);
+    if (report.expected && !report.expected.passed) process.exitCode = 2;
+    if (asJson) emit(report);
+    else console.log(visible(formatTriggerText(report)));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
@@ -1240,7 +1250,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
 }
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
@@ -1428,6 +1438,27 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
     throw new PackdeckError("use cannot combine a profile name with --dir");
   }
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
+}
+
+function parseTriggerArgs(argv: string[]): { request: string; agent?: string; expect?: string } {
+  const usage = 'usage: packdeck trigger test "<request>" [--expect <skill>] [--agent <agent>] [--json]';
+  if (argv[0] !== "test") throw new PackdeckError(usage);
+  let request: string | undefined;
+  const given: { agent?: string; expect?: string } = {};
+  for (let index = 1; index < argv.length; index += 1) {
+    const word = argv[index];
+    if (word === "--expect" || word === "--agent") {
+      const key = word === "--expect" ? "expect" : "agent";
+      const value = argv[++index];
+      if (given[key] !== undefined) throw new PackdeckError(`${word} is given more than once`);
+      if (!value?.trim() || value.startsWith("--")) throw new PackdeckError(`${word} needs ${key === "expect" ? "a skill name" : "an agent, such as claude"}`);
+      given[key] = value.trim();
+    } else if (word.startsWith("--")) throw new PackdeckError(`trigger test does not take ${word}; ${usage}`);
+    else if (request !== undefined) throw new PackdeckError(`put the whole request in quotes; ${usage}`);
+    else request = word.trim();
+  }
+  if (!request) throw new PackdeckError(usage);
+  return { request, ...given };
 }
 
 // A mistyped option must stop the audit rather than quietly report on other settings.

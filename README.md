@@ -353,6 +353,7 @@ packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
 packdeck blind-spots [--workspace <dir>] [--context-window <tokens>] [--json]
 packdeck doctor [--check] [--threshold <0 to 1>]
+packdeck trigger test "<request>" [--expect <skill>] [--agent <agent>]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
 packdeck plugins inspect|deny <code:id>
@@ -456,8 +457,14 @@ To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, u
 - **Broken links** at any depth in skill, agent, command, prompt and hook folders, and a whole folder that is a broken link: a link to something that is gone, or a link loop.
 - **Drift**: an MCP server defined differently in several agents (command, arguments, address, variable or header names), and a skill whose copies in different folders have different `SKILL.md` text.
 - **Overlapping skill descriptions**: pairs whose descriptions share most of their rarer words, which can make an agent pick the wrong skill. This is a note, not a warning; `--threshold` (default 0.6) sets how close a pair must be.
+- **Front matter other agents may refuse**: `SKILL.md`, subagent and command files whose front matter is not valid YAML 1.2, such as an unquoted `: ` in a description, `argument-hint: [file] [mode]`, a key given twice, or `yes` for `true`. Some agents accept these and others skip the file. This is a note.
+- **Another agent's tool names**: a skill, subagent or command that names tools of Claude Code, Codex or Antigravity, read by another of those three that is on this computer and has no tool of that name. This is a note; other agents' tools are not judged, and text inside code blocks is not read.
 
-A settings file, skill or folder it cannot read or parse is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
+A settings file, skill, subagent or command file, or folder it cannot read or parse, or a file too large to read, is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
+
+`packdeck trigger test "<request>"` shows which skill each agent would probably pick for a request, and changes nothing. It compares the request's words with the names, descriptions and documented trigger phrases, such as Claude Code's `when_to_use`, of the skills that agent loads, giving rarer words more weight. No model is asked, so an agent's model may still choose differently. Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, Grok Build, Copilot and Cursor, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
+
+With `--expect <skill>` the command exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone, so a script or CI can check a description after you edit it. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so. Skills in a project folder, skills from plugins you installed in the agent itself, and agents added to Packdeck from a manifest are not included. Packdeck does not read the switches in Kimi Code's `config.toml` or OpenCode's skill permissions, so a skill turned off there can still be named.
 
 Packdeck shows reload or new-session steps only for affected agents when you:
 

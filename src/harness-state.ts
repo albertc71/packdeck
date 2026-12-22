@@ -337,7 +337,7 @@ function quarantineState(
   };
 }
 
-function readClaudeOverrides(file: string): Record<string, unknown> {
+export function readClaudeOverrides(file: string): Record<string, unknown> {
   const text = readIf(file);
   if (!text.trim()) return {};
   try {
