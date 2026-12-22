@@ -141,13 +141,20 @@ def main():
             cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
         print(f'tree {revision} {target} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
+        lost = None
         if guest:
-            result = guest.run(work, options.mode, port, revision)
+            try:
+                result = guest.run(work, options.mode, port, revision)
+            except Exception as error:
+                # An adapter that lost sight of the check hands over what the check had written by then.
+                if not hasattr(error, 'written'):
+                    raise
+                result, lost = error.written, error
         else:
             result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
                                     timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
-        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and result.returncode:
+        if options.root_failures_fd is not None and options.root_failures_fd > 2 and options.mode == 'full' and (lost or result.returncode):
             with os.fdopen(options.root_failures_fd, 'wb') as failures:
                 for line in result.stderr.splitlines():
                     if line.startswith(b'ROOT '):
@@ -156,6 +163,9 @@ def main():
             # In a guest, drained workers and completion are this controller's to report, once its own trace agrees.
             if line.startswith(b'CHECK ') and not (guest and line.rstrip() in (b'CHECK workers-drained', b'CHECK complete')):
                 print(checked(line.decode('ascii').rstrip('\r')))
+        # Whatever it had written, a check nobody saw end has not passed.
+        if lost:
+            raise lost
         if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
         if guest:
