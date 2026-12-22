@@ -119,6 +119,54 @@ export function assertFilesIntact(root, expected) {
   assert.deepEqual(actual, expected, 'local data changed');
 }
 
+// The declared dependency that brings each library Electron 45 links to a bare Debian 12 or 13 or Ubuntu 22.04, 24.04 or
+// 26.04; libudev1, libc6 and libgcc-s1 are there already, because apt needs them. electron-builder's default list has no
+// libgbm1 or ALSA, and setting build.deb.depends replaces that list, so package.json repeats it. ALSA needs both names:
+// Ubuntu 24.04 fills plain libasound2 with liboss4-salsa-asound2, and older releases have no libasound2t64.
+const BROUGHT_BY = {
+  'libgtk-3-0': ['libgtk-3.so.0', 'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgio-2.0.so.0', 'libatk-1.0.so.0',
+    'libatk-bridge-2.0.so.0', 'libatspi.so.0', 'libcups.so.2', 'libdbus-1.so.3', 'libcairo.so.2', 'libpango-1.0.so.0',
+    'libX11.so.6', 'libXcomposite.so.1', 'libXdamage.so.1', 'libXext.so.6', 'libXfixes.so.3', 'libXrandr.so.2',
+    'libexpat.so.1', 'libxcb.so.1', 'libxkbcommon.so.0'],
+  'libnss3': ['libnspr4.so', 'libnss3.so', 'libnssutil3.so', 'libsmime3.so'],
+  'libgbm1': ['libgbm.so.1'],
+  'libasound2t64 | libasound2': ['libasound.so.2'],
+};
+const ON_EVERY_SYSTEM = ['libudev.so.1', 'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'libgcc_s.so.1', 'ld-linux-x86-64.so.2'];
+
+// Every library linked by a program or library in the folder and not shipped in it, once each.
+export function linkedLibraries(folder) {
+  const files = fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => path.join(entry.parentPath, entry.name));
+  const linked = new Set();
+  for (const file of files) {
+    const start = Buffer.alloc(4);
+    const handle = fs.openSync(file);
+    try { fs.readSync(handle, start, 0, 4, 0); } finally { fs.closeSync(handle); }
+    if (!start.equals(Buffer.from('\x7fELF'))) continue;
+    const result = spawnSync('readelf', ['-dW', file], { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    for (const [, name] of result.stdout.matchAll(/\(NEEDED\)\s+Shared library: \[(.+)\]/g)) linked.add(name);
+  }
+  const shipped = new Set(files.map(file => path.basename(file)));
+  return [...linked].filter(name => !shipped.has(name)).sort();
+}
+
+export function debDepends(file) {
+  const control = spawnSync('sh', ['-c', 'ar p "$1" control.tar.xz | tar -xJO ./control', 'sh', file], { encoding: 'utf8' });
+  assert.ifError(control.error);
+  assert.equal(control.status, 0, control.stderr);
+  const field = control.stdout.match(/^Depends: (.+)$/m);
+  assert.ok(field, 'the deb declares no dependencies');
+  return field[1].split(', ');
+}
+
+export function undeclaredLibraries(linked, depends) {
+  const covered = new Set([...ON_EVERY_SYSTEM, ...depends.flatMap(name => BROUGHT_BY[name] ?? [])]);
+  return linked.filter(name => !covered.has(name));
+}
+
 export function built(options = {}) {
   const targetPlatform = options.platform ?? process.platform;
   const releaseDir = options.releaseDir ?? release;
@@ -131,6 +179,8 @@ export function built(options = {}) {
     console.log(`CHECK deb-built-only ${digest(deb)}`);
     candidate.unpacked = unique(path.join(releaseDir, 'linux-unpacked'), /^packdeck(-desktop)?$/);
     candidate.unpackedHash = digest(candidate.unpacked);
+    assert.deepEqual(undeclaredLibraries(linkedLibraries(path.dirname(candidate.unpacked)), debDepends(deb)), [],
+      'the app links libraries its deb does not declare');
   }
   const upgradeFile = path.join(candidateDir, 'upgrade-from.json');
   if (kind === 'exe' && fs.existsSync(upgradeFile)) {
