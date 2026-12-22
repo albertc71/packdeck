@@ -17,13 +17,14 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { pluginEffects, readHistory } from "../src/plugins.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { loadSettings } from "../src/store.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const standIn = path.join(here, "claude-stand-in.ts");
 const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 function workspace(t: import("node:test").TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-ask-plan-"));
+  const root = plainFolder("packdeck-ask-plan-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const homes = { packdeck: path.join(root, "library"), claude: path.join(root, "claude"), codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [], userHome: root };
   const replyFile = path.join(root, "reply.txt");

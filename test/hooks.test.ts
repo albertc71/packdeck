@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
@@ -14,11 +13,12 @@ import { parseTomlHooks, readTomlTableBooleans } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 installStandIns("sh");
 
 function makeTempEnv(): { root: string; homes: Homes; env: NodeJS.ProcessEnv; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hooks-"));
+  const root = plainFolder("packdeck-hooks-");
   const base = defaultHomes(root);
   const grokSystem = path.join(root, "etc-grok");
   const homes: Homes = { ...base, grokSystem };

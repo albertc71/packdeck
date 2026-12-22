@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,6 +21,7 @@ import {
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { installStandIns } from "./agent-env.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent (shared-root deduplication requirement):
 // Prevent harnesses that read .agents or inherited roots from double-loading skills, hooks, or agents;
@@ -36,7 +36,7 @@ const mattTddFixture = fileURLToPath(new URL("fixtures/matt/skills/tdd/", import
 const cliBin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
 function makeScratch(t: TestContext, prefix = "packdeck-dedupe-") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = plainFolder(prefix);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.grok, { recursive: true });
@@ -73,7 +73,7 @@ function cliEnv(root: string, homes: ReturnType<typeof defaultHomes>): NodeJS.Pr
 }
 
 function makePackWithParts(t: TestContext, opts: { skillName?: string; hookCmd?: string; agentName?: string; agentBody?: string }) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-dedupe-pack-"));
+  const dir = plainFolder("packdeck-dedupe-pack-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const skillName = opts.skillName ?? "shared-skill";
   fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
@@ -98,7 +98,7 @@ function makePackWithParts(t: TestContext, opts: { skillName?: string; hookCmd?:
 }
 
 test("canonicalSkillIdentity collapses symlinked folders, stays order-independent, and flags broken links and cycles", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-canon-"));
+  const root = plainFolder("packdeck-canon-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   const a = path.join(root, "a");
@@ -594,7 +594,7 @@ test("dedupe --check detects stale published plugin duplicates introduced after 
 test("interpreter-launched pack hooks deduplicate by script bytes across apply and verifyGrokInspect", (t) => {
   const { root, homes, engine } = makeScratch(t);
   const scriptBody = "#!/bin/sh\necho guard-script-ok\n";
-  const packDir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-interp-pack-"));
+  const packDir = plainFolder("packdeck-interp-pack-");
   t.after(() => fs.rmSync(packDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
   fs.mkdirSync(path.join(packDir, "skills", "unique-skill"), { recursive: true });

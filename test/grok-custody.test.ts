@@ -9,6 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent (review of the Grok part): Packdeck changes Grok's settings only for plugin folders and list entries it owns,
 // keeps a person's edit across switches and restore, offers a switch only where its own entry decides the skill, and
@@ -20,7 +21,7 @@ const slug = "pd-daily-mix";
 const CONFIG = "[cli]\ninstaller = 'internal'\n";
 
 function setup(t: TestContext, config: string | null = CONFIG) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-custody-"));
+  const root = plainFolder("packdeck-grok-custody-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -128,7 +129,7 @@ test("a library switch creates no Grok home or config when Grok is not installed
 });
 
 test("switching a Pi skill back on removes the entry however its folder was spelled", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-pi-spelling-"));
+  const root = plainFolder("packdeck-pi-spelling-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const piHome = path.join(root, "pi-agent");
   const home = path.join(root, "home");
@@ -545,7 +546,7 @@ type Step = (typeof STEPS)[number];
 
 function runOrder(t: TestContext, order: Step[], trace?: string[]): number {
   let refusedRestores = 0;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-grok-orders-"));
+  const root = plainFolder("packdeck-grok-orders-");
   try {
     const homes = defaultHomes(root);
     const file = path.join(homes.grok, "config.toml");
