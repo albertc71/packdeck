@@ -1,0 +1,7 @@
+{
+  "name": "packdeck-desktop",
+  "productName": "Packdeck",
+  "version": "0.0.0",
+  "type": "module",
+  "main": "wrap.mjs"
+}

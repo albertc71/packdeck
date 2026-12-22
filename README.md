@@ -289,6 +289,14 @@ The repository's `npm test` runs `npm run typecheck` first and stops if the engi
 
 On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces when `Xvfb`, `xauth`, `setpriv`, `unshare`, `mount` and GNU `timeout` 9.5 or later are installed and unprivileged user namespaces are allowed, and skips that check otherwise.
 
+To see whether a change makes the desktop app faster or slower, run this on Linux after installing both folders' packages:
+
+```sh
+npm --prefix desktop run measure
+```
+
+It builds the commit your branch started from and this checkout with its uncommitted changes, opens the real app at each in turns, and compares the time to start, the time to switch one skill, the memory in use, and the data the window is sent. `--before <commit>` and `--after <commit>` name other versions, `--rounds` takes more readings, `--skills` sets the library's size (200 by default) and `--json <file>` keeps every reading. There is no time limit to pass: a difference is named only when the rounds agree on it, so use more rounds on a busy computer. Both versions use the same made-up library, with no network and with your home folder hidden. It needs Bubblewrap and the programs the Xvfb launcher uses, and takes one to two minutes.
+
 ## Commands
 
 `--json` prints the same result as JSON.
