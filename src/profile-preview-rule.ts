@@ -13,7 +13,8 @@ export interface PreviewFacts {
   exclusive: boolean;
 }
 
-// The one rule for when a profile switch must show its preview first, shared by the window and the tray's switch.
+// The part of the preview rule the window and the tray's switch share. The tray's switch asks for more: unchanged file
+// contents, and no hook or tool server in the front matter of a skill the profile uses.
 // No Node import may enter this file: the window's page bundles it.
 export function needsPreview({ confirmed, profile, clashes, parts, partsUnknown, singleSkillSwitch, exclusive }: PreviewFacts): boolean {
   if (!confirmed || !profile || partsUnknown || singleSkillSwitch === "on") return true;

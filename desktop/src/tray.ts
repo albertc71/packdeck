@@ -32,11 +32,24 @@ export type TraySwitch =
 // preview asks the window to show the switch's preview even where its own memory would skip it: the engine has found
 // that the profile is unconfirmed or changed. failed carries the reason a switch without the window did not happen.
 export type TrayCommand =
-  | (TraySwitch & { preview?: true })
+  | (TraySwitch & { preview?: true; notes?: string[] })
   | { kind: "confirmOff" }
-  | { kind: "failed"; message: string };
+  | { kind: "failed"; message: string; notes?: string[] };
 
-export type QuietAnswer = { switched: true } | { switched: false } | { failed: string };
+// notes are what the engine said beside its answer, such as a file it left alone after an interrupted write; the window
+// shows them when it opens.
+export type QuietAnswer = { switched: true } | { switched: false; notes?: string[] } | { failed: string; notes?: string[] };
+
+// Said outside the window, since there is none: the switch, any item another profile that is on also holds, the agents
+// that need a new session, and the engine's notes.
+export function switchNotice(command: TraySwitch, report: { clashes: TrayClash[]; effects: string[] }, notes: string[] = []): { title: string; body: string } {
+  const on = command.kind === "use" || command.enabled;
+  const clashes = on ? report.clashes.filter((clash) => clash.profiles.includes(command.name)) : [];
+  return {
+    title: `${command.name} is ${on ? "on" : "off"}`,
+    body: [...clashes.map((clash) => `Clash: ${clash.name} is also in ${clash.profiles.filter((name) => name !== command.name).join(", ")}.`), ...report.effects, ...notes].join("\n"),
+  };
+}
 
 export interface TrayMenuItem {
   label?: string;
@@ -155,7 +168,8 @@ export interface TrayControllerHost {
 
 // While a window is open every tray switch goes through its own profile-switching handlers, so preview rules,
 // ConfirmOff, error reporting, reload notices, and write serialization live in one place. With no window the engine
-// applies the same preview rule and makes the switch only when no preview is due; anything else opens the window.
+// decides, by the window's rule and stricter checks of its own, and switches only when no preview is due; anything
+// else opens the window.
 export function createTrayController(host: TrayControllerHost) {
   let snapshot: TraySnapshot | null = null;
   const held = createSnapshotHolder<Partial<TraySnapshot>>();
@@ -187,8 +201,8 @@ export function createTrayController(host: TrayControllerHost) {
       // An earlier press may have opened the window by now.
       if (!host.resting()) return open(command);
       const answer = await host.switchQuietly(command);
-      if ("failed" in answer) open({ kind: "failed", message: answer.failed });
-      else if (!answer.switched) open({ ...command, preview: true });
+      if ("failed" in answer) open({ kind: "failed", message: answer.failed, ...(answer.notes?.length ? { notes: answer.notes } : {}) });
+      else if (!answer.switched) open({ ...command, preview: true, ...(answer.notes?.length ? { notes: answer.notes } : {}) });
     }).catch((error: unknown) => open({ kind: "failed", message: error instanceof Error ? error.message : String(error) }));
   };
 

@@ -22,7 +22,7 @@ const linuxOnly = new Set([
   'harness skill switch: approval, preview, Apply and Undo',
   'an AI route shows its choice before Send, and a link parser its destination before fetching',
 ]);
-const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux']);
+const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux', 'the tray test runs only on Linux']);
 // Tests of process groups, POSIX file modes and names that skip with no reason on Windows.
 const posixOnly = new Set([
   'proofs disconnect and quit main first, retaining both UI and exit failures',
@@ -50,6 +50,8 @@ function category(name, reason, suite, exe, platform) {
     // A standard Windows account may not make symbolic links.
     if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here)$/.test(reason)) return 'links';
   }
+  // The offline boundary offers no session bus and no PyGObject.
+  if (platform === 'linux' && suite === 'e2e' && name.startsWith('PACK-586 kept in the tray') && reason === 'needs dbus-daemon and python3 with PyGObject') return 'disconnected';
   if (platform !== 'linux' && (reason ? linuxReasons.has(reason) : linuxOnly.has(name))) return 'linux-only';
   if (win && !reason && posixOnly.has(name)) return 'posix';
   if (!win && /^(only Windows|folder owners apart|the job launcher runs only on Windows|jobs exist only on Windows|Git's read-only object)/.test(reason)) return 'windows';

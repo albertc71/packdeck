@@ -41,8 +41,10 @@ const suites = [
   { target: 'package', suite: 'e2e', exe: 'linux-unpacked/packdeck', pass: 'ok 6 - the packaged app carries every configured fuse' },
 ];
 
-test('Linux accepts only the matching OS and source-only skips, never missing tools', () => {
+// PACK-586: the offline boundary has no session bus, so the tray test alone may skip there for want of its tools.
+test('Linux accepts only the matching OS and source-only skips, and missing tools only for the tray test', () => {
   const records = {
+    any: ['ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP needs dbus-daemon and python3 with PyGObject'],
     root: [
       'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
       'ok 588 - Ask history and capacity scans survive Windows first-use candidate cleanup # SKIP',
@@ -58,6 +60,7 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
       'ok 5 - a screen whose file cannot load says so and leaves the panel usable # SKIP breaks built files of the unpacked app',
     ],
     never: [
+      'ok 42 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 847 - the CLI shows the destination without fetching and refuses any other one # SKIP the isolated worker is not built',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP this computer refuses unprivileged user namespaces',
@@ -71,7 +74,7 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
   for (const { target, suite, pass, exe } of suites) {
     for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
       const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'linux');
-      if (target === allowed) assert.doesNotThrow(() => check(row), row);
+      if (target === allowed || (allowed === 'any' && suite === 'e2e')) assert.doesNotThrow(() => check(row), row);
       else assert.throws(() => check(row), /unexpected skip/, row);
       assert.throws(() => check(row + ' (unexpected reason)'), /unexpected skip/, row);
     }
@@ -90,6 +93,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
       "ok 433 - a plugins folder that is a dangling link keeps the copy's settings and record on restore # SKIP links cannot be made here",
     ],
     any: [
+      'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP the tray test runs only on Linux',
       'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
       "ok 274 - packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended # SKIP needs macOS or Linux",
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',

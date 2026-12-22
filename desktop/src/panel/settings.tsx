@@ -157,7 +157,7 @@ function KeepInTray() {
       title="Keep Packdeck in the tray"
       detail={keep?.available === false
         ? "Packdeck could not add its tray icon on this computer, so closing the window still quits it."
-        : "After you close the window, switch profiles from the tray (the menu bar on a Mac). A profile you confirmed before switches at once; a new or changed one, or one with hooks or tool servers, opens its preview. Quit Packdeck from the tray to stop it."}
+        : "After you close the window, switch profiles from the tray (the menu bar on a Mac). A profile you confirmed before switches at once; a new or changed one, or one with hooks or tool servers, opens its preview. Quit Packdeck from the tray to stop it. If your desktop shows no tray icons, leave this off."}
     >
       <PanelSwitch checked={keep?.on === true} label="Keep Packdeck in the tray" disabled={!keep?.available} onChange={() => change(!keep?.on)} />
     </Setting>

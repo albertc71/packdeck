@@ -63,7 +63,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { gateFrontMatter, packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3233,15 +3233,18 @@ export function openEngine(options: EngineOptions) {
       return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
     },
   };
+  // Whether a skill the profile uses declares hooks or tool servers in its own front matter, or hides that in a form
+  // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
+  const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
+    const gated = gateFrontMatter(fs.readFileSync(path.join(skill.directory, "SKILL.md")));
+    return !gated || gated.removed.length > 0;
+  });
   const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
     try {
       const { profiles, clashes: active, singleSkillSwitch } = engine.status();
       const { partSummaries, stashError } = engine.mcpSnapshot();
       const quiet = (profile: Profile | undefined) => {
-        if (!profile || needsPreview({ confirmed: previewedUnchanged(options.home, profile.name), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive })) return false;
-        // Front matter can declare hooks too, and a single skill's pack is not a whole-pack member of the profile.
-        const packs = new Set(profile.members.map((member) => member.packId));
-        return !partSummaries.some((part) => part.declaredIn !== undefined && part.packId !== undefined && packs.has(part.packId));
+        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
       };
       return quiet(profiles.find((profile) => profile.name === name))
         && (!exclusive || profiles.every((other) => other.name === name || !other.on || quiet(other)));
