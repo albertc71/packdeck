@@ -909,7 +909,7 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
   return stageWellKnown(context, parsed);
 }
 
-// Fallback poll interval (ms) beside fs.watch so macOS FSEvents drops or watcher failures never stall cancel.
+// How often (ms) an import looks for its cancel marker: beside fs.watch, which can fail or be refused, and alone on macOS.
 const CANCEL_POLL_MS = 25;
 
 export async function stageImport(home: string, source: string, started?: (id: string) => void, options: StageOptions = {}): Promise<ImportDraft | CatalogListing> {
@@ -956,9 +956,10 @@ export async function stageImport(home: string, source: string, started?: (id: s
   chosen?.signal.addEventListener("abort", withdrawn, { once: true });
   try {
     if (chosen?.signal.aborted) withdrawn();
-    if (!controller.signal.aborted) {
-      // macOS FSEvents can drop create events on a freshly created folder under concurrent I/O,
-      // and OS watcher limits can reject or fail fs.watch; pair it with a short poll so cancel
+    // On macOS every fs.watch in a process shares one event stream, and opening or closing one drops changes that the
+    // desktop app's live watcher, in this same process, has yet to report. So an import there only polls.
+    if (!controller.signal.aborted && process.platform !== "darwin") {
+      // OS watcher limits can reject or fail fs.watch; pair it with a short poll so cancel
       // never stalls pending DNS, HTTP or Git waits until FETCH_TIMEOUT_MS.
       try {
         const current = fs.watch(dir, { persistent: false }, () => { if (watcher === current) cancelled(); });
