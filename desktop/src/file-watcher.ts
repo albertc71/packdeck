@@ -1,5 +1,6 @@
 // Bounded, symlink-safe, debounced filesystem watcher for ~/.packdeck and detected harness roots.
-// Keeps open OS watcher handles strictly within MAX_WATCHERS and disposes every handle and timer cleanly.
+// Keeps open OS watcher handles within MAX_WATCHERS, except one more on macOS for as long as waitForMacStream takes, and
+// disposes every handle and timer cleanly.
 import fs from "node:fs";
 import path from "node:path";
 import { homesFromEnv, resolveHarnessHomes, withCustomSkillRoots } from "../../src/paths.ts";
@@ -39,6 +40,10 @@ export type StatLike = {
   isSymbolicLink(): boolean;
   dev?: bigint | number;
   ino?: bigint | number;
+  mode?: bigint | number;
+  size?: bigint | number;
+  mtimeNs?: bigint;
+  ctimeNs?: bigint;
 };
 
 export type LiveWatcherOptions = {
@@ -48,6 +53,9 @@ export type LiveWatcherOptions = {
   maxWatchers?: number;
   debounceMs?: number;
   watchDir?: WatchFactory;
+  // For a platform whose handles open late: returns true once every open handle reports changes. Setting it also makes
+  // the watcher compare folders with what it last saw, which only macOS needs.
+  waitForStream?: (dir: string) => boolean;
   fileWatch?: FileWatchApi;
   lstat?: (target: string) => StatLike;
   realpath?: (target: string) => string;
@@ -185,6 +193,18 @@ function defaultWatchDir(
   return watcher;
 }
 
+// On macOS fs.watch returns before its handle reports anything: libuv rebuilds one FSEvents stream for all handles, on
+// another thread, whenever one opens or closes. Closing a handle waits for that rebuild, so one extra handle, closed at
+// once, is the wait, however busy the computer is.
+function waitForMacStream(dir: string): boolean {
+  try {
+    fs.watch(dir, { persistent: false }).close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const defaultFileWatch: FileWatchApi = {
   watchFile(file, listener) {
     const handler = (curr: fs.Stats, prev: fs.Stats) => {
@@ -211,6 +231,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   const maxWatchers = Math.max(0, Math.floor(options.maxWatchers ?? MAX_WATCHERS));
   const debounceMs = Math.max(0, Math.floor(options.debounceMs ?? DEFAULT_DEBOUNCE_MS));
   const watchDir = options.watchDir ?? defaultWatchDir;
+  const waitForStream = options.waitForStream ?? (process.platform === "darwin" && !options.watchDir ? waitForMacStream : null);
   const fileWatch = options.fileWatch ?? defaultFileWatch;
   const lstat = options.lstat ?? ((target: string) => fs.lstatSync(target, { bigint: true }));
   const realpath = options.realpath ?? ((target: string) => fs.realpathSync(target));
@@ -222,7 +243,9 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     return `${stat.dev}:${stat.ino}`;
   };
 
-  const active = new Map<string, { dir: string; handle: WatchHandle; kind: WatchCandidate["kind"]; identity: string | null }>();
+  // seen holds each direct child's signature when last looked at, and the folder's own under "".
+  type Folder = WatchCandidate & { seen: Map<string, string> };
+  const active = new Map<string, Folder & { handle: WatchHandle; identity: string | null }>();
   const pending = new Set<string>();
   let unwatchClaudeJson: (() => void) | null = null;
   let watchedClaudeJson: string | null = null;
@@ -233,6 +256,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   let warnedCap = false;
   let warnedFatal = false;
   let fatalLimitHit = false;
+  let rearmed = false;
 
   const emitCapWarning = (message: string) => {
     if (warnedCap) return;
@@ -273,10 +297,52 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     timer.unref?.();
   };
 
+  // A folder counts by identity and mode alone: its times move with what is inside it, which fs.watch does not report.
+  const signatureOf = (target: string): string => {
+    try {
+      const stat = lstat(target);
+      const own = `${stat.dev}:${stat.ino}:${stat.mode}`;
+      return stat.isDirectory() ? own : `${own}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch {
+      return "";
+    }
+  };
+
+  const changedSinceSeen = (folder: Folder, name: string): boolean => {
+    const signature = signatureOf(path.join(folder.dir, name));
+    if (signature === (folder.seen.get(name) ?? "")) return false;
+    if (signature) folder.seen.set(name, signature);
+    else folder.seen.delete(name);
+    return true;
+  };
+
+  const scan = (folder: Folder): string[] => {
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(folder.dir);
+    } catch {
+      // The folder went away, so everything seen in it now reads as removed.
+    }
+    return [...new Set(["", ...names, ...folder.seen.keys()])]
+      .filter((name) => !shouldIgnoreChange(name, folder.kind) && changedSinceSeen(folder, name));
+  };
+
+  // A rebuilt stream drops what the old one had queued for every folder, not only the one that was re-armed.
+  const rescan = () => {
+    if (!waitForStream || !rearmed) return;
+    rearmed = false;
+    const folders = [...active.values()];
+    folders.some(({ dir }) => waitForStream(dir));
+    for (const folder of folders) {
+      for (const name of scan(folder)) schedule(path.join(folder.dir, name));
+    }
+  };
+
   const closeEntry = (real: string) => {
     const entry = active.get(real);
     if (!entry) return;
     active.delete(real);
+    rearmed = true;
     try {
       entry.handle.close();
     } catch {
@@ -341,6 +407,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       const current = active.get(existing);
       if (!next || (current?.identity && next.identity && current.identity !== next.identity)) {
         closeEntry(existing);
+        // Closing drops the queued event that says this folder was removed or replaced.
+        if (waitForStream && current) schedule(current.dir);
       }
     }
 
@@ -360,6 +428,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         limited = true;
         break;
       }
+      const folder: Folder = { dir: candidate.dir, kind: candidate.kind, seen: new Map() };
+      if (waitForStream) scan(folder);
       try {
         const handle = watchDir(
           candidate.dir,
@@ -371,6 +441,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
                 ? rawName
                 : rawName.toString("utf8");
             if (shouldIgnoreChange(filename, candidate.kind)) return;
+            // FSEvents also delivers changes from shortly before watching began, and names a folder's own event after it.
+            if (waitForStream && !changedSinceSeen(folder, filename ?? "") && !changedSinceSeen(folder, "")) return;
             const changed = filename ? path.join(candidate.dir, filename) : candidate.dir;
             schedule(changed);
           },
@@ -385,7 +457,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
           },
         );
         handle.unref?.();
-        active.set(real, { dir: candidate.dir, handle, kind: candidate.kind, identity: candidate.identity });
+        active.set(real, { ...folder, handle, identity: candidate.identity });
+        rearmed = true;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === "EMFILE" || code === "ENOSPC") {
@@ -405,10 +478,12 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       if (disposed) return;
       started = true;
       reconcile();
+      rescan();
     },
     refresh() {
       if (disposed || !started) return;
       reconcile();
+      rescan();
     },
     dispose() {
       disposed = true;
