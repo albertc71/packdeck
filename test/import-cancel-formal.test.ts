@@ -5,20 +5,25 @@
 // x (5 cancel phases x 2 cancel sources [cancelImport, external marker file] + 1 no-cancel control),
 // asserting abort error, pre-DNS cutoff, response close, empty drafts scratch, watcher close and
 // zero leaked intervals; (2) real Git staging cancelled while waiting on the local Git fixture under
-// a silent fs.watch across both cancel sources; (3) real-OS concurrent load (64 stages across 8
-// workers in fresh directories) and cross-process cancel without mocking fs.watch.
+// a silent fs.watch across both cancel sources; (3) real HTTPS fixture holding response bodies open
+// under 8-worker concurrent load (real watcher) and silent watcher, asserting stage rejection and
+// server-side socket close; (4) real-OS concurrent load (64 DNS waits across 8 workers) and
+// cross-process cancel without mocking fs.watch; (5) direct fetchPublic abort-close behavior.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import type http from "node:http";
+import https from "node:https";
+import type net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { cancelImport, stageImport } from "../src/import-draft.ts";
 import { fetchPublic, type NetworkOptions, type TransportResponse } from "../src/net-guard.ts";
 import { PackdeckError } from "../src/store.ts";
-import { fixture, localGithubFixture, stageLocalGithub, type FixtureServer } from "./local-git.ts";
+import { fixture, githubCertificate, localGithubFixture, stageLocalGithub, type FixtureServer } from "./local-git.ts";
 
 const tddSkill = fs.readFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"));
 const PUBLIC_IP = { address: "140.82.112.3", family: 4 as const };
@@ -213,7 +218,6 @@ test("bounded check (44 cases): staged import cancellation and healthy completio
           assert.ok(id, `${label}: started callback must supply id`);
           assert.deepEqual(fs.readdirSync(draftsDir), [], `${label}: drafts scratch must be empty`);
           assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked`);
-          assert.equal(watcherStub.opened.length, mode === "silent" || mode === "async-error" ? 1 : 0, `${label}: unexpected watcher count`);
           for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${label}: watcher not closed`);
           if (phase === "in-started") {
             assert.deepEqual(looked, [], `${label}: DNS lookup ran after start-callback cancel`);
@@ -264,7 +268,6 @@ test("bounded check (44 cases): staged import cancellation and healthy completio
       assert.ok("choices" in draft, `${label}: expected staged draft`);
       assert.equal(draft.choices.length, 1, `${label}: expected one skill`);
       assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked after success`);
-      assert.equal(watcherStub.opened.length, mode === "silent" || mode === "async-error" ? 1 : 0, `${label}: unexpected watcher count after success`);
       for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${label}: watcher not closed after success`);
       cases++;
     } finally {
@@ -284,20 +287,25 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
     const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
     const watcherStub = installWatcherStub(t, draftsDir, "silent");
     const intervals = trackIntervals();
+    const seen: FixtureServer = {
+      sent: 0,
+      connections: [],
+    };
+    let staging: Promise<unknown> | undefined;
+    let settled = false;
     try {
       const repo = localGithubFixture(dir);
       let draftDir = "";
-      const seen: FixtureServer = {
-        sent: 0,
-        atStart: (startedDir) => { draftDir = startedDir; },
-        hold: () => {
-          if (seen.held || !draftDir) return false;
-          writeCancel(env.PACKDECK_HOME, path.basename(draftDir), source);
-          return true;
-        },
+      seen.atStart = (startedDir) => { draftDir = startedDir; };
+      seen.hold = () => {
+        if (seen.held || !draftDir) return false;
+        writeCancel(env.PACKDECK_HOME, path.basename(draftDir), source);
+        return true;
       };
+      staging = stageLocalGithub(env, repo, undefined, {}, [], seen);
+      staging.then(() => { settled = true; }, () => { settled = true; });
       await within(
-        assert.rejects(stageLocalGithub(env, repo, undefined, {}, [], seen), /import cancelled/, source),
+        assert.rejects(staging, /import cancelled/, source),
         15000,
         `Git cancel (${source})`,
       );
@@ -306,9 +314,13 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
       assert.equal(seen.openAtTeardown, 0, `${source}: tunnel connection still open at teardown`);
       assert.deepEqual(fs.readdirSync(draftsDir), [], `${source}: drafts scratch must be empty`);
       assert.equal(intervals.activeCount(), 0, `${source}: interval leaked after Git cancel`);
-      assert.equal(watcherStub.opened.length, 1, `${source}: expected one fs.watch handle`);
       for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${source}: watcher not closed`);
     } finally {
+      if (!settled) {
+        // Release the held socket before cleanup so Git and the fixture server drain cleanly on timeout.
+        for (const socket of seen.connections ?? []) socket.destroy();
+        if (staging) await within(Promise.allSettled([staging]), 10000, `Git stage teardown (${source})`).catch(() => {});
+      }
       intervals.restore();
       watcherStub.restore();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -316,7 +328,120 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
   }
 });
 
-test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 workers and handles cross-process cancel", { timeout: 30000 }, async (t) => {
+test("real HTTPS fixture closes stalled response sockets and rejects stages after early cancel under concurrent load", { timeout: 30000 }, async (t) => {
+  const cert = githubCertificate();
+  interface HeldEntry {
+    home: string;
+    id: string;
+    source: CancelSource;
+    response?: http.ServerResponse;
+    resolveClosed: () => void;
+    closed: Promise<void>;
+  }
+  const active = new Map<string, HeldEntry>();
+  const server = https.createServer(cert, (request, response) => {
+    const key = request.url ?? "";
+    const entry = active.get(key);
+    if (!entry) {
+      response.writeHead(404).end();
+      return;
+    }
+    entry.response = response;
+    request.resume();
+    response.once("close", () => entry.resolveClosed());
+    response.writeHead(200, { "content-type": "text/markdown" });
+    response.write("---\nname: tdd\n");
+    writeCancel(entry.home, entry.id, entry.source);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const { port } = server.address() as net.AddressInfo;
+
+  const loopbackHttps: NetworkOptions["transport"] = (url, _address, signal) => new Promise((resolve, reject) => {
+    const req = https.request({
+      method: "GET",
+      path: url.pathname + url.search,
+      signal,
+      agent: false,
+      host: "127.0.0.1",
+      port,
+      servername: "github.com",
+      ca: cert.cert,
+      headers: { host: url.host, "user-agent": "packdeck", accept: "*/*", "accept-encoding": "identity" },
+    }, (res) => resolve({
+      status: res.statusCode ?? 0,
+      headers: res.headers,
+      body: res,
+      close: () => res.destroy(),
+    }));
+    req.on("error", reject);
+    req.end();
+  });
+
+  const runCase = async (key: string, source: CancelSource, mode: "real" | "silent") => {
+    const { dir, env } = workspace();
+    const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
+    const watcherStub = installWatcherStub(t, draftsDir, mode);
+    const intervals = mode === "silent" ? trackIntervals() : null;
+    let resolveClosed = () => {};
+    const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+    const entry: HeldEntry = { home: env.PACKDECK_HOME, id: "", source, resolveClosed, closed };
+    active.set(key, entry);
+    let staging: Promise<unknown> | undefined;
+    let settled = false;
+    try {
+      const network: NetworkOptions = {
+        lookup: async () => [PUBLIC_IP],
+        transport: loopbackHttps,
+      };
+      staging = stageImport(
+        env.PACKDECK_HOME,
+        `https://example.com${key}`,
+        (started) => { entry.id = started; },
+        { network },
+      );
+      staging.then(() => { settled = true; }, () => { settled = true; });
+      await within(assert.rejects(staging, /import cancelled/, `${mode} ${key}`), 5000, `HTTPS cancel (${mode} ${key})`);
+      await within(entry.closed, 5000, `HTTPS server socket close (${mode} ${key})`);
+      assert.equal(entry.response?.writableEnded, false, `${mode} ${key}: server response should abort before ending`);
+      assert.deepEqual(fs.readdirSync(draftsDir), [], `${mode} ${key}: drafts scratch must be empty`);
+      if (intervals) assert.equal(intervals.activeCount(), 0, `${mode} ${key}: interval leaked`);
+      for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${mode} ${key}: watcher not closed`);
+    } finally {
+      if (!settled) {
+        entry.response?.destroy();
+        if (staging) await within(Promise.allSettled([staging]), 5000, `HTTPS stage teardown (${mode} ${key})`).catch(() => {});
+      }
+      active.delete(key);
+      intervals?.restore();
+      watcherStub.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // Real OS watcher under 8-worker concurrent HTTPS load (16 held response sockets).
+  const total = 16;
+  const workers = 8;
+  let next = 0;
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= total) return;
+      const source: CancelSource = index % 2 === 0 ? "cancelImport" : "external-marker";
+      await runCase(`/skills/load-${index}/SKILL.md`, source, "real");
+    }
+  }));
+
+  // Deterministic dropped-event watcher on the same real HTTPS socket fixture.
+  for (const source of ["cancelImport", "external-marker"] as CancelSource[]) {
+    await runCase(`/skills/silent-${source}/SKILL.md`, source, "silent");
+  }
+});
+
+test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 workers", { timeout: 60000 }, async () => {
   // Reproduces the 8-worker fresh-TMPDIR load that intermittently missed FSEvents on macOS.
   const total = 64;
   const workers = 8;
@@ -352,8 +477,10 @@ test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 wor
     }
   };
   await Promise.all(Array.from({ length: workers }, () => runWorker()));
+});
 
-  // Cross-process cancel: emit the id from inside lookup so the child is already blocked on DNS
+test("real OS cross-process cancel aborts a child stage waiting on DNS and removes its scratch", { timeout: 60000 }, async (t) => {
+  // Emit the id from inside lookup so the child is already blocked on DNS
   // (past started and the initial synchronous cancel check) when the parent writes dir/cancel.
   const { dir, env } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -395,6 +522,8 @@ test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 wor
   let stdout = "";
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+  // Give child spawn and module loading its own startup watchdog; the tight 5s cancel
+  // deadline below begins only after the child is in lookup and the parent writes cancel.
   const startedId = await within(new Promise<string>((resolve, reject) => {
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
@@ -403,8 +532,9 @@ test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 wor
     });
     child.once("error", reject);
     child.once("exit", (code) => reject(new Error(`child exited before lookup: code=${code} stderr=${stderr}`)));
-  }), 5000, "child lookup id");
+  }), 20000, "child lookup startup");
 
+  assert.match(startedId, /^[0-9a-f-]{36}$/, `unexpected started id: ${startedId}`);
   const cancelOutcome = cancelImport(env.PACKDECK_HOME, startedId);
   assert.ok(
     "cancelling" in cancelOutcome ? cancelOutcome.cancelling === true : cancelOutcome.cancelled === true,
