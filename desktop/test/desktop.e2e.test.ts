@@ -692,6 +692,7 @@ journey("one SKILL.md the app cannot read is named and locked while everything e
   await page.locator("#content").getByText("npm run lint").first().waitFor();
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
   await page.locator("#content").getByText("docs-server").first().waitFor();
+  await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
   await tab(page, "Settings");
   const loadout = page.getByRole("switch", { name: "Loadout view" });
@@ -701,6 +702,13 @@ journey("one SKILL.md the app cannot read is named and locked while everything e
   await tab(page, "Loadout");
   await page.locator("#content").getByText("ub-mode").first().waitFor();
   await shot(page, "unreadable-skill-loadout");
+
+  await tab(page, "Installed");
+  for (const name of ["release-notes", "ub-mode"]) await skills.getByRole("checkbox", { name: `Select ${name}`, exact: true }).click();
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+  await idle(page);
+  assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).getAttribute("aria-checked"), "false", "the skill it can read is switched off");
+  assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The

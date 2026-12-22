@@ -123,7 +123,7 @@ When you merge an import, parts the preview does not ask about keep loading from
 
 ### Batch switching
 
-Point at a skill, or reach it with Tab, to show its tick box. Tick several skills, hooks or subagents, then use the batch toolbar to Enable, Disable or tag them, or to add them to a profile. Batch Enable never approves library hooks for you and never toggles hooks enforced by policy. If another agent also reads a skill's folder, a warning beside that agent's switch tells you when you open the skill, before a switch moves that folder.
+Point at a skill, or reach it with Tab, to show its tick box. Tick several skills, hooks or subagents, then use the batch toolbar to Enable, Disable or tag them, or to add them to a profile. Batch Enable never approves library hooks for you and never toggles hooks enforced by policy. If another agent also reads a skill's folder, a warning beside that agent's switch tells you when you open the skill, before a switch moves that folder. If a skill's `SKILL.md` cannot be read, Packdeck leaves that skill alone and names the file.
 
 ### The Inspector
 
