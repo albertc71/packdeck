@@ -8,10 +8,11 @@ export function shellLimit(env: NodeJS.ProcessEnv): number {
 
 export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
-// What the engine process sends: an answer to a request, or, whenever it changes, whether a program its AI work
-// started may still run.
-export type EngineMessage = (Answer & { id: number }) | { programs: boolean };
-export type EngineRequest = { id: number; name: string; input: unknown } | { path: string | undefined };
+// What the engine process sends: an answer to a request, whether a program its AI work started may still run,
+// or a debounced filesystem change notification from the live watcher.
+export type FsChangeEvent = { paths: string[]; at: number; limited?: boolean; warning?: string };
+export type EngineMessage = (Answer & { id: number }) | { programs: boolean } | { fsChanged: FsChangeEvent };
+export type EngineRequest = { id: number; name: string; input: unknown } | { path: string | undefined } | { watch: boolean };
 
 // Both sides of the port must agree on what can run before the login shell answers.
 export function canSkipPath(name: string): boolean {
@@ -42,9 +43,16 @@ function mayRun(engine: Engine): boolean {
 // quit is asked for again once the last request a quit waits on has answered; stopFailed is told,
 // before that quit, when the engine could not confirm that a program it started has stopped. An engine that
 // stopped, by a signal or a crash, confirms that only when no program its AI work started may still run.
-export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork: (env: NodeJS.ProcessEnv, pathReady: boolean) => EngineProcess; quit: () => void; stopFailed: (message: string) => void }) {
+export function createRequests(options: {
+  env: Promise<NodeJS.ProcessEnv>;
+  fork: (env: NodeJS.ProcessEnv, pathReady: boolean) => EngineProcess;
+  quit: () => void;
+  stopFailed: (message: string) => void;
+  onFsChange?: (event: FsChangeEvent) => void;
+}) {
   let worker: Engine | null = null;
   let env: NodeJS.ProcessEnv | undefined;
+  let watching = false;
   options.env.then((value) => { env = value; }, () => { /* reported by the requests waiting for it */ });
   let quitting = false;
   let nextId = 1;
@@ -75,6 +83,10 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
         engine.programs = message.programs;
         return;
       }
+      if ("fsChanged" in message) {
+        options.onFsChange?.(message.fsChanged);
+        return;
+      }
       engine.sent.delete(message.id);
       engine.starts.delete(message.id);
       settle(message.id, message);
@@ -86,6 +98,7 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
       // Requests still waiting for PATH belong to the next worker.
       for (const id of engine.sent) settle(id, { ok: false, message });
     });
+    if (watching && !quitting) child.postMessage({ watch: true });
     return engine;
   }
 
@@ -127,12 +140,28 @@ export function createRequests(options: { env: Promise<NodeJS.ProcessEnv>; fork:
       }
       return answer;
     },
+    setWatching(enabled: boolean): void {
+      if (quitting && enabled) return;
+      if (watching === enabled) return;
+      watching = enabled;
+      if (!worker) {
+        if (enabled && !quitting) {
+          try { worker = start(); } catch { /* retried on next request */ }
+        }
+        return;
+      }
+      worker.process.postMessage({ watch: enabled });
+    },
     // Stopping the engine mid-request could leave an agent's settings half changed, so a quit waits for
     // requests already sent or waiting for PATH. It asks the engine to stop its AI work first, since a sign-in waits
     // in the engine between the panel's requests, and waits for that answer, which comes once each Send and
     // sign-in has finished its own cleanup. Answers whether the quit must wait.
     beginQuit(): boolean {
       if (!quitting) {
+        if (watching) {
+          watching = false;
+          worker?.process.postMessage({ watch: false });
+        }
         const engine = worker;
         // Before PATH, the engine can only have handled the two initial reads and has no AI work to stop.
         if (engine?.used && env) {

@@ -41,6 +41,7 @@ export {
   SlidersHorizontalIcon,
   SparklesIcon,
   SquareIcon,
+  Table2Icon,
   TagIcon,
   TerminalIcon,
   Trash2Icon,

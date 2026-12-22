@@ -5,7 +5,7 @@ import { HARNESSES } from "../../../src/harness-registry"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -44,7 +44,7 @@ export const shownView = (state: { view: View; confirmRestore: boolean; data: { 
       : "plugins"
 export type HubTab = "skills" | "hooks" | "agents" | "mcp" | "commands" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
-export type SkillsLayout = "grid" | "list"
+export type SkillsLayout = "grid" | "list" | "matrix"
 export type Filter = "all" | "github" | "installed" | "overrides"
 export type InstalledStatusFilter = "all" | "on" | "off" | "external-off" | "quarantined"
 export type SkillsSourceFilter = "all" | "installed" | "github" | "local"
@@ -352,12 +352,83 @@ function usePanelState() {
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const currentReader = React.useRef<State["reader"]>(state.reader)
   currentReader.current = state.reader
+  const currentHookRead = React.useRef<State["hookRead"]>(state.hookRead)
+  currentHookRead.current = state.hookRead
+  const currentData = React.useRef<State["data"]>(state.data)
+  currentData.current = state.data
+  const hasSnapshot = React.useRef(false)
+  hasSnapshot.current = state.data !== null
   const writeEpoch = React.useRef(0)
+  const watchSeq = React.useRef(0)
+  const watchNeedsDescForget = React.useRef(false)
+  const watchPending = React.useRef(false)
+  const watchInFlight = React.useRef(false)
+  const watchTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const warnedWatch = React.useRef<string | null>(null)
+  const readOpenInspectorPatch = React.useCallback(async (data: Snapshot | undefined, isCurrent: () => boolean): Promise<Partial<State>> => {
+    const open = currentReader.current
+    if (!open || !data) return {}
+    if (open.kind === "hook") {
+      const previous = currentHookRead.current?.hook ?? currentData.current?.hooks?.find((h) => h.id === open.hookId)
+      const matched = findOpenHook(data.hooks ?? [], open.hookId, previous)
+      if (!matched) return isCurrent() && currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId ? { hookRead: null, text: "" } : {}
+      const hookRead = await request("packdeck.hooks.read", { id: matched.id }).catch(() => null) as HookSourceRead | null
+      if (!isCurrent() || currentReader.current?.kind !== "hook" || currentReader.current.hookId !== open.hookId) return {}
+      return hookRead
+        ? { hookRead, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" }
+        : { hookRead }
+    }
+    if (open.kind === "agent") {
+      const stillThere = (data.subagents ?? []).some((a) => a.id === open.agentId)
+      if (!stillThere) return isCurrent() && currentReader.current?.kind === "agent" && currentReader.current.agentId === open.agentId ? { agentRead: null, text: "" } : {}
+      const agentRead = await request("packdeck.agents.read", { id: open.agentId }).catch(() => null) as AgentSourceRead | null
+      if (!isCurrent() || currentReader.current?.kind !== "agent" || currentReader.current.agentId !== open.agentId) return {}
+      return agentRead
+        ? { agentRead, text: agentRead.content, file: agentRead.agent.relativePath || agentRead.agent.sourceFile, readerError: "" }
+        : { agentRead }
+    }
+    if (open.kind === "mcp") {
+      const freshMcp = (data.mcpServers ?? []).find((m) => m.id === open.mcpId)
+      if (!isCurrent() || currentReader.current?.kind !== "mcp" || currentReader.current.mcpId !== open.mcpId) return {}
+      if (!freshMcp) return { mcpRead: null, text: "" }
+      const mcpRead = mcpPreviewFromRecord(freshMcp)
+      return { mcpRead, text: mcpRead.content, file: freshMcp.relativePath || freshMcp.sourceFile, readerError: "" }
+    }
+    if (open.kind === "command") {
+      const stillThere = (data.commands ?? []).some((c) => c.id === open.commandId)
+      if (!stillThere) return isCurrent() && currentReader.current?.kind === "command" && currentReader.current.commandId === open.commandId ? { commandRead: null, text: "" } : {}
+      const commandRead = await request("packdeck.commands.read", { id: open.commandId }).catch(() => null) as CommandSourceRead | null
+      if (!isCurrent() || currentReader.current?.kind !== "command" || currentReader.current.commandId !== open.commandId) return {}
+      return commandRead
+        ? { commandRead, text: commandRead.content, file: commandRead.command.relativePath || commandRead.command.sourceFile, readerError: "" }
+        : { commandRead }
+    }
+    return {}
+  }, [])
+  const applySnapshotPatch = (s: State, patch: Partial<State>): State => {
+    const nextData = patch.data
+    const shouldResetHarness = (chosen: string) => {
+      if (chosen === "all" || !nextData) return false
+      const removed = s.data?.agents?.some(({ id }) => id === chosen) && !nextData.agents?.some(({ id }) => id === chosen)
+      return Boolean(removed || nextData.pluginsOff?.includes(`agent:${chosen}`))
+    }
+    return {
+      ...s,
+      ...patch,
+      ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
+      ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
+      ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
+      ...(shouldResetHarness(s.mcpHarness) ? { mcpHarness: "all" } : {}),
+      ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
+    }
+  }
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
     busy.current = true
+    watchPending.current = false
     writeEpoch.current++
     refreshSeq.current++
+    watchSeq.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
     set({ busy: true, activity, readerRefreshing: false, error: "", notice: "" })
@@ -382,71 +453,7 @@ function usePanelState() {
         }
       }
       done.drafts = await request("packdeck.draft.list")
-      // Keep an open hook, agent, MCP, or command inspector's source/config view aligned with in-drawer writes or Refresh.
-      const open = currentReader.current
-      if (open?.kind === "hook") {
-        const stillThere = (done.data?.hooks ?? []).some((h) => h.id === open.hookId)
-        if (stillThere) {
-          const hookRead = await request("packdeck.hooks.read", { id: open.hookId }).catch(() => null) as HookSourceRead | null
-          if (currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId) {
-            done.hookRead = hookRead
-            if (hookRead) {
-              done.text = hookRead.content
-              done.file = hookRead.hook.relativePath || hookRead.hook.sourceFile
-              done.readerError = ""
-            }
-          }
-        } else if (currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId) {
-          done.hookRead = null
-          done.text = ""
-        }
-      } else if (open?.kind === "agent") {
-        const stillThere = (done.data?.subagents ?? []).some((a) => a.id === open.agentId)
-        if (stillThere) {
-          const agentRead = await request("packdeck.agents.read", { id: open.agentId }).catch(() => null) as AgentSourceRead | null
-          if (currentReader.current?.kind === "agent" && currentReader.current.agentId === open.agentId) {
-            done.agentRead = agentRead
-            if (agentRead) {
-              done.text = agentRead.content
-              done.file = agentRead.agent.relativePath || agentRead.agent.sourceFile
-              done.readerError = ""
-            }
-          }
-        } else if (currentReader.current?.kind === "agent" && currentReader.current.agentId === open.agentId) {
-          done.agentRead = null
-          done.text = ""
-        }
-      } else if (open?.kind === "mcp") {
-        const freshMcp = (done.data?.mcpServers ?? []).find((m) => m.id === open.mcpId)
-        if (freshMcp) {
-          if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
-            const mcpRead = mcpPreviewFromRecord(freshMcp)
-            done.mcpRead = mcpRead
-            done.text = mcpRead.content
-            done.file = freshMcp.relativePath || freshMcp.sourceFile
-            done.readerError = ""
-          }
-        } else if (currentReader.current?.kind === "mcp" && currentReader.current.mcpId === open.mcpId) {
-          done.mcpRead = null
-          done.text = ""
-        }
-      } else if (open?.kind === "command") {
-        const stillThere = (done.data?.commands ?? []).some((c) => c.id === open.commandId)
-        if (stillThere) {
-          const commandRead = await request("packdeck.commands.read", { id: open.commandId }).catch(() => null) as CommandSourceRead | null
-          if (currentReader.current?.kind === "command" && currentReader.current.commandId === open.commandId) {
-            done.commandRead = commandRead
-            if (commandRead) {
-              done.text = commandRead.content
-              done.file = commandRead.command.relativePath || commandRead.command.sourceFile
-              done.readerError = ""
-            }
-          }
-        } else if (currentReader.current?.kind === "command" && currentReader.current.commandId === open.commandId) {
-          done.commandRead = null
-          done.text = ""
-        }
-      }
+      Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
     } finally {
@@ -456,27 +463,21 @@ function usePanelState() {
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => {
-        const shouldResetHarness = (chosen: string) => {
-          if (chosen === "all" || !done.data) return false
-          const removed = s.data?.agents?.some(({ id }) => id === chosen) && !done.data.agents?.some(({ id }) => id === chosen)
-          return Boolean(removed || done.data.pluginsOff?.includes(`agent:${chosen}`))
-        }
         // Merge against the current list so a dismissal during the request still takes effect.
         const pending = new Map(s.reload.map((step) => [step.agent, step]))
         for (const step of done.reload ?? []) pending.set(step.agent, step)
-        return {
+        return applySnapshotPatch(s, {
           ...done,
           reload: [...pending.values()],
-          ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
-          ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
-          ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
-          ...(shouldResetHarness(s.mcpHarness) ? { mcpHarness: "all" } : {}),
-          ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
           notice: joinNotices(done.notice, s.notice),
-        }
+        })
       })
+      if (watchPending.current) {
+        watchPending.current = false
+        scheduleWatchRefreshRef.current()
+      }
     }
-  }, [set, state.data])
+  }, [set, state.data, readOpenInspectorPatch])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
@@ -535,6 +536,86 @@ function usePanelState() {
     const target = node.isConnected ? node : [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
+  const scheduleWatchRefreshRef = React.useRef<() => void>(() => undefined)
+  const runWatchRefresh = React.useCallback(async () => {
+    if (!hasSnapshot.current || busy.current || watchInFlight.current) {
+      if (hasSnapshot.current && (busy.current || watchInFlight.current)) watchPending.current = true
+      return
+    }
+    watchInFlight.current = true
+    watchPending.current = false
+    const wSeq = ++watchSeq.current
+    const epoch = writeEpoch.current
+    const stillValid = () => !busy.current && writeEpoch.current === epoch && watchSeq.current === wSeq
+    try {
+      const shouldForget = watchNeedsDescForget.current
+      const data = await request("packdeck.snapshot") as Snapshot
+      if (!stillValid()) return
+      const drafts = await request("packdeck.draft.list") as DraftSummary[]
+      if (!stillValid()) return
+      const inspectorPatch = await readOpenInspectorPatch(data, stillValid)
+      if (!stillValid()) return
+      if (shouldForget) {
+        watchNeedsDescForget.current = false
+        forgetDescriptions()
+      }
+      setState((s) => applySnapshotPatch(s, {
+        data,
+        ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}),
+        drafts,
+        ...inspectorPatch,
+      }))
+    } catch {
+      // Quiet background refreshes never clobber foreground notices/errors; manual Refresh still surfaces errors.
+    } finally {
+      watchInFlight.current = false
+      if (watchPending.current && !busy.current) {
+        watchPending.current = false
+        scheduleWatchRefreshRef.current()
+      }
+    }
+  }, [forgetDescriptions, readOpenInspectorPatch])
+  const scheduleWatchRefresh = React.useCallback(() => {
+    if (watchTimer.current !== null) clearTimeout(watchTimer.current)
+    watchTimer.current = setTimeout(() => {
+      watchTimer.current = null
+      void runWatchRefresh()
+    }, 150)
+  }, [runWatchRefresh])
+  scheduleWatchRefreshRef.current = scheduleWatchRefresh
+
+  React.useEffect(() => {
+    const bridge = window.packdeckWatch
+    if (!bridge) return
+    const unsubscribe = bridge.onChange((event) => {
+      if (event.warning && warnedWatch.current !== event.warning) {
+        warnedWatch.current = event.warning
+        setState((s) => ({ ...s, notice: joinNotices(s.notice, event.warning) }))
+      }
+      if (!event.paths.length) return
+      if (event.paths.some((file) => !/[/\\]\.packdeck[/\\][^/\\]+\.(?:json|toml)$/i.test(file))) {
+        watchNeedsDescForget.current = true
+      }
+      if (busy.current) {
+        watchPending.current = true
+        return
+      }
+      scheduleWatchRefresh()
+    })
+    const cleanup = () => {
+      unsubscribe()
+      if (watchTimer.current !== null) {
+        clearTimeout(watchTimer.current)
+        watchTimer.current = null
+      }
+    }
+    window.addEventListener("beforeunload", cleanup, { once: true })
+    return () => {
+      window.removeEventListener("beforeunload", cleanup)
+      cleanup()
+    }
+  }, [keep, scheduleWatchRefresh])
+
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
 
   // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask

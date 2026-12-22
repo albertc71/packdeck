@@ -6,14 +6,14 @@ import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
-import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
 import { inProfile, isSkillMember, isWholePackMember, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
 export { inProfile, isSkillMember, isWholePackMember, packSwitchState, readerless, restorable, skillSwitchText }
-export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpServerRecord, McpTransportKind, ProfileMemberKind, SlashCommandRecord, TerminalTestTarget }
+export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
 export type McpSourceRead = { mcp: McpServerRecord & { reach?: ReachCard }; content: string }
@@ -101,6 +101,7 @@ export type Snapshot = {
   mcpStashError?: string
   commands?: SlashCommandRecord[]
   dedupe?: DedupeReport
+  drift?: SnapshotDrift
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
   bindings?: BindingView[]
@@ -175,6 +176,9 @@ declare global {
     packdeckTray?: {
       onCommand: (listener: (command: TrayCommand) => void) => () => void
       takePending: () => Promise<TrayCommand[]>
+    }
+    packdeckWatch?: {
+      onChange: (listener: (event: { paths: string[]; at: number; limited?: boolean; warning?: string }) => void) => () => void
     }
   }
 }
@@ -538,4 +542,29 @@ export function fuzzyScoreLowercase(q: string, t: string): number {
     }
   }
   return qi === q.length ? score : 0
+}
+
+function sameHookDeclaration(a: HookRecord, b: HookRecord): boolean {
+  return a.rootId === b.rootId
+    && a.sourceFile === b.sourceFile
+    && a.groupName === b.groupName
+    && a.partId === b.partId
+    && (a.rawEvent ?? a.event) === (b.rawEvent ?? b.event)
+    && a.matcher === b.matcher
+    && a.groupIndex === b.groupIndex
+    && a.hookIndex === b.hookIndex
+    && a.grokHookName === b.grokHookName
+    && a.kind === b.kind
+    && a.command === b.command
+    && JSON.stringify(a.argv ?? null) === JSON.stringify(b.argv ?? null)
+}
+
+// Inline hook IDs include a short hash of script bytes, so an external edit rotates hook.id;
+// fall back to a unique declaration match (mirroring guardrailHookKey) instead of showing Hook not found.
+export function findOpenHook(hooks: readonly HookRecord[], hookId: string, previous?: HookRecord | null): HookRecord | null {
+  const exact = hooks.find((item) => item.id === hookId)
+  if (exact) return exact
+  if (!previous) return null
+  const matches = hooks.filter((item) => sameHookDeclaration(item, previous))
+  return matches.length === 1 ? matches[0] : null
 }
