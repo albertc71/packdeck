@@ -26,7 +26,7 @@ import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
-import { MANIFESTS, packParts, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
@@ -2263,6 +2263,25 @@ export function detectHookPluginRoot(hook: HookRecord): string | null {
   return null;
 }
 
+// The file of its own pack that a library hook runs: its program, or the file that program is given first. It is read
+// from the pack's own words, since the record's command names the folder an approval copies the file to.
+function packScript(hook: HookRecord): { file: string; root: string } | null {
+  const root = hook.sourceKind === "library" && hook.pluginRoot ? safeRealPath(hook.pluginRoot) : null;
+  const word = hook.argv?.slice(0, 2).find((item) => item.startsWith(`${ROOT_WORD}/`));
+  return root && word ? { file: path.join(root, word.slice(ROOT_WORD.length)), root } : null;
+}
+
+function readScript(file: string, allowRoots: string[]): { scriptPath: string; scriptContent: string } | null {
+  const real = safeRealPath(file);
+  if (!real || !insideRoot(real, allowRoots)) return null;
+  try {
+    const stat = fs.statSync(real);
+    return stat.isFile() && stat.size <= SOURCE_LIMITS.bytes ? { scriptPath: real, scriptContent: fs.readFileSync(real, "utf8") } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
   const hook = scanHooks(homes, home).find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -2311,8 +2330,14 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   }
   const content = fs.readFileSync(resolved, "utf8");
 
-  let scriptPath: string | undefined;
-  let scriptContent: string | undefined;
+  const inPack = packScript(hook);
+  if (inPack) {
+    const script = readScript(inPack.file, [inPack.root]);
+    // A pack may start a compiled program directly, whose bytes are no text to show.
+    return { hook, content, ...(script && !script.scriptContent.includes("\0") ? script : {}) };
+  }
+
+  let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
     const expanded = hook.pluginRoot
       ? hook.command
@@ -2328,24 +2353,9 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
         ? path.dirname(resolved)
         : (detectHookPluginRoot(hook) ?? path.dirname(hook.sourceFile));
       const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
-      const realScript = safeRealPath(fullScript);
-      if (realScript && insideRoot(realScript, allowRoots)) {
-        try {
-          const s = fs.statSync(realScript);
-          if (s.isFile() && s.size <= SOURCE_LIMITS.bytes) {
-            scriptPath = realScript;
-            scriptContent = fs.readFileSync(realScript, "utf8");
-          }
-        } catch {
-          // Ignore unreadable script reference.
-        }
-      }
+      script = readScript(fullScript, allowRoots);
     }
   }
 
-  return {
-    hook,
-    content,
-    ...(scriptPath !== undefined ? { scriptPath, scriptContent } : {}),
-  };
+  return { hook, content, ...(script ?? {}) };
 }
