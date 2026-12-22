@@ -567,6 +567,7 @@ interface SkillCostInfo {
   totalFileBytes: number;
   totalFileTokens: number;
   costSource: string;
+  unreadable?: boolean;
 }
 
 function makeSkillCostReader(warnings: LoadoutWarning[]) {
@@ -587,6 +588,7 @@ function makeSkillCostReader(warnings: LoadoutWarning[]) {
         totalFileBytes: desc.bytes,
         totalFileTokens: desc.tokens,
         costSource: "name only (SKILL.md unreadable)",
+        unreadable: true,
       };
     } else {
       const matter = readFrontMatter(read.text);
@@ -836,7 +838,9 @@ function scanWorkspaceOverrides(
             sourcePath: dir,
             rootId: `ws:${relDir}`,
             precedenceRank: workspaceSkillRank(harness, relDir),
-            eligible: true,
+            // No agent loads a SKILL.md it cannot read, and the folder's name must not stand in for another copy's.
+            eligible: !costs.unreadable,
+            ...(costs.unreadable ? { ineligibleResolution: "disabled" as const, statusDetail: "SKILL.md could not be read" } : {}),
             contentHash: costs.contentHash,
             costKind: "prompt-description",
             descriptionBytes: costs.descriptionBytes,
@@ -1564,7 +1568,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
       if (!state) continue;
       const rootIdx = rootOrder.get(skill.rootId) ?? 5;
       const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "user");
-      const eligible = state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && !skill.quarantined);
+      const eligible = !skill.unreadable && (state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && !skill.quarantined));
       baseRaw.push({
         id: `installed:${harness}:skill:${skill.key}`,
         identityKey: `skill:${costs.name.toLowerCase()}`,

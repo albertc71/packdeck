@@ -80,7 +80,7 @@ export function discoverSkills(
   return skills;
 }
 
-function isGone(error: unknown): boolean {
+export function isGone(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
   return code === "ENOENT" || code === "ENOTDIR";
 }

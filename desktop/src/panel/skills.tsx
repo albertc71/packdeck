@@ -426,6 +426,10 @@ function BatchToolbar({
   const restoreTargets = activeHarness ? [] : selectedItems
     .filter((item) => item.installed && !item.system && restorable(item))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
+  // Nothing switches these; they are sent along so the report names each one it left out.
+  const unreadTargets = selectedItems
+    .filter((item) => item.installed?.unreadable && !item.system && item.states.some((s) => !activeHarness || s.harness === activeHarness))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryItems = selectedItems
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
@@ -501,7 +505,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && restoreTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets], activeLibraryTargets, true)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...unreadTargets], activeLibraryTargets, true)}
         >
           Enable
         </Button>
@@ -510,7 +514,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch(installedTargets, activeLibraryTargets, false)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets], activeLibraryTargets, false)}
         >
           Disable
         </Button>
