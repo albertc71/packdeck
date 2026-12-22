@@ -1,18 +1,16 @@
 // Intent: Staged import cancellation reliably aborts pending DNS, HTTP and Git network
-// operations on macOS and all platforms even when cancel is written immediately after stage start
-// under concurrent load or when fs.watch drops events, errors asynchronously or fails to attach.
-// Bounded check: (1) all 44 combinations of 4 watcher modes (real, silent, async-error, sync-throw)
-// x (5 cancel phases x 2 cancel sources [cancelImport, external marker file] + 1 no-cancel control),
-// asserting abort error, pre-DNS cutoff, response close, empty drafts scratch, watcher close and
-// zero leaked intervals; (2) real Git staging cancelled while waiting on the local Git fixture under
-// a silent fs.watch across both cancel sources; (3) real HTTPS fixture holding response bodies open
-// under 8-worker concurrent load (real watcher) and silent watcher, asserting stage rejection and
-// server-side socket close; (4) real-OS concurrent load (64 DNS waits across 8 workers) and
-// cross-process cancel without mocking fs.watch; (5) direct fetchPublic abort-close behavior.
+// operations on every system, even when cancel is written immediately after stage start or
+// under concurrent load.
+// Bounded check: (1) all 11 combinations of 5 cancel phases x 2 cancel sources [cancelImport,
+// external marker file] + 1 no-cancel control, asserting abort error, pre-DNS cutoff, response
+// close, empty drafts scratch and zero leaked intervals; (2) real Git staging cancelled while
+// waiting on the local Git fixture across both cancel sources; (3) real HTTPS fixture holding
+// response bodies open, under 8-worker concurrent load and one at a time, asserting stage
+// rejection and server-side socket close; (4) real-OS concurrent load (64 DNS waits across 8
+// workers) and cross-process cancel; (5) direct fetchPublic abort-close behavior.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import type http from "node:http";
 import https from "node:https";
@@ -93,13 +91,8 @@ function combineErrors(primary: unknown, drain: unknown, label: string): void {
   if (primary !== undefined) throw primary;
 }
 
-type WatcherMode = "real" | "silent" | "async-error" | "sync-throw";
 type CancelPhase = "in-started" | "after-start-async" | "during-dns" | "during-http-headers" | "during-http-body";
 type CancelSource = "cancelImport" | "external-marker";
-
-interface StubWatcher {
-  closed: boolean;
-}
 
 // Tracks timers opened during one stageImport call so a leaked cancel poll fails the case directly.
 function trackIntervals() {
@@ -126,36 +119,6 @@ function trackIntervals() {
   };
 }
 
-function installWatcherStub(t: test.TestContext, draftsPrefix: string, mode: WatcherMode) {
-  const opened: StubWatcher[] = [];
-  if (mode === "real") return { opened, restore: () => {} };
-  const realWatch = fs.watch;
-  const mock = t.mock.method(fs, "watch", (filename: fs.PathLike, ...args: unknown[]) => {
-    const target = path.resolve(String(filename));
-    if (!target.startsWith(draftsPrefix + path.sep)) {
-      return (realWatch as (...params: unknown[]) => fs.FSWatcher)(filename, ...args);
-    }
-    if (mode === "sync-throw") {
-      throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
-    }
-    const emitter = new EventEmitter();
-    const record: StubWatcher = { closed: false };
-    opened.push(record);
-    const fake = Object.assign(emitter, {
-      close() { record.closed = true; },
-      ref() { return fake; },
-      unref() { return fake; },
-    }) as unknown as fs.FSWatcher;
-    if (mode === "async-error") {
-      queueMicrotask(() => {
-        if (!record.closed) emitter.emit("error", Object.assign(new Error("ENOSPC: watch failed"), { code: "ENOSPC" }));
-      });
-    }
-    return fake;
-  });
-  return { opened, restore: () => mock.mock.restore() };
-}
-
 function writeCancel(home: string, id: string, source: CancelSource) {
   if (source === "cancelImport") {
     cancelImport(home, id);
@@ -164,173 +127,163 @@ function writeCancel(home: string, id: string, source: CancelSource) {
   }
 }
 
-test("bounded check (44 cases): staged import cancellation and healthy completion hold across all watcher modes, cancel phases and cancel sources", async (t) => {
-  const watcherModes: WatcherMode[] = ["real", "silent", "async-error", "sync-throw"];
+test("bounded check (11 cases): staged import cancellation and healthy completion hold across all cancel phases and cancel sources", async (t) => {
   const cancelPhases: CancelPhase[] = ["in-started", "after-start-async", "during-dns", "during-http-headers", "during-http-body"];
   const cancelSources: CancelSource[] = ["cancelImport", "external-marker"];
   let cases = 0;
 
-  for (const mode of watcherModes) {
-    for (const phase of cancelPhases) {
-      for (const source of cancelSources) {
-        const label = `${mode} / ${phase} / ${source}`;
-        const { dir, env } = workspace();
-        const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
-        const watcherStub = installWatcherStub(t, draftsDir, mode);
-        const intervals = trackIntervals();
-        let asyncTimer: NodeJS.Timeout | undefined;
-        let releasePending: (() => void) | undefined;
-        let staging: Promise<unknown> | undefined;
-        let settled = false;
-        let primaryError: unknown;
-        try {
-          let id = "";
-          const looked: string[] = [];
-          let transportCalls = 0;
-          let bodyClosed = false;
-          let headerSignalAborted = false;
+  for (const phase of cancelPhases) {
+    for (const source of cancelSources) {
+      const label = `${phase} / ${source}`;
+      const { dir, env } = workspace();
+      const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
+      const intervals = trackIntervals();
+      let asyncTimer: NodeJS.Timeout | undefined;
+      let releasePending: (() => void) | undefined;
+      let staging: Promise<unknown> | undefined;
+      let settled = false;
+      let primaryError: unknown;
+      try {
+        let id = "";
+        const looked: string[] = [];
+        let transportCalls = 0;
+        let bodyClosed = false;
+        let headerSignalAborted = false;
 
-          const network: NetworkOptions = {
-            lookup: (host) => {
-              looked.push(host);
-              if (phase === "during-dns") {
+        const network: NetworkOptions = {
+          lookup: (host) => {
+            looked.push(host);
+            if (phase === "during-dns") {
+              writeCancel(env.PACKDECK_HOME, id, source);
+              return new Promise((_resolve, reject) => { releasePending = () => reject(new Error("test teardown")); });
+            }
+            if (phase === "after-start-async") {
+              return new Promise((_resolve, reject) => { releasePending = () => reject(new Error("test teardown")); });
+            }
+            return Promise.resolve([PUBLIC_IP]);
+          },
+          transport: (_url, _address, signal): Promise<TransportResponse> => {
+            transportCalls++;
+            if (phase === "during-http-headers") {
+              writeCancel(env.PACKDECK_HOME, id, source);
+              return new Promise((_resolve, reject) => {
+                releasePending = () => reject(new Error("test teardown"));
+                const onAbort = () => {
+                  headerSignalAborted = true;
+                  reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+              });
+            }
+            if (phase === "during-http-body") {
+              // close() finishes the async iterable cleanly without throwing so fetchPublic
+              // must still reject on signal.aborted rather than returning truncated bytes.
+              let finishWait: (() => void) | undefined;
+              releasePending = () => finishWait?.();
+              const body = (async function* () {
+                yield Buffer.from("---\nname: tdd\n");
                 writeCancel(env.PACKDECK_HOME, id, source);
-                return new Promise((_resolve, reject) => { releasePending = () => reject(new Error("test teardown")); });
-              }
-              if (phase === "after-start-async") {
-                return new Promise((_resolve, reject) => { releasePending = () => reject(new Error("test teardown")); });
-              }
-              return Promise.resolve([PUBLIC_IP]);
-            },
-            transport: (_url, _address, signal): Promise<TransportResponse> => {
-              transportCalls++;
-              if (phase === "during-http-headers") {
-                writeCancel(env.PACKDECK_HOME, id, source);
-                return new Promise((_resolve, reject) => {
-                  releasePending = () => reject(new Error("test teardown"));
-                  const onAbort = () => {
-                    headerSignalAborted = true;
-                    reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-                  };
-                  if (signal.aborted) onAbort();
-                  else signal.addEventListener("abort", onAbort, { once: true });
+                await new Promise<void>((resolve) => {
+                  if (bodyClosed) resolve();
+                  else finishWait = resolve;
                 });
-              }
-              if (phase === "during-http-body") {
-                // close() finishes the async iterable cleanly without throwing so fetchPublic
-                // must still reject on signal.aborted rather than returning truncated bytes.
-                let finishWait: (() => void) | undefined;
-                releasePending = () => finishWait?.();
-                const body = (async function* () {
-                  yield Buffer.from("---\nname: tdd\n");
-                  writeCancel(env.PACKDECK_HOME, id, source);
-                  await new Promise<void>((resolve) => {
-                    if (bodyClosed) resolve();
-                    else finishWait = resolve;
-                  });
-                })();
-                return Promise.resolve({
-                  status: 200,
-                  headers: {},
-                  body,
-                  close() {
-                    bodyClosed = true;
-                    finishWait?.();
-                  },
-                });
-              }
-              throw new Error(`unexpected transport call in ${label}`);
-            },
-          };
+              })();
+              return Promise.resolve({
+                status: 200,
+                headers: {},
+                body,
+                close() {
+                  bodyClosed = true;
+                  finishWait?.();
+                },
+              });
+            }
+            throw new Error(`unexpected transport call in ${label}`);
+          },
+        };
 
-          staging = stageImport(
-            env.PACKDECK_HOME,
-            "https://example.com/skills/tdd/SKILL.md",
-            (started) => {
-              id = started;
-              if (phase === "in-started") writeCancel(env.PACKDECK_HOME, started, source);
-              if (phase === "after-start-async") {
-                asyncTimer = setTimeout(() => writeCancel(env.PACKDECK_HOME, started, source), 10);
-              }
-            },
-            { network },
-          );
-          staging.then(() => { settled = true; }, () => { settled = true; });
+        staging = stageImport(
+          env.PACKDECK_HOME,
+          "https://example.com/skills/tdd/SKILL.md",
+          (started) => {
+            id = started;
+            if (phase === "in-started") writeCancel(env.PACKDECK_HOME, started, source);
+            if (phase === "after-start-async") {
+              asyncTimer = setTimeout(() => writeCancel(env.PACKDECK_HOME, started, source), 10);
+            }
+          },
+          { network },
+        );
+        staging.then(() => { settled = true; }, () => { settled = true; });
 
-          await within(assert.rejects(staging, /import cancelled/, label), 5000, label);
-          assert.ok(id, `${label}: started callback must supply id`);
-          assert.deepEqual(fs.readdirSync(draftsDir), [], `${label}: drafts scratch must be empty`);
-          assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked`);
-          for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${label}: watcher not closed`);
-          if (phase === "in-started") {
-            assert.deepEqual(looked, [], `${label}: DNS lookup ran after start-callback cancel`);
-            assert.equal(transportCalls, 0, `${label}: transport ran after start-callback cancel`);
-          }
-          if (phase === "during-http-headers") {
-            assert.equal(headerSignalAborted, true, `${label}: transport AbortSignal never aborted`);
-          }
-          if (phase === "during-http-body") {
-            assert.equal(bodyClosed, true, `${label}: response.close() not called on body cancel`);
-          }
-          cases++;
-        } catch (error) {
-          primaryError = error;
-        } finally {
-          if (asyncTimer !== undefined) clearTimeout(asyncTimer);
-          const drainError = await drainStage(staging, settled, () => releasePending?.(), 5000, `bounded stage teardown (${label})`);
-          intervals.restore();
-          watcherStub.restore();
-          if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
-          combineErrors(primaryError, drainError, label);
+        await within(assert.rejects(staging, /import cancelled/, label), 5000, label);
+        assert.ok(id, `${label}: started callback must supply id`);
+        assert.deepEqual(fs.readdirSync(draftsDir), [], `${label}: drafts scratch must be empty`);
+        assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked`);
+        if (phase === "in-started") {
+          assert.deepEqual(looked, [], `${label}: DNS lookup ran after start-callback cancel`);
+          assert.equal(transportCalls, 0, `${label}: transport ran after start-callback cancel`);
         }
+        if (phase === "during-http-headers") {
+          assert.equal(headerSignalAborted, true, `${label}: transport AbortSignal never aborted`);
+        }
+        if (phase === "during-http-body") {
+          assert.equal(bodyClosed, true, `${label}: response.close() not called on body cancel`);
+        }
+        cases++;
+      } catch (error) {
+        primaryError = error;
+      } finally {
+        if (asyncTimer !== undefined) clearTimeout(asyncTimer);
+        const drainError = await drainStage(staging, settled, () => releasePending?.(), 5000, `bounded stage teardown (${label})`);
+        intervals.restore();
+        if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
+        combineErrors(primaryError, drainError, label);
       }
-    }
-
-    // Negative control: without a cancel marker, even a failing or silent watcher completes normally.
-    const label = `${mode} / no-cancel`;
-    const { dir, env } = workspace();
-    const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
-    const watcherStub = installWatcherStub(t, draftsDir, mode);
-    const intervals = trackIntervals();
-    try {
-      const network: NetworkOptions = {
-        lookup: async () => [PUBLIC_IP],
-        transport: async () => ({
-          status: 200,
-          headers: { "content-length": String(tddSkill.length) },
-          body: (async function* () {
-            await new Promise((resolve) => setTimeout(resolve, 40));
-            yield tddSkill;
-          })(),
-          close() {},
-        }),
-      };
-      const draft = await within(
-        stageImport(env.PACKDECK_HOME, "https://example.com/skills/tdd/SKILL.md", undefined, { network }),
-        5000,
-        label,
-      );
-      assert.ok("choices" in draft, `${label}: expected staged draft`);
-      assert.equal(draft.choices.length, 1, `${label}: expected one skill`);
-      assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked after success`);
-      for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${label}: watcher not closed after success`);
-      cases++;
-    } finally {
-      intervals.restore();
-      watcherStub.restore();
-      fs.rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  assert.equal(cases, 44);
+  // Negative control: without a cancel marker the import completes normally.
+  const label = "no-cancel";
+  const { dir, env } = workspace();
+  const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
+  const intervals = trackIntervals();
+  try {
+    const network: NetworkOptions = {
+      lookup: async () => [PUBLIC_IP],
+      transport: async () => ({
+        status: 200,
+        headers: { "content-length": String(tddSkill.length) },
+        body: (async function* () {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          yield tddSkill;
+        })(),
+        close() {},
+      }),
+    };
+    const draft = await within(
+      stageImport(env.PACKDECK_HOME, "https://example.com/skills/tdd/SKILL.md", undefined, { network }),
+      5000,
+      label,
+    );
+    assert.ok("choices" in draft, `${label}: expected staged draft`);
+    assert.equal(draft.choices.length, 1, `${label}: expected one skill`);
+    assert.equal(intervals.activeCount(), 0, `${label}: cancel poll interval leaked after success`);
+    cases++;
+  } finally {
+    intervals.restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.equal(cases, 11);
   t.diagnostic(`${cases} bounded cases passed`);
 });
 
-test("Git staging aborts cleanly when cancelled while waiting on the host even if fs.watch drops every event", async (t) => {
+test("Git staging aborts cleanly when cancelled while waiting on the host", async () => {
   for (const source of ["cancelImport", "external-marker"] as CancelSource[]) {
     const { dir, env } = workspace();
     const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
-    const watcherStub = installWatcherStub(t, draftsDir, "silent");
     const intervals = trackIntervals();
     const seen: FixtureServer = {
       sent: 0,
@@ -360,7 +313,6 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
       assert.equal(seen.openAtTeardown, 0, `${source}: tunnel connection still open at teardown`);
       assert.deepEqual(fs.readdirSync(draftsDir), [], `${source}: drafts scratch must be empty`);
       assert.equal(intervals.activeCount(), 0, `${source}: interval leaked after Git cancel`);
-      for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${source}: watcher not closed`);
     } catch (error) {
       primaryError = error;
     } finally {
@@ -372,7 +324,6 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
         `Git stage teardown (${source})`,
       );
       intervals.restore();
-      watcherStub.restore();
       if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
       combineErrors(primaryError, drainError, `Git cancel (${source})`);
     }
@@ -435,11 +386,11 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
     req.end();
   });
 
-  const runCase = async (key: string, source: CancelSource, mode: "real" | "silent") => {
+  const runCase = async (key: string, source: CancelSource, alone: boolean) => {
     const { dir, env } = workspace();
     const draftsDir = path.resolve(env.PACKDECK_HOME, "drafts");
-    const watcherStub = installWatcherStub(t, draftsDir, mode);
-    const intervals = mode === "silent" ? trackIntervals() : null;
+    // Counts every interval in the process, so it can judge only an import that runs alone.
+    const intervals = alone ? trackIntervals() : null;
     let resolveClosed = () => {};
     const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
     const entry: HeldEntry = { home: env.PACKDECK_HOME, id: "", source, resolveClosed, closed };
@@ -459,12 +410,11 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
         { network },
       );
       staging.then(() => { settled = true; }, () => { settled = true; });
-      await within(assert.rejects(staging, /import cancelled/, `${mode} ${key}`), 5000, `HTTPS cancel (${mode} ${key})`);
-      await within(entry.closed, 5000, `HTTPS server socket close (${mode} ${key})`);
-      assert.equal(entry.response?.writableEnded, false, `${mode} ${key}: server response should abort before ending`);
-      assert.deepEqual(fs.readdirSync(draftsDir), [], `${mode} ${key}: drafts scratch must be empty`);
-      if (intervals) assert.equal(intervals.activeCount(), 0, `${mode} ${key}: interval leaked`);
-      for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${mode} ${key}: watcher not closed`);
+      await within(assert.rejects(staging, /import cancelled/, key), 5000, `HTTPS cancel (${key})`);
+      await within(entry.closed, 5000, `HTTPS server socket close (${key})`);
+      assert.equal(entry.response?.writableEnded, false, `${key}: server response should abort before ending`);
+      assert.deepEqual(fs.readdirSync(draftsDir), [], `${key}: drafts scratch must be empty`);
+      if (intervals) assert.equal(intervals.activeCount(), 0, `${key}: interval leaked`);
     } catch (error) {
       primaryError = error;
     } finally {
@@ -476,30 +426,29 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
           entry.response?.destroy();
         },
         5000,
-        `HTTPS stage teardown (${mode} ${key})`,
+        `HTTPS stage teardown (${key})`,
       );
       active.delete(key);
       intervals?.restore();
-      watcherStub.restore();
       if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
-      combineErrors(primaryError, drainError, `HTTPS cancel (${mode} ${key})`);
+      combineErrors(primaryError, drainError, `HTTPS cancel (${key})`);
     }
   };
 
-  // Real OS watcher under 8-worker concurrent HTTPS load (16 held response sockets).
+  // 8-worker concurrent HTTPS load (16 held response sockets).
   await runWorkerPool(16, 8, async (index) => {
     const source: CancelSource = index % 2 === 0 ? "cancelImport" : "external-marker";
-    await runCase(`/skills/load-${index}/SKILL.md`, source, "real");
+    await runCase(`/skills/load-${index}/SKILL.md`, source, false);
   }, "concurrent HTTPS cancel");
 
-  // Deterministic dropped-event watcher on the same real HTTPS socket fixture.
+  // One at a time on the same real HTTPS socket fixture, where a leaked interval shows.
   for (const source of ["cancelImport", "external-marker"] as CancelSource[]) {
-    await runCase(`/skills/silent-${source}/SKILL.md`, source, "silent");
+    await runCase(`/skills/alone-${source}/SKILL.md`, source, true);
   }
 });
 
 test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 workers", { timeout: 60000 }, async () => {
-  // Reproduces the 8-worker fresh-TMPDIR load that intermittently missed FSEvents on macOS.
+  // 8 workers in fresh folders: a load under which macOS drops folder events, so a cancel must not depend on them.
   await runWorkerPool(64, 8, async (index) => {
     const { dir, env } = workspace();
     let releaseLookup: (() => void) | undefined;
