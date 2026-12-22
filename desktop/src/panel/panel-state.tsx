@@ -1383,7 +1383,10 @@ function usePanelState() {
     startCreate: () => set({ view: "profiles", reader: null, create: true }),
     cancelCreate: () => {
       set({ create: false, name: "", ...(state.error === "Enter a profile name." ? { error: "" } : {}) })
-      document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')?.focus()
+      const back = document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')
+        // The palette can open the form while Create first profile is folded away.
+        ?? document.querySelector<HTMLElement>('[data-focus-key="other-ways"]')
+      back?.focus()
     },
     startAdd: () => set({ addOpen: true, addThread: "", reader: null }),
     startCaptureProfile: () => set({ view: "profiles", captureProfileOpen: true, create: false, reader: null }),
