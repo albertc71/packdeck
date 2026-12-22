@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
@@ -18,6 +18,11 @@ import type { HarnessId } from "../src/types.ts";
 // non-empty file, across library skill switches (off/on), installed skill switches (off/on), and profile switches
 // (on/off with CLI registration enabled on a stand-in runner), plus the desktop panel's snapshot read; (2) every
 // settings-backed agent with a relocated own skill root and a plain-file settings home.
+//
+// Intent (a Windows run left Grok Build told to load a plugin Restore had removed): Restore puts every settings file
+// Packdeck changed back exactly, also when it first ran while a plain file sat where that agent's folder belongs.
+// Bounded check: (3) every folder on the way to each settings file a profile or skill switch changes, with both an empty
+// and a non-empty file in its place, and one or two Restores before the folder is back.
 
 const places: Array<{ rel: string; blocked: HarnessId | null }> = [
   { rel: ".claude", blocked: "claude" },
@@ -209,6 +214,94 @@ test("every settings-backed agent with a relocated skill root stays unswitchable
       assert.equal(fs.readFileSync(blocker, "utf8"), `keep ${spec.id}\n`, `${spec.id}: blocker bytes unchanged`);
       cases++;
     } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+  t.diagnostic(`${cases} cases`);
+});
+
+// What Packdeck's looks below a plain file report on Windows, where the system says the path was not found: ENOENT, or
+// nothing at all with throwIfNoEntry false. Pull requests are checked on Linux, whose own answer is ENOTDIR.
+function answerAsWindows(t: TestContext): () => void {
+  const translated = (look: (target: fs.PathLike, options?: unknown) => unknown) => (target: fs.PathLike, options?: { throwIfNoEntry?: boolean }) => {
+    try {
+      return look(target, options);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      if (options?.throwIfNoEntry === false) return undefined;
+      throw Object.assign(new Error(`ENOENT: no such file or directory, '${target}'`), { code: "ENOENT" });
+    }
+  };
+  const native = translated(fs.realpathSync.native as never);
+  const mocks = [
+    t.mock.method(fs, "lstatSync", translated(fs.lstatSync as never) as never),
+    t.mock.method(fs, "statSync", translated(fs.statSync as never) as never),
+    t.mock.method(fs, "realpathSync", Object.assign(translated(fs.realpathSync as never), { native }) as never),
+  ];
+  return () => mocks.forEach((item) => item.mock.restore());
+}
+
+test("a settings file Restore could not reach behind a plain file is named, and goes back exactly once its folder is back", (t) => {
+  const before: Record<string, string | null> = {
+    ".claude/settings.json": '{"theme":"dark"}\n',
+    ".codex/config.toml": 'model = "gpt-5"\n',
+    ".gemini/config/config.json": null,
+    ".gemini/config/skills.json": '{"entries":[]}\n',
+    ".grok/config.toml": "[cli]\ninstaller = 'internal'\n",
+    ".pi/agent/settings.json": '{"theme":"light"}\n',
+  };
+  const files = Object.keys(before);
+  const blockers = [".claude", ".codex", ".gemini", ".gemini/config", ".grok", ".pi", ".pi/agent"];
+  const answers = process.platform === "win32" ? ["this system's"] : ["this system's", "Windows'"];
+  let cases = 0;
+  for (const answer of answers) for (const rel of blockers) for (const payload of payloads) for (const restores of [1, 2]) {
+    const label = `~/${rel} (${payload ? "non-empty" : "empty"}), ${restores} Restore(s) while blocked, ${answer} answers`;
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-restore-blocked-")));
+    const ownAnswers = answer === "Windows'" ? answerAsWindows(t) : () => {};
+    try {
+      const homes = defaultHomes(root);
+      const at = (file: string) => path.join(root, ...file.split("/"));
+      for (const file of files) {
+        fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+        if (before[file] !== null) fs.writeFileSync(at(file), before[file]);
+      }
+      for (const home of [homes.gemini, homes.pi!]) fs.cpSync(installed, path.join(home, "skills", "ub-mode"), { recursive: true });
+      const contents = () => files.map((file) => [file, fs.existsSync(at(file)) ? fs.readFileSync(at(file), "utf8") : null]);
+      const original = contents();
+      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+      const pack = engine.add(library);
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", pack.id, "tdd");
+      engine.on("Daily");
+      engine.installed();
+      for (const rootId of ["gemini", "pi"]) engine.skillSwitch("ub-mode", false, `installed:${rootId}`);
+      const changed = contents();
+      for (const [i, file] of files.entries()) assert.notDeepEqual(changed[i], original[i], `${label}: ${file} was never changed`);
+
+      const blocker = at(rel);
+      const aside = path.join(root, "aside");
+      fs.renameSync(blocker, aside);
+      fs.writeFileSync(blocker, payload);
+      const identity = fileIdentity(blocker);
+      const behind = files.filter((file) => file.startsWith(`${rel}/`));
+      for (let i = 0; i < restores; i++) {
+        const notices = engine.restore();
+        for (const file of behind) {
+          assert.ok(notices.some((line) => line.startsWith(`${at(file)} is no longer where Packdeck wrote it`)), `${label}: ${file} is not named: ${notices.join("; ")}`);
+        }
+      }
+      assert.deepEqual(fileIdentity(blocker), identity, `${label}: blocker metadata changed`);
+      assert.equal(fs.readFileSync(blocker, "utf8"), payload, `${label}: blocker bytes changed`);
+      const reachable = (list: typeof original) => list.filter(([file]) => !behind.includes(file!));
+      assert.deepEqual(reachable(contents()), reachable(original), `${label}: another agent's settings are not back`);
+
+      fs.unlinkSync(blocker);
+      fs.renameSync(aside, blocker);
+      engine.restore();
+      assert.deepEqual(contents(), original, `${label}: settings are not back`);
+      cases++;
+    } finally {
+      ownAnswers();
       fs.rmSync(root, { recursive: true, force: true });
     }
   }

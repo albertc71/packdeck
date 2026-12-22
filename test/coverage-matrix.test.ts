@@ -190,7 +190,7 @@ test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex a
   const codexSkill = path.join(codex, "skills", "deploy");
   const sameA = path.join(claude, "skills", "same");
   const sameB = path.join(codex, "skills", "same");
-  const symDir = path.join(dir, "sym-same");
+  const linkedSkill = path.join(dir, ".grok", "skills", "deploy");
   for (const [folder, body] of [
     [claudeSkill, "claude version"],
     [codexSkill, "codex version"],
@@ -200,7 +200,8 @@ test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex a
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: x\n---\n${body}\n`);
   }
-  fs.symlinkSync(sameA, symDir, "dir");
+  fs.mkdirSync(path.dirname(linkedSkill), { recursive: true });
+  fs.symlinkSync(claudeSkill, linkedSkill, "junction");
 
   fs.writeFileSync(
     path.join(dir, ".claude.json"),
@@ -237,10 +238,9 @@ test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex a
   const drift = computeSnapshotDrift(homes, [
     { name: "deploy", rootId: "claude", directory: claudeSkill, harnesses: ["claude"] },
     { name: "deploy", rootId: "codex", directory: codexSkill, harnesses: ["codex"] },
+    { name: "deploy", rootId: "grok", directory: linkedSkill, harnesses: ["grok"], isSymlink: true },
     { name: "same", rootId: "claude", directory: sameA, harnesses: ["claude"] },
     { name: "same", rootId: "codex", directory: sameB, harnesses: ["codex"] },
-    { name: "sym", rootId: "claude", directory: sameA, harnesses: ["claude"] },
-    { name: "sym", rootId: "grok", directory: symDir, harnesses: ["grok"], isSymlink: true },
   ]);
   const doctorMcpDrift = runDoctor(homes).findings
     .filter((f) => f.kind === "drift" && f.server)
@@ -248,6 +248,7 @@ test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex a
 
   assert.deepEqual(drift.mcp, [{ server: "github", harnesses: ["claude", "codex"], fields: ["args"] }]);
   assert.deepEqual(doctorMcpDrift, [{ server: "github", harnesses: ["claude", "codex"], fields: "args" }]);
+  // Grok Build reads Claude Code's copy through its link, so the drift names only the two real copies.
   assert.deepEqual(drift.skills, [{ skill: "deploy", harnesses: ["claude", "codex"], roots: ["claude", "codex"] }]);
 });
 
