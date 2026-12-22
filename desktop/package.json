@@ -1,7 +1,7 @@
 {
   "name": "packdeck-desktop",
   "productName": "Packdeck",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Build and switch skill profiles for Claude Code, Codex and Antigravity, and scan Grok Build skills.",
   "author": "Packdeck",
   "homepage": "https://github.com/albertc71/packdeck",
