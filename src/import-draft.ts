@@ -527,6 +527,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   fs.mkdirSync(noHooks, { recursive: true });
   const tunnel = await openTunnel(remoteUrl, address, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
   context.cleanups.push(() => tunnel.close());
+  if (context.signal.aborted) throw stopReason(context.signal);
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
   const hardened = hardenedGit(noHooks);
   const forward = {
@@ -908,6 +909,9 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
   return stageWellKnown(context, parsed);
 }
 
+// Fallback poll interval (ms) beside fs.watch so macOS FSEvents drops or watcher failures never stall cancel.
+const CANCEL_POLL_MS = 25;
+
 export async function stageImport(home: string, source: string, started?: (id: string) => void, options: StageOptions = {}): Promise<ImportDraft | CatalogListing> {
   const { chosen } = options;
   const parsed = chosen?.parsed ?? parseLink(source);
@@ -921,23 +925,55 @@ export async function stageImport(home: string, source: string, started?: (id: s
   const id = randomUUID();
   const dir = directory(home, id);
   const files = path.join(dir, "files");
+  const cancelFile = path.join(dir, "cancel");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "running"), JSON.stringify({ pid: process.pid, started: Date.now() }));
   const controller = new AbortController();
-  const abort = (reason: PackdeckError) => { if (!controller.signal.aborted) controller.abort(reason); };
-  const cancelled = () => { if (fs.existsSync(path.join(dir, "cancel"))) abort(new PackdeckError("import cancelled")); };
+  let watcher: fs.FSWatcher | undefined;
+  let cancelPoll: NodeJS.Timeout | undefined;
+  const stopCancelWatch = () => {
+    if (cancelPoll !== undefined) {
+      clearInterval(cancelPoll);
+      cancelPoll = undefined;
+    }
+    if (watcher) {
+      const current = watcher;
+      watcher = undefined;
+      try { current.close(); } catch {}
+    }
+  };
+  const abort = (reason: PackdeckError) => {
+    if (controller.signal.aborted) return;
+    stopCancelWatch();
+    controller.abort(reason);
+  };
+  const cancelled = () => { if (fs.existsSync(cancelFile)) abort(new PackdeckError("import cancelled")); };
   // One deadline covers the whole stage: every lookup, download and Git command.
   const begun = Date.now();
   const cleanups: (() => void)[] = [];
   const deadline = setTimeout(() => abort(new PackdeckError("import took too long")), FETCH_TIMEOUT_MS);
   const withdrawn = () => abort(chosen!.signal.reason as PackdeckError);
   chosen?.signal.addEventListener("abort", withdrawn, { once: true });
-  let watcher: fs.FSWatcher | undefined;
   try {
     if (chosen?.signal.aborted) withdrawn();
-    watcher = fs.watch(dir, cancelled);
+    if (!controller.signal.aborted) {
+      // macOS FSEvents can drop create events on a freshly created folder under concurrent I/O,
+      // and OS watcher limits can reject or fail fs.watch; pair it with a short poll so cancel
+      // never stalls pending DNS, HTTP or Git waits until FETCH_TIMEOUT_MS.
+      try {
+        const current = fs.watch(dir, { persistent: false }, () => { if (watcher === current) cancelled(); });
+        watcher = current;
+        current.on("error", () => {
+          if (watcher !== current) return;
+          watcher = undefined;
+          try { current.close(); } catch {}
+          cancelled();
+        });
+      } catch {}
+    }
     started?.(id);
     cancelled();
+    if (!controller.signal.aborted) cancelPoll = setInterval(cancelled, CANCEL_POLL_MS);
     // Git never reads the person's own configuration or credentials: HOME points at the draft
     // folder, the system configuration is skipped, repository discovery stops at the draft
     // folder, and nothing may prompt.
@@ -987,7 +1023,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
       };
       controller.signal.addEventListener("abort", stop, { once: true });
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile: path.join(dir, "cancel") }, ...(chosen ? { origin: chosen.origin } : {}), received: 0, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin } : {}), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     if (chosen) draft.parserSource = true;
     if (options.entry !== undefined) draft.catalogEntry = options.entry;
@@ -999,16 +1035,17 @@ export async function stageImport(home: string, source: string, started?: (id: s
     if (controller.signal.aborted) throw stopReason(controller.signal);
     (chosen?.commit ?? ((keep) => keep()))(() => save(home, draft));
     fs.rmSync(path.join(dir, "running"), { force: true });
-    if (!fs.existsSync(dir) || fs.existsSync(path.join(dir, "cancel"))) throw new PackdeckError("import cancelled");
+    if (!fs.existsSync(dir) || fs.existsSync(cancelFile)) throw new PackdeckError("import cancelled");
     return draft;
   } catch (error) {
+    stopCancelWatch();
     removeTree(dir, true);
     if (controller.signal.aborted) throw stopReason(controller.signal);
     throw error;
   } finally {
     clearTimeout(deadline);
+    stopCancelWatch();
     for (const cleanup of cleanups) cleanup();
-    watcher?.close();
     chosen?.signal.removeEventListener("abort", withdrawn);
   }
 }
