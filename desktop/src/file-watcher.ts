@@ -249,6 +249,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   // seen holds each direct child's signature when last looked at, and the folder's own under "".
   type Folder = WatchCandidate & { seen: Map<string, string> };
   const active = new Map<string, Folder & { handle: WatchHandle; identity: string | null }>();
+  // The identity of each folder whose watch failed after it had opened, by real path.
+  const failed = new Map<string, string | null>();
   const pending = new Set<string>();
   let unwatchClaudeJson: (() => void) | null = null;
   let watchedClaudeJson: string | null = null;
@@ -462,6 +464,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
           },
           (error) => {
             closeEntry(real);
+            failed.set(real, candidate.identity);
             const code = error?.code;
             if (code === "EMFILE" || code === "ENOSPC") {
               fatalLimitHit = true;
@@ -474,7 +477,9 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         active.set(real, { ...folder, handle, identity: candidate.identity });
         rearmed = true;
         // The panel read its list before this refresh, so nothing else reports what the folder gained in between.
-        if (waitForStream && !starting) schedule(candidate.dir);
+        // Each report makes the panel ask again, which refreshes again, so a folder whose watch fails after every
+        // opening, as on a network share that sends no changes, would otherwise keep the panel reloading.
+        if (!starting && failed.get(real) !== candidate.identity) schedule(candidate.dir);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === "EMFILE" || code === "ENOSPC") {
