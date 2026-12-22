@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { overlapFindings, plaintextSecretFields, runDoctor, type DoctorReport } from "../src/doctor.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 // Intent: the goal "read-only packdeck doctor that flags plaintext MCP keys (never printing values), broken
 // links, config drift and overlapping skill descriptions, without editing settings".
@@ -76,10 +77,14 @@ function digest(dir: string): string {
   return rows.join("\n");
 }
 
-// .claude.json is written in a dotfiles folder and linked into the home, as dotfile managers keep it. Codex's
-// config.toml uses each way TOML spells a nested table: dotted keys, a [table] header and an inline table.
-function plantConfigs(home: string): void {
-  write(path.join(home, "dotfiles", "claude.json"), JSON.stringify({
+// .claude.json is written in a dotfiles folder and linked into the home, as dotfile managers keep it, where the account
+// can link files. Codex's config.toml uses each way TOML spells a nested table: dotted keys, a [table] header and an
+// inline table.
+function plantConfigs(t: TestContext, home: string): void {
+  const claudeConfig = path.join(home, ".claude.json");
+  const linked = canLinkFiles(t, home);
+  const written = linked ? path.join(home, "dotfiles", "claude.json") : claudeConfig;
+  write(written, JSON.stringify({
     mcpServers: {
       github: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_PERSONAL_ACCESS_TOKEN: GITHUB_TOKEN, GITHUB_API_URL: "https://api.github.com" } },
       docs: { type: "http", url: `https://docs.example.com/mcp?theme=dark&api_key=${URL_KEY}`, headers: { Authorization: `Bearer ${BEARER}` } },
@@ -87,7 +92,7 @@ function plantConfigs(home: string): void {
       store: { command: "node", args: ["store.js"], env: { DATABASE_URL: `postgres://app:${DB_PASSWORD}@db.internal:5432/app` } },
     },
   }));
-  fs.symlinkSync(path.join(home, "dotfiles", "claude.json"), path.join(home, ".claude.json"));
+  if (linked) fs.symlinkSync(written, claudeConfig, "file");
   write(path.join(home, ".cursor", "mcp.json"), JSON.stringify({
     mcpServers: {
       search: { command: "node", args: ["search.js", "--api-key", CLI_KEY], env: { SLACK_NOTE: SLACK_TOKEN } },
@@ -99,7 +104,7 @@ function plantConfigs(home: string): void {
 
 test("doctor names each plaintext MCP credential's field and prints none of the values", (t) => {
   const home = scratch(t);
-  plantConfigs(home);
+  plantConfigs(t, home);
   for (const args of [[], ["--json"]]) {
     const result = cli(home, args);
     assert.equal(result.status, 0, result.stderr);
@@ -136,7 +141,7 @@ test("doctor writes nothing, including no Packdeck folder, and --check exits 2 o
   assert.equal(digest(home), before);
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
 
-  plantConfigs(home);
+  plantConfigs(t, home);
   const dirty = digest(home);
   assert.equal(cli(home, ["--check"]).status, 2);
   assert.equal(cli(home, []).status, 0);
@@ -165,7 +170,7 @@ test("doctor writes no compile-cache or other files when ~/.packdeck or PACKDECK
         write(path.join(packdeckHome, "settings.json"), JSON.stringify({ singleSkillSwitch: "on" }));
         fs.mkdirSync(path.join(packdeckHome, "library"), { recursive: true });
         fs.mkdirSync(path.join(packdeckHome, "compile-cache"), { recursive: true });
-        plantConfigs(home);
+        plantConfigs(t, home);
       }
       const extraEnv = homeMode === "custom" ? { PACKDECK_HOME: packdeckHome } : {};
       const before = digest(home);
@@ -192,34 +197,36 @@ test("doctor writes no compile-cache or other files when ~/.packdeck or PACKDECK
 });
 
 test("doctor reports dangling and looping links at any depth, in every agent, command and prompt folder, and leaves working links, plain files and plain folders alone", (t) => {
+  // A junction is the only link a standard Windows account can make, and its target may be missing, so junctions also
+  // stand in for links to missing files. Other systems ignore the type.
   const home = scratch(t);
   const skills = path.join(home, ".claude", "skills");
   const real = skill(path.join(home, "elsewhere"), "kept", "Formats changelogs from merged pull requests for readers");
   fs.mkdirSync(skills, { recursive: true });
-  fs.symlinkSync(real, path.join(skills, "kept"));
-  fs.symlinkSync(path.join(home, "gone", "skill"), path.join(skills, "lost"));
-  fs.symlinkSync(path.join(skills, "spin-b"), path.join(skills, "spin-a"));
-  fs.symlinkSync(path.join(skills, "spin-a"), path.join(skills, "spin-b"));
+  fs.symlinkSync(real, path.join(skills, "kept"), "junction");
+  fs.symlinkSync(path.join(home, "gone", "skill"), path.join(skills, "lost"), "junction");
+  fs.symlinkSync(path.join(skills, "spin-b"), path.join(skills, "spin-a"), "junction");
+  fs.symlinkSync(path.join(skills, "spin-a"), path.join(skills, "spin-b"), "junction");
   fs.mkdirSync(path.join(home, ".claude", "agents"), { recursive: true });
-  fs.symlinkSync(path.join(home, "gone", "reviewer.md"), path.join(home, ".claude", "agents", "reviewer.md"));
+  fs.symlinkSync(path.join(home, "gone", "reviewer.md"), path.join(home, ".claude", "agents", "reviewer.md"), "junction");
   write(path.join(skills, "README.md"), "Notes about these skills.\n");
   write(path.join(skills, "drafts", "ideas.txt"), "Not a skill yet.\n");
   write(path.join(home, ".claude", "agents", "writer.md"), "---\nname: writer\n---\nWrites.\n");
   write(path.join(home, ".claude", "agents", "team", "lead.md"), "---\nname: lead\n---\nLeads.\n");
-  fs.symlinkSync(path.join(home, "gone", "old-lead.md"), path.join(home, ".claude", "agents", "team", "old-lead.md"));
+  fs.symlinkSync(path.join(home, "gone", "old-lead.md"), path.join(home, ".claude", "agents", "team", "old-lead.md"), "junction");
   fs.mkdirSync(path.join(real, "refs"));
-  fs.symlinkSync(path.join(home, "gone", "style.md"), path.join(real, "refs", "style.md"));
+  fs.symlinkSync(path.join(home, "gone", "style.md"), path.join(real, "refs", "style.md"), "junction");
   // A whole root linked to a dotfiles folder that was removed.
   fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
-  fs.symlinkSync(path.join(home, "dotfiles", "gemini-skills"), path.join(home, ".gemini", "config", "skills"));
+  fs.symlinkSync(path.join(home, "dotfiles", "gemini-skills"), path.join(home, ".gemini", "config", "skills"), "junction");
   // The same folder reached through two roots is reported once.
   fs.mkdirSync(path.join(home, ".agents", "skills"), { recursive: true });
-  fs.symlinkSync(path.join(home, "gone", "shared"), path.join(home, ".agents", "skills", "shared"));
+  fs.symlinkSync(path.join(home, "gone", "shared"), path.join(home, ".agents", "skills", "shared"), "junction");
   fs.mkdirSync(path.join(home, ".kimi"), { recursive: true });
-  fs.symlinkSync(path.join(home, ".agents", "skills"), path.join(home, ".kimi", "skills"));
+  fs.symlinkSync(path.join(home, ".agents", "skills"), path.join(home, ".kimi", "skills"), "junction");
   for (const folder of [[".pi", "agent", "prompts"], [".grok", "personas"], [".config", "opencode", "agent"], [".kimi", "agents"]]) {
     fs.mkdirSync(path.join(home, ...folder), { recursive: true });
-    fs.symlinkSync(path.join(home, "gone", "entry.md"), path.join(home, ...folder, "entry.md"));
+    fs.symlinkSync(path.join(home, "gone", "entry.md"), path.join(home, ...folder, "entry.md"), "junction");
   }
 
   const links = runDoctor(defaultHomes(home)).findings.filter((finding) => finding.kind === "broken-link").map((finding) => finding.file).sort();
@@ -240,7 +247,7 @@ test("doctor reports dangling and looping links at any depth, in every agent, co
 });
 
 test("doctor skips Codex's bundled .system skills and names an unreadable skill or folder without dropping the rest of its root", {
-  skip: (process.platform === "win32" && "file permissions work differently on Windows") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+  skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
 }, (t) => {
   const home = scratch(t);
   const claude = path.join(home, ".claude", "skills");
@@ -292,7 +299,7 @@ test("doctor reports an MCP server defined differently across harnesses and a sk
   skill(path.join(home, ".codex", "skills"), "lint-fix", "Repairs lint errors in a changed file", "Run the linter first.\n");
   const shared = skill(path.join(home, ".claude", "skills"), "twin", "Writes a daily standup summary from commits");
   fs.mkdirSync(path.join(home, ".codex", "skills"), { recursive: true });
-  fs.symlinkSync(shared, path.join(home, ".codex", "skills", "twin"));
+  fs.symlinkSync(shared, path.join(home, ".codex", "skills", "twin"), "junction");
 
   const drift = runDoctor(defaultHomes(home)).findings.filter((finding) => finding.kind === "drift");
   assert.deepEqual(drift.map((finding) => finding.message), [
@@ -309,8 +316,8 @@ test("doctor reports near-identical descriptions once, honours --threshold, and 
   skill(claude, "pdf-reader", "Extract text and tables from PDF documents and scanned receipts");
   skill(claude, "color-theme", "Pick accessible color palettes for dark mode dashboards");
   const linked = skill(path.join(home, "stash"), "release-notes", "Draft release notes from merged pull requests and issue labels");
-  fs.symlinkSync(linked, path.join(home, ".codex", "skills", "release-notes"));
-  fs.symlinkSync(linked, path.join(claude, "release-notes"));
+  fs.symlinkSync(linked, path.join(home, ".codex", "skills", "release-notes"), "junction");
+  fs.symlinkSync(linked, path.join(claude, "release-notes"), "junction");
 
   const homes = defaultHomes(home);
   const overlaps = runDoctor(homes).findings.filter((finding) => finding.kind === "overlap");
@@ -428,7 +435,7 @@ test("an unreadable or unparseable MCP file is named as unchecked instead of ski
 });
 
 test("an MCP file the doctor may not open, and each folder beside it, is named as unchecked", {
-  skip: (process.platform === "win32" && "file permissions work differently on Windows") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+  skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
 }, (t) => {
   const home = scratch(t);
   write(path.join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { search: { command: "node" } } }));
