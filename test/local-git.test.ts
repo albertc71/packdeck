@@ -120,15 +120,25 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
     // exit), so teardown closes the socket instead of ever signaling a bare grandchild PID.
     {
       const server = net.createServer();
+      const extraSockets = new Set<net.Socket>();
       let conn: net.Socket | undefined;
       let connClosed: Promise<unknown> | undefined;
       let connEnded = false;
+      let serverClosed: Promise<void> | undefined;
       const connected = new Promise<net.Socket>((resolve) => {
-        server.once("connection", (socket) => {
-          conn = socket;
+        server.on("connection", (socket) => {
           socket.on("error", () => {});
+          if (conn) {
+            extraSockets.add(socket);
+            socket.once("close", () => extraSockets.delete(socket));
+            socket.destroy();
+            return;
+          }
+          conn = socket;
           connClosed = once(socket, "close").then(() => { connEnded = true; });
           connClosed.catch(() => {});
+          // Stop accepting further connections once the fixture grandchild connects.
+          serverClosed = new Promise<void>((done) => server.close(() => done()));
           resolve(socket);
         });
       });
@@ -138,12 +148,14 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
       }), "grandchild socket listen");
       const { port } = server.address() as AddressInfo;
       t.after(async () => {
+        for (const extra of extraSockets) extra.destroy();
         if (conn && !connEnded) {
           conn.end();
           await withDeadline(connClosed!, "grandchild socket cleanup").catch(() => {});
           conn.destroy();
         }
-        await withDeadline(new Promise<void>((resolve) => server.close(() => resolve())), "grandchild server close").catch(() => {});
+        const closing = serverClosed ?? new Promise<void>((done) => server.close(() => done()));
+        await withDeadline(closing, "grandchild server close");
       });
 
       const grandchildScript = [
@@ -155,9 +167,9 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
         's.on("error", () => process.exit(0));',
       ].join(" ");
       const leaderScript = [
+        'process.on("SIGUSR1", () => process.exit(0));',
         'const { spawn } = require("node:child_process");',
         `spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: "ignore" });`,
-        'process.on("SIGUSR1", () => process.exit(0));',
         'setInterval(() => {}, 60000);',
       ].join(" ");
       const leader = spawn(process.execPath, ["-e", leaderScript], { detached: true, stdio: "ignore" });
@@ -171,7 +183,9 @@ test("stopBackend handles macOS zombie group EPERM without masking real permissi
       process.kill(leader.pid!, "SIGUSR1");
       assert.equal(waitUntilZombieState(leader.pid!), true, "expected leader to reach zombie state before reap");
       assert.equal(leader.exitCode, null);
-      assert.equal(connEnded, false, "expected grandchild to remain alive after leader became a zombie");
+      // On macOS, a zombie-only process group rejects kill(-pid, 0) with EPERM, so a passing
+      // signal-zero probe here proves the grandchild is still live in the group right now.
+      assert.doesNotThrow(() => process.kill(-leader.pid!, 0), "expected live grandchild to keep the detached process group signalable");
       stopBackend(leader);
       await withDeadline(connClosed!, "grandchild termination");
       await withDeadline(closed, "zombie leader close");
