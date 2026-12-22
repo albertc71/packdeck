@@ -207,23 +207,11 @@ function hashText(hash: ReturnType<typeof createHash>, value: string): void {
   hashField(hash, Buffer.from(value, "utf8"));
 }
 
+// Both come from fs.realpathSync, already absolute and normal, so only the letter case Windows ignores is left to
+// settle. Every pair of items is compared, so resolving them here again would repeat that thousands of times.
 function sameRealPath(left: string | null, right: string | null): boolean {
   if (!left || !right) return false;
-  return left === right || normalizedPath(left) === normalizedPath(right);
-}
-
-// Comparing every pair of items normalizes the same few hundred paths many thousand times.
-const normalizedPaths = new Map<string, string>();
-const MAX_NORMALIZED_PATHS = 50_000;
-function normalizedPath(target: string): string {
-  // A relative path means something else once the process changes folder.
-  if (!path.isAbsolute(target)) return normalizePath(target);
-  let normalized = normalizedPaths.get(target);
-  if (normalized === undefined) {
-    if (normalizedPaths.size >= MAX_NORMALIZED_PATHS) normalizedPaths.clear();
-    normalizedPaths.set(target, normalized = normalizePath(target));
-  }
-  return normalized;
+  return left === right || (process.platform === "win32" && left.toLowerCase() === right.toLowerCase());
 }
 
 type RootScan = { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState };

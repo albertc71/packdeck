@@ -77,7 +77,7 @@ test("bounded check: after every pair of edits to a skill folder, a reused hash 
   fs.writeFileSync(path.join(root, "target-b"), "Step b\n");
   filesHaveSettled(t);
   const reads = createSharedReads();
-  const hash = () => canonicalSkillIdentity(folder, "claude", [])?.sha256;
+  const hash = () => canonicalSkillIdentity(folder, [], "claude")?.sha256;
   for (const [first, applyFirst] of Object.entries(edits)) {
     for (const [second, applySecond] of Object.entries(edits)) {
       fs.rmSync(folder, { recursive: true, force: true });

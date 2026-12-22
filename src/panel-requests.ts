@@ -219,14 +219,14 @@ function importSessions(engine: Engine, counted: Counted) {
   };
 }
 
-// programs hears whether a program AI work started may still run, as programCount says, before any such program
-// starts.
 // What one rebuild of the library leaves for the next. A process that replaces its requests hands the same one on, so
 // the panel's next answer still carries only what changed.
 export function createSnapshotMemory() {
   return { reads: createSharedReads(), snapshots: createSnapshotSource<object>(randomUUID()) };
 }
 
+// programs hears whether a program AI work started may still run, as programCount says, before any such program
+// starts.
 export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void; memory?: ReturnType<typeof createSnapshotMemory> } = {}) {
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
