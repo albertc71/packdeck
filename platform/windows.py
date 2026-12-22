@@ -72,14 +72,6 @@ class WorkerRemained(RuntimeError):
     """A trial process was still running after the check ended."""
 
 
-class WaitFailed(RuntimeError):
-    """The round lost sight of the check. What the check had written by then is in written, with no exit code."""
-
-    def __init__(self, stdout, stderr):
-        super().__init__('The wait for the check failed')
-        self.written = subprocess.CompletedProcess([], None, stdout, stderr)
-
-
 class Channel:
     """A line channel on a local socket."""
 
@@ -89,7 +81,9 @@ class Channel:
         # The socket's descriptor stays open until the file made from it is closed as well.
         try:
             if self.file:
-                self.file.close()
+                # When the other end has gone, closing the file tries once more to send what the last call could not.
+                with contextlib.suppress(OSError):
+                    self.file.close()
         finally:
             self.socket.close()
 
@@ -703,8 +697,12 @@ class Guest:
             code = int(self.agent.powershell(RUN_TASK, timeout=ROUND_SECONDS + 300, node=NODE, arguments=arguments,
                                              trial=TRIAL, account=self.guest['account'], task=TASK, seconds=ROUND_SECONDS).strip())
         except Exception as error:
-            # Reverting the guest deletes what the check wrote, so read it before the round ends.
-            raise WaitFailed(*self._written()) from error
+            # Reverting the guest deletes what the check wrote, so the error takes it along, with no exit code.
+            try:
+                error.written = subprocess.CompletedProcess([], None, *self._written())
+            except Exception as unread:
+                error.add_note(f'What the check had written could not be read: {unread!r}')
+            raise
         stdout = self.agent.read(CONTROL + '\\out\\stdout')
         stderr = self.agent.read(CONTROL + '\\out\\stderr')
         return subprocess.CompletedProcess([], code, stdout, stderr)
