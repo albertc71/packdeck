@@ -25,6 +25,7 @@ import { findAgy } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes } from "../../src/paths.ts";
+import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
@@ -4693,6 +4694,164 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
   assert.deepEqual(remaining.map((b: { directory: string }) => path.basename(b.directory)), ["beta-web"]);
   await quit(t, app);
 });
+
+// PACK-575 lesson 4: after a switch or a file change only the changed parts are sent, with a full reload as the fallback.
+// Records each answer to the panel's own snapshot requests, those that name the version it holds, as it leaves the bridge.
+function recordSnapshots(folder: string): void {
+  const file = path.join(folder, "dist", "preload.cjs");
+  fs.writeFileSync(file, `{
+    const { contextBridge, ipcRenderer } = require("electron");
+    const invoke = ipcRenderer.invoke.bind(ipcRenderer);
+    const answers = [];
+    let misfit = false;
+    ipcRenderer.invoke = async (channel, name, input) => {
+      const answer = await invoke(channel, name, input);
+      if (name === "packdeck.snapshot" && input && "since" in input && answer.ok) {
+        if (misfit) {
+          misfit = false;
+          answer.value.stamp.version += 5;
+          answer.value.from += 5;
+        }
+        answers.push({ since: input.since, answer: answer.value });
+      }
+      return answer;
+    };
+    contextBridge.exposeInMainWorld("snapshotAnswers", () => answers.splice(0));
+    // Makes the next answer look like one that follows answers the panel never got.
+    contextBridge.exposeInMainWorld("misfitNextSnapshot", () => { misfit = true; });
+  }
+  ${fs.readFileSync(file, "utf8")}`);
+}
+
+// Takes in what the panel was answered, as the panel does, and says how much each answer carried.
+// The comparison is read by a process of its own, since the app's tray would take a read through the window for one of the panel's.
+function snapshotReader(t: TestContext, page: Page, env: NodeJS.ProcessEnv) {
+  const holder = createSnapshotHolder<any>();
+  return async (what: string) => {
+    const answers: any[] = await page.evaluate(() => (window as any).snapshotAnswers());
+    const seen = answers.map(({ since, answer }) => {
+      const partial = "changes" in answer;
+      const versions = `${since?.version ?? "none"} to ${answer.stamp.version}`;
+      return { partial, versions, since, session: answer.stamp.session, size: JSON.stringify(answer).length, shown: holder.take(answer) };
+    });
+    const fresh = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+      const { createPanelRequests } = await import(${JSON.stringify(new URL("../../src/panel-requests.ts", import.meta.url).href)});
+      process.stdout.write(JSON.stringify(createPanelRequests()["packdeck.snapshot"]()));
+    `], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+    t.diagnostic(`${what}: ${seen.map(({ partial, versions, size }) => `${partial ? "changes" : "whole library"} ${versions}, ${size}`).join(", ")} of ${JSON.stringify(fresh).length} characters`);
+    return { seen, held: seen.length ? JSON.parse(JSON.stringify(seen.at(-1)!.shown)) : undefined, fresh, whole: JSON.stringify(fresh).length };
+  };
+}
+
+function helperSkill(folder: string, name: string, step: number): void {
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} checks one part of a change before it is merged.\n---\n\n# ${name}\nStep ${step}\n`);
+}
+
+test("a switch and each file change reach a large library's panel as changes alone, equal to a fresh read", { skip: packaged && "records in a built file of the unpacked app", timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  recordSnapshots(folder);
+  const place = (agent: string, name: string) => path.join(root, "skills", agent, name);
+  for (let index = 0; index < 300; index++) helperSkill(place("claude", `helper-${index}`), `helper-${index}`, 1);
+  helperSkill(place("codex", "helper-150"), "helper-150", 1);
+  const app = await launch(root, env, folder);
+  const { page } = app;
+  await idle(page);
+  await tab(page, "Installed");
+  const read = snapshotReader(t, page, env);
+  const row = (name: string, agent = "claude") => page.locator(`[data-skill-key="installed:${agent}:${name}"]`);
+  const search = async (text: string) => { await page.locator("#skills-search").fill(text); };
+  const first = await read("opened");
+  assert.equal(first.seen[0].partial, false);
+  assert.deepEqual(first.held, first.fresh);
+
+  const changesOnly = async (what: string) => {
+    await idle(page);
+    const { seen, held, fresh, whole } = await read(what);
+    assert.ok(seen.length, `${what}: the panel asked again`);
+    for (const { partial, size } of seen) assert.ok(partial && size < whole / 10, `${what}: ${size} of ${whole} characters were sent`);
+    assert.deepEqual(held, fresh, `${what}: what the panel holds is what a fresh read gives`);
+    return held;
+  };
+
+  await search("helper-150");
+  const master = row("helper-150").getByRole("switch").first();
+  assert.equal(await master.getAttribute("aria-checked"), "true");
+  await master.click();
+  await page.waitForFunction(() => document.querySelector('[data-skill-key="installed:claude:helper-150"] [role="switch"]')?.getAttribute("aria-checked") === "false");
+  await changesOnly("switched off");
+  await master.click();
+  await page.waitForFunction(() => document.querySelector('[data-skill-key="installed:claude:helper-150"] [role="switch"]')?.getAttribute("aria-checked") === "true");
+  const before = await changesOnly("switched on");
+
+  // Only the watcher tells the panel about these: nothing presses Refresh.
+  const file = path.join(place("codex", "helper-150"), "SKILL.md");
+  const { size, atime, mtime } = fs.statSync(file);
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("Step 1", "Step 2"));
+  fs.utimesSync(file, atime, mtime);
+  assert.equal(fs.statSync(file).size, size);
+  helperSkill(place("claude", "newcomer"), "newcomer", 1);
+  await search("newcomer");
+  await row("newcomer").waitFor();
+  const added = await changesOnly("edited and added");
+  assert.notDeepEqual(added.dedupe, before.dedupe, "the edit that kept its size and modified time was noticed");
+  fs.rmSync(place("claude", "newcomer"), { recursive: true });
+  await row("newcomer").waitFor({ state: "detached" });
+  await changesOnly("removed");
+  await quit(t, app);
+});
+
+test("after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk", { skip: (packaged || process.platform !== "linux") && "records in a built file of the unpacked app, and finds the engine's process in /proc", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  recordSnapshots(folder);
+  const place = (name: string) => path.join(root, "skills", "claude", name);
+  for (let index = 0; index < 20; index++) helperSkill(place(`helper-${index}`), `helper-${index}`, 1);
+  const app = await launch(root, env, folder);
+  const { page } = app;
+  await idle(page);
+  await tab(page, "Installed");
+  const read = snapshotReader(t, page, env);
+  const opened = await read("opened");
+  const row = (name: string) => page.locator(`[data-skill-key="installed:claude:${name}"]`);
+
+  const engines = childProcesses(app.main).filter((pid) => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("node.mojom.NodeService"));
+  assert.equal(engines.length, 1, "the app runs one engine process");
+  process.kill(engines[0], "SIGKILL");
+  await until("the engine to end", Date.now() + 5000, () => !alive(engines[0]));
+  helperSkill(place("written-while-stopped"), "written-while-stopped", 1);
+  fs.rmSync(place("helper-3"), { recursive: true });
+  await page.locator("#skills-search").fill("written-while-stopped");
+  await click(page, "Refresh");
+  await row("written-while-stopped").waitFor();
+  const restarted = await read("after the engine stopped");
+  // The first engine can still answer a refresh before it is stopped.
+  const replaced = restarted.seen.find(({ session }) => session !== opened.seen[0].session);
+  assert.equal(replaced?.partial, false, "the new engine sends the whole library");
+  assert.deepEqual(restarted.held, restarted.fresh);
+  assert.ok(!restarted.held.installed.some((skill: { name: string }) => skill.name === "helper-3"));
+
+  await page.evaluate(() => (window as any).misfitNextSnapshot());
+  await row("written-while-stopped").getByRole("switch").first().click();
+  await page.waitForFunction(() => document.querySelector('[data-skill-key="installed:claude:written-while-stopped"] [role="switch"]')?.getAttribute("aria-checked") === "false");
+  await idle(page);
+  const { seen, held, fresh } = await read("after changes that do not fit");
+  const refused = seen.findIndex(({ shown }) => shown === null);
+  assert.ok(refused >= 0 && seen[refused].partial, "the changes that do not fit were refused");
+  assert.equal(seen[refused + 1]?.since, null, "the whole library was asked for instead");
+  assert.equal(seen[refused + 1].partial, false);
+  assert.deepEqual(held, fresh);
+  await quit(t, app);
+});
+
+// Every process under this one, read from /proc: Chromium starts its helpers through processes of its own.
+function childProcesses(pid: number): number[] {
+  const under = fs.readdirSync(`/proc/${pid}/task`).flatMap((task) => fs.readFileSync(`/proc/${pid}/task/${task}/children`, "utf8").split(" ").filter(Boolean).map(Number));
+  return under.flatMap((child) => [child, ...childProcesses(child)]);
+}
 
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;
