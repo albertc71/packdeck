@@ -1,12 +1,13 @@
 // What the Hooks view draws beside each agent after a yes is taken back while Codex keeps an old copy. The ask: "The Hooks
-// view marks a withdrawn hook as still active only for the agent whose old copy holds it".
+// view marks a withdrawn hook as still active only for the agent whose old copy holds it". The filters follow the same
+// labels: a review of that change found a picked agent's label and its status filter disagreeing.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fixtures, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
 
-test("the Hooks view says Still active only beside the agent whose copy holds the hook", async (t) => {
+test("the Hooks view says Still active only beside the agent whose copy holds the hook, and its filters agree", async (t) => {
   const { dir, service, doc, button, nav } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
@@ -27,6 +28,18 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   const card = find(`.hook-card[data-hook-id="${hook.id}"]`)!;
   const labels = [...card.querySelectorAll('[data-slot="badge"]')].map((badge) => [...badge.querySelectorAll("span")].map((part) => part.textContent).join(" "));
   assert.deepEqual(labels.filter((text) => /^(Claude|Codex|Antigravity|Grok) /.test(text)), expected);
+
+  const shown = [];
+  for (const agent of ["all", "claude", "codex", "antigravity", "grok"]) {
+    await chooseFilter(doc, "Filter hooks by agent", agent);
+    for (const status of ["on", "off", "needs-approval"]) {
+      await chooseFilter(doc, "Filter hooks by status", status);
+      if (find(`.hook-card[data-hook-id="${hook.id}"]`)) shown.push(`${agent}: ${status}`);
+    }
+  }
+  assert.deepEqual(shown, ["all: on", "claude: off", "claude: needs-approval", "codex: on", "antigravity: off", "antigravity: needs-approval", "grok: off", "grok: needs-approval"]);
+  await chooseFilter(doc, "Filter hooks by agent", "all");
+  await chooseFilter(doc, "Filter hooks by status", "all");
 
   find(`[data-focus-key="hook-inspect:${hook.id}"]`)!.click();
   await waitForDom(doc, "the hook's page", () => find('[data-testid="hook-overview"]'));
