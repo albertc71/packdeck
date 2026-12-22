@@ -1,7 +1,10 @@
 """Run with Python 3.11 or later on any computer. These tests read recorded and constructed Windows guest data and
 start no VM."""
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from itertools import combinations_with_replacement
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,9 +12,11 @@ import hashlib
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidate
+import check
 import output
 import windows
 from windows import Busy, Unsupported, UnexpectedAttempt
@@ -397,10 +402,13 @@ class Qemu:
     def readline(self):
         return self.pending.pop(0)
 
+    def close(self):
+        pass
+
 
 def connected(qemu):
     control = object.__new__(windows.Control)
-    control.file = qemu
+    control.file = control.socket = qemu
     return control
 
 
@@ -481,6 +489,106 @@ class Lock(unittest.TestCase):
             with self.assertRaises(Busy):
                 with windows.held(launcher):
                     pass
+
+
+class GuestAgent:
+    """The guest's end of the agent channel: the recorded trace, other answers in a Windows 11 guest's shape, and a
+    record of what a round sent."""
+
+    REPLIES = {
+        windows.PREPARE: json.dumps({'account': 'WIN11-TEST\\tester', 'sid': 'S-1-5-21-1004336348-1177238915-682003330-1001',
+                                     'computer': 'WIN11-TEST', 'listening': [135, 139, 445, 5040, 49664]}),
+        windows.UNPACK: '',
+        windows.TRACE_START: '',
+        windows.RUN_TASK: '0\r\n',
+        windows.TRACE_STOP: json.dumps({'left': 0, 'lost': 0}),
+    }
+    FILES = {
+        'C:\\TrialControl\\out\\stdout': b'CHECK contained win32 x64 v24.24.0\nCHECK guards\n'
+                                         b'CHECK guards passed=18 skipped=0 {}\nCHECK complete\n',
+        'C:\\TrialControl\\out\\stderr': b'',
+        'C:\\TrialControl\\etw\\events.jsonl': '\n'.join(RECORDED).encode(),
+    }
+
+    def __init__(self):
+        self.written = {}
+        self.arguments = None
+
+    def call(self, command):
+        return {'guest-get-osinfo': {'id': 'mswindows', 'machine': 'x86_64', 'kernel-version': '10.0', 'kernel-release': '26300',
+                                     'pretty-name': 'Windows 11 Pro', 'version-id': '11', 'variant-id': 'client'}}[command]
+
+    def powershell(self, script, timeout=None, **values):
+        if script == windows.RUN_TASK:
+            self.arguments = values['arguments']
+        return self.REPLIES[script]
+
+    def write(self, path, stream):
+        self.written[path] = stream.read()
+
+    def read(self, path, limit=None):
+        return self.FILES[path]
+
+    def close(self):
+        pass
+
+
+class GuestRounds(unittest.TestCase):
+    """Intent: docs/platform-checks.md lists the modes that run in the Windows guest. check.py once read two values only
+    the Mac adapter had, so every guest round stopped before it staged anything while each part's own tests passed.
+    Rule: in every one of those modes, check.py finds each value it reads from the Windows adapter, hands the guest the
+    committed tree and any candidate, starts that mode, and reports the round complete.
+    Only the VM is a stand-in: its launcher script, its control socket and its agent. test_mac.py runs check.py with the
+    Mac adapter.
+    """
+
+    def test_every_guest_mode_runs_from_launch_to_verdict(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        source, cache, vm = root / 'source', root / 'cache', root / 'vm'
+        for folder in (source, cache, vm):
+            folder.mkdir()
+        (cache / 'ready').touch()
+        (source / 'committed.txt').write_text('committed')
+        for args in (['init', '-q'], ['add', 'committed.txt'],
+                     ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'file']):
+            subprocess.run(['git', *args], cwd=source, check=True)
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(source)
+        launcher = vm / 'win11-vm'
+        launcher.write_text('#!/bin/sh\nif [ "$1" = status ]; then echo "win11-test: stopped"; fi\n')
+        launcher.chmod(0o700)
+        installer = root / 'Packdeck-Setup.exe'
+        installer.write_bytes(b'nsis-bytes')
+        digest = hashlib.sha256(b'nsis-bytes').hexdigest()
+        manifest = root / 'candidate.json'
+        manifest.write_text(json.dumps({'revision': revision, 'kind': 'exe',
+                                        'package': {'path': installer.name, 'sha256': digest}}))
+
+        tree = {'repo', 'repo/committed.txt', 'cache', 'cache/ready'}
+        rounds = [(mode, [], tree) for mode in ('guards', 'cli', 'smoke', 'full', 'portable', 'broad')] + [
+            ('broad', ['--upgrade-from', str(installer), '--upgrade-from-sha256', digest],
+             tree | {'candidate', 'candidate/previous.exe', 'candidate/upgrade-from.json'}),
+            ('installed', ['--manifest', str(manifest)], tree | {'candidate', 'candidate/Packdeck.exe', 'candidate/manifest.json'}),
+        ]
+        for mode, extra, staged in rounds:
+            agent, control, out = GuestAgent(), connected(Qemu()), StringIO()
+            with self.subTest(mode=mode, extra=extra[:1]), \
+                 patch.object(check.sys, 'platform', 'linux'), \
+                 patch.object(check.platform, 'machine', return_value='x86_64'), \
+                 patch.object(check.sys, 'argv', ['check.py', str(cache), mode, '--windows-guest', str(launcher), *extra]), \
+                 patch.object(windows, 'Control', return_value=control), \
+                 patch.object(windows, 'Agent', return_value=agent), \
+                 redirect_stdout(out):
+                check.main()
+                lines = out.getvalue().splitlines()
+                self.assertEqual(lines[:2], ['CHECK OS windows-10.0.26300 x64', f'tree {revision} win32 {mode}'])
+                self.assertEqual(lines[-2:], ['CHECK workers-drained', 'CHECK complete'])
+                self.assertRegex(agent.arguments, rf'\\launch\.mjs {mode} \d+ {revision} ')
+                with tarfile.open(fileobj=BytesIO(agent.written['C:\\TrialControl\\stage.tar'])) as archive:
+                    self.assertEqual(set(archive.getnames()), staged)
 
 
 class WindowsCandidate(unittest.TestCase):
