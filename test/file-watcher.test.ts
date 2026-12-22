@@ -293,13 +293,14 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
   assert.equal(watcher.activeCount(), 0);
 });
 
-// Rule: a change in a watched folder is reported whenever it falls around a re-arm, and nothing that stayed as it was
-// when watching began is reported.
+// Rule: a change in a watched folder is reported whenever it falls around a re-arm, a folder that a re-arm starts or stops
+// watching is reported, and nothing that stayed as it was when watching began is reported.
 // Intent source: on macOS, changes made around a re-arm were lost under load, and folders older than the watch were
 // reported as new.
 // The stand-in acts as macOS 26 was measured to: opening or closing any handle drops every queued event, changes are lost
-// until the wait returns, and a new stream repeats what happened shortly before it.
-test("bounded check: a late-opening stream loses no change around a re-arm and reports nothing older (all 32 cases)", async (t) => {
+// until the wait returns, and a new stream repeats what happened shortly before it. Merging follows Apple's
+// kFSEventStreamEventFlagMustScanSubDirs: one event that names only a folder stands for any change below it.
+test("bounded check: a late-opening stream loses no change around a re-arm and reports nothing older (all 60 cases)", async (t) => {
   type Edit = (dir: string) => void;
   const edits: Record<string, { name: string; run: Edit }> = {
     add: { name: "new-skill", run: (dir) => fs.mkdirSync(path.join(dir, "new-skill")) },
@@ -317,29 +318,38 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
     fs.writeFileSync(path.join(dir, "notes.md"), "notes\n");
   };
 
-  for (const moment of ["queued before", "while opening", "while waiting", "right after"]) {
+  for (const moment of ["queued before", "while opening", "while waiting", "right after", "merged right after"]) {
     for (const [kind, edit] of Object.entries(edits)) {
-      for (const where of ["replaced", "kept"]) {
+      for (const where of ["replaced", "first watched", "kept"]) {
         const label = `${kind} ${moment} the re-arm in the ${where} folder`;
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-late-watch-"));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-        const replaced = path.join(root, "team-skills");
-        const homes = { ...defaultHomes(root), skillRoots: [{ id: "custom-team", path: replaced, custom: true }] };
-        const kept = homes.codex;
-        const target = where === "kept" ? kept : replaced;
-        for (const dir of [kept, replaced]) fill(dir);
+        const [replaced, added, removed] = ["\u00e9quipe-skills", "added-skills", "removed-skills"].map((name) => path.join(root, name));
+        const homes = {
+          ...defaultHomes(root),
+          skillRoots: [replaced, added, removed].map((dir) => ({ id: `custom-${path.basename(dir)}`, path: dir, custom: true })),
+        };
+        const kept = path.join(homes.codex, "prompts");
+        const target = where === "replaced" ? replaced : where === "first watched" ? added : kept;
+        // For the folder that stays watched, the merged event names its parent, which is watched too.
+        const mergedInto = where === "kept" ? homes.codex : target;
+        // Events spell a name as the disk does, which can differ from settings in letter case and accent encoding.
+        const mergedName = path.basename(mergedInto).normalize("NFD").toUpperCase();
+        for (const dir of [kept, replaced, removed]) fill(dir);
 
         const handles = new Map<string, (eventType: string, filename: string | null) => void>();
         let live = false;
         let queued: [string, string][] = [];
         let rearming = false;
+        let changed = false;
         const rebuild = () => { live = false; queued = []; };
         const change = () => {
+          if (changed) return;
+          changed = true;
           edit.run(target);
-          if (live) queued.push([target, edit.name]);
+          if (live) queued.push(moment === "merged right after" ? [mergedInto, mergedName] : [target, edit.name]);
         };
-        const deliver = () => {
-          for (const [dir, name] of queued.splice(0)) handles.get(dir)?.("rename", name);
+        const repeatOlder = () => {
           for (const [dir, listener] of handles) {
             for (const name of [...fs.readdirSync(dir), path.basename(dir)]) listener("rename", name);
           }
@@ -353,7 +363,7 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
           watchDir: (dir, listener) => {
             rebuild();
             handles.set(dir, listener);
-            if (rearming && moment === "while opening") change();
+            if (rearming && moment === "while opening" && (dir === target || where === "kept")) change();
             return { close: () => { rebuild(); handles.delete(dir); } };
           },
           waitForStream: () => {
@@ -365,22 +375,25 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
         });
 
         watcher.start();
-        deliver();
+        repeatOlder();
         await delay(10);
         assert.deepEqual([...reported], [], `${label}: nothing changed since watching began`);
 
         fs.renameSync(replaced, path.join(root, "retired"));
-        fill(replaced);
+        fs.renameSync(removed, path.join(root, "retired-too"));
+        for (const dir of [replaced, added]) fill(dir);
         if (moment === "queued before") change();
         rearming = true;
         watcher.refresh();
-        if (moment === "right after") change();
-        deliver();
+        if (moment.endsWith("right after")) change();
+        for (const [dir, name] of queued.splice(0)) handles.get(dir)?.("rename", name);
+        // Repeats would name the changed entry too and hide a merged event that was dropped.
+        if (moment !== "merged right after") repeatOlder();
         await delay(10);
         watcher.dispose();
-        // A folder replaced before the re-arm is reported as a whole, with what was already in it.
-        const whole = where === "replaced" && moment === "queued before";
-        assert.deepEqual([...reported].sort(), [replaced, ...(whole ? [] : [path.join(target, edit.name)])].sort(), label);
+        // A folder replaced or first watched by the re-arm is reported as a whole, with what was already in it.
+        const whole = moment === "queued before" && where !== "kept";
+        assert.deepEqual([...reported].sort(), [added, removed, replaced, ...(whole ? [] : [path.join(target, edit.name)])].sort(), label);
       }
     }
   }

@@ -205,6 +205,9 @@ function waitForMacStream(dir: string): boolean {
   }
 }
 
+// Events carry the disk's spelling of a name, which can differ from the one in settings by letter case or accent encoding.
+const diskName = (name: string) => name.normalize().toLowerCase();
+
 const defaultFileWatch: FileWatchApi = {
   watchFile(file, listener) {
     const handler = (curr: fs.Stats, prev: fs.Stats) => {
@@ -327,15 +330,18 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       .filter((name) => !shouldIgnoreChange(name, folder.kind) && changedSinceSeen(folder, name));
   };
 
+  const reportDifferences = () => {
+    for (const folder of active.values()) {
+      for (const name of scan(folder)) schedule(path.join(folder.dir, name));
+    }
+  };
+
   // A rebuilt stream drops what the old one had queued for every folder, not only the one that was re-armed.
   const rescan = () => {
     if (!waitForStream || !rearmed) return;
     rearmed = false;
-    const folders = [...active.values()];
-    folders.some(({ dir }) => waitForStream(dir));
-    for (const folder of folders) {
-      for (const name of scan(folder)) schedule(path.join(folder.dir, name));
-    }
+    [...active.values()].some(({ dir }) => waitForStream(dir));
+    reportDifferences();
   };
 
   const closeEntry = (real: string) => {
@@ -374,7 +380,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     unwatchClaudeJson = fileWatch.watchFile(target, () => schedule(target));
   };
 
-  const reconcile = () => {
+  const reconcile = (starting = false) => {
     if (disposed || !started) return;
     const homes = options.homes();
     const desired = new Map<string, WatchCandidate & { identity: string | null }>();
@@ -441,8 +447,16 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
                 ? rawName
                 : rawName.toString("utf8");
             if (shouldIgnoreChange(filename, candidate.kind)) return;
-            // FSEvents also delivers changes from shortly before watching began, and names a folder's own event after it.
-            if (waitForStream && !changedSinceSeen(folder, filename ?? "") && !changedSinceSeen(folder, "")) return;
+            if (waitForStream) {
+              // macOS names a folder's own event after the folder. Under heavy activity that one event can stand for
+              // changes anywhere below it, so other watched folders are compared too.
+              if (!filename || diskName(filename) === diskName(path.basename(candidate.dir))) {
+                reportDifferences();
+                return;
+              }
+              // FSEvents also delivers changes from shortly before watching began.
+              if (!changedSinceSeen(folder, filename)) return;
+            }
             const changed = filename ? path.join(candidate.dir, filename) : candidate.dir;
             schedule(changed);
           },
@@ -459,6 +473,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         handle.unref?.();
         active.set(real, { ...folder, handle, identity: candidate.identity });
         rearmed = true;
+        // The panel read its list before this refresh, so nothing else reports what the folder gained in between.
+        if (waitForStream && !starting) schedule(candidate.dir);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === "EMFILE" || code === "ENOSPC") {
@@ -477,7 +493,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     start() {
       if (disposed) return;
       started = true;
-      reconcile();
+      reconcile(true);
       rescan();
     },
     refresh() {
