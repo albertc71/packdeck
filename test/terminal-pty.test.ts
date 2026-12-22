@@ -222,5 +222,102 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
     const pids = readPids(pidFile);
     assert.equal(pids.length, 1, `disconnect-before-setsid: expected 1 recorded PID, got ${pids.length}`);
     assert.equal(fixtureProcessAlive(pids[0], pidFile), false, `disconnect-before-setsid: child ${pids[0]} survived pre-setsid disconnect`);
+
+    // Regression for transition after an ESRCH probe: child calls setsid(), spawns a signal-ignoring
+    // descendant, and exits into Z after the first kill(-pid, 0) raises ESRCH. Cleanup must stay
+    // non-reaping so it still detects and SIGKILLs the descendant, and must signal pid before -pid.
+    const transitionPidFile = path.join(root, "setsid-after-esrch.pid");
+    pidFiles.push(transitionPidFile);
+    const transitionHarness = [
+      "import os, pty, signal, subprocess, sys, time",
+      "pid_file = sys.argv[1]",
+      "relay_code = sys.argv[2]",
+      "target_argv = sys.argv[3:]",
+      "go_r, go_w = os.pipe()",
+      "done_r, done_w = os.pipe()",
+      "child_pid = None",
+      "triggered = False",
+      "sig_targets = []",
+      "orig_kill = os.kill",
+      "def wait_leader_zombie(p):",
+      "    deadline = time.monotonic() + 5.0",
+      "    while time.monotonic() < deadline:",
+      "        out = subprocess.check_output(['/bin/ps', '-o', 'state=', '-p', str(p)], text=True).strip()",
+      "        if out.startswith('Z'):",
+      "            return",
+      "        time.sleep(0.01)",
+      "def delayed_transition_fork():",
+      "    global child_pid",
+      "    master, slave = os.openpty()",
+      "    p = os.fork()",
+      "    if p == 0:",
+      "        os.close(master); os.close(go_w); os.close(done_r)",
+      "        with open(pid_file + '.tmp', 'w') as f:",
+      "            f.write(str(os.getpid()))",
+      "        os.replace(pid_file + '.tmp', pid_file)",
+      "        os.read(go_r, 1)",
+      "        os.close(go_r)",
+      "        os.setsid()",
+      "        dpid = os.fork()",
+      "        if dpid == 0:",
+      "            os.close(slave)",
+      "            signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+      "            signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+      "            with open(pid_file, 'a') as f:",
+      "                f.write(' ' + str(os.getpid()))",
+      "            os.write(done_w, b'1')",
+      "            os.close(done_w)",
+      "            time.sleep(60)",
+      "            os._exit(0)",
+      "        os.close(done_w); os.close(slave)",
+      "        os._exit(0)",
+      "    child_pid = p",
+      "    os.close(slave); os.close(go_r); os.close(done_w)",
+      "    deadline = time.monotonic() + 5.0",
+      "    while time.monotonic() < deadline:",
+      "        if os.path.exists(pid_file) and os.path.getsize(pid_file) > 0:",
+      "            break",
+      "        time.sleep(0.01)",
+      "    return p, master",
+      "def wrapped_kill(target, sig):",
+      "    global triggered",
+      "    if sig in (signal.SIGTERM, signal.SIGKILL) and child_pid is not None and abs(target) == child_pid:",
+      "        sig_targets.append((sig, target))",
+      "    try:",
+      "        return orig_kill(target, sig)",
+      "    except ProcessLookupError:",
+      "        if not triggered and child_pid is not None and target == -child_pid and sig == 0:",
+      "            triggered = True",
+      "            os.close(go_w)",
+      "            os.read(done_r, 1)",
+      "            os.close(done_r)",
+      "            wait_leader_zombie(child_pid)",
+      "        raise",
+      "pty.fork = delayed_transition_fork",
+      "os.kill = wrapped_kill",
+      "sys.argv = ['relay', *target_argv]",
+      "try:",
+      "    exec(compile(relay_code, '<python-pty>', 'exec'), {'__name__': '__main__'})",
+      "finally:",
+      "    for s in (signal.SIGTERM, signal.SIGKILL):",
+      "        pair = [t for sig, t in sig_targets if sig == s][:2]",
+      "        if pair != [child_pid, -child_pid]:",
+      "            os.write(2, f'wrong signal order for {s}: {pair}\\n'.encode())",
+      "            os._exit(99)",
+    ].join("\n");
+    const transStarted = Date.now();
+    const transRes = spawnSync(
+      driver.command,
+      ["-I", "-B", "-c", transitionHarness, transitionPidFile, relayCode, process.execPath, "-e", "setInterval(() => {}, 60_000)", transitionPidFile],
+      { env, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 15_000 },
+    );
+    assert.ifError(transRes.error);
+    assert.equal(transRes.status, 143, `setsid-after-esrch: expected exit 143, got ${transRes.status} (${transRes.stderr})`);
+    assert.ok(Date.now() - transStarted < 10_000, `setsid-after-esrch: cleanup took ${Date.now() - transStarted}ms`);
+    const transPids = readPids(transitionPidFile);
+    assert.equal(transPids.length, 2, `setsid-after-esrch: expected 2 recorded PIDs, got ${transPids.length}`);
+    for (const pid of transPids) {
+      assert.equal(fixtureProcessAlive(pid, transitionPidFile), false, `setsid-after-esrch: child ${pid} survived transition cleanup`);
+    }
   }
 });
