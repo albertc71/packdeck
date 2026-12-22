@@ -283,6 +283,6 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
   // PACK-586: a switch that failed with no window opens it, and the reason is on it.
   [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!.click();
   await until("the preview closes", () => !doc.querySelector('[role="dialog"]'));
-  send?.({ kind: "failed", message: "Daily was not switched: another Packdeck is writing" });
-  await until("the failure shows", () => /Daily was not switched: another Packdeck is writing/.test(doc.querySelector("#messages")?.textContent ?? ""));
+  send?.({ kind: "failed", message: "Switching Daily from the tray failed: another Packdeck is writing", notes: ["Left alone: a file you changed"] });
+  await until("the failure shows", () => /another Packdeck is writing/.test(doc.querySelector("#messages")?.textContent ?? "") && /Left alone: a file you changed/.test(doc.querySelector("#messages")?.textContent ?? ""));
 });

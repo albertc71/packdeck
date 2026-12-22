@@ -8,6 +8,7 @@ import {
   buildTrayMenuTemplate,
   createTrayController,
   escapeMenuLabel,
+  switchNotice,
   trayTooltip,
   type QuietAnswer,
   type TrayActions,
@@ -222,6 +223,18 @@ test("with no window, tray switches ask the engine one at a time and open the wi
     { kind: "toggle", name: "Daily", enabled: false },
   ]);
 
+  // What the engine said beside either answer reaches the window with the command.
+  resting = true;
+  controller.actions.toggleProfile("Daily", true);
+  await settle();
+  await answer({ switched: false, notes: ["Left alone: a file you changed"] });
+  assert.deepEqual(controller.takePending(), [{ kind: "toggle", name: "Daily", enabled: true, preview: true, notes: ["Left alone: a file you changed"] }]);
+  resting = true;
+  controller.actions.toggleProfile("Daily", true);
+  await settle();
+  await answer({ failed: "locked", notes: ["Left alone: a file you changed"] });
+  assert.deepEqual(controller.takePending(), [{ kind: "failed", message: "locked", notes: ["Left alone: a file you changed"] }]);
+
   // A failure is shown, and later presses still work.
   for (const failure of [{ failed: "Daily was not switched: locked" }, new Error("Daily was not switched: locked")]) {
     resting = true;
@@ -236,5 +249,14 @@ test("with no window, tray switches ask the engine one at a time and open the wi
   controller.actions.allProfilesOff();
   assert.equal(shown, 1);
   assert.deepEqual(controller.takePending(), [{ kind: "confirmOff" }]);
-  assert.equal(asked.length, 5);
+  assert.equal(asked.length, 7);
+});
+
+test("the notice of a switch with no window names a clash it made, the agents to reload and what was left alone", () => {
+  const report = { clashes: [{ name: "tdd", profiles: ["Daily", "Review"] }, { name: "lint", profiles: ["Review", "Ops"] }], effects: ["Start a new Codex session"] };
+  assert.deepEqual(switchNotice({ kind: "toggle", name: "Daily", enabled: true }, report, ["Left alone: a file you changed"]), {
+    title: "Daily is on",
+    body: "Clash: tdd is also in Review.\nStart a new Codex session\nLeft alone: a file you changed",
+  });
+  assert.deepEqual(switchNotice({ kind: "toggle", name: "Daily", enabled: false }, { clashes: [], effects: [] }), { title: "Daily is off", body: "" });
 });

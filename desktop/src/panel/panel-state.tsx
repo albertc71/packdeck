@@ -1416,6 +1416,7 @@ function usePanelState() {
   trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff)
   const deferredTrayCommands = React.useRef<TrayCommand[]>([])
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
+    if ("notes" in command && command.notes?.length) set((s) => ({ ...s, notice: joinNotices(command.notes!.join("\n"), s.notice) }))
     if (command.kind === "confirmOff") {
       set({ confirmOff: "profiles" })
     } else if (command.kind === "failed") {

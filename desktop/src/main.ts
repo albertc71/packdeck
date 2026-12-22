@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
-import { createTrayController } from "./tray.ts";
+import { createTrayController, switchNotice } from "./tray.ts";
 import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
 import { homesFromEnv } from "../../src/paths.ts";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
@@ -123,7 +123,7 @@ function applyZoom(action: ZoomAction): number {
   return currentZoom;
 }
 
-// With no window, Packdeck rests in the tray. Without a tray icon nothing could bring it back or quit it.
+// With no window, Packdeck rests in the tray. Without a tray icon only opening Packdeck again could bring it back.
 const resting = (): boolean => keepInTray && tray !== null && !window;
 
 const IDLE_MS = 3000;
@@ -141,6 +141,7 @@ function releaseWhenIdle(wait = IDLE_MS): void {
 async function refreshTray(): Promise<void> {
   const answer = await requests.request("packdeck.tray.state", {});
   if (answer.ok) trayController.updateSnapshot(answer.value);
+  if (answer.notes?.length) notify("Packdeck", answer.notes.join("\n"));
   releaseWhenIdle();
 }
 
@@ -164,14 +165,12 @@ function stopLibraryWatch(): void {
   libraryWatch = undefined;
 }
 
-// Said outside the window, since there is none: which profile switched, and the agents that need a new session.
-function saySwitched(title: string, effects: string[]): void {
-  const body = effects.join("\n");
+function notify(title: string, body: string): void {
   // Windows shows a notification only for an app registered with its Start menu, which the ZIP build is not.
   try {
     if (process.platform === "win32") tray?.displayBalloon({ title, content: body || "Switched from the tray." });
     else if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
-  } catch { /* The switch is done and the tray menu shows it. */ }
+  } catch { /* A switch it told of is done, and the tray menu shows it. */ }
 }
 
 function createWindow(): void {
@@ -268,10 +267,11 @@ const trayController = createTrayController({
   switchQuietly: async (command) => {
     const input = command.kind === "use" ? { name: command.name, exclusive: true } : { name: command.name, enabled: command.enabled };
     const answer = await requests.request("packdeck.profile.switchPreviewed", input);
-    if (!answer.ok) return { failed: `${command.name} was not switched: ${answer.message}` };
-    const result = answer.value as { switched: false } | { switched: true; report: { effects: string[] } };
-    if (!result.switched) return { switched: false };
-    saySwitched(command.kind === "toggle" && !command.enabled ? `${command.name} is off` : `${command.name} is on`, [...result.report.effects, ...(answer.notes ?? [])]);
+    if (!answer.ok) return { failed: `Switching ${command.name} from the tray failed: ${answer.message}`, notes: answer.notes };
+    const result = answer.value as { switched: false } | { switched: true; report: Parameters<typeof switchNotice>[1] };
+    if (!result.switched) return { switched: false, notes: answer.notes };
+    const { title, body } = switchNotice(command, result.report, answer.notes);
+    notify(title, body);
     await refreshTray();
     return { switched: true };
   },

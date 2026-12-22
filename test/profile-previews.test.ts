@@ -30,6 +30,8 @@ const CHANGES: Record<string, { quiet: boolean; make: (world: World) => void | P
   "a pack with hooks was added to it": { quiet: false, make: ({ api, name }) => void api["packdeck.profile.add"]({ name, pack: "toolkit" }) },
   "a pack with hooks was added to it and confirmed": { quiet: false, make: async (world) => { world.api["packdeck.profile.add"]({ name: world.name, pack: "toolkit" }); await confirm(world); } },
   "a skill whose own text declares a hook was added to it and confirmed": { quiet: false, make: async (world) => { world.api["packdeck.profile.add"]({ name: world.name, pack: "embedded", skill: "watch-tests" }); await confirm(world); } },
+  "a skill it does not use declares a hook, and it was confirmed": { quiet: true, make: async (world) => { fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), path.join(packFilesRoot(world.home, world.pack), "skills", "grill-with-docs", "SKILL.md")); await confirm(world); } },
+  "its skill's own text gained a hook, and it was confirmed": { quiet: false, make: async (world) => { fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), path.join(packFilesRoot(world.home, world.pack), "skills", "tdd", "SKILL.md")); await confirm(world); } },
   "a skill was added to it and confirmed": { quiet: true, make: async (world) => { world.api["packdeck.profile.add"]({ name: world.name, pack: world.pack, skill: "grill-with-docs" }); await confirm(world); } },
   "it was deleted and made again": { quiet: false, make: (world) => { const { api, name } = world; const on = isOn(world, name); api["packdeck.profile.switch"]({ name, enabled: false }); api["packdeck.profile.delete"]({ name }); make(world); api["packdeck.profile.switch"]({ name, enabled: on }); } },
   "its record is damaged": { quiet: false, make: ({ home }) => fs.writeFileSync(path.join(home, "profile-previews.json"), "{") },
@@ -124,4 +126,24 @@ test("a confirmed profile whose skill clashes with another profile's previews, u
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: false }), { switched: false });
   assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", exclusive: true }).switched, true);
   assert.deepEqual(["Daily", "Other"].map((name) => isOn({ api }, name)), [true, false]);
+});
+
+test("a confirmed profile that uses an installed skill previews when that skill declares a hook or was edited", async (t) => {
+  for (const [what, quiet] of [["nothing", true], ["edited", false], ["declares a hook, confirmed", false]] as const) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-previews-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const claude = path.join(root, "claude");
+    const skill = path.join(claude, "skills", "watch-tests", "SKILL.md");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.writeFileSync(skill, "---\nname: watch-tests\ndescription: Re-run the tests.\n---\n\nRe-run them.\n");
+    const homes = { packdeck: path.join(root, "packdeck"), claude, codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"), skillRoots: [{ id: "claude", path: path.join(claude, "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }] } as unknown as Parameters<typeof openEngine>[0]["homes"];
+    const api = createPanelRequests(openEngine({ home: path.join(root, "packdeck"), homes, allowRoots: [root], registerWithCli: false }));
+    api["packdeck.scan"]();
+    api["packdeck.profile.create"]({ name: "Daily" });
+    api["packdeck.profile.add"]({ name: "Daily", pack: "installed:claude", skill: "watch-tests" });
+    if (what.startsWith("declares")) fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), skill);
+    await confirm({ api, name: "Daily" });
+    if (what === "edited") fs.appendFileSync(skill, "One more line.\n");
+    assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }).switched, quiet, what);
+  }
 });

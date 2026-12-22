@@ -474,6 +474,12 @@ type TrayHost = {
   notices: () => Promise<Array<{ title: string; body: string }>>;
 };
 
+function trayTestSkip(): string | false {
+  if (process.platform !== "linux") return "the tray test runs only on Linux";
+  const present = spawnSync("dbus-daemon", ["--version"]).status === 0 && spawnSync("python3", ["-c", "import gi"]).status === 0;
+  return present ? false : "needs dbus-daemon and python3 with PyGObject";
+}
+
 // A session bus of the test's own with tray-host.py on it, so the app adds its real icon and menu where nothing on the
 // person's desktop shows them. The bus reads no service folders, so it starts no program of the computer's.
 async function trayHost(t: TestContext, root: string): Promise<TrayHost> {
@@ -490,7 +496,7 @@ async function trayHost(t: TestContext, root: string): Promise<TrayHost> {
   const lines = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
   const read = async () => {
     const { value, done } = await lines.next();
-    if (done) throw new Error("the stand-in tray stopped; it needs python3 with PyGObject (gi)");
+    if (done) throw new Error("the stand-in tray stopped");
     const said = JSON.parse(value) as { value?: unknown; error?: string };
     if (said.error !== undefined) throw new Error(`the stand-in tray: ${said.error}`);
     return said.value;
@@ -5288,7 +5294,7 @@ function childProcesses(pid: number): number[] {
 // Intent: PACK-586, lesson 3 of PACK-575: an opt-in setting keeps Packdeck in the tray after its window closes, a profile
 // confirmed before and unchanged switches from there with no window, a new or changed one or one with hooks or tool
 // servers still opens its preview, and an idle Packdeck uses less memory.
-journey("PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine", { skip: process.platform !== "linux", timeout: 240_000 + 8 * SHOT_ROOM_MS + 2 * QUIT_ROOM_MS }, async (t) => {
+journey("PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine", { skip: trayTestSkip(), timeout: 240_000 + 8 * SHOT_ROOM_MS + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const tray = await trayHost(t, root);
   const env = { ...scratch(root), ...tray.env };
