@@ -320,6 +320,16 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
   await idle(page);
 }
 
+// With installed skills on, the first screen leads with saving them and folds Create first profile behind Other ways to start.
+async function startProfile(page: Page): Promise<void> {
+  if (await page.getByLabel("New profile name").isVisible()) return;
+  const create = page.getByRole("button", { name: /^(Create first profile|New profile)$/ });
+  const ways = page.getByRole("button", { name: "Other ways to start", exact: true });
+  await create.or(ways).first().waitFor();
+  if (!(await create.isVisible())) await ways.click();
+  await create.click();
+}
+
 async function openAdvancedSettings(page: Page): Promise<void> {
   const details = page.locator(".settings details").first();
   await details.waitFor();
@@ -454,7 +464,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   await assert.rejects(page.evaluate(() => (window as any).packdeckRequest("packdeck.nothing")), /Unknown Packdeck request: packdeck\.nothing/);
 
   // Errors reach the panel: the panel's own check, and the engine's message without Electron's wording.
-  await page.getByRole("button", { name: "Create first profile" }).click();
+  await startProfile(page);
   await click(page, "Create");
   assert.equal(await errorText(page), "Enter a profile name.");
   await addPack(page, path.join(root, "missing-folder"));
@@ -528,7 +538,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
-    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: /^(Create first profile|New profile)$/ }).click();
+    await startProfile(page);
     await page.getByLabel("New profile name").fill(name);
     await click(page, "Create");
   }
@@ -959,7 +969,7 @@ journey("with a short inherited PATH the app finds git and agent commands throug
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   await tab(page, "Profiles");
-  await page.getByRole("button", { name: "Create first profile" }).click();
+  await startProfile(page);
   await page.getByLabel("New profile name").fill("Daily");
   await click(page, "Create");
   await tab(page, "Library");
@@ -1892,7 +1902,7 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   await click(page, "Refresh");
   await tab(page, "Profiles");
   for (const name of ["Daily", "Review"]) {
-    if (!(await page.getByLabel("New profile name").isVisible())) await page.getByRole("button", { name: /^(Create first profile|New profile)$/ }).click();
+    await startProfile(page);
     await page.getByLabel("New profile name").fill(name);
     await click(page, "Create");
     await idle(page);
