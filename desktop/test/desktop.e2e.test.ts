@@ -28,6 +28,7 @@ import { defaultHomes } from "../../src/paths.ts";
 import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
+import { standInTerminal } from "../../test/terminal-stand-ins.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
@@ -3747,13 +3748,7 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
     for (const extra of ["grok", "pi"]) {
       fs.writeFileSync(path.join(bin, extra), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
-    const fakeTerm = path.join(bin, "fake-terminal");
-    fs.writeFileSync(
-      fakeTerm,
-      `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }, null, 2));\n`,
-      { mode: 0o755 },
-    );
-    env.PACKDECK_TERMINAL = fakeTerm;
+    Object.assign(env, standInTerminal(bin, launchLog));
     // Isolate login-shell PATH to stand-in bin so absent CLIs (copilot, kimi, opencode) stay deterministically absent.
     const isolatedShell = path.join(root, "isolated-terminal-shell");
     fs.writeFileSync(isolatedShell, `#!/bin/sh\nPATH='${bin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });

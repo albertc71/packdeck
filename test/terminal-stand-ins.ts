@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { nodeLaunchLines } from "./hook-stand-ins.ts";
 
 export const windows = process.platform === "win32";
 export const macos = process.platform === "darwin";
@@ -53,7 +54,7 @@ export function standInTerminal(bin: string, log: string): NodeJS.ProcessEnv {
   const recorder = `import fs from "node:fs";
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid, parent: process.ppid }) + "\\n");
 `;
-  if (!windows) return { PACKDECK_TERMINAL: makeExecutable(bin, "fake-terminal", `#!${process.execPath}\n${recorder}`) };
+  if (!windows) return { PACKDECK_TERMINAL: makeExecutable(bin, "fake-terminal", `${nodeLaunchLines}${recorder}`) };
   const script = path.join(bin, "record-launch.mjs");
   fs.writeFileSync(script, recorder);
   const terminal = path.join(bin, "wt.exe");
