@@ -280,9 +280,18 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
     /executable part/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
 
-  // PACK-586: a switch that failed with no window opens it, and the reason is on it.
+  // PACK-586: a tray switch that needs the preview shows what Packdeck left alone where the person reads before confirming.
   [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!.click();
   await until("the preview closes", () => !doc.querySelector('[role="dialog"]'));
+  send?.({ kind: "toggle", name: "Safe", enabled: false, preview: true, notes: ["Left alone: a file you edited"] });
+  await until("the note shows inside the preview", () =>
+    /Turn off Safe\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Left alone: a file you edited/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+  );
+  await confirmProfileImpact(doc, until);
+  assert.equal(requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "Safe")?.on, false);
+
+  // PACK-586: a switch that failed with no window opens it, and the reason is on it.
   send?.({ kind: "failed", message: "Switching Daily from the tray failed: another Packdeck is writing", notes: ["Left alone: a file you changed"] });
   await until("the failure shows", () => /another Packdeck is writing/.test(doc.querySelector("#messages")?.textContent ?? "") && /Left alone: a file you changed/.test(doc.querySelector("#messages")?.textContent ?? ""));
 });

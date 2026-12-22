@@ -121,7 +121,7 @@ export type State = {
   readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | null
-  profileImpact: { name: string; enabled: boolean; exclusive?: boolean } | null
+  profileImpact: { name: string; enabled: boolean; exclusive?: boolean; notes?: string[] } | null
   confirmRestore: boolean
   focusConnections: boolean
   fingerprints: unknown
@@ -781,16 +781,16 @@ function usePanelState() {
       }))
     },
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
-    toggleProfile: (name: string, nextEnabled: boolean, preview = false) => {
+    toggleProfile: (name: string, nextEnabled: boolean, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
-      if (preview || needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled } })
+      if (preview || needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
       else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
     },
-    useProfile: (name: string, exclusive = true, preview = false) => {
+    useProfile: (name: string, exclusive = true, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
       const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive) ||
         (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true)))
-      if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive } })
+      if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive, notes } })
       else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
     },
     addMember: (pack: string, skill?: string, relativePath?: string) => {
@@ -1416,15 +1416,14 @@ function usePanelState() {
   trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff)
   const deferredTrayCommands = React.useRef<TrayCommand[]>([])
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
-    if ("notes" in command && command.notes?.length) set((s) => ({ ...s, notice: joinNotices(command.notes!.join("\n"), s.notice) }))
     if (command.kind === "confirmOff") {
       set({ confirmOff: "profiles" })
     } else if (command.kind === "failed") {
-      set({ error: command.message })
+      set((s) => ({ ...s, error: command.message, notice: joinNotices(command.notes?.join("\n"), s.notice) }))
     } else if (command.kind === "toggle") {
-      latestActions.current.toggleProfile(command.name, command.enabled, command.preview)
+      latestActions.current.toggleProfile(command.name, command.enabled, command.preview, command.notes)
     } else {
-      latestActions.current.useProfile(command.name, command.exclusive, command.preview)
+      latestActions.current.useProfile(command.name, command.exclusive, command.preview, command.notes)
     }
   }, [set])
   React.useEffect(() => {

@@ -230,6 +230,8 @@ function ProfileImpact() {
         <DialogTitle>{impact.exclusive && others.length ? `Switch to ${impact.name} only?` : `${impact.enabled ? "Turn on" : "Turn off"} ${impact.name}?`}</DialogTitle>
         <DialogDescription>{impact.exclusive && others.length ? `Turns off ${others.map((item) => item.name).join(", ")} and turns on ${impact.name}. Read-only preview. Nothing is written until you press Confirm switch.` : "Read-only preview. Nothing is written until you press Confirm switch."}</DialogDescription>
       </DialogHeader>
+      {/* In the preview, as it covers the notice line and Confirm switch clears that line. */}
+      {impact.notes?.length ? <Alert><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{impact.notes.join("\n")}</AlertDescription></Alert> : null}
       <div className="space-y-2 text-sm">
         <p>{profile ? `${count(memberSkills(profile).length, "skill")} and ${count(profile.members.filter((member) => member.kind && member.kind !== "skill").length, "other item")} in this profile.` : "This profile is no longer available."}</p>
         {profileClashes.length ? <p className="text-warning-foreground">{`${count(profileClashes.length, "active clash")} with another turned-on profile: ${profileClashes.map((c) => c.name).join(", ")}.`}</p> : null}
