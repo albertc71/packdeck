@@ -1,7 +1,7 @@
 // Rule: on a Mac, every item added, changed or removed directly in a watched folder just before or after a link import
 // starts or ends is reported by the live watcher. Changes deeper inside an item are outside it: they need Refresh.
-// Intent source: on macOS, changes made around an import were lost, because the import's own fs.watch rebuilt the event
-// stream it shares with the live watcher in the desktop app's engine process.
+// Intent source: on macOS, changes made around an import were lost when the import opened its own fs.watch, which rebuilds
+// the event stream it shares with the live watcher in the desktop app's engine process.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -35,11 +35,7 @@ function sharedStream() {
   };
 }
 
-test("bounded check: a link import on macOS loses no change the live watcher should report (all 36 cases)", { timeout: 60_000 }, async (t) => {
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
-  t.after(() => Object.defineProperty(process, "platform", platform));
-
+test("bounded check: a link import loses no change the live watcher should report on macOS (all 36 cases)", { timeout: 60_000 }, async (t) => {
   const page = fs.readFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"));
   const edits: Record<string, { name: string; run: (skills: string) => void }> = {
     add: { name: "new-skill", run: (skills) => fs.mkdirSync(path.join(skills, "new-skill")) },
@@ -59,6 +55,7 @@ test("bounded check: a link import on macOS loses no change the live watcher sho
         fs.writeFileSync(path.join(skills, "notes.md"), "notes\n");
 
         const stream = sharedStream();
+        // An import that opens a watch again opens it on the shared stream, as it would on macOS.
         const watch = t.mock.method(fs, "watch", (dir: fs.PathLike, _options: unknown, listener: Listener) =>
           Object.assign(stream.open(String(dir), listener), { on: () => undefined }));
         const reported = new Set<string>();
