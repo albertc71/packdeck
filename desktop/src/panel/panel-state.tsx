@@ -129,6 +129,8 @@ export type State = {
   // Why the last change made while the inspector was open was refused. Each opening of the inspector makes a new reader
   // object, so keeping it here stops the reason from showing on an item opened later.
   refusedChange: { reader: ReaderTarget; reason: string } | null
+  // The opening of the inspector whose latest copy to the clipboard failed.
+  clipboardFailed: ReaderTarget | null
   inspectorTab: InspectorTab
   files: string[]
   file: string
@@ -220,7 +222,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", refusedChange: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -435,7 +437,7 @@ function usePanelState() {
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
     const reader = currentReader.current
-    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null })
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     try {
