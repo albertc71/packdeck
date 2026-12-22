@@ -20,6 +20,7 @@ import {
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
+import { nodeLaunchLines } from "./hook-stand-ins.ts";
 
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -195,7 +196,7 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
 
     const standalone = path.join(homes.copilot!, "hooks", "alone.mjs");
     fs.mkdirSync(path.dirname(standalone), { recursive: true });
-    fs.writeFileSync(standalone, `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "alone");\nconsole.log("{}");\n`);
+    fs.writeFileSync(standalone, `${nodeLaunchLines}import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "alone");\nconsole.log("{}");\n`);
     if (process.platform !== "win32") fs.chmodSync(standalone, 0o755);
 
     fs.writeFileSync(
@@ -267,7 +268,7 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
     // Also add a second active installed command hook so installed/on command hooks are covered alongside stashed.
     const activeScript = path.join(homes.codex, "hooks", "active.mjs");
     fs.mkdirSync(path.dirname(activeScript), { recursive: true });
-    fs.writeFileSync(activeScript, `#!${process.execPath}\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "codex");\nconsole.log("{}");\n`);
+    fs.writeFileSync(activeScript, `${nodeLaunchLines}import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "codex");\nconsole.log("{}");\n`);
     if (process.platform !== "win32") fs.chmodSync(activeScript, 0o755);
     fs.writeFileSync(
       path.join(homes.codex, "hooks.json"),
