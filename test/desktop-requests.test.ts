@@ -2,9 +2,14 @@
 // since what is checked is what the dispatcher sends it and when it lets a quit go ahead.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createRequests, shellLimit, type Answer, type EngineRequest, type FsChangeEvent } from "../desktop/src/requests.ts";
+import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
@@ -65,6 +70,7 @@ test("launch forks once, only the initial reads pass the PATH wait, and a restar
   const read = requests.request("packdeck.read", {});
   await tick();
   assert.deepEqual(engine.messages, [
+    { watch: true },
     { id: 2, name: "packdeck.snapshot", input: {} },
     { id: 3, name: "packdeck.draft.list", input: {} },
   ]);
@@ -73,7 +79,7 @@ test("launch forks once, only the initial reads pass the PATH wait, and a restar
   await Promise.all([snapshot, drafts]);
   resolveEnv({ PATH: "/login/bin" });
   await tick();
-  assert.deepEqual(engine.messages.slice(2), [
+  assert.deepEqual(engine.messages.slice(3), [
     { path: "/login/bin" },
     { id: 1, name: "packdeck.add", input: { source: "example/pack" } },
     { id: 4, name: "packdeck.read", input: {} },
@@ -85,7 +91,7 @@ test("launch forks once, only the initial reads pass the PATH wait, and a restar
   const routes = requests.request("packdeck.routes", {});
   await tick();
   assert.deepEqual(forks[1], { env: { PATH: "/login/bin" }, pathReady: true });
-  assert.deepEqual(engines[1].messages, [{ id: 5, name: "packdeck.routes", input: {} }]);
+  assert.deepEqual(engines[1].messages, [{ watch: true }, { id: 5, name: "packdeck.routes", input: {} }]);
   engines[1].answer(5, { ok: true, value: [] });
   await routes;
 });
@@ -122,8 +128,9 @@ test("an early exit fails only sent requests, and quit still waits for settings 
   assert.deepEqual(shown, []);
 });
 
-// Intent source: PACK-414 live watcher dispatch and window-close disposal.
-test("setWatching forwards fsChanged events, re-arms after worker restart, and stops watching on quit", async () => {
+// Intent source: PACK-414 live watcher dispatch and window-close disposal, and the goal that an item added just after the
+// panel's first list was read shows without Refresh.
+test("the first list starts watching before it is read, fsChanged events are forwarded, a new engine watches again, and a closed panel or a quit stops it", async () => {
   let resolveEnv!: (env: NodeJS.ProcessEnv) => void;
   const env = new Promise<NodeJS.ProcessEnv>((resolve) => { resolveEnv = resolve; });
   const engines: Engine[] = [];
@@ -141,8 +148,11 @@ test("setWatching forwards fsChanged events, re-arms after worker restart, and s
   });
   resolveEnv({ PATH: "/ready" });
   await tick();
-  requests.setWatching(true);
-  assert.deepEqual(engines[0].messages, [{ watch: true }]);
+  const first = requests.request("packdeck.snapshot", {});
+  await tick();
+  assert.deepEqual(engines[0].messages, [{ watch: true }, { id: 1, name: "packdeck.snapshot", input: {} }]);
+  engines[0].answer(1, { ok: true, value: {} });
+  await first;
   engines[0].fsChanged({ paths: ["/home/.packdeck/switches.json"], at: 123 });
   assert.deepEqual(fsEvents, [{ paths: ["/home/.packdeck/switches.json"], at: 123 }]);
 
@@ -151,17 +161,83 @@ test("setWatching forwards fsChanged events, re-arms after worker restart, and s
   await tick();
   assert.deepEqual(engines[1].messages, [
     { watch: true },
-    { id: 1, name: "packdeck.snapshot", input: {} },
+    { id: 2, name: "packdeck.snapshot", input: {} },
   ]);
-  engines[1].answer(1, { ok: true, value: {} });
+  engines[1].answer(2, { ok: true, value: {} });
   await pending;
 
-  requests.setWatching(false);
+  requests.stopWatching();
   assert.deepEqual(engines[1].messages.at(-1), { watch: false });
 
-  requests.setWatching(true);
+  const reopened = requests.request("packdeck.snapshot", {});
+  await tick();
+  assert.deepEqual(engines[1].messages.slice(-2), [{ watch: true }, { id: 3, name: "packdeck.snapshot", input: {} }]);
+  engines[1].answer(3, { ok: true, value: {} });
+  await reopened;
   requests.beginQuit();
   assert.deepEqual(engines[1].messages.slice(-2).map((m) => ("watch" in m ? `watch:${m.watch}` : "name" in m ? m.name : "path")), ["watch:false", "packdeck.stop-ai"]);
+});
+
+// Intent source: the goal that an item added between the panel's list and the start of watching, or before a refresh first
+// watches its folder, shows without Refresh. The real dispatcher, worker and file system run it; the list's handler adds
+// the item as soon as it has read the folder, which is the moment nothing used to report.
+test("an item added as soon as a list has read its folder is reported, for the first list and for a folder a later list is the first to find", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-list-gap-")));
+  // Nothing watches the folder that holds this one, so only the refresh after a list can report it.
+  const later = path.join(root, "own-skills");
+  const homes = withCustomSkillRoots(defaultHomes(root), [{ id: "own", path: later }]);
+  const present = path.join(homes.claude, "skills");
+  for (const dir of [homes.packdeck, present]) fs.mkdirSync(dir, { recursive: true });
+  const reported: string[] = [];
+  let addAfterList = "";
+  let dispose = () => {};
+  t.after(() => {
+    dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const requests = createRequests({
+    env: Promise.resolve({}),
+    fork: () => {
+      const handle = createWorker({}, true, () => ({
+        "packdeck.snapshot": () => {
+          const list = [present, later].flatMap((dir) => fs.existsSync(dir) ? fs.readdirSync(dir) : []);
+          fs.mkdirSync(addAfterList);
+          return list;
+        },
+      }), { onFsChange: (event) => engine.fsChanged(event), watcherOptions: { homes: () => homes, debounceMs: 20 } });
+      const engine = new Engine();
+      // As the engine process does, in the order its port brought them: a list, then the refresh, then the answer.
+      engine.postMessage = (message) => void setImmediate(() => {
+        const value = handle(message);
+        if (!("id" in message)) return;
+        handle.afterRequest(message.name);
+        engine.answer(message.id, { ok: true, value });
+      });
+      dispose = handle.dispose;
+      return engine;
+    },
+    quit: () => undefined,
+    stopFailed: () => undefined,
+    onFsChange: (event) => reported.push(...event.paths),
+  });
+  const list = async (added: string) => {
+    addAfterList = added;
+    const answer = await requests.request("packdeck.snapshot", {});
+    assert.ok(answer.ok);
+    assert.deepEqual(answer.value, [], "the list was read before the item was added");
+  };
+  const arrives = async (file: string) => {
+    for (let i = 0; i < 100 && !reported.includes(file); i++) await delay(20);
+    assert.ok(reported.includes(file), `expected ${file} in ${JSON.stringify(reported)}`);
+  };
+
+  await list(path.join(present, "beside-first-list"));
+  await arrives(path.join(present, "beside-first-list"));
+  fs.rmdirSync(path.join(present, "beside-first-list"));
+
+  fs.mkdirSync(later);
+  await list(path.join(later, "beside-later-list"));
+  await arrives(later);
 });
 
 test("createWorker starts, reconciles on scan/customRoot, and disposes its watcher cleanly", () => {

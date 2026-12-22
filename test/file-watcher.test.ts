@@ -293,14 +293,56 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
   assert.equal(watcher.activeCount(), 0);
 });
 
-// Rule: a change in a watched folder is reported whenever it falls around a re-arm, a folder that a re-arm starts or stops
-// watching is reported, and nothing that stayed as it was when watching began is reported.
+// Intent source: an item added before a refresh first watches its folder must show without Refresh, and each report makes
+// the panel read its list and refresh again, so a folder that cannot stay watched must not keep it reloading.
+test("a folder whose watch fails after every opening is reported once, and again only when it was replaced", async () => {
+  const base = "/failing-watch";
+  const homes = { ...defaultHomes(base), skillRoots: [{ id: "share", path: path.join(base, "share"), custom: true }] };
+  const share = homes.skillRoots[0]!.path;
+  let ino: bigint | null = null;
+  let fail = () => {};
+  let opened = 0;
+  const reported: string[] = [];
+  const watcher = createLiveWatcher({
+    homes: () => homes,
+    debounceMs: 0,
+    lstat: (target) => ({ isDirectory: () => target === share && ino !== null, isFile: () => false, isSymbolicLink: () => false, dev: 1n, ino: ino ?? 0n }),
+    realpath: (target) => target,
+    fileWatch: { watchFile: () => () => undefined },
+    watchDir: (_dir, _listener, onError) => {
+      opened++;
+      fail = () => onError(Object.assign(new Error("not supported"), { code: "ENOTSUP" }));
+      return { close: () => undefined };
+    },
+    onChange: (event) => reported.push(...event.paths),
+  });
+  const reload = async () => {
+    watcher.refresh();
+    fail();
+    await delay(10);
+  };
+  watcher.start();
+  ino = 10n;
+  for (let round = 0; round < 4; round++) await reload();
+  assert.equal(opened, 4, "every refresh tries the folder again");
+  assert.deepEqual(reported, [share]);
+  ino = 20n;
+  await reload();
+  assert.deepEqual(reported, [share, share]);
+  watcher.dispose();
+});
+
+// Rule: a change in a watched folder is reported whenever it falls around a re-arm, a folder that a re-arm starts watching
+// is reported, and nothing that stayed as it was when watching began is reported. On macOS a folder that a re-arm stops
+// watching is reported too.
 // Intent source: on macOS, changes made around a re-arm were lost under load, and folders older than the watch were
-// reported as new.
-// The stand-in acts as macOS 26 was measured to: opening or closing any handle drops every queued event, changes are lost
-// until the wait returns, and a new stream repeats what happened shortly before it. Merging follows Apple's
-// kFSEventStreamEventFlagMustScanSubDirs: one event that names only a folder stands for any change below it.
-test("bounded check: a late-opening stream loses no change around a re-arm and reports nothing older (all 60 cases)", async (t) => {
+// reported as new. On Linux and Windows, an item added before a refresh first watched its folder was lost.
+// On Linux and Windows a handle reports from the moment it opens, keeps its events while others open and close, and says
+// nothing of what came before it. For macOS the stand-in acts as macOS 26 was measured to: opening or closing any handle
+// drops every queued event, changes are lost until the wait returns, and a new stream repeats what happened shortly
+// before it. Merging follows Apple's kFSEventStreamEventFlagMustScanSubDirs: one event that names only a folder stands
+// for any change below it.
+test("bounded check: no change around a re-arm is lost and nothing older is reported, with handles that open at once or late (all 96 cases)", async (t) => {
   type Edit = (dir: string) => void;
   const edits: Record<string, { name: string; run: Edit }> = {
     add: { name: "new-skill", run: (dir) => fs.mkdirSync(path.join(dir, "new-skill")) },
@@ -318,10 +360,16 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
     fs.writeFileSync(path.join(dir, "notes.md"), "notes\n");
   };
 
-  for (const moment of ["queued before", "while opening", "while waiting", "right after", "merged right after"]) {
+  const moments = [
+    ...["queued before", "while opening", "right after"].map((moment) => ({ moment, late: false })),
+    ...["queued before", "while opening", "while waiting", "right after", "merged right after"].map((moment) => ({ moment, late: true })),
+  ];
+  let cases = 0;
+  for (const { moment, late } of moments) {
     for (const [kind, edit] of Object.entries(edits)) {
       for (const where of ["replaced", "first watched", "kept"]) {
-        const label = `${kind} ${moment} the re-arm in the ${where} folder`;
+        cases++;
+        const label = `${kind} ${moment} the re-arm in the ${where} folder, handles opening ${late ? "late" : "at once"}`;
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-late-watch-"));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const [replaced, added, removed] = ["\u00e9quipe-skills", "added-skills", "removed-skills"].map((name) => path.join(root, name));
@@ -342,19 +390,23 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
         let queued: [string, string][] = [];
         let rearming = false;
         let changed = false;
-        const rebuild = () => { live = false; queued = []; };
+        const rebuild = () => { if (late) { live = false; queued = []; } };
         const change = () => {
           if (changed) return;
           changed = true;
           edit.run(target);
-          if (live) queued.push(moment === "merged right after" ? [mergedInto, mergedName] : [target, edit.name]);
+          // The handle of a folder that was moved away stays with the old one until the re-arm.
+          const watched = handles.has(target) && (where === "kept" || handles.get(target) !== before.get(target));
+          if (late ? live : watched) queued.push(moment === "merged right after" ? [mergedInto, mergedName] : [target, edit.name]);
         };
         const repeatOlder = () => {
+          if (!late) return;
           for (const [dir, listener] of handles) {
             for (const name of [...fs.readdirSync(dir), path.basename(dir)]) listener("rename", name);
           }
         };
 
+        const before = new Map<string, unknown>();
         const reported = new Set<string>();
         const watcher = createLiveWatcher({
           homes: () => homes,
@@ -362,25 +414,26 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
           fileWatch: { watchFile: () => () => undefined },
           watchDir: (dir, listener) => {
             rebuild();
-            handles.set(dir, listener);
             if (rearming && moment === "while opening" && (dir === target || where === "kept")) change();
+            handles.set(dir, listener);
             return { close: () => { rebuild(); handles.delete(dir); } };
           },
-          waitForStream: () => {
+          waitForStream: late ? () => {
             if (rearming && moment === "while waiting") change();
             live = true;
             return true;
-          },
+          } : undefined,
           onChange: (event) => { for (const file of event.paths) reported.add(file); },
         });
 
         watcher.start();
+        for (const [dir, listener] of handles) before.set(dir, listener);
         repeatOlder();
         await delay(10);
         assert.deepEqual([...reported], [], `${label}: nothing changed since watching began`);
 
         fs.renameSync(replaced, path.join(root, "retired"));
-        fs.renameSync(removed, path.join(root, "retired-too"));
+        if (late) fs.renameSync(removed, path.join(root, "retired-too"));
         for (const dir of [replaced, added]) fill(dir);
         if (moment === "queued before") change();
         rearming = true;
@@ -389,8 +442,8 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
         for (const [dir, name] of queued.splice(0)) handles.get(dir)?.("rename", name);
         await delay(10);
         // A folder replaced or first watched by the re-arm is reported as a whole, with what was already in it.
-        const whole = moment === "queued before" && where !== "kept";
-        assert.deepEqual([...reported].sort(), [added, removed, replaced, ...(whole ? [] : [path.join(target, edit.name)])].sort(), label);
+        const whole = where !== "kept" && (moment === "queued before" || (!late && moment === "while opening"));
+        assert.deepEqual([...reported].sort(), [added, replaced, ...(late ? [removed] : []), ...(whole ? [] : [path.join(target, edit.name)])].sort(), label);
 
         // Repeats come last: they name the changed entry and its folder too, which would hide a change lost above.
         reported.clear();
@@ -401,4 +454,5 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
       }
     }
   }
+  assert.equal(cases, 96);
 });
