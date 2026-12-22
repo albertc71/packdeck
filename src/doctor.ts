@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { yamlNotes, toolNotes } from "./compatibility-notes.ts";
 import { readFrontMatter, frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import { AGENT_ROOTS } from "./dedupe.ts";
+import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { readRawInstalledMcpEntries, type RawMcpEntry } from "./mcp.ts";
 import { installedCommandRoots, resolveHarnessHomes } from "./paths.ts";
 import type { HarnessId, Homes, McpDriftRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
 
-export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "unreadable" | "limit";
+export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "yaml" | "tool-name" | "unreadable" | "limit";
 export type DoctorSeverity = "error" | "warning" | "info";
 
 export interface DoctorFinding {
@@ -16,6 +19,7 @@ export interface DoctorFinding {
   message: string;
   harnesses?: string[];
   file?: string;
+  line?: number;
   server?: string;
   field?: string;
   skills?: string[];
@@ -368,30 +372,51 @@ interface FoundSkill {
 // Never descended into: version control, installed packages and Packdeck's own working folders.
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
-// Folders other than skill roots whose entries a harness follows by name: agents, commands, prompts, hooks.
-function linkFolders(homes: Homes): string[] {
+// Folders other than skill roots whose entries a harness follows by name: agents, commands, prompts, hooks. readers
+// names the harnesses whose subagents or commands the folder's Markdown files are; without it only links are checked.
+function linkFolders(homes: Homes): { folder: string; readers?: string[] }[] {
   const resolved = resolveHarnessHomes(homes);
-  const harnessHomes = [resolved.claude, resolved.codex, resolved.gemini, resolved.grok, resolved.pi, resolved.copilot, resolved.kimi, resolved.kimiCode, resolved.cursor, resolved.opencode, resolved.agents];
-  return [
-    ...harnessHomes.flatMap((home) => ["agents", "commands", "hooks"].map((name) => path.join(home, name))),
+  const agentHomes: [string, string][] = [["claude", resolved.claude], ["codex", resolved.codex], ["gemini", resolved.gemini], ["grok", resolved.grok], ["pi", resolved.pi], ["copilot", resolved.copilot], ["kimi", resolved.kimi], ["kimi-code", resolved.kimiCode], ["cursor", resolved.cursor], ["opencode", resolved.opencode]];
+  const agentReaders = (rootId: string): string[] => Object.keys(AGENT_ROOTS).filter((harness) => AGENT_ROOTS[harness].includes(rootId));
+  const readersOf = new Map<string, string[]>([
+    ...agentHomes.map(([rootId, home]): [string, string[]] => [path.join(home, "agents"), agentReaders(rootId)]),
+    [path.join(resolved.opencode, "agent"), ["opencode"]],
+    ...installedCommandRoots(homes).map((root): [string, string[]] => [root.folder, [root.harness]]),
+  ]);
+  const folders = [
+    ...[...agentHomes.map(([, home]) => home), resolved.agents].flatMap((home) => ["agents", "commands", "hooks"].map((name) => path.join(home, name))),
     path.join(resolved.grok, "personas"),
     path.join(resolved.opencode, "agent"),
     ...installedCommandRoots(homes).map((root) => root.folder),
   ];
+  return folders.map((folder) => ({ folder, readers: readersOf.get(folder) }));
+}
+
+// One SKILL.md, subagent or command file, with the harnesses that read it. Its notes are worked out as it is read, so
+// the scan holds no file's text.
+interface InstructionText {
+  file: string;
+  harnesses: string[];
+  yaml: ReturnType<typeof yamlNotes>;
+  tools: ReturnType<typeof toolNotes>;
 }
 
 interface Scan {
   skills: FoundSkill[];
+  texts: InstructionText[];
   links: DoctorFinding[];
   unreadable: string[];
   folders: number;
 }
 
+const isMarkdown = (name: string): boolean => name.toLowerCase().endsWith(".md");
+
 // Walks every skill root and link folder, each folder once per walk by its real path, following links into folders.
 // It reports links that lead nowhere, names each folder or SKILL.md it cannot read, and reads each SKILL.md once.
 function scanFolders(homes: Homes): Scan {
-  const scan: Scan = { skills: [], links: [], unreadable: [], folders: 0 };
+  const scan: Scan = { skills: [], texts: [], links: [], unreadable: [], folders: 0 };
   const byReal = new Map<string, FoundSkill>();
+  const textByReal = new Map<string, InstructionText>();
   // A place reached through two roots is reported once, by where it really is.
   const said = new Set<string>();
   const once = (key: string): boolean => !said.has(key) && Boolean(said.add(key));
@@ -412,19 +437,34 @@ function scanFolders(homes: Homes): Scan {
     }
     scan.links.push({ kind: "broken-link", severity: "warning", message: `${shown(homes, link)} is a link that ${why}${target ? `, pointing to ${target}` : ""}`, file: shown(homes, link) });
   };
-  const readSkill = (file: string, folderReal: string, root: SkillRoot): void => {
-    const existing = byReal.get(folderReal);
+  const addReaders = (harnesses: string[], readers: readonly string[]): void => {
+    for (const harness of readers) if (!harnesses.includes(harness)) harnesses.push(harness);
+  };
+  const readText = (file: string, key: string, readers: readonly string[]): Buffer | null => {
+    const existing = textByReal.get(key);
     if (existing) {
-      for (const harness of root.harnesses ?? []) if (!existing.harnesses.includes(harness)) existing.harnesses.push(harness);
-      return;
+      addReaders(existing.harnesses, readers);
+      return null;
     }
     let bytes: Buffer;
     try {
       if (fs.statSync(file).size > MAX_SKILL_FILE_BYTES) throw new Error("too large to compare");
       bytes = fs.readFileSync(file);
     } catch {
-      return unreadable(file, path.join(folderReal, "SKILL.md"));
+      unreadable(file, key);
+      return null;
     }
+    const text = bytes.toString("utf8");
+    const entry: InstructionText = { file, harnesses: [...readers], yaml: yamlNotes(text), tools: toolNotes(text) };
+    textByReal.set(key, entry);
+    scan.texts.push(entry);
+    return bytes;
+  };
+  const readSkill = (file: string, folderReal: string, root: SkillRoot): void => {
+    const existing = byReal.get(folderReal);
+    if (existing) addReaders(existing.harnesses, root.harnesses ?? []);
+    const bytes = readText(file, path.join(folderReal, "SKILL.md"), root.harnesses ?? []);
+    if (!bytes) return;
     const matter = readFrontMatter(bytes.toString("utf8").slice(0, SKILL_MD_BYTES));
     const skill: FoundSkill = {
       name: frontMatterText(matter, "name") ?? path.basename(path.dirname(file)),
@@ -437,7 +477,7 @@ function scanFolders(homes: Homes): Scan {
     byReal.set(folderReal, skill);
     scan.skills.push(skill);
   };
-  const walk = (start: string, root: SkillRoot | null): void => {
+  const walk = (start: string, root: SkillRoot | null, readers?: string[]): void => {
     let stat: fs.Stats;
     let real: string;
     try {
@@ -474,11 +514,13 @@ function scanFolders(homes: Homes): Scan {
         if (entry.isDirectory()) visit(full, key);
         else if (entry.isFile()) {
           if (root && entry.name === "SKILL.md") readSkill(full, folderReal, root);
+          else if (readers && isMarkdown(entry.name)) readText(full, key, readers);
         } else if (entry.isSymbolicLink()) {
           try {
             const target = fs.statSync(full);
             if (target.isDirectory()) visit(full, fs.realpathSync(full));
             else if (root && target.isFile() && entry.name === "SKILL.md") readSkill(full, folderReal, root);
+            else if (readers && target.isFile() && isMarkdown(entry.name)) readText(full, fs.realpathSync(full), readers);
           } catch (error) {
             broken(full, key, error);
           }
@@ -493,10 +535,10 @@ function scanFolders(homes: Homes): Scan {
     walked.add(path.resolve(root.path));
     walk(root.path, root);
   }
-  for (const folder of linkFolders(homes)) {
+  for (const { folder, readers } of linkFolders(homes)) {
     if (walked.has(path.resolve(folder))) continue;
     walked.add(path.resolve(folder));
-    walk(folder, null);
+    walk(folder, null, readers);
   }
   return scan;
 }
@@ -519,14 +561,58 @@ function skillDriftFindings(skills: FoundSkill[]): DoctorFinding[] {
   return findings;
 }
 
+const list = new Intl.ListFormat("en-GB");
+
+// Notes on text one agent reads and another may not. They name the agents found on this computer that read the file;
+// a tool-name note needs one of those agents to lack the tool.
+function compatibilityFindings(homes: Homes, texts: InstructionText[]): DoctorFinding[] {
+  const found = new Map<string, string>();
+  for (const spec of HARNESSES) {
+    try {
+      for (const report of harnessReports(homes, [spec])) if (report.folderFound) found.set(report.id, report.display);
+    } catch {
+      // A folder of this agent cannot be looked at, such as a link loop; the scan above has named it.
+    }
+  }
+  const findings: DoctorFinding[] = [];
+  for (const { file, harnesses, yaml, tools } of texts) {
+    const readers = harnesses.filter((harness) => found.has(harness)).sort();
+    const where = shown(homes, file);
+    for (const note of yaml) {
+      findings.push({
+        kind: "yaml",
+        severity: "info",
+        message: `${where} line ${note.line}: ${note.field === null ? "" : `${shownName(note.field)} `}${note.problem}${readers.length ? ` (read by ${list.format(readers.map((id) => found.get(id)!))})` : ""}`,
+        harnesses: readers,
+        file: where,
+        line: note.line,
+        ...(note.field === null ? {} : { field: shownName(note.field) }),
+      });
+    }
+    for (const note of tools) {
+      const lacking = note.lackedBy.filter((harness) => readers.includes(harness));
+      if (lacking.length === 0) continue;
+      findings.push({
+        kind: "tool-name",
+        severity: "info",
+        message: `${where} line ${note.line}: names ${note.ownerLabel} tools (${note.tools.join(", ")}) that ${list.format(lacking.map((id) => found.get(id)!))} ${lacking.length === 1 ? "does" : "do"} not have under those names`,
+        harnesses: lacking,
+        file: where,
+        line: note.line,
+      });
+    }
+  }
+  return findings;
+}
+
 const STOPWORDS = new Set(("a an and are as at be but by for from has have if in into is it its of on or that the their then there these this to use used uses using was when which while will with you your not can any all also should must may more most other such than only")
   .split(" "));
 
-function tokens(text: string): Set<string> {
+export function tokens(text: string, shortest = 3): Set<string> {
   const out = new Set<string>();
   for (const part of text.toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]+/gu) ?? []) {
     if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(part)) out.add(part);
-    else if (part.length > 2 && !STOPWORDS.has(part)) out.add(part);
+    else if (part.length >= shortest && !STOPWORDS.has(part)) out.add(part);
   }
   return out;
 }
@@ -576,7 +662,7 @@ const RANK: Record<DoctorSeverity, number> = { error: 0, warning: 1, info: 2 };
 export function runDoctor(homes: Homes, options: { threshold?: number; unreadable?: string[] } = {}): DoctorReport {
   const threshold = options.threshold ?? DEFAULT_OVERLAP_THRESHOLD;
   const mcp = readRawInstalledMcpEntries(homes);
-  const { skills, links, unreadable, folders } = scanFolders(homes);
+  const { skills, texts, links, unreadable, folders } = scanFolders(homes);
   const findings: DoctorFinding[] = [
     ...secretFindings(homes, mcp.entries),
     ...links,
@@ -584,6 +670,7 @@ export function runDoctor(homes: Homes, options: { threshold?: number; unreadabl
     ...skillDriftFindings(skills),
     ...[...(options.unreadable ?? []), ...mcp.unreadable, ...unreadable].map((file): DoctorFinding => ({ kind: "unreadable", severity: "warning", message: `${shown(homes, file)} could not be read, so it was not checked`, file: shown(homes, file) })),
   ];
+  findings.push(...compatibilityFindings(homes, texts));
   if (skills.length > MAX_OVERLAP_SKILLS) {
     findings.push({ kind: "limit", severity: "info", message: `Description overlap was skipped: ${skills.length} skills is more than the ${MAX_OVERLAP_SKILLS} it compares` });
   } else {
