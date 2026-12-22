@@ -412,7 +412,8 @@ interface Scan {
 const isMarkdown = (name: string): boolean => name.toLowerCase().endsWith(".md");
 
 // Walks every skill root and link folder, each folder once per walk by its real path, following links into folders.
-// It reports links that lead nowhere, names each folder or SKILL.md it cannot read, and reads each SKILL.md once.
+// It reports links that lead nowhere, names each folder, SKILL.md, subagent or command file it cannot
+// read, and reads each file once.
 function scanFolders(homes: Homes): Scan {
   const scan: Scan = { skills: [], texts: [], links: [], unreadable: [], folders: 0 };
   const byReal = new Map<string, FoundSkill>();

@@ -146,6 +146,66 @@ test("a skill Codex may not pick by itself is not its route, though typing its n
   assert.equal(typed.expected?.passed, true);
 });
 
+test("an unreadable SKILL.md or skill folder is named, and --expect fails for the agent that reads it instead of passing on another", {
+  skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
+}, (t) => {
+  for (const locked of ["release-notes/SKILL.md", "release-notes", "."]) {
+    const home = scratch(t);
+    fs.mkdirSync(path.join(home, ".codex"));
+    skill(home, ".agents", "release-notes", RELEASE_NOTES);
+    skill(home, ".claude", "release-notes", RELEASE_NOTES);
+    const target = path.join(home, ".claude", "skills", locked);
+    fs.chmodSync(target, 0);
+    const result = run(home, ["test", "draft the release notes", "--expect", "release-notes"]);
+    fs.chmodSync(target, 0o700);
+    assert.equal(result.status, 2, `${locked}: ${result.stderr}`);
+    assert.match(result.stdout, /^Codex: release-notes /m, locked);
+    assert.match(result.stdout, /^Claude Code: .*\n  not compared, because it could not be read: the claude skill folder$/m, locked);
+    assert.match(result.stdout, /^Expected release-notes: no; Claude Code could not be checked, because the claude skill folder could not be read$/m, locked);
+    assert.match(result.stdout, /^warning: Could not (?:scan|open a folder in) claude skills: EACCES/m, locked);
+  }
+});
+
+// Each row is one key from that agent's skill documentation, read 2026-12-22.
+test("each agent's own key for a typed-only skill keeps it from being that agent's route", (t) => {
+  for (const [agent, root, extra, route] of [
+    ["claude", ".claude", "disable-model-invocation: true\n", []],
+    ["kimi", ".claude", "disable-model-invocation: true\n", []],
+    ["kimi", ".kimi", "disableModelInvocation: true\n", []],
+    ["kimi", ".kimi", "type: flow\n", []],
+    ["grok", ".grok", "user-invocable: false\n", []],
+    ["claude", ".claude", "user-invocable: false\n", ["release-notes"]],
+    ["pi", ".agents", "disable-model-invocation: true\n", []],
+    ["copilot", ".agents", "disable-model-invocation: true\n", []],
+    ["cursor", ".cursor", "disable-model-invocation: true\n", []],
+    ["opencode", ".agents", "disable-model-invocation: true\n", []],
+    ["opencode", ".agents", "metadata:\n  opencode/autoinvoke: false\n", []],
+    ["opencode", ".agents", "disable-model-invocation: true\nmetadata:\n  opencode/autoinvoke: true\n", ["release-notes"]],
+    ["antigravity", ".agents", "disable-model-invocation: true\n", ["release-notes"]],
+  ] as const) {
+    const home = scratch(t);
+    for (const folder of [".pi/agent", ".copilot", ".config/opencode", ".gemini/config", ".kimi"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    skill(home, root, "release-notes", RELEASE_NOTES, extra);
+    const [tested] = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes", { agent }).agents;
+    assert.deepEqual(tested.skills, route, `${agent}: ${extra}`);
+  }
+});
+
+test("a request calls a skill only in the spelling its agent documents, and never one the agent refuses to run when typed", (t) => {
+  const called = (agent: string, root: string, request: string, extra = ""): boolean => {
+    const home = scratch(t);
+    for (const folder of [".codex", ".grok", ".kimi", ".pi/agent", ".config/opencode", ".gemini/config"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    skill(home, root, "release-notes", RELEASE_NOTES, extra);
+    return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), request, { agent }).agents[0].named;
+  };
+  for (const [agent, root, spelling] of [["claude", ".claude", "/"], ["grok", ".claude", "/"], ["antigravity", ".agents", "/"], ["cursor", ".cursor", "/"], ["codex", ".agents", "$"], ["pi", ".agents", "/skill:"], ["kimi", ".claude", "/skill:"], ["opencode", ".agents", null]] as const) {
+    for (const prefix of ["/", "$", "/skill:"]) assert.equal(called(agent, root, `${prefix}release-notes for May`), prefix === spelling, `${agent} ${prefix}`);
+  }
+  assert.equal(called("claude", ".claude", "/release-notes for May", "user-invocable: false\n"), false);
+  assert.equal(called("antigravity", ".agents", "/release-notes for May", "disable-slash-command: true\n"), false);
+  assert.equal(called("claude", ".claude", "/release-notes-draft"), false);
+});
+
 test("a skill whose description is not valid YAML is named as compared by its name only", (t) => {
   const home = scratch(t);
   skill(home, ".claude", "code-review", "Reviews code: bugs and regressions");
@@ -154,14 +214,16 @@ test("a skill whose description is not valid YAML is named as compared by its na
 });
 
 // Rule: a skill that is switched off, or kept for typing only, is never the route an agent takes by itself. Bounded
-// check: every pair of states two matching skills can be in for Claude Code, on real folders and settings.
-test("rule: only a skill Claude Code may pick by itself is its route, in every pair of states", (t) => {
+// check: every pair of these states for two skills in Claude Code, on real folders and settings. A name-only skill
+// can still be picked, by its name: "release" and "notes" are in one name, and no word of the request in the other.
+test("rule: only a skill Claude Code may pick by itself is its route, in every pair of these states", (t) => {
   const states = {
-    on: { pickable: true, extra: "", override: undefined },
-    explicitlyOn: { pickable: true, extra: "disable-model-invocation: false\n", override: "on" },
-    typedOnly: { pickable: false, extra: "disable-model-invocation: true\n", override: undefined },
-    hiddenBySetting: { pickable: false, extra: "", override: "user-invocable-only" },
-    off: { pickable: false, extra: "", override: "off" },
+    on: { first: true, second: true, extra: "", override: undefined },
+    explicitlyOn: { first: true, second: true, extra: "disable-model-invocation: false\n", override: "on" },
+    nameOnly: { first: true, second: false, extra: "", override: "name-only" },
+    typedOnly: { first: false, second: false, extra: "disable-model-invocation: true\n", override: undefined },
+    hiddenBySetting: { first: false, second: false, extra: "", override: "user-invocable-only" },
+    off: { first: false, second: false, extra: "", override: "off" },
   };
   for (const [best, bestState] of Object.entries(states)) {
     for (const [second, secondState] of Object.entries(states)) {
@@ -170,7 +232,7 @@ test("rule: only a skill Claude Code may pick by itself is its route, in every p
       skill(home, ".claude", "changelog", CHANGELOG, secondState.extra);
       fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ skillOverrides: { "release-notes": bestState.override, changelog: secondState.override } }));
       const [agent] = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes").agents;
-      assert.deepEqual(agent.skills, bestState.pickable ? ["release-notes"] : secondState.pickable ? ["changelog"] : [], `release-notes ${best}, changelog ${second}`);
+      assert.deepEqual(agent.skills, bestState.first ? ["release-notes"] : secondState.second ? ["changelog"] : [], `release-notes ${best}, changelog ${second}`);
     }
   }
 });
@@ -184,18 +246,18 @@ function* orders<T>(items: readonly T[]): Generator<T[]> {
 // skills, in every order. The set holds two equal matches, a name kept twice and a typed-only skill.
 test("rule: the route is the same in whatever order the skills come", () => {
   const pool: TriggerSkill[] = [
-    { name: "release-notes", description: RELEASE_NOTES, automatic: true },
-    { name: "notes-release", description: RELEASE_NOTES, automatic: true },
-    { name: "code-review", description: CODE_REVIEW, automatic: true },
-    { name: "Code-Review", description: "Review code for security bugs before a release", automatic: true },
-    { name: "changelog", description: CHANGELOG, automatic: true },
-    { name: "ship", description: "Ship a release after code review and draft its notes", automatic: false },
+    { name: "release-notes", call: "/release-notes", description: RELEASE_NOTES, automatic: true },
+    { name: "notes-release", call: "/notes-release", description: RELEASE_NOTES, automatic: true },
+    { name: "code-review", call: "/code-review", description: CODE_REVIEW, automatic: true },
+    { name: "Code-Review", call: "/Code-Review", description: "Review code for security bugs before a release", automatic: true },
+    { name: "changelog", call: "/changelog", description: CHANGELOG, automatic: true },
+    { name: "ship", call: "/ship", description: "Ship a release after code review and draft its notes", automatic: false },
   ];
   const seen = new Map<string, string>();
   let checked = 0;
   for (const order of orders(pool)) {
     const set = pool.filter((item) => order.includes(item)).map((item) => item.name).join();
-    const result = JSON.stringify(["draft the release notes", "review code before the release", "use /ship then $changelog"].map((request) => routeRequest(request, order)));
+    const result = JSON.stringify(["draft the release notes", "review code before the release", "use /ship then /changelog"].map((request) => routeRequest(request, order)));
     assert.equal(result, seen.get(set) ?? result, `${set} given as ${order.map((item) => item.name)}`);
     seen.set(set, result);
     checked++;
@@ -206,10 +268,10 @@ test("rule: the route is the same in whatever order the skills come", () => {
 });
 
 // Rule: --expect passes exactly when at least one agent loads the skill and every agent that loads it routes the
-// request to it alone. Bounded check: every mix of these states over one, two and three agents.
+// request to it alone, with all its skills read. Bounded check: every mix of these states over one, two and three agents.
 test("rule: --expect passes only when every agent that loads the skill routes to it alone", () => {
   const loads = { loaded: true, automatic: true };
-  const states: { counts: "ignored" | "right" | "wrong"; route: ExpectationInput["route"]; has: ExpectationInput["has"] }[] = [
+  const states: { counts: "ignored" | "right" | "wrong"; unread?: string[]; route: ExpectationInput["route"]; has: ExpectationInput["has"] }[] = [
     { counts: "ignored", route: { outcome: "routed", skills: ["code-review"] }, has: null },
     { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, automatic: false, detail: "Switched off in Packdeck" } },
     { counts: "right", route: { outcome: "routed", skills: ["Release-Notes"] }, has: loads },
@@ -218,12 +280,14 @@ test("rule: --expect passes only when every agent that loads the skill routes to
     { counts: "wrong", route: { outcome: "tied", skills: ["release-notes", "ship"] }, has: loads },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: loads },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: { loaded: true, automatic: false } },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: null, unread: ["the claude skill folder"] },
+    { counts: "wrong", route: { outcome: "routed", skills: ["release-notes"] }, has: loads, unread: ["claude/ship"] },
   ];
   let checked = 0;
   const check = (agents: typeof states): void => {
     if (agents.length > 0) {
       const counts = agents.map((agent) => agent.counts);
-      const verdict = judgeExpectation("release-notes", agents.map(({ route, has }, at) => ({ display: `Agent ${at + 1}`, route, has })));
+      const verdict = judgeExpectation("release-notes", agents.map(({ route, has, unread = [] }, at) => ({ display: `Agent ${at + 1}`, route, has, unread })));
       assert.equal(verdict.passed, counts.includes("right") && !counts.includes("wrong"), JSON.stringify(agents));
       assert.ok(verdict.passed || verdict.reasons.length > 0, "a failed check says why");
       checked++;
@@ -231,5 +295,5 @@ test("rule: --expect passes only when every agent that loads the skill routes to
     if (agents.length < 3) for (const state of states) check([...agents, state]);
   };
   check([]);
-  assert.equal(checked, 8 + 64 + 512);
+  assert.equal(checked, 10 + 100 + 1000);
 });
