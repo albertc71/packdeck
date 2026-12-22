@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 // answer, so stdin EOF happens only when the caller disconnects or dies (even before Python starts) and triggers
 // bounded SIGTERM+SIGCONT then SIGKILL cleanup of the child session without injecting ^D.
 const PYTHON_PTY = `
-import errno, os, pty, select, signal, subprocess, sys, time
+import errno, os, pty, select, signal, sys, time
 
 def write_all(fd, data):
     view = memoryview(data)
@@ -41,42 +41,17 @@ def signal_group(signum):
         except (ProcessLookupError, PermissionError):
             pass
 
-def child_state():
-    try:
-        res = subprocess.run(
-            ["/bin/ps", "-o", "state=", "-p", str(pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "?"
-    if res.returncode != 0:
-        return None
-    out = res.stdout.strip()
-    return out or None
-
 def group_alive():
-    # Keep pid unreaped throughout escalation so neither pid nor -pid can be reused. On macOS,
-    # kill(-pid, 0) succeeds while any leader or descendant in -pid is live and raises EPERM once
-    # only zombies remain. On ESRCH (pre-setsid Darwin forkpty window), inspect pid non-reapingly
-    # via ps and re-probe -pid once pid is Z so a transition into setsid() + descendant + exit
-    # between probes never skips group cleanup.
+    # Keep pid unreaped until escalation finishes so neither pid nor -pid can be reused.
+    # On macOS, kill(-pid, 0) raises EPERM once -pid exists with only zombies left; both
+    # success (live member in -pid) and ESRCH (Darwin forkpty returned before setsid()) keep
+    # escalation armed without subprocess probes or early waitpid.
     try:
         os.kill(-pid, 0)
         return True
     except PermissionError:
         return False
     except ProcessLookupError:
-        state = child_state()
-        if state is None or state.startswith("Z"):
-            try:
-                os.kill(-pid, 0)
-                return True
-            except (ProcessLookupError, PermissionError):
-                return False
         return True
 
 def wait_group_empty(seconds):
@@ -165,11 +140,14 @@ finally:
         signal_group(signal.SIGCONT)
         wait_group_empty(0.5)
     if group_alive():
+        signal_group(signal.SIGKILL)
         kill_deadline = time.monotonic() + 2.0
-        while group_alive():
-            signal_group(signal.SIGKILL)
-            if time.monotonic() >= kill_deadline:
+        while time.monotonic() < kill_deadline:
+            try:
+                os.kill(-pid, 0)
+            except (ProcessLookupError, PermissionError):
                 break
+            signal_group(signal.SIGKILL)
             time.sleep(0.02)
     status = wait_bounded(2.0)
 
