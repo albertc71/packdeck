@@ -40,14 +40,28 @@ def signal_group(signum):
             pass
 
 def group_alive():
-    # Keep pid unreaped until escalation finishes so its PGID cannot be reused; on macOS,
-    # kill(-pid, 0) succeeds while any leader or descendant is live and raises EPERM (zombie-only)
-    # or ESRCH once every member has exited.
+    # Keep pid unreaped while -pid exists so its PGID cannot be reused; on macOS, kill(-pid, 0)
+    # succeeds while any leader or descendant is live and raises EPERM once only zombies remain.
+    # On ESRCH, Darwin forkpty may have returned before the child called setsid(), so check
+    # non-blocking waitpid only when no group exists yet to tell a live pre-setsid child apart
+    # from one that exited before creating a group.
+    global status
+    if status is not None:
+        return False
     try:
         os.kill(-pid, 0)
         return True
-    except (ProcessLookupError, PermissionError):
+    except PermissionError:
         return False
+    except ProcessLookupError:
+        try:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return False
+        if wpid == pid:
+            status = st
+            return False
+        return True
 
 def wait_group_empty(seconds):
     deadline = time.monotonic() + seconds
@@ -137,7 +151,8 @@ finally:
     if group_alive():
         signal_group(signal.SIGKILL)
         wait_group_empty(2.0)
-    status = wait_bounded(2.0)
+    if status is None:
+        status = wait_bounded(2.0)
 
 if stop_sig is not None:
     sys.exit(128 + stop_sig)

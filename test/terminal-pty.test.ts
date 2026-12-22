@@ -163,4 +163,64 @@ test("runInTerminal bounds timeout cleanup and reaps a stalled child promptly", 
       }
     }
   }
+
+  // Regression for the Darwin forkpty startup window: if stdin closes before the forked child calls
+  // setsid(), kill(-pid, 0) raises ESRCH while the child is still live and owned, so cleanup must
+  // still signal the child directly and escalate to SIGKILL without leaking it.
+  if (process.platform === "darwin") {
+    const pidFile = path.join(root, "disconnect-before-setsid.pid");
+    pidFiles.push(pidFile);
+    const driver = terminalDriver([process.execPath, "-e", "setInterval(() => {}, 60_000)", pidFile], "darwin");
+    assert.ok(driver);
+    const relayCode = driver.args[3];
+    // Wrap pty.fork with real os.openpty + os.fork so the child stays live pre-setsid across the
+    // soft-signal grace period while ignoring SIGTERM/SIGHUP, proving direct-PID SIGKILL runs.
+    const harness = [
+      "import os, pty, signal, sys, time",
+      "pid_file = sys.argv[1]",
+      "relay_code = sys.argv[2]",
+      "target_argv = sys.argv[3:]",
+      "def delayed_setsid_fork():",
+      "    master, slave = os.openpty()",
+      "    pid = os.fork()",
+      "    if pid == 0:",
+      "        os.close(master)",
+      "        signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+      "        signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+      "        with open(pid_file + '.tmp', 'w') as f:",
+      "            f.write(str(os.getpid()))",
+      "        os.replace(pid_file + '.tmp', pid_file)",
+      "        time.sleep(0.8)",
+      "        os.setsid()",
+      "        os.dup2(slave, 0)",
+      "        os.dup2(slave, 1)",
+      "        os.dup2(slave, 2)",
+      "        if slave > 2:",
+      "            os.close(slave)",
+      "        return 0, -1",
+      "    os.close(slave)",
+      "    deadline = time.monotonic() + 5.0",
+      "    while time.monotonic() < deadline:",
+      "        if os.path.exists(pid_file) and os.path.getsize(pid_file) > 0:",
+      "            break",
+      "        time.sleep(0.01)",
+      "    return pid, master",
+      "pty.fork = delayed_setsid_fork",
+      "sys.argv = ['relay', *target_argv]",
+      "exec(compile(relay_code, '<python-pty>', 'exec'), {'__name__': '__main__'})",
+    ].join("\n");
+    const started = Date.now();
+    const res = spawnSync(driver.command, ["-I", "-B", "-c", harness, pidFile, relayCode, process.execPath, "-e", "setInterval(() => {}, 60_000)", pidFile], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 143, `disconnect-before-setsid: expected exit 143, got ${res.status} (${res.stderr})`);
+    assert.ok(Date.now() - started < 10_000, `disconnect-before-setsid: cleanup took ${Date.now() - started}ms`);
+    const pids = readPids(pidFile);
+    assert.equal(pids.length, 1, `disconnect-before-setsid: expected 1 recorded PID, got ${pids.length}`);
+    assert.equal(fixtureProcessAlive(pids[0], pidFile), false, `disconnect-before-setsid: child ${pids[0]} survived pre-setsid disconnect`);
+  }
 });
