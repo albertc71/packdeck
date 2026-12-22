@@ -611,6 +611,9 @@ try {
 class Guest:
     """One round on a stopped VM: lock, revert, boot offline, run, then stop and revert whatever happened."""
 
+    platform = 'win32'
+    arch = 'x64'
+
     def __init__(self, launcher):
         self.launcher = Path(launcher).resolve()
         self.run_dir = self.launcher.parent / 'run'
