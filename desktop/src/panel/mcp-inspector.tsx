@@ -42,6 +42,7 @@ import {
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
+import { OldCopies } from "./old-copies"
 import { CapabilityReach } from "./reach-card"
 
 const MCP_TABS: Array<[InspectorTab, string]> = [
@@ -293,6 +294,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                       Still active in: {mcp.activeIn.join(", ")}
                     </div>
                   ) : null}
+                  {mcp.oldCopies?.length ? <OldCopies what="tool server" places={mcp.oldCopies} /> : null}
                 </div>
               </section>
             ) : null}

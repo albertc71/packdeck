@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, discoverTakeovers, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { activeCopies, discoverTakeovers, placesOf, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -812,12 +812,12 @@ function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
   approvals: ReturnType<typeof loadApprovals>,
-  active: { id: string; where: string }[],
+  active: { id: string; where: string; claude?: true }[],
   native: { agent: string; pluginId: string }[],
   profiles: ReturnType<typeof loadProfiles>,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  const { activeIn, oldCopies } = placesOf(active, part.id);
   const isApproved = approvedNow(approvals, part);
   const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> =
     activeIn.length > 0
@@ -884,6 +884,7 @@ function libraryServerRecord(
     files: [...part.support.keys()],
     ...(native.length > 0 ? { nativePlugins: native } : {}),
     ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
     effectiveActive,
     ...(part.inText ? { declaredIn: part.config } : {}),
@@ -965,6 +966,7 @@ export interface RedactedPartSummary {
   declaredIn?: string;
   loadedBy?: string[];
   activeIn?: string[];
+  oldCopies?: string[];
   keptIn?: string[];
   notWritten?: string;
   leftOut?: string[];
@@ -1153,6 +1155,7 @@ export function scanMcpAndPartSummaries(
             hash: server.hash,
             ...(server.inText ? { declaredIn: server.config } : {}),
             ...(rec.activeIn ? { activeIn: rec.activeIn } : {}),
+            ...(rec.oldCopies ? { oldCopies: rec.oldCopies } : {}),
             loadedBy: rec.loadedBy,
           });
         }
@@ -1161,7 +1164,7 @@ export function scanMcpAndPartSummaries(
       for (const hook of parts.hooks) {
         listed.add(hook.id);
         const agreed = audit.approvals.some((a) => a.id === hook.id);
-        const activeIn = active.filter((item) => item.id === hook.id).map((item) => item.where);
+        const { activeIn, oldCopies } = placesOf(active, hook.id);
         const status: RedactedPartSummary["status"] =
           activeIn.length > 0 ? "still-active" : hook.refused ? "refused" : approvedNow(audit.approvals, hook) ? "allowed" : agreed ? "changed" : "needs-yes";
         partSummaries.push({
@@ -1177,6 +1180,7 @@ export function scanMcpAndPartSummaries(
           hash: hook.hash,
           ...(hook.inText ? { declaredIn: hook.config } : {}),
           ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(oldCopies.length > 0 ? { oldCopies } : {}),
           loadedBy: hook.ignored ? [] : hook.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.hook,
         });
       }

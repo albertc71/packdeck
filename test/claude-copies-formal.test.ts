@@ -23,7 +23,7 @@ const PARTS = [
   { label: "hook on Stop in skills/review-pr/SKILL.md", name: "hook on Stop", file: "skills/review-pr/SKILL.md", mark: "guard.sh" },
 ];
 
-type Part = { id: string; label?: string; hash?: string; status?: string; refused?: string };
+type Part = { id: string; label?: string; hash?: string; status?: string; refused?: string; activeIn?: string[]; oldCopies?: string[] };
 
 // Claude Code 2.1.354 as it answered in an offline scratch home: installing a plugin that is on keeps the copy already in
 // its cache, and installing one that is missing or off copies the marketplace's folder again.
@@ -61,18 +61,18 @@ function setup(t: TestContext, installs = true) {
   const allow = (label: string) => engine.allowPart(part(label).id, part(label).hash!);
   const cache = path.join(homes.claude, "plugins", "cache", "packdeck");
   const copy = path.join(cache, "pd-work", "0.0.0");
-  const holds = ({ file, mark }: (typeof PARTS)[number]) => fs.existsSync(path.join(copy, file)) && fs.readFileSync(path.join(copy, file), "utf8").includes(mark);
+  const holds = ({ file, mark }: (typeof PARTS)[number], folder = copy) => fs.existsSync(path.join(folder, file)) && fs.readFileSync(path.join(folder, file), "utf8").includes(mark);
   return { root, homes, open, engine, pack, part, allow, cache, copy, holds };
 }
 
 // The rule, in 60 cases: a yes to each of five parts (two hooks of a hooks file, a local and a remote tool server, and a
 // hook a skill declares), taken back while the profile is on, off or removed, by a deny or by Restore, with and without a
 // copy in Claude Code's cache. What the copy holds is read from the disk.
-test("a hook or tool server whose yes is taken back is named wherever Claude Code's copy still holds it", (t) => {
+for (const state of ["on", "off", "removed"]) test(`a hook or tool server whose yes is taken back is named wherever Claude Code's copy still holds it, profile ${state}`, (t) => {
   let named = 0;
-  for (const installs of [true, false]) for (const state of ["on", "off", "removed"]) for (const way of ["deny", "restore"]) for (const taken of PARTS) {
+  for (const installs of [true, false]) for (const way of ["deny", "restore"]) for (const taken of PARTS) {
     const which = `${taken.label}, profile ${state}, ${way}, ${installs ? "a copy" : "no copy"}`;
-    const { engine, part, allow, cache, copy, holds } = setup(t, installs);
+    const { homes, engine, part, allow, cache, copy, holds } = setup(t, installs);
     for (const { label } of PARTS) allow(label);
     engine.on("Work");
     if (state !== "on") engine.off("Work");
@@ -86,20 +86,32 @@ test("a hook or tool server whose yes is taken back is named wherever Claude Cod
     assert.ok(holds(taken), `${which}: the case needs a copy that still holds it`);
     assert.ok(says(taken), `${which}:\n${lines.join("\n")}`);
     named += 1;
+    // Source: the choice made when this change was reviewed: such a part shows its own status, and the old copy is named
+    // apart from it. Only Packdeck's own folder, which a deleted profile leaves behind until a later write, makes it active.
+    const listed = part(taken.label);
+    const own = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const active = holds(taken, own);
+    const status = active ? "still-active" : "needs-yes";
+    assert.ok(!active || state === "removed", which);
+    assert.deepEqual([listed.status, listed.activeIn, listed.oldCopies], [status, active ? [own] : undefined, [copy]], which);
+    const record = [...engine.hooks(), ...engine.mcpServers()].find((item) => item.id === listed.id)!;
+    assert.deepEqual([record.approvalStatus, record.oldCopies], [status, [copy]], which);
     // A part that kept its yes is not named beside it, while its profile still brings it.
     if (way === "deny" && state !== "removed") for (const other of PARTS) if (other !== taken) assert.ok(!says(other), `${which}: ${other.label}`);
   }
-  assert.equal(named, 30);
+  assert.equal(named, 10);
 });
 
-// Source: a review of this change found that the app refused a new yes while Claude Code's copy stayed.
-test("the app takes a new yes for a tool server while Claude Code's copy still holds it", (t) => {
-  const { engine, part, allow, holds } = setup(t);
+// Source: a review of this change found that the app refused a new yes while an agent's old copy stayed.
+for (const agent of ["Claude Code", "Codex"]) test(`the app takes a new yes for a tool server while ${agent}'s copy still holds it`, (t) => {
+  const { homes, engine, part, allow, copy } = setup(t, agent === "Claude Code");
   const notes = PARTS[2];
   allow(notes.label);
   engine.on("Work");
+  if (agent === "Codex") fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "0.0.0"), { recursive: true });
   engine.denyPart(part(notes.label).id);
-  assert.ok(holds(notes));
+  const left = part(notes.label);
+  assert.deepEqual([left.status, left.oldCopies], agent === "Codex" ? ["still-active", undefined] : ["needs-yes", [copy]]);
   const server = () => engine.mcpServers().find((item) => item.sourceKind === "library" && item.name === "notes")!;
   assert.equal(canApproveMcp(server(), false), true);
   engine.allowPart(part(notes.label).id, server().approvalHash!);

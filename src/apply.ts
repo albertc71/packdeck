@@ -2724,13 +2724,20 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       for (const part of parts as { id: string; hash: string }[]) {
         // A changed part with a new yes is allowed, though Claude Code's copy still has its old bytes: those are named above
-        // by file, since a row under the part's id would show the part itself as having no yes until that copy is gone.
+        // by file, since a row under the part's id would say the part itself has no yes until that copy is gone.
         if (eligible.has(`${part.id}\0${part.hash}`) || (claude && agreed.has(part.id))) continue;
         found.push({ id: part.id, where: folder, copy: folder, ...agent });
       }
     }
   }
   return found;
+}
+
+// Where the audited copies hold one part. Claude Code loads Packdeck's own folder rather than the copy in its cache, so a
+// copy there never makes the part active: it is given apart, as an old copy.
+export function placesOf(audited: { id: string; where: string; claude?: true }[], id: string): { activeIn: string[]; oldCopies: string[] } {
+  const held = audited.filter((item) => item.id === id);
+  return { activeIn: held.filter((item) => !item.claude).map((item) => item.where), oldCopies: held.filter((item) => item.claude).map((item) => item.where) };
 }
 
 // Only settings that would actually change need an ownership check. This includes settings absent from one side.
