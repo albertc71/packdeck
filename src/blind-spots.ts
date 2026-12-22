@@ -95,7 +95,7 @@ export interface BlindSpotOptions {
 }
 
 // Reads at most maxBytes, as the loadout does, so a long SKILL.md is still measured by its front matter.
-function readHead(file: string, maxBytes: number): string | null {
+export function readHead(file: string, maxBytes: number): string | null {
   let fd: number | undefined;
   try {
     if (!fs.statSync(file).isFile()) return null;
