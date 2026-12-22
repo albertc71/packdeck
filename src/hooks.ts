@@ -4,6 +4,7 @@ import path from "node:path";
 import { loadApprovals } from "./approvals.ts";
 import {
   activeCopies,
+  placesOf,
   editAntigravityHookGroup,
   editGrokDisabledHook,
   editPiExtensionToggle,
@@ -1512,12 +1513,12 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
       for (const hook of parts.hooks) {
         const prior = approvals.find((item) => item.id === hook.id);
         const on = Boolean(prior && prior.hash === hook.hash && !hook.refused);
-        const copies = audited.filter((item) => item.id === hook.id);
+        const { activeIn, oldCopies } = placesOf(audited, hook.id);
         const approvalStatus: HookRecord["approvalStatus"] = hook.refused
           ? "refused"
           : on
             ? "allowed"
-            : copies.length > 0
+            : activeIn.length > 0
               ? "still-active"
               : prior
                 ? "changed"
@@ -1572,6 +1573,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           })),
           approvalHash: hook.hash,
           approvalStatus,
+          ...(oldCopies.length > 0 ? { oldCopies } : {}),
           refused: hook.refused,
           ...(files.length > 0 ? { files } : {}),
           ...(unsupportedConditions.length > 0 ? { unsupportedConditions: [...new Set(unsupportedConditions)] } : {}),

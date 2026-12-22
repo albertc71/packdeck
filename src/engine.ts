@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -4020,9 +4020,9 @@ function setProfile(options: EngineOptions, name: string, on: boolean, checkedHo
   return report;
 }
 
-function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[], summary = false) {
+function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string; claude?: true }[], native: { agent: string; pluginId: string }[], summary = false) {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  const { activeIn, oldCopies } = placesOf(active, part.id);
   // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
   const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
   return {
@@ -4043,6 +4043,7 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     status,
     ...(part.refused ? { refused: part.refused } : {}),
     ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(native.length > 0 ? { nativePlugins: native } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],

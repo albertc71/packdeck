@@ -170,6 +170,8 @@ export interface HookRecord {
   policyReason?: string;
   approvalHash?: string;
   approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  // Each copy in Claude Code's cache that still holds the part without a current yes; none makes the part active.
+  oldCopies?: string[];
   refused?: string | null;
   files?: string[];
   quarantined?: boolean;
@@ -311,6 +313,8 @@ export interface McpServerRecord {
   stashed?: boolean;
   approvalHash?: string;
   approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  // Each copy in Claude Code's cache that still holds the part without a current yes; none makes the part active.
+  oldCopies?: string[];
   refused?: string | null;
   sha256: string;
   duplicateStatus: DuplicateStatus;
