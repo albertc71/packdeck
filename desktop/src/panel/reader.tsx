@@ -3,7 +3,7 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, TerminalIcon, XIcon } from "@/components/icons"
+import { SparklesIcon, CheckIcon, CopyIcon, FileIcon, GitCompareIcon, LockIcon, PlusIcon, ShieldIcon, TagIcon, TerminalIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -32,7 +32,7 @@ import {
   tagBadgeClass,
   type HarnessId,
 } from "./model"
-import { usePanel, viewOn, type InspectorTab } from "./panel-state"
+import { usePanel, viewOn, type InspectorTab, type ReaderTarget } from "./panel-state"
 import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
@@ -114,6 +114,18 @@ const TABS: Array<[InspectorTab, string]> = [
 // A draft's files are read before it is saved, so it has no switches, profiles or tags to show yet.
 const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
 
+// Goes below the inspector's scrolling part, so no switch moves under the pointer when the reason appears.
+function RefusedChange({ reader }: { reader: ReaderTarget }) {
+  const { state } = usePanel()
+  if (state.refusedChange?.reader !== reader) return null
+  return (
+    <Alert variant="destructive" className="max-h-[35vh] shrink-0 overflow-auto rounded-none border-x-0 border-b-0 border-destructive/30 bg-destructive/10 px-4">
+      <TriangleAlertIcon />
+      <AlertDescription className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{state.refusedChange.reason}</AlertDescription>
+    </Alert>
+  )
+}
+
 export function Reader() {
   const { state, actions } = usePanel()
   const r = state.reader
@@ -138,6 +150,7 @@ export function Reader() {
             : r.kind === "agent" ? <AgentInspector key={r.agentId} agentId={r.agentId} />
             : r.kind === "mcp" ? <McpInspector key={r.mcpId} mcpId={r.mcpId} />
             : <CommandInspector key={r.commandId} commandId={r.commandId} />}
+          <RefusedChange reader={r} />
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
       </Dialog>
@@ -147,7 +160,7 @@ export function Reader() {
   return <SkillReader r={r} />
 }
 
-function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: string; key?: string; draft?: string } }) {
+function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
   const { labels } = usePanel()
   const { state, set, packFor, installed, tags, getSkillDuplicates, target, memberSkills, enabled, profiles, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
@@ -573,6 +586,7 @@ function SkillReader({ r }: { r: { kind?: "skill"; pack: string; skill: string; 
             </div>
           ) : null}
         </div>
+        <RefusedChange reader={r} />
       </DialogContent>
       {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
     </Dialog>
