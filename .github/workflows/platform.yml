@@ -51,6 +51,30 @@ jobs:
               print('matrix=' + json.dumps({'include': rows}), file=output)
               print('changed=' + str(changed).lower(), file=output)
           PY
+  python-tests:
+    needs: select
+    if: github.event.repository.visibility == 'public' && needs.select.outputs.changed == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the isolation tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+      # These tests import the proposed controller, which the platform job never does, so they get a job of their own
+      # and run only inside the boundary: no network, no job environment, no home folder and a read-only checkout.
+      # The Mac adapter needs a user name, and openssl req needs the configuration in /etc/ssl.
+      - name: Test the proposed launcher and adapters offline
+        run: |
+          bwrap --unshare-all --die-with-parent --new-session --clearenv \
+            --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv USER trial \
+            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --ro-bind /etc/ssl /etc/ssl --proc /proc --dev /dev --tmpfs /tmp \
+            --ro-bind "$GITHUB_WORKSPACE" /proposed --chdir /proposed \
+            /usr/bin/python3 -I -B -m unittest discover -s platform
   platform:
     needs: select
     if: github.event.repository.visibility == 'public' && needs.select.outputs.changed == 'true'
