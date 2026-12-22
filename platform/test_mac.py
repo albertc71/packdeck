@@ -160,6 +160,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
             'package': {'path': 'Packdeck.dmg', 'sha256': dmg_sha},
         }))
 
+        usage = shutil.disk_usage(self.folder)
         cases = 0
         for outcome, with_candidate, leaked in product(('normal', 'incomplete', 'fail', 'interrupt'), (False, True), (False, True)):
             case_dir = self.folder / f'run-{cases}'
@@ -215,6 +216,7 @@ class BoundaryAndCleanupRule(unittest.TestCase):
                  patch.object(check.platform, 'machine', return_value='arm64'), \
                  patch.object(mac.sys, 'platform', 'darwin'), \
                  patch.object(mac.platform, 'machine', return_value='arm64'), \
+                 patch.object(mac.shutil, 'disk_usage', return_value=usage._replace(free=EXPECTED_FREE_BYTES)), \
                  patch.object(mac, 'macos_version', return_value='26.6.2'), \
                  patch.object(mac, 'DRAIN_SECONDS', 0), \
                  patch.object(mac, 'left_processes', side_effect=fake_left), \
