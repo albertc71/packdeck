@@ -5,6 +5,7 @@ import test from 'node:test';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { chooseFilter, confirmProfileImpact, fixtures, setup, tick, waitForDom, waitForResults } from './panel-setup.ts';
+import { scratchFolder } from './scratch-folder.ts';
 
 // PACK-391: direct switches record receipts beside Plugins Change set history, while read-only checks write none.
 test('direct switches record receipts beside Plugins Change set history and failed switches record none', async t => {
@@ -216,8 +217,7 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
 
 // Formal bounded check: switch receipts keep newest-first order, cap at 20, and never record failed switches.
 test('bounded check: direct-switch receipts keep newest-first order, cap at keep limit, and ignore failed switches', async t => {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'packdeck-receipts-formal-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fs.realpathSync(scratchFolder(t, 'packdeck-receipts-formal-'));
   const homes = { packdeck: path.join(root, 'packdeck'), claude: path.join(root, 'claude'), codex: path.join(root, 'codex'), gemini: path.join(root, 'gemini'), grok: path.join(root, 'grok'), skillRoots: [] };
   for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
